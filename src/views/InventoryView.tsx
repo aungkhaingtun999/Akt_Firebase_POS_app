@@ -1,6 +1,12 @@
 import { useMemo, useState } from 'react';
-import { SlidersHorizontal, ArrowDownRight, ArrowUpRight, ScanBarcode, X } from 'lucide-react';
+import { SlidersHorizontal, ArrowDownRight, ArrowUpRight, AlertTriangle, ScanBarcode, X } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import {
+  getDaysUntilExpiry,
+  getExpiryStatus,
+  sortLotsByMethod,
+  summarizeExpiryAlerts,
+} from '../lib/expiry';
 import { formatMoney, formatNumber, formatTimestamp } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
 import { adjustStock } from '../services/erpService';
@@ -38,8 +44,14 @@ export function InventoryView({
   const [direction, setDirection] = useState<'in' | 'out'>('in');
   const [qty, setQty] = useState(1);
   const [unitCost, setUnitCost] = useState(0);
+  const [batchNo, setBatchNo] = useState('');
+  const [mfgDate, setMfgDate] = useState('');
+  const [expiryDate, setExpiryDate] = useState('');
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const stockMethod = store.stockMethod ?? 'FIFO';
+  const alertDays = store.expiryAlertDays ?? 30;
 
   const valuation = useMemo(() => {
     const activeLots = fifoLots.filter((l) => l.qtyRemaining > 0);
@@ -47,6 +59,16 @@ export function InventoryView({
     const totalUnits = activeLots.reduce((acc, l) => acc + l.qtyRemaining, 0);
     return { activeLots, totalValue, totalUnits };
   }, [fifoLots]);
+
+  const expiryAlerts = useMemo(
+    () => summarizeExpiryAlerts(fifoLots, products, alertDays),
+    [fifoLots, products, alertDays],
+  );
+
+  const sortedLots = useMemo(
+    () => sortLotsByMethod(fifoLots, stockMethod),
+    [fifoLots, stockMethod],
+  );
 
   const prodName = (id: string) => products.find((p) => p.id === id)?.name ?? id;
 
@@ -57,6 +79,9 @@ export function InventoryView({
     setWarehouseId(warehouses.find((w) => w.isDefault)?.id ?? warehouses[0]?.id ?? 'wh_main');
     setDirection('in');
     setQty(1);
+    setBatchNo('');
+    setMfgDate('');
+    setExpiryDate('');
     setNote('');
     setShowAdjust(true);
   };
@@ -97,6 +122,10 @@ export function InventoryView({
         direction,
         qty,
         unitCost,
+        stockMethod,
+        batchNo: direction === 'in' ? batchNo.trim() || undefined : undefined,
+        mfgDate: direction === 'in' ? mfgDate.trim() || undefined : undefined,
+        expiryDate: direction === 'in' ? expiryDate.trim() || undefined : undefined,
         note: finalNote,
       });
       setShowAdjust(false);
@@ -107,20 +136,68 @@ export function InventoryView({
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1">
-          <div className="text-xs text-slate-500">FIFO Inventory Valuation</div>
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>{stockMethod} Inventory Valuation</span>
+            <span className="px-1.5 py-0.5 text-[10px] font-mono font-semibold bg-teal-50 text-teal-800 border border-teal-200 rounded">
+              {stockMethod}
+            </span>
+          </div>
           <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900">
             {formatMoney(valuation.totalValue, store.currency)}
           </div>
-          <div className="text-xs text-slate-500">Based on remaining cost lots</div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1">
-          <div className="text-xs text-slate-500">Units in Active Lots</div>
-          <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900">
-            {formatNumber(valuation.totalUnits)}
+          <div className="text-xs text-slate-500">
+            {formatNumber(valuation.totalUnits)} units · {valuation.activeLots.length} open lots
           </div>
-          <div className="text-xs text-slate-500">{valuation.activeLots.length} open cost batches</div>
+        </div>
+        <div
+          className={`border rounded-xl p-5 space-y-1 ${
+            expiryAlerts.expiredCount > 0
+              ? 'bg-red-50/70 border-red-200'
+              : 'bg-white border-slate-200'
+          }`}
+        >
+          <div className="flex items-center justify-between text-xs text-slate-600">
+            <span>Expired Stock Alarm</span>
+            {expiryAlerts.expiredCount > 0 && (
+              <AlertTriangle className="w-4 h-4 text-red-600" />
+            )}
+          </div>
+          <div
+            className={`text-2xl font-semibold font-mono tabular-nums ${
+              expiryAlerts.expiredCount > 0 ? 'text-red-700' : 'text-slate-900'
+            }`}
+          >
+            {formatNumber(expiryAlerts.expiredCount)}
+          </div>
+          <div className="text-xs text-slate-500">
+            {formatNumber(expiryAlerts.expiredUnits)} units past expiry date
+          </div>
+        </div>
+        <div
+          className={`border rounded-xl p-5 space-y-1 ${
+            expiryAlerts.expiringSoonCount > 0
+              ? 'bg-amber-50/70 border-amber-200'
+              : 'bg-white border-slate-200'
+          }`}
+        >
+          <div className="flex items-center justify-between text-xs text-slate-600">
+            <span>Expiring Soon (&le;{alertDays}d)</span>
+            {expiryAlerts.expiringSoonCount > 0 && (
+              <AlertTriangle className="w-4 h-4 text-amber-600" />
+            )}
+          </div>
+          <div
+            className={`text-2xl font-semibold font-mono tabular-nums ${
+              expiryAlerts.expiringSoonCount > 0 ? 'text-amber-700' : 'text-slate-900'
+            }`}
+          >
+            {formatNumber(expiryAlerts.expiringSoonCount)}
+          </div>
+          <div className="text-xs text-slate-500">
+            {formatNumber(expiryAlerts.expiringSoonUnits)} units approaching expiry
+          </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-2">
           <div className="text-xs text-slate-500">
@@ -161,7 +238,7 @@ export function InventoryView({
                 : 'text-slate-600 hover:bg-slate-100'
             }`}
           >
-            FIFO Cost Layers ({valuation.activeLots.length})
+            {stockMethod} Cost Layers ({valuation.activeLots.length})
           </button>
           <button
             onClick={() => setTab('movements')}
@@ -173,6 +250,9 @@ export function InventoryView({
           >
             Movement Ledger ({movements.length})
           </button>
+          <span className="ml-auto text-[11px] text-slate-500">
+            Dispatch order: <strong className="text-slate-800">{stockMethod}</strong>
+          </span>
         </div>
 
         {tab === 'lots' ? (
@@ -181,8 +261,8 @@ export function InventoryView({
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
                   <th className="text-left px-4 py-2.5">Product</th>
-                  <th className="text-left px-4 py-2.5">Source</th>
-                  <th className="text-left px-4 py-2.5">Ref</th>
+                  <th className="text-left px-4 py-2.5">Source / Ref</th>
+                  <th className="text-left px-4 py-2.5">Batch / Expire</th>
                   <th className="text-right px-4 py-2.5">Unit Cost</th>
                   <th className="text-right px-4 py-2.5">Remaining / Init</th>
                   <th className="text-right px-4 py-2.5">Layer Value</th>
@@ -190,26 +270,61 @@ export function InventoryView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {fifoLots.length === 0 ? (
+                {sortedLots.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="py-12 text-center text-xs text-slate-500">
-                      No FIFO cost batches yet. Receive a purchase order or add opening stock.
+                      No cost batches yet. Receive a purchase order or add opening stock.
                     </td>
                   </tr>
                 ) : (
-                  fifoLots
-                    .slice()
-                    .sort((a, b) => a.receivedAtMs - b.receivedAtMs)
-                    .map((lot) => (
-                      <tr key={lot.id} className="hover:bg-slate-50/70">
+                  sortedLots.map((lot) => {
+                    const expStatus = getExpiryStatus(lot.expiryDate, alertDays);
+                    const daysLeft = getDaysUntilExpiry(lot.expiryDate);
+                    const rowTone =
+                      lot.qtyRemaining > 0 && expStatus === 'expired'
+                        ? 'bg-red-50/50 hover:bg-red-50'
+                        : lot.qtyRemaining > 0 && expStatus === 'expiring_soon'
+                          ? 'bg-amber-50/40 hover:bg-amber-50/80'
+                          : 'hover:bg-slate-50/70';
+                    return (
+                      <tr key={lot.id} className={rowTone}>
                         <td className="px-4 py-2.5 text-xs font-medium text-slate-900">
                           {prodName(lot.productId)}
                         </td>
-                        <td className="px-4 py-2.5 text-xs capitalize text-slate-600">
-                          {lot.sourceType}
+                        <td className="px-4 py-2.5 text-xs text-slate-600">
+                          <div className="capitalize">{lot.sourceType}</div>
+                          {lot.sourceRef && (
+                            <div className="font-mono text-[10px] text-slate-400">{lot.sourceRef}</div>
+                          )}
                         </td>
-                        <td className="px-4 py-2.5 text-xs font-mono text-slate-500">
-                          {lot.sourceRef || '—'}
+                        <td className="px-4 py-2.5 text-xs">
+                          {!lot.batchNo && !lot.expiryDate ? (
+                            <span className="text-slate-300">—</span>
+                          ) : (
+                            <div className="space-y-0.5">
+                              {lot.batchNo && (
+                                <div className="font-mono text-[10px] text-slate-500">{lot.batchNo}</div>
+                              )}
+                              {lot.expiryDate && (
+                                <span
+                                  className={`inline-block font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                                    expStatus === 'expired'
+                                      ? 'bg-red-100 text-red-800 border-red-300 font-semibold'
+                                      : expStatus === 'expiring_soon'
+                                        ? 'bg-amber-100 text-amber-900 border-amber-300 font-semibold'
+                                        : 'bg-slate-50 text-slate-600 border-slate-200'
+                                  }`}
+                                >
+                                  {lot.expiryDate}
+                                  {expStatus === 'expired'
+                                    ? ' · EXPIRED'
+                                    : expStatus === 'expiring_soon' && daysLeft !== null
+                                      ? ` · ${daysLeft}d`
+                                      : ''}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-slate-700">
                           {formatMoney(lot.unitCost, store.currency)}
@@ -224,7 +339,8 @@ export function InventoryView({
                           {formatTimestamp(lot.receivedAtMs)}
                         </td>
                       </tr>
-                    ))
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -352,16 +468,49 @@ export function InventoryView({
                 </div>
               </div>
               {direction === 'in' && (
-                <div>
-                  <label className="block text-slate-600 mb-1">Unit Cost (for FIFO layer)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={unitCost}
-                    onChange={(e) => setUnitCost(Math.max(0, Number(e.target.value) || 0))}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
-                  />
-                </div>
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-slate-600 mb-1">Unit Cost ({stockMethod} layer)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={unitCost}
+                        onChange={(e) => setUnitCost(Math.max(0, Number(e.target.value) || 0))}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-600 mb-1">Batch / Lot No</label>
+                      <input
+                        value={batchNo}
+                        onChange={(e) => setBatchNo(e.target.value)}
+                        placeholder="Optional batch"
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-slate-600 mb-1">Mfg Date</label>
+                      <input
+                        type="date"
+                        value={mfgDate}
+                        onChange={(e) => setMfgDate(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-600 mb-1">Expire Date</label>
+                      <input
+                        type="date"
+                        value={expiryDate}
+                        onChange={(e) => setExpiryDate(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                      />
+                    </div>
+                  </div>
+                </>
               )}
               <div>
                 <label className="block text-slate-600 mb-1">Reason / Note</label>

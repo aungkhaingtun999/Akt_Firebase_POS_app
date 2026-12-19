@@ -15,6 +15,7 @@ export type SaleStatus = 'completed' | 'partial_refund' | 'refunded';
 export type PurchasePaymentStatus = 'paid' | 'partial' | 'credit';
 export type PurchaseStatus = 'received' | 'cancelled';
 export type LotSourceType = 'opening' | 'purchase' | 'adjustment' | 'refund';
+export type StockMethod = 'FIFO' | 'FEFO';
 export type MovementType =
   | 'sale'
   | 'purchase'
@@ -38,6 +39,8 @@ export interface StoreSettings {
   currency: CurrencyCode;
   taxRate: number;
   lowStockThreshold: number;
+  stockMethod?: StockMethod;
+  expiryAlertDays?: number;
   receiptFooter?: string;
   language?: LanguageCode;
   paymentAccounts?: Partial<Record<PaymentMethod, PaymentAccountConfig>>;
@@ -84,6 +87,13 @@ export interface Product {
   stock: number;
   minStock: number;
   imageUrl?: string;
+  brand?: string;
+  batchNo?: string;
+  mfgDate?: string;
+  expiryDate?: string;
+  location?: string;
+  supplierName?: string;
+  description?: string;
   isActive: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -96,6 +106,9 @@ export interface FifoLot {
   warehouseId: string;
   sourceType: LotSourceType;
   sourceRef?: string;
+  batchNo?: string;
+  mfgDate?: string;
+  expiryDate?: string;
   unitCost: number;
   qtyInitial: number;
   qtyRemaining: number;
@@ -392,6 +405,21 @@ export interface TenantPayment {
   newExpiresAtMs: number;
   note?: string;
   createdAt?: unknown;
+}
+
+export type SignupRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface SignupRequest {
+  id: string;
+  storeName: string;
+  ownerEmail: string;
+  contactPhone?: string;
+  status: SignupRequestStatus;
+  assignedPlan?: SubscriptionPlan;
+  assignedStoreId?: string;
+  note?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface OwnerSecurityConfig {

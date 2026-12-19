@@ -9,6 +9,7 @@ import {
   YAxis,
 } from 'recharts';
 import { AlertTriangle, ArrowRight, Database, Package, ReceiptText } from 'lucide-react';
+import { summarizeExpiryAlerts } from '../lib/expiry';
 import {
   PAYMENT_METHOD_LABELS,
   formatMoney,
@@ -19,6 +20,7 @@ import { t } from '../lib/i18n';
 import { useReadOnly } from '../lib/readOnly';
 import type {
   AppRoute,
+  FifoLot,
   LanguageCode,
   Product,
   Sale,
@@ -29,6 +31,7 @@ interface DashboardViewProps {
   store: StoreSettings;
   products: Product[];
   sales: Sale[];
+  fifoLots?: FifoLot[];
   lang: LanguageCode;
   onNavigate: (route: AppRoute) => void;
   onSelectSale: (sale: Sale) => void;
@@ -39,6 +42,7 @@ export function DashboardView({
   store,
   products,
   sales,
+  fifoLots = [],
   lang,
   onNavigate,
   onSelectSale,
@@ -113,6 +117,17 @@ export function DashboardView({
       topProducts,
     };
   }, [sales, products]);
+
+  const stockMethod = store.stockMethod ?? 'FIFO';
+  const alertDays = store.expiryAlertDays ?? 30;
+  const expiryAlerts = useMemo(
+    () => summarizeExpiryAlerts(fifoLots, products, alertDays),
+    [fifoLots, products, alertDays],
+  );
+  const topExpiryItems = useMemo(
+    () => [...expiryAlerts.expiredItems, ...expiryAlerts.expiringSoonItems].slice(0, 6),
+    [expiryAlerts],
+  );
 
   const handleSeed = async () => {
     setSeeding(true);
@@ -199,13 +214,91 @@ export function DashboardView({
         </button>
       </div>
 
+      {(expiryAlerts.expiredCount > 0 || expiryAlerts.expiringSoonCount > 0) && (
+        <div
+          className={`border rounded-xl p-4 space-y-3 ${
+            expiryAlerts.expiredCount > 0
+              ? 'bg-red-50/70 border-red-200'
+              : 'bg-amber-50/70 border-amber-200'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle
+                className={`w-4 h-4 shrink-0 ${
+                  expiryAlerts.expiredCount > 0 ? 'text-red-600' : 'text-amber-600'
+                }`}
+              />
+              <div>
+                <h3
+                  className={`text-xs font-semibold ${
+                    expiryAlerts.expiredCount > 0 ? 'text-red-900' : 'text-amber-900'
+                  }`}
+                >
+                  {lang === 'my'
+                    ? 'သက်တမ်းကုန် သတိပေးချက် (Expiry Alarm)'
+                    : 'Expiry Alarm Monitor'}
+                </h3>
+                <p className="text-[11px] text-slate-600">
+                  {expiryAlerts.expiredCount} expired ({formatNumber(expiryAlerts.expiredUnits)} units) ·{' '}
+                  {expiryAlerts.expiringSoonCount} expiring within {alertDays}d (
+                  {formatNumber(expiryAlerts.expiringSoonUnits)} units) · Policy: {stockMethod}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('inventory')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg cursor-pointer ${
+                expiryAlerts.expiredCount > 0
+                  ? 'bg-red-700 hover:bg-red-800 text-white'
+                  : 'bg-amber-600 hover:bg-amber-700 text-white'
+              }`}
+            >
+              {lang === 'my' ? 'Inventory စစ်မည်' : 'Inspect Lots'}
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+            {topExpiryItems.map((item) => (
+              <div
+                key={item.key}
+                className={`px-3 py-2 bg-white border rounded-lg flex items-center justify-between gap-2 text-xs ${
+                  item.status === 'expired' ? 'border-red-200' : 'border-amber-200'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="font-medium text-slate-900 truncate">{item.productName}</div>
+                  <div className="text-[10px] font-mono text-slate-500 truncate">
+                    {item.batchNo ? `${item.batchNo} · ` : ''}
+                    {item.qty} {item.unit}
+                  </div>
+                </div>
+                <span
+                  className={`px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded shrink-0 ${
+                    item.status === 'expired'
+                      ? 'bg-red-100 text-red-700'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {item.status === 'expired'
+                    ? `Exp ${Math.abs(item.daysLeft)}d ago`
+                    : `${item.daysLeft}d left`}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Main Analytics Split */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 items-stretch">
         <div className="xl:col-span-2 bg-white border border-slate-200 rounded-xl p-5 flex flex-col">
           <div className="flex items-center justify-between gap-4 pb-4">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">{t(lang, 'dash.salesTrend')}</h3>
-              <p className="text-xs text-slate-500">Last 7 days net revenue vs FIFO cost of goods</p>
+              <p className="text-xs text-slate-500">
+                Last 7 days net revenue vs {stockMethod} cost of goods
+              </p>
             </div>
             <div className="flex items-center gap-4 text-xs text-slate-600">
               <span className="flex items-center gap-1.5">
@@ -214,7 +307,7 @@ export function DashboardView({
               </span>
               <span className="flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 bg-slate-300 rounded-xs inline-block" />
-                FIFO COGS
+                {stockMethod} COGS
               </span>
             </div>
           </div>

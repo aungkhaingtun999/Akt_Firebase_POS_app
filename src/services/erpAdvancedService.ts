@@ -15,6 +15,7 @@ import {
   handleFirestoreError,
 } from '../lib/firebase';
 import { sanitizeId } from '../lib/format';
+import { normalizeDateInput } from '../lib/expiry';
 import type {
   Category,
   Customer,
@@ -295,6 +296,7 @@ export interface ProductImportRow {
   barcode?: string;
   name: string;
   nameMm?: string;
+  brand?: string;
   categoryName?: string;
   unit: string;
   cost: number;
@@ -302,6 +304,12 @@ export interface ProductImportRow {
   wholesalePrice: number;
   stock: number;
   minStock: number;
+  batchNo?: string;
+  mfgDate?: string;
+  expiryDate?: string;
+  location?: string;
+  supplierName?: string;
+  description?: string;
 }
 
 export async function batchImportProducts(params: {
@@ -349,6 +357,9 @@ export async function batchImportProducts(params: {
       }
     }
 
+    const cleanMfg = normalizeDateInput(row.mfgDate);
+    const cleanExp = normalizeDateInput(row.expiryDate);
+
     const existing = bySku.get(skuKey);
     if (existing) {
       if (!updateExisting) {
@@ -371,6 +382,13 @@ export async function batchImportProducts(params: {
         };
         if (row.barcode?.trim()) upd.barcode = row.barcode.trim().slice(0, 64);
         if (row.nameMm?.trim()) upd.nameMm = row.nameMm.trim().slice(0, 180);
+        if (row.brand?.trim()) upd.brand = row.brand.trim().slice(0, 80);
+        if (row.batchNo?.trim()) upd.batchNo = row.batchNo.trim().slice(0, 64);
+        if (cleanMfg) upd.mfgDate = cleanMfg;
+        if (cleanExp) upd.expiryDate = cleanExp;
+        if (row.location?.trim()) upd.location = row.location.trim().slice(0, 80);
+        if (row.supplierName?.trim()) upd.supplierName = row.supplierName.trim().slice(0, 120);
+        if (row.description?.trim()) upd.description = row.description.trim().slice(0, 300);
         b.update(doc(subCol(storeId, 'products'), existing.id), upd);
       });
     } else {
@@ -396,10 +414,17 @@ export async function batchImportProducts(params: {
         };
         if (row.barcode?.trim()) payload.barcode = row.barcode.trim().slice(0, 64);
         if (row.nameMm?.trim()) payload.nameMm = row.nameMm.trim().slice(0, 180);
+        if (row.brand?.trim()) payload.brand = row.brand.trim().slice(0, 80);
+        if (row.batchNo?.trim()) payload.batchNo = row.batchNo.trim().slice(0, 64);
+        if (cleanMfg) payload.mfgDate = cleanMfg;
+        if (cleanExp) payload.expiryDate = cleanExp;
+        if (row.location?.trim()) payload.location = row.location.trim().slice(0, 80);
+        if (row.supplierName?.trim()) payload.supplierName = row.supplierName.trim().slice(0, 120);
+        if (row.description?.trim()) payload.description = row.description.trim().slice(0, 300);
         b.set(prodRef, payload);
 
         if (qty > 0 && warehouseId) {
-          b.set(doc(subCol(storeId, 'fifoLots')), {
+          const lotPayload: Record<string, unknown> = {
             ownerId: storeId,
             productId: prodRef.id,
             warehouseId,
@@ -411,7 +436,11 @@ export async function batchImportProducts(params: {
             receivedAtMs: Date.now(),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
-          });
+          };
+          if (row.batchNo?.trim()) lotPayload.batchNo = row.batchNo.trim().slice(0, 64);
+          if (cleanMfg) lotPayload.mfgDate = cleanMfg;
+          if (cleanExp) lotPayload.expiryDate = cleanExp;
+          b.set(doc(subCol(storeId, 'fifoLots')), lotPayload);
           b.set(doc(subCol(storeId, 'inventoryMovements')), {
             ownerId: storeId,
             productId: prodRef.id,
@@ -421,7 +450,7 @@ export async function batchImportProducts(params: {
             qtyChange: qty,
             unitCost: cost,
             refNo: 'BATCH-IMPORT',
-            note: 'Batch CSV import opening stock',
+            note: cleanExp ? `Batch CSV import (Exp: ${cleanExp})` : 'Batch CSV import opening stock',
             createdAt: serverTimestamp(),
           });
         }

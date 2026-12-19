@@ -121,7 +121,7 @@ service cloud.firestore {
     // Entity validation blueprints (ownerId must always equal parent storeId)
     function isValidStore(data, storeId) {
       return data.keys().hasAll(['ownerId', 'name', 'currency', 'taxRate', 'lowStockThreshold', 'sampleSeeded', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'receiptFooter', 'language', 'paymentAccounts', 'adminPinHash', 'adminPinSalt', 'lockEnabled', 'sampleSeeded', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'adminPinHash', 'adminPinSalt', 'lockEnabled', 'sampleSeeded', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && optStr(data, 'nameMm', 160)
@@ -130,6 +130,8 @@ service cloud.firestore {
         && data.currency in ['MMK', 'USD', 'THB']
         && data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 50
         && data.lowStockThreshold is number && data.lowStockThreshold >= 0 && data.lowStockThreshold <= 100000
+        && (!( 'stockMethod' in data) || data.stockMethod in ['FIFO', 'FEFO'])
+        && (!( 'expiryAlertDays' in data) || (data.expiryAlertDays is number && data.expiryAlertDays >= 1 && data.expiryAlertDays <= 365))
         && optStr(data, 'receiptFooter', 240)
         && (!( 'language' in data) || data.language in ['en', 'my'])
         && (!( 'paymentAccounts' in data) || (data.paymentAccounts is map && data.paymentAccounts.size() <= 10))
@@ -211,6 +213,21 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidSignupRequest(data) {
+      return data.keys().hasAll(['storeName', 'ownerEmail', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeName', 'ownerEmail', 'contactPhone', 'status', 'assignedPlan', 'assignedStoreId', 'note', 'createdAt', 'updatedAt'])
+        && data.storeName is string && data.storeName.size() >= 2 && data.storeName.size() <= 120
+        && data.ownerEmail is string && data.ownerEmail.size() >= 5 && data.ownerEmail.size() <= 120
+        && data.ownerEmail.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+        && optStr(data, 'contactPhone', 40)
+        && data.status in ['pending', 'approved', 'rejected']
+        && (!('assignedPlan' in data) || data.assignedPlan in ['trial', 'starter', 'business', 'enterprise'])
+        && (!('assignedStoreId' in data) || isValidId(data.assignedStoreId))
+        && optStr(data, 'note', 240)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidOwnerSecurity(data, ownerUid) {
       return data.keys().hasAll(['ownerUid', 'email', 'totpEnabled', 'failedAttempts', 'lockUntilMs', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['ownerUid', 'email', 'totpEnabled', 'totpSecret', 'recoveryCodeHashes', 'failedAttempts', 'lockUntilMs', 'createdAt', 'updatedAt'])
@@ -264,7 +281,7 @@ service cloud.firestore {
 
     function isValidProduct(data, storeId) {
       return data.keys().hasAll(['ownerId', 'sku', 'name', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'stock', 'minStock', 'isActive', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'stock', 'minStock', 'imageUrl', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'stock', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 64
         && optStr(data, 'barcode', 64)
@@ -278,6 +295,13 @@ service cloud.firestore {
         && data.stock is number && data.stock >= 0 && data.stock <= 100000000
         && data.minStock is number && data.minStock >= 0 && data.minStock <= 10000000
         && optStr(data, 'imageUrl', 300)
+        && optStr(data, 'brand', 80)
+        && optStr(data, 'batchNo', 64)
+        && optStr(data, 'mfgDate', 16)
+        && optStr(data, 'expiryDate', 16)
+        && optStr(data, 'location', 80)
+        && optStr(data, 'supplierName', 120)
+        && optStr(data, 'description', 300)
         && data.isActive is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -285,12 +309,15 @@ service cloud.firestore {
 
     function isValidFifoLot(data, storeId) {
       return data.keys().hasAll(['ownerId', 'productId', 'warehouseId', 'sourceType', 'unitCost', 'qtyInitial', 'qtyRemaining', 'receivedAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'productId', 'warehouseId', 'sourceType', 'sourceRef', 'unitCost', 'qtyInitial', 'qtyRemaining', 'receivedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'productId', 'warehouseId', 'sourceType', 'sourceRef', 'batchNo', 'mfgDate', 'expiryDate', 'unitCost', 'qtyInitial', 'qtyRemaining', 'receivedAtMs', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && isValidId(data.productId)
         && isValidId(data.warehouseId)
         && data.sourceType in ['opening', 'purchase', 'adjustment', 'refund']
         && optStr(data, 'sourceRef', 80)
+        && optStr(data, 'batchNo', 64)
+        && optStr(data, 'mfgDate', 16)
+        && optStr(data, 'expiryDate', 16)
         && data.unitCost is number && data.unitCost >= 0 && data.unitCost <= 1000000000
         && data.qtyInitial is number && data.qtyInitial > 0 && data.qtyInitial <= 100000000
         && data.qtyRemaining is number && data.qtyRemaining >= 0 && data.qtyRemaining <= data.qtyInitial
@@ -503,7 +530,7 @@ service cloud.firestore {
     // SaaS Rental Tenant Licenses (Landlord super-admin controls all upgrades/renewals/suspensions)
     match /tenantLicenses/{storeId} {
       allow get: if isValidId(storeId) && (isPlatformAdmin() || isStoreMember(storeId));
-      allow list: if isPlatformAdmin();
+      allow list: if isPlatformAdmin() || (hasAuthEmail() && existing().ownerEmail == authEmailLower());
       allow create: if isValidId(storeId)
         && isValidTenantLicense(incoming(), storeId)
         && incoming().createdAt == request.time
@@ -540,6 +567,27 @@ service cloud.firestore {
         && isPlatformAdmin()
         && incoming().createdAt == request.time;
       allow update, delete: if false;
+    }
+
+    // Public Store Sign-Up Requests (strict write-only create; PII readable & managed ONLY by Platform Admin)
+    match /signupRequests/{requestId} {
+      allow get: if isValidId(requestId) && isPlatformAdmin();
+      allow list: if isPlatformAdmin();
+      allow create: if isValidId(requestId)
+        && isValidSignupRequest(incoming())
+        && incoming().keys().hasOnly(['storeName', 'ownerEmail', 'contactPhone', 'status', 'createdAt', 'updatedAt'])
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(requestId)
+        && isPlatformAdmin()
+        && isValidSignupRequest(incoming())
+        && incoming().storeName == existing().storeName
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'assignedPlan', 'assignedStoreId', 'note', 'updatedAt']);
+      allow delete: if isValidId(requestId) && isPlatformAdmin();
     }
 
     // Owner-only 2FA Security Configuration (strictly isolated to own verified UID)
@@ -591,7 +639,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isStoreOwnerOrAdmin(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'receiptFooter', 'language', 'paymentAccounts', 'updatedAt']))
+          (isStoreOwnerOrAdmin(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'updatedAt']))
           || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['adminPinHash', 'adminPinSalt', 'lockEnabled', 'updatedAt']))
           || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['lockEnabled', 'updatedAt']))
           || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sampleSeeded', 'updatedAt']))
@@ -688,7 +736,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'isActive', 'updatedAt']))
+            (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'updatedAt']))
             || (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'updatedAt']))
             || ((canManageStock(storeId) || canSell(storeId)) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt']))
           );

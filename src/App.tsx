@@ -17,6 +17,7 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  AlertTriangle,
   BarChart3,
   Building2,
   Clock,
@@ -66,6 +67,7 @@ import {
   saveWorkspaceCache,
   syncManager,
 } from './lib/syncManager';
+import { summarizeExpiryAlerts } from './lib/expiry';
 import { t } from './lib/i18n';
 import { ReadOnlyProvider } from './lib/readOnly';
 import {
@@ -89,6 +91,7 @@ import { ensureStoreExists, seedSampleData } from './services/erpService';
 import { fetchOwnerSecurity, sortOwnerLogsDesc } from './services/ownerGovernanceService';
 import {
   ensureTenantTrialLicense,
+  fetchSignupRequestsFromServer,
   fetchTenantLicense,
   fetchTenantLicenseFromServer,
 } from './services/saasService';
@@ -112,6 +115,7 @@ import type {
   RolePermissions,
   Sale,
   Shift,
+  SignupRequest,
   StoreInvite,
   StoreMember,
   StoreSettings,
@@ -175,11 +179,13 @@ function NexoraWorkspace() {
   const [licenseCheckTick, setLicenseCheckTick] = useState(0);
   const [allLicenses, setAllLicenses] = useState<TenantLicense[]>([]);
   const [allPayments, setAllPayments] = useState<TenantPayment[]>([]);
+  const [signupRequests, setSignupRequests] = useState<SignupRequest[]>([]);
   const [ownerSecurity, setOwnerSecurity] = useState<OwnerSecurityConfig | null>(null);
   const [ownerSecurityReady, setOwnerSecurityReady] = useState(false);
   const [twoFactorVerified, setTwoFactorVerified] = useState(false);
   const [enroll2FAOpen, setEnroll2FAOpen] = useState(false);
   const [twoFaBannerDismissed, setTwoFaBannerDismissed] = useState(false);
+  const [expiryBannerDismissed, setExpiryBannerDismissed] = useState(false);
   const [ownerChangeLogs, setOwnerChangeLogs] = useState<OwnerChangeLog[]>([]);
 
   useEffect(() => {
@@ -286,11 +292,12 @@ function NexoraWorkspace() {
     return unsub;
   }, [authReady, uid, twoFactorVerified]);
 
-  // Platform Landlord Admin real-time tenant & payment feeds (only after 2FA passes)
+  // Platform Landlord Admin real-time tenant, request & payment feeds (only after 2FA passes)
   useEffect(() => {
     if (!authReady || !uid || !isPlatformAdmin || !ownerSecurityReady || !twoFactorVerified) {
       setAllLicenses([]);
       setAllPayments([]);
+      setSignupRequests([]);
       return;
     }
     const uLic = onSnapshot(
@@ -311,9 +318,19 @@ function NexoraWorkspace() {
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'tenantPayments'),
     );
+    const uReq = onSnapshot(
+      query(collection(db, 'signupRequests'), orderBy('createdAt', 'desc'), limit(200)),
+      (snap) => {
+        setSignupRequests(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SignupRequest, 'id'>) })),
+        );
+      },
+      (err) => console.warn('Could not load signupRequests:', err),
+    );
     return () => {
       uLic();
       uPay();
+      uReq();
     };
   }, [authReady, uid, isPlatformAdmin, ownerSecurityReady, twoFactorVerified]);
 
@@ -559,6 +576,12 @@ function NexoraWorkspace() {
       setCheckingSyncAuth(false);
     }
   };
+
+  const expiryAlerts = useMemo(
+    () => summarizeExpiryAlerts(fifoLots, products, store?.expiryAlertDays ?? 30),
+    [fifoLots, products, store?.expiryAlertDays],
+  );
+  const totalExpiryAlertCount = expiryAlerts.expiredCount + expiryAlerts.expiringSoonCount;
 
   // Keep user on a permitted route when operator/role switches
   useEffect(() => {
@@ -833,7 +856,24 @@ function NexoraWorkspace() {
                   }`}
                 >
                   <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
+                  <span className="truncate flex-1 text-left">{item.label}</span>
+                  {item.id === 'inventory' && totalExpiryAlertCount > 0 && (
+                    <span
+                      className={`px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded shrink-0 ${
+                        expiryAlerts.expiredCount > 0
+                          ? 'bg-red-100 text-red-700'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {totalExpiryAlertCount}
+                    </span>
+                  )}
+                  {item.id === 'saas_admin' &&
+                    signupRequests.filter((r) => r.status === 'pending').length > 0 && (
+                      <span className="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded shrink-0 bg-amber-100 text-amber-800">
+                        {signupRequests.filter((r) => r.status === 'pending').length}
+                      </span>
+                    )}
                 </button>
               );
             })}
@@ -1034,11 +1074,63 @@ function NexoraWorkspace() {
               </div>
             </div>
           )}
+          {totalExpiryAlertCount > 0 && !expiryBannerDismissed && route !== 'saas_admin' && (
+            <div
+              className={`mb-4 px-4 py-3 border rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs ${
+                expiryAlerts.expiredCount > 0
+                  ? 'bg-red-50 border-red-200 text-red-900'
+                  : 'bg-amber-50 border-amber-200 text-amber-900'
+              }`}
+            >
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle
+                  className={`w-4 h-4 shrink-0 ${
+                    expiryAlerts.expiredCount > 0 ? 'text-red-600' : 'text-amber-600'
+                  }`}
+                />
+                <span>
+                  <span className="font-semibold">
+                    {lang === 'my'
+                      ? expiryAlerts.expiredCount > 0
+                        ? 'သက်တမ်းကုန် သတိပေးချက် (Expiry Alarm):'
+                        : 'သက်တမ်းကုန်ခါနီး သတိပေးချက်:'
+                      : expiryAlerts.expiredCount > 0
+                        ? 'Expiry Alarm:'
+                        : 'Expiry Warning:'}
+                  </span>{' '}
+                  {lang === 'my'
+                    ? `သက်တမ်းကုန်ပြီး ${expiryAlerts.expiredCount} ခု (${expiryAlerts.expiredUnits} units) · ရက်ပိုင်းအတွင်းကုန်မည် ${expiryAlerts.expiringSoonCount} ခု (${expiryAlerts.expiringSoonUnits} units)`
+                    : `${expiryAlerts.expiredCount} expired (${expiryAlerts.expiredUnits} units) · ${expiryAlerts.expiringSoonCount} expiring soon (${expiryAlerts.expiringSoonUnits} units)`}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => navigate('inventory')}
+                  className={`px-3 py-1.5 text-xs font-medium text-white rounded-lg cursor-pointer ${
+                    expiryAlerts.expiredCount > 0
+                      ? 'bg-red-700 hover:bg-red-800'
+                      : 'bg-amber-600 hover:bg-amber-700'
+                  }`}
+                >
+                  {lang === 'my' ? 'စစ်ဆေးမည်' : 'View Inventory'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExpiryBannerDismissed(true)}
+                  className="px-2 py-1.5 text-xs hover:underline cursor-pointer"
+                >
+                  {lang === 'my' ? 'ပိတ်မည်' : 'Dismiss'}
+                </button>
+              </div>
+            </div>
+          )}
           {route === 'dashboard' && (
             <DashboardView
               store={store}
               products={products}
               sales={sales}
+              fifoLots={fifoLots}
               lang={lang}
               onNavigate={navigate}
               onSelectSale={(sale) => setReceiptSale(sale)}
@@ -1166,6 +1258,11 @@ function NexoraWorkspace() {
             <SaasAdminView
               licenses={allLicenses}
               payments={allPayments}
+              signupRequests={signupRequests}
+              onRefreshRequests={async () => {
+                const list = await fetchSignupRequestsFromServer();
+                setSignupRequests(list);
+              }}
               adminEmail={user.email}
             />
           )}

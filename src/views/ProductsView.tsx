@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { ProductImage } from '../components/ProductImage';
+import { getDaysUntilExpiry, getExpiryStatus } from '../lib/expiry';
 import { exportToCsv, formatMoney, formatNumber } from '../lib/format';
 import { t } from '../lib/i18n';
 import { useLocalProductImages } from '../lib/localMediaStore';
@@ -73,6 +74,7 @@ export function ProductsView({
     barcode: '',
     name: '',
     nameMm: '',
+    brand: '',
     categoryId: categories[0]?.id ?? 'cat_general',
     unit: 'pcs',
     retailPrice: 0,
@@ -80,6 +82,12 @@ export function ProductsView({
     lastCost: 0,
     initialStock: 0,
     minStock: 5,
+    batchNo: '',
+    mfgDate: '',
+    expiryDate: '',
+    location: '',
+    supplierName: '',
+    description: '',
     imageUrl: '',
     isActive: true,
   });
@@ -110,6 +118,7 @@ export function ProductsView({
       barcode: '',
       name: '',
       nameMm: '',
+      brand: '',
       categoryId: categories[0]?.id ?? 'cat_general',
       unit: 'pcs',
       retailPrice: 0,
@@ -117,6 +126,12 @@ export function ProductsView({
       lastCost: 0,
       initialStock: 0,
       minStock: store.lowStockThreshold,
+      batchNo: '',
+      mfgDate: '',
+      expiryDate: '',
+      location: '',
+      supplierName: '',
+      description: '',
       imageUrl: '',
       isActive: true,
     });
@@ -135,6 +150,7 @@ export function ProductsView({
       barcode: p.barcode ?? '',
       name: p.name,
       nameMm: p.nameMm ?? '',
+      brand: p.brand ?? '',
       categoryId: p.categoryId,
       unit: p.unit,
       retailPrice: p.retailPrice,
@@ -142,6 +158,12 @@ export function ProductsView({
       lastCost: p.lastCost,
       initialStock: p.stock,
       minStock: p.minStock,
+      batchNo: p.batchNo ?? '',
+      mfgDate: p.mfgDate ?? '',
+      expiryDate: p.expiryDate ?? '',
+      location: p.location ?? '',
+      supplierName: p.supplierName ?? '',
+      description: p.description ?? '',
       imageUrl: p.imageUrl ?? '',
       isActive: p.isActive,
     });
@@ -201,6 +223,7 @@ export function ProductsView({
         barcode: form.barcode,
         name: form.name,
         nameMm: form.nameMm,
+        brand: form.brand,
         categoryId: form.categoryId,
         unit: form.unit,
         retailPrice: form.retailPrice,
@@ -208,6 +231,12 @@ export function ProductsView({
         lastCost: form.lastCost,
         initialStock: editing ? undefined : form.initialStock,
         minStock: form.minStock,
+        batchNo: form.batchNo,
+        mfgDate: form.mfgDate,
+        expiryDate: form.expiryDate,
+        location: form.location,
+        supplierName: form.supplierName,
+        description: form.description,
         imageUrl: form.imageUrl.startsWith('data:') ? '' : form.imageUrl,
         isActive: form.isActive,
         warehouseId: warehouses.find((w) => w.isDefault)?.id ?? warehouses[0]?.id,
@@ -298,17 +327,43 @@ export function ProductsView({
             onClick={() =>
               exportToCsv(
                 'nexora-products.csv',
-                ['SKU', 'Barcode', 'Name', 'Category', 'Unit', 'Cost', 'Retail', 'Wholesale', 'Stock'],
+                [
+                  'SKU',
+                  'Barcode',
+                  'Name',
+                  'Brand',
+                  'Category',
+                  'Unit',
+                  'Cost',
+                  'Retail',
+                  'Wholesale',
+                  'Stock',
+                  'Min Stock',
+                  'Batch No',
+                  'Mfg Date',
+                  'Expiry Date',
+                  'Location',
+                  'Supplier',
+                  'Description',
+                ],
                 filtered.map((p) => [
                   p.sku,
                   p.barcode ?? '',
                   p.name,
+                  p.brand ?? '',
                   catLookup(p.categoryId),
                   p.unit,
                   p.lastCost,
                   p.retailPrice,
                   p.wholesalePrice,
                   p.stock,
+                  p.minStock,
+                  p.batchNo ?? '',
+                  p.mfgDate ?? '',
+                  p.expiryDate ?? '',
+                  p.location ?? '',
+                  p.supplierName ?? '',
+                  p.description ?? '',
                 ]),
               )
             }
@@ -353,6 +408,7 @@ export function ProductsView({
                   <th className="text-left px-4 py-2.5">Product</th>
                   <th className="text-left px-4 py-2.5">SKU</th>
                   <th className="text-left px-4 py-2.5">Category</th>
+                  <th className="text-left px-4 py-2.5">Batch / Expire</th>
                   <th className="text-right px-4 py-2.5">Last Cost</th>
                   <th className="text-right px-4 py-2.5">Retail</th>
                   <th className="text-right px-4 py-2.5">Wholesale</th>
@@ -384,7 +440,44 @@ export function ProductsView({
                       </div>
                     </td>
                     <td className="px-4 py-2.5 font-mono text-xs text-slate-600">{p.sku}</td>
-                    <td className="px-4 py-2.5 text-xs text-slate-600">{catLookup(p.categoryId)}</td>
+                    <td className="px-4 py-2.5 text-xs text-slate-600">
+                      <div>{catLookup(p.categoryId)}</div>
+                      {p.brand && <div className="text-[10px] text-slate-400">{p.brand}</div>}
+                    </td>
+                    <td className="px-4 py-2.5 text-xs">
+                      {(() => {
+                        const status = getExpiryStatus(p.expiryDate, store.expiryAlertDays ?? 30);
+                        const days = getDaysUntilExpiry(p.expiryDate);
+                        if (!p.expiryDate && !p.batchNo) {
+                          return <span className="text-slate-300">—</span>;
+                        }
+                        return (
+                          <div className="space-y-0.5">
+                            {p.batchNo && (
+                              <div className="font-mono text-[10px] text-slate-500">{p.batchNo}</div>
+                            )}
+                            {p.expiryDate && (
+                              <span
+                                className={`inline-block font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                                  status === 'expired'
+                                    ? 'bg-red-50 text-red-700 border-red-200 font-semibold'
+                                    : status === 'expiring_soon'
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200 font-semibold'
+                                      : 'bg-slate-50 text-slate-600 border-slate-200'
+                                }`}
+                              >
+                                {p.expiryDate}
+                                {status === 'expired'
+                                  ? ' · EXPIRED'
+                                  : status === 'expiring_soon' && days !== null
+                                    ? ` · ${days}d`
+                                    : ''}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    </td>
                     <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-slate-600">
                       {formatMoney(p.lastCost, store.currency)}
                     </td>
@@ -632,7 +725,7 @@ export function ProductsView({
               {!editing && (
                 <div className="col-span-2">
                   <label className="block text-slate-600 mb-1">
-                    Opening Stock Quantity (creates initial FIFO lot)
+                    Opening Stock Quantity (creates initial FIFO/FEFO lot)
                   </label>
                   <input
                     type="number"
@@ -645,6 +738,73 @@ export function ProductsView({
                   />
                 </div>
               )}
+              <div>
+                <label className="block text-slate-600 mb-1">Brand</label>
+                <input
+                  value={form.brand}
+                  onChange={(e) => setForm({ ...form, brand: e.target.value })}
+                  placeholder="Optional brand"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Batch / Lot No</label>
+                <input
+                  value={form.batchNo}
+                  onChange={(e) => setForm({ ...form, batchNo: e.target.value })}
+                  placeholder="e.g. BATCH-2026-01"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">
+                  {lang === 'my' ? 'ထုတ်လုပ်ရက် (Mfg Date)' : 'Mfg Date'}
+                </label>
+                <input
+                  type="date"
+                  value={form.mfgDate}
+                  onChange={(e) => setForm({ ...form, mfgDate: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">
+                  {lang === 'my' ? 'သက်တမ်းကုန်ရက် (Expire Date)' : 'Expiry Date'}
+                </label>
+                <input
+                  type="date"
+                  value={form.expiryDate}
+                  onChange={(e) => setForm({ ...form, expiryDate: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Shelf / Rack Location</label>
+                <input
+                  value={form.location}
+                  onChange={(e) => setForm({ ...form, location: e.target.value })}
+                  placeholder="e.g. Aisle 2 · Shelf B"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Supplier</label>
+                <input
+                  value={form.supplierName}
+                  onChange={(e) => setForm({ ...form, supplierName: e.target.value })}
+                  placeholder="Optional supplier name"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div className="col-span-2">
+                <label className="block text-slate-600 mb-1">Description / Note</label>
+                <input
+                  value={form.description}
+                  onChange={(e) => setForm({ ...form, description: e.target.value })}
+                  placeholder="Short product note..."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
               <div className="col-span-2 space-y-2">
                 <label className="block text-slate-600">
                   {lang === 'my'

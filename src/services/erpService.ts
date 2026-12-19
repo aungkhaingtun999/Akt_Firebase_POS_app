@@ -19,6 +19,7 @@ import {
 import { syncManager } from '../lib/syncManager';
 import { isPlatformAdminEmail } from '../lib/saas';
 import { generateDocCode, todayIsoDate } from '../lib/format';
+import { normalizeDateInput, sortLotsByMethod } from '../lib/expiry';
 import type {
   Category,
   Customer,
@@ -32,6 +33,7 @@ import type {
   RefundItem,
   Sale,
   SaleItem,
+  StockMethod,
   StoreSettings,
   Supplier,
   Warehouse,
@@ -542,6 +544,13 @@ export interface SaveProductInput {
   initialStock?: number;
   minStock: number;
   imageUrl?: string;
+  brand?: string;
+  batchNo?: string;
+  mfgDate?: string;
+  expiryDate?: string;
+  location?: string;
+  supplierName?: string;
+  description?: string;
   isActive: boolean;
   warehouseId?: string;
 }
@@ -550,6 +559,8 @@ export async function saveProduct(storeId: string, input: SaveProductInput): Pro
   const col = subCol(storeId, 'products');
   const ref = input.id ? doc(col, input.id) : doc(col);
   try {
+    const cleanMfg = input.mfgDate !== undefined ? normalizeDateInput(input.mfgDate) : undefined;
+    const cleanExp = input.expiryDate !== undefined ? normalizeDateInput(input.expiryDate) : undefined;
     const batch = writeBatch(db);
     if (input.id) {
       const payload: Record<string, unknown> = {
@@ -567,6 +578,13 @@ export async function saveProduct(storeId: string, input: SaveProductInput): Pro
       if (input.barcode !== undefined) payload.barcode = input.barcode.trim().slice(0, 64);
       if (input.nameMm !== undefined) payload.nameMm = input.nameMm.trim().slice(0, 180);
       if (input.imageUrl !== undefined) payload.imageUrl = input.imageUrl.trim().slice(0, 300);
+      if (input.brand !== undefined) payload.brand = input.brand.trim().slice(0, 80);
+      if (input.batchNo !== undefined) payload.batchNo = input.batchNo.trim().slice(0, 64);
+      if (cleanMfg !== undefined) payload.mfgDate = cleanMfg;
+      if (cleanExp !== undefined) payload.expiryDate = cleanExp;
+      if (input.location !== undefined) payload.location = input.location.trim().slice(0, 80);
+      if (input.supplierName !== undefined) payload.supplierName = input.supplierName.trim().slice(0, 120);
+      if (input.description !== undefined) payload.description = input.description.trim().slice(0, 300);
       batch.update(ref, payload);
       batch.set(
         doc(subCol(storeId, 'auditLogs')),
@@ -593,11 +611,18 @@ export async function saveProduct(storeId: string, input: SaveProductInput): Pro
       if (input.barcode?.trim()) payload.barcode = input.barcode.trim().slice(0, 64);
       if (input.nameMm?.trim()) payload.nameMm = input.nameMm.trim().slice(0, 180);
       if (input.imageUrl?.trim()) payload.imageUrl = input.imageUrl.trim().slice(0, 300);
+      if (input.brand?.trim()) payload.brand = input.brand.trim().slice(0, 80);
+      if (input.batchNo?.trim()) payload.batchNo = input.batchNo.trim().slice(0, 64);
+      if (cleanMfg) payload.mfgDate = cleanMfg;
+      if (cleanExp) payload.expiryDate = cleanExp;
+      if (input.location?.trim()) payload.location = input.location.trim().slice(0, 80);
+      if (input.supplierName?.trim()) payload.supplierName = input.supplierName.trim().slice(0, 120);
+      if (input.description?.trim()) payload.description = input.description.trim().slice(0, 300);
       batch.set(ref, payload);
 
       if (openingQty > 0 && input.warehouseId) {
         const lotRef = doc(subCol(storeId, 'fifoLots'));
-        batch.set(lotRef, {
+        const lotPayload: Record<string, unknown> = {
           ownerId: storeId,
           productId: ref.id,
           warehouseId: input.warehouseId,
@@ -609,7 +634,11 @@ export async function saveProduct(storeId: string, input: SaveProductInput): Pro
           receivedAtMs: Date.now(),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (input.batchNo?.trim()) lotPayload.batchNo = input.batchNo.trim().slice(0, 64);
+        if (cleanMfg) lotPayload.mfgDate = cleanMfg;
+        if (cleanExp) lotPayload.expiryDate = cleanExp;
+        batch.set(lotRef, lotPayload);
         batch.set(doc(subCol(storeId, 'inventoryMovements')), {
           ownerId: storeId,
           productId: ref.id,
@@ -619,7 +648,7 @@ export async function saveProduct(storeId: string, input: SaveProductInput): Pro
           qtyChange: openingQty,
           unitCost,
           refNo: input.sku.trim().slice(0, 64),
-          note: 'Opening stock on creation',
+          note: cleanExp ? `Opening stock (Exp: ${cleanExp})` : 'Opening stock on creation',
           createdAt: serverTimestamp(),
         });
       }
@@ -794,6 +823,7 @@ export interface CompleteSaleParams {
   pricingTier: PricingTier;
   cart: CheckoutCartLine[];
   fifoLots: FifoLot[];
+  stockMethod?: StockMethod;
   orderDiscount: number;
   taxRate: number;
   paymentMethod: PaymentMethod;
@@ -810,6 +840,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     pricingTier,
     cart,
     fifoLots,
+    stockMethod = 'FIFO',
     orderDiscount,
     taxRate,
     paymentMethod,
@@ -821,7 +852,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   const invoiceNo = generateDocCode('INV');
   const saleRef = doc(subCol(storeId, 'sales'));
 
-  // Clone lot remaining quantities in memory to compute FIFO allocations cleanly
+  // Clone lot remaining quantities in memory to compute FIFO/FEFO allocations cleanly
   const lotTracker = new Map<string, { lot: FifoLot; remaining: number }>();
   for (const lot of fifoLots) {
     if (lot.qtyRemaining > 0) {
@@ -840,22 +871,25 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     const lineGross = Math.max(0, line.unitPrice * qty - Math.max(0, line.discount));
     subtotal += lineGross;
 
-    // FIFO consumption ordered oldest first
-    const availableLots = Array.from(lotTracker.values())
+    // Order lots by active dispatch policy (FIFO = oldest received; FEFO = earliest expiryDate first)
+    const candidateLots = Array.from(lotTracker.values())
       .filter((entry) => entry.lot.productId === line.product.id && entry.remaining > 0)
-      .sort((a, b) => a.lot.receivedAtMs - b.lot.receivedAtMs);
+      .map((entry) => entry.lot);
+    const orderedLots = sortLotsByMethod(candidateLots, stockMethod);
 
     let need = qty;
     let lineCogs = 0;
-    for (const entry of availableLots) {
+    for (const ordered of orderedLots) {
       if (need <= 0) break;
+      const entry = lotTracker.get(ordered.id);
+      if (!entry || entry.remaining <= 0) continue;
       const take = Math.min(entry.remaining, need);
       lineCogs += take * entry.lot.unitCost;
       entry.remaining -= take;
       need -= take;
       changedLots.add(entry.lot.id);
     }
-    // Fallback to lastCost if selling beyond tracked FIFO lots
+    // Fallback to lastCost if selling beyond tracked lots
     if (need > 0) {
       lineCogs += need * line.product.lastCost;
     }
@@ -890,7 +924,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       qtyChange: -qty,
       unitCost: unitCogs,
       refNo: invoiceNo,
-      note: `POS sale (${pricingTier})`,
+      note: `POS sale (${pricingTier} · ${stockMethod})`,
       createdAt: serverTimestamp(),
     });
   }
@@ -976,12 +1010,19 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   }
 }
 
-// Purchases & FIFO Lot Creation
+// Purchases & FIFO/FEFO Lot Creation
 export interface ReceivePurchaseParams {
   storeId: string;
   supplier: Supplier;
   warehouse: Warehouse;
-  items: { product: Product; qty: number; unitCost: number }[];
+  items: {
+    product: Product;
+    qty: number;
+    unitCost: number;
+    batchNo?: string;
+    mfgDate?: string;
+    expiryDate?: string;
+  }[];
   paidAmount: number;
   note?: string;
 }
@@ -1000,6 +1041,8 @@ export async function receivePurchase(params: ReceivePurchaseParams) {
     const qty = Math.max(1, Math.floor(line.qty));
     const unitCost = Math.max(0, Number(line.unitCost) || 0);
     const lineTotal = Math.round(qty * unitCost);
+    const cleanExp = normalizeDateInput(line.expiryDate);
+    const cleanMfg = normalizeDateInput(line.mfgDate);
     total += lineTotal;
 
     poItems.push({
@@ -1018,8 +1061,8 @@ export async function receivePurchase(params: ReceivePurchaseParams) {
       updatedAt: serverTimestamp(),
     });
 
-    // Create new FIFO cost lot
-    batch.set(doc(subCol(storeId, 'fifoLots')), {
+    // Create new FIFO/FEFO cost lot
+    const lotPayload: Record<string, unknown> = {
       ownerId: storeId,
       productId: line.product.id,
       warehouseId: warehouse.id,
@@ -1031,7 +1074,11 @@ export async function receivePurchase(params: ReceivePurchaseParams) {
       receivedAtMs: nowMs,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (line.batchNo?.trim()) lotPayload.batchNo = line.batchNo.trim().slice(0, 64);
+    if (cleanMfg) lotPayload.mfgDate = cleanMfg;
+    if (cleanExp) lotPayload.expiryDate = cleanExp;
+    batch.set(doc(subCol(storeId, 'fifoLots')), lotPayload);
 
     batch.set(doc(subCol(storeId, 'inventoryMovements')), {
       ownerId: storeId,
@@ -1042,7 +1089,7 @@ export async function receivePurchase(params: ReceivePurchaseParams) {
       qtyChange: qty,
       unitCost,
       refNo: poNumber,
-      note: `Received from ${supplier.name}`,
+      note: cleanExp ? `Received from ${supplier.name} (Exp: ${cleanExp})` : `Received from ${supplier.name}`,
       createdAt: serverTimestamp(),
     });
   }
@@ -1095,12 +1142,29 @@ export async function adjustStock(params: {
   product: Product;
   warehouseId: string;
   fifoLots: FifoLot[];
+  stockMethod?: StockMethod;
   direction: 'in' | 'out';
   qty: number;
   unitCost: number;
+  batchNo?: string;
+  mfgDate?: string;
+  expiryDate?: string;
   note: string;
 }) {
-  const { storeId, product, warehouseId, fifoLots, direction, qty, unitCost, note } = params;
+  const {
+    storeId,
+    product,
+    warehouseId,
+    fifoLots,
+    stockMethod = 'FIFO',
+    direction,
+    qty,
+    unitCost,
+    batchNo,
+    mfgDate,
+    expiryDate,
+    note,
+  } = params;
   const amount = Math.max(1, Math.floor(qty));
   const batch = writeBatch(db);
   const newStock =
@@ -1112,7 +1176,9 @@ export async function adjustStock(params: {
   });
 
   if (direction === 'in') {
-    batch.set(doc(subCol(storeId, 'fifoLots')), {
+    const cleanExp = normalizeDateInput(expiryDate);
+    const cleanMfg = normalizeDateInput(mfgDate);
+    const lotPayload: Record<string, unknown> = {
       ownerId: storeId,
       productId: product.id,
       warehouseId,
@@ -1124,12 +1190,17 @@ export async function adjustStock(params: {
       receivedAtMs: Date.now(),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (batchNo?.trim()) lotPayload.batchNo = batchNo.trim().slice(0, 64);
+    if (cleanMfg) lotPayload.mfgDate = cleanMfg;
+    if (cleanExp) lotPayload.expiryDate = cleanExp;
+    batch.set(doc(subCol(storeId, 'fifoLots')), lotPayload);
   } else {
     let need = amount;
-    const lots = fifoLots
-      .filter((l) => l.productId === product.id && l.qtyRemaining > 0)
-      .sort((a, b) => a.receivedAtMs - b.receivedAtMs);
+    const lots = sortLotsByMethod(
+      fifoLots.filter((l) => l.productId === product.id && l.qtyRemaining > 0),
+      stockMethod,
+    );
     for (const lot of lots) {
       if (need <= 0) break;
       const take = Math.min(lot.qtyRemaining, need);

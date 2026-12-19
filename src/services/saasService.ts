@@ -5,9 +5,15 @@ import {
   getDoc,
   getDocFromCache,
   getDocFromServer,
+  getDocs,
+  getDocsFromServer,
+  limit,
+  orderBy,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import {
@@ -19,6 +25,8 @@ import {
 import { syncManager } from '../lib/syncManager';
 import { SAAS_PLANS, isPlatformAdminEmail } from '../lib/saas';
 import type {
+  SignupRequest,
+  SignupRequestStatus,
   SubscriptionPlan,
   SubscriptionStatus,
   TenantLicense,
@@ -60,6 +68,13 @@ export async function ensureTenantTrialLicense(params: {
     // Platform admin's own store doesn't need a restricting trial license
     if (isPlatformAdminEmail(ownerEmail)) {
       return null;
+    }
+    // Check if the App Owner already pre-approved a license for this verified email
+    if (syncManager.isEffectivelyOnline()) {
+      const preApproved = await findPreApprovedLicenseByEmail(ownerEmail);
+      if (preApproved) {
+        return preApproved;
+      }
     }
     const trialExpiresAtMs = Date.now() + 14 * DAY_MS;
     const payload = {
@@ -248,5 +263,110 @@ export async function deleteTenantLicense(storeId: string): Promise<void> {
     await deleteDoc(licenseRef(storeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${storeId}`);
+  }
+}
+
+export async function findPreApprovedLicenseByEmail(
+  ownerEmail: string,
+): Promise<TenantLicense | null> {
+  const email = ownerEmail.trim().toLowerCase();
+  if (!email) return null;
+  try {
+    const q = query(
+      collection(db, 'tenantLicenses'),
+      where('ownerEmail', '==', email),
+      limit(1),
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) return null;
+    const d = snap.docs[0];
+    return { id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) };
+  } catch (error) {
+    console.warn('Could not check pre-approved license:', error);
+    return null;
+  }
+}
+
+export interface SubmitSignupRequestInput {
+  storeName: string;
+  ownerEmail: string;
+  contactPhone?: string;
+}
+
+export async function submitSignupRequest(
+  input: SubmitSignupRequestInput,
+): Promise<string> {
+  const storeName = input.storeName.trim().slice(0, 120);
+  const ownerEmail = input.ownerEmail.trim().toLowerCase().slice(0, 120);
+  const contactPhone = (input.contactPhone ?? '').trim().slice(0, 40);
+
+  if (storeName.length < 2) {
+    throw new Error('Store Name must be at least 2 characters.');
+  }
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(ownerEmail)) {
+    throw new Error('Please enter a valid Google email address.');
+  }
+
+  const ref = doc(collection(db, 'signupRequests'));
+  const payload: Record<string, unknown> = {
+    storeName,
+    ownerEmail,
+    status: 'pending',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (contactPhone) {
+    payload.contactPhone = contactPhone;
+  }
+
+  try {
+    await setDoc(ref, payload);
+    return ref.id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `signupRequests/${ref.id}`);
+  }
+}
+
+export async function fetchSignupRequestsFromServer(): Promise<SignupRequest[]> {
+  try {
+    const q = query(
+      collection(db, 'signupRequests'),
+      orderBy('createdAt', 'desc'),
+      limit(200),
+    );
+    const snap = await getDocsFromServer(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SignupRequest, 'id'>) }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'signupRequests');
+  }
+}
+
+export async function updateSignupRequestStatus(params: {
+  requestId: string;
+  status: SignupRequestStatus;
+  assignedPlan?: SubscriptionPlan;
+  assignedStoreId?: string;
+  note?: string;
+}): Promise<void> {
+  const ref = doc(db, 'signupRequests', params.requestId);
+  const payload: Record<string, unknown> = {
+    status: params.status,
+    updatedAt: serverTimestamp(),
+  };
+  if (params.assignedPlan) payload.assignedPlan = params.assignedPlan;
+  if (params.assignedStoreId?.trim()) payload.assignedStoreId = params.assignedStoreId.trim().slice(0, 128);
+  if (params.note !== undefined) payload.note = params.note.trim().slice(0, 240);
+  try {
+    await updateDoc(ref, payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `signupRequests/${params.requestId}`);
+  }
+}
+
+export async function deleteSignupRequest(requestId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'signupRequests', requestId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `signupRequests/${requestId}`);
   }
 }

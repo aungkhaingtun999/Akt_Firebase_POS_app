@@ -373,6 +373,23 @@
       },
       "required": ["storeId", "storeName", "ownerEmail", "plan", "monthsAdded", "amount", "paymentMethod", "newExpiresAtMs", "createdAt"]
     },
+    "SignupRequest": {
+      "title": "SignupRequest",
+      "description": "Public registration request submitted from the sign-up screen and reviewed exclusively by the platform owner.",
+      "type": "object",
+      "properties": {
+        "storeName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "ownerEmail": { "type": "string", "minLength": 5, "maxLength": 120 },
+        "contactPhone": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "assignedPlan": { "type": "string", "enum": ["trial", "starter", "business", "enterprise"] },
+        "assignedStoreId": { "type": "string", "maxLength": 128 },
+        "note": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeName", "ownerEmail", "status", "createdAt", "updatedAt"]
+    },
     "OwnerSecurity": {
       "title": "OwnerSecurity",
       "description": "Owner-only TOTP Two-Factor Authentication configuration, hashed single-use recovery codes, and brute-force lockout counters.",
@@ -429,6 +446,7 @@
     "/storeInvites/{inviteId}": { "schema": { "$ref": "#/entities/StoreInvite" }, "description": "Scoped store access pointers queried strictly by own verified email or store ownerId." },
     "/tenantLicenses/{storeId}": { "schema": { "$ref": "#/entities/TenantLicense" }, "description": "SaaS rental license & subscription status per store." },
     "/tenantPayments/{paymentId}": { "schema": { "$ref": "#/entities/TenantPayment" }, "description": "Immutable rental renewal payment ledger." },
+    "/signupRequests/{requestId}": { "schema": { "$ref": "#/entities/SignupRequest" }, "description": "Public store sign-up requests (write-only create, admin-only read/update/delete)." },
     "/ownerSecurity/{ownerUid}": { "schema": { "$ref": "#/entities/OwnerSecurity" }, "description": "Private owner-only TOTP 2FA configuration and recovery code hashes." },
     "/ownerChangeLogs/{logId}": { "schema": { "$ref": "#/entities/OwnerChangeLog" }, "description": "Immutable governance change log with mandatory comments." }
   }

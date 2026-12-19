@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Minus,
   Package,
   PauseCircle,
@@ -13,6 +14,7 @@ import {
 import { QRCodeSVG } from 'qrcode.react';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { ProductImage } from '../components/ProductImage';
+import { summarizeExpiryAlerts } from '../lib/expiry';
 import {
   PAYMENT_METHOD_LABELS,
   buildPaymentQrPayload,
@@ -129,6 +131,23 @@ export function PosView({
   const activeWarehouse =
     warehouses.find((w) => w.id === selectedWarehouseId) ?? warehouses[0];
   const today = todayIsoDate();
+  const stockMethod = store.stockMethod ?? 'FIFO';
+  const alertDays = store.expiryAlertDays ?? 30;
+  const expirySummary = useMemo(
+    () => summarizeExpiryAlerts(fifoLots, products, alertDays),
+    [fifoLots, products, alertDays],
+  );
+  const cartExpiryIssues = useMemo(() => {
+    const expired: string[] = [];
+    const soon: string[] = [];
+    for (const line of cart) {
+      const info = expirySummary.productWorstStatus.get(line.product.id);
+      if (!info) continue;
+      if (info.status === 'expired') expired.push(line.product.name);
+      else soon.push(`${line.product.name} (${info.daysLeft}d)`);
+    }
+    return { expired, soon };
+  }, [cart, expirySummary]);
 
   // Apply Pricing Engine dynamically to every cart line
   const evaluatedCart = useMemo(() => {
@@ -336,6 +355,7 @@ export function PosView({
         pricingTier,
         cart: checkoutLines,
         fifoLots,
+        stockMethod,
         orderDiscount: safeDiscount,
         taxRate: store.taxRate,
         paymentMethod,
@@ -457,6 +477,12 @@ export function PosView({
               >
                 {t(lang, 'pos.wholesale')}
               </button>
+              <span
+                title={`Stock dispatch policy: ${stockMethod}`}
+                className="px-2 py-1 text-[10px] font-mono font-semibold text-teal-800 bg-teal-50 border border-teal-200 rounded"
+              >
+                {stockMethod}
+              </span>
             </div>
           </div>
 
@@ -508,15 +534,20 @@ export function PosView({
               });
               const isOut = product.stock <= 0;
               const isLow = !isOut && product.stock <= product.minStock;
+              const expInfo = expirySummary.productWorstStatus.get(product.id);
               return (
                 <button
                   key={product.id}
                   onClick={() => addToCart(product)}
                   disabled={isOut}
-                  className={`group text-left bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col transition-colors ${
+                  className={`group text-left bg-white border rounded-xl overflow-hidden flex flex-col transition-colors ${
                     isOut
-                      ? 'opacity-55 cursor-not-allowed'
-                      : 'hover:border-teal-700 cursor-pointer'
+                      ? 'border-slate-200 opacity-55 cursor-not-allowed'
+                      : expInfo?.status === 'expired'
+                        ? 'border-red-300 hover:border-red-500 cursor-pointer'
+                        : expInfo?.status === 'expiring_soon'
+                          ? 'border-amber-300 hover:border-amber-500 cursor-pointer'
+                          : 'border-slate-200 hover:border-teal-700 cursor-pointer'
                   }`}
                 >
                   <div className="aspect-[4/3] w-full bg-slate-100 overflow-hidden relative flex items-center justify-center">
@@ -526,6 +557,17 @@ export function PosView({
                       className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
                       iconClassName="w-8 h-8 text-slate-300"
                     />
+                    {expInfo && (
+                      <span
+                        className={`absolute top-2 left-2 px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border shadow-xs ${
+                          expInfo.status === 'expired'
+                            ? 'bg-red-600 text-white border-red-700'
+                            : 'bg-amber-500 text-white border-amber-600'
+                        }`}
+                      >
+                        {expInfo.status === 'expired' ? 'EXPIRED' : `Exp ${expInfo.daysLeft}d`}
+                      </span>
+                    )}
                   </div>
                   <div className="p-3.5 flex-1 flex flex-col justify-between gap-2">
                     <div>
@@ -831,6 +873,34 @@ export function PosView({
               </div>
             )}
           </div>
+
+          {(cartExpiryIssues.expired.length > 0 || cartExpiryIssues.soon.length > 0) && (
+            <div
+              className={`p-2.5 text-[11px] rounded-lg border flex items-start gap-2 ${
+                cartExpiryIssues.expired.length > 0
+                  ? 'bg-red-50 border-red-200 text-red-800'
+                  : 'bg-amber-50 border-amber-200 text-amber-900'
+              }`}
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <div>
+                {cartExpiryIssues.expired.length > 0 && (
+                  <div className="font-semibold">
+                    {lang === 'my'
+                      ? `သက်တမ်းကုန်နေသော ပစ္စည်းပါနေသည်: ${cartExpiryIssues.expired.join(', ')}`
+                      : `Expired stock in cart: ${cartExpiryIssues.expired.join(', ')}`}
+                  </div>
+                )}
+                {cartExpiryIssues.soon.length > 0 && (
+                  <div>
+                    {lang === 'my'
+                      ? `သက်တမ်းကုန်ခါနီး (${stockMethod} အရင်ထွက်မည်): ${cartExpiryIssues.soon.join(', ')}`
+                      : `Expiring soon (${stockMethod} dispatches earliest first): ${cartExpiryIssues.soon.join(', ')}`}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {error && (
             <div className="p-2.5 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg">

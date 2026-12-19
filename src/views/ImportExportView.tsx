@@ -9,6 +9,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import { getExpiryStatus, normalizeDateInput } from '../lib/expiry';
 import { exportToCsv, todayIsoDate } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
 import {
@@ -88,26 +89,40 @@ type ProductMapField =
   | 'barcode'
   | 'name'
   | 'nameMm'
+  | 'brand'
   | 'categoryName'
   | 'unit'
   | 'cost'
   | 'retailPrice'
   | 'wholesalePrice'
   | 'stock'
-  | 'minStock';
+  | 'minStock'
+  | 'batchNo'
+  | 'mfgDate'
+  | 'expiryDate'
+  | 'location'
+  | 'supplierName'
+  | 'description';
 
 const PRODUCT_FIELDS: { key: ProductMapField; label: string; required?: boolean; aliases: string[] }[] = [
-  { key: 'sku', label: 'SKU / Code', required: true, aliases: ['sku', 'code', 'productcode', 'itemcode'] },
+  { key: 'sku', label: 'SKU / Code', required: true, aliases: ['sku', 'code', 'productcode', 'itemcode', 'ကုဒ်'] },
   { key: 'name', label: 'Product Name', required: true, aliases: ['name', 'productname', 'title', 'itemname', 'ပစ္စည်းအမည်'] },
   { key: 'nameMm', label: 'Myanmar Name', aliases: ['namemm', 'myanmarname', 'mmname', 'မြန်မာအမည်'] },
-  { key: 'barcode', label: 'Barcode', aliases: ['barcode', 'ean', 'upc'] },
+  { key: 'brand', label: 'Brand', aliases: ['brand', 'manufacturer', 'make', 'အမှတ်တံဆိပ်', 'ဘရန်း'] },
+  { key: 'barcode', label: 'Barcode', aliases: ['barcode', 'ean', 'upc', 'ဘားကုဒ်'] },
   { key: 'categoryName', label: 'Category', aliases: ['category', 'categoryname', 'group', 'အမျိုးအစား'] },
   { key: 'unit', label: 'Unit', aliases: ['unit', 'uom', 'ယူနစ်'] },
   { key: 'cost', label: 'Cost Price', aliases: ['cost', 'lastcost', 'unitcost', 'buyprice', 'အရင်းဈေး'] },
   { key: 'retailPrice', label: 'Retail Price', required: true, aliases: ['retailprice', 'price', 'retail', 'sellprice', 'လက်လီဈေး'] },
   { key: 'wholesalePrice', label: 'Wholesale Price', aliases: ['wholesaleprice', 'wholesale', 'လက်ကားဈေး'] },
   { key: 'stock', label: 'Opening Stock', aliases: ['stock', 'qty', 'quantity', 'openingstock', 'လက်ကျန်'] },
-  { key: 'minStock', label: 'Min Stock Alert', aliases: ['minstock', 'reorderlevel', 'alertqty'] },
+  { key: 'minStock', label: 'Min Stock Alert', aliases: ['minstock', 'reorderlevel', 'alertqty', 'အနည်းဆုံးလက်ကျန်'] },
+  { key: 'batchNo', label: 'Batch / Lot No', aliases: ['batchno', 'batch', 'lot', 'lotno', 'lotnumber', 'အသုတ်နံပါတ်'] },
+  { key: 'mfgDate', label: 'Manufacture Date', aliases: ['mfgdate', 'mfg', 'manufacturedate', 'productiondate', 'proddate', 'ထုတ်လုပ်ရက်'] },
+  { key: 'expiryDate', label: 'Expire Date (YYYY-MM-DD)', aliases: ['expirydate', 'expiredate', 'expdate', 'expiry', 'exp', 'bestbefore', 'သက်တမ်းကုန်ရက်'] },
+  { key: 'location', label: 'Shelf / Rack Location', aliases: ['location', 'rack', 'shelf', 'aisle', 'bin', 'ထားရှိရာနေရာ'] },
+  { key: 'supplierName', label: 'Supplier Name', aliases: ['supplier', 'suppliername', 'vendor', 'ပေးသွင်းသူ'] },
+  { key: 'description', label: 'Description / Note', aliases: ['description', 'note', 'notes', 'remark', 'မှတ်ချက်'] },
 ];
 
 function normalizeHeader(h: string): string {
@@ -196,6 +211,7 @@ export function ImportExportView({
       barcode: '8850000101',
       name: 'Shan Green Tea 250g',
       nameMm: 'ရှမ်းလက်ဖက်ခြောက် ၂၅၀ ဂရမ်',
+      brand: 'Shan Hills',
       category: 'Beverages',
       unit: 'pack',
       cost: 2500,
@@ -203,12 +219,19 @@ export function ImportExportView({
       wholesalePrice: 3000,
       stock: 40,
       minStock: 10,
+      batchNo: 'B-2026-01',
+      mfgDate: '2026-01-15',
+      expiryDate: '2027-01-15',
+      location: 'A1-Shelf2',
+      supplier: 'Highland Tea Co.',
+      description: 'Organic loose-leaf green tea',
     },
     {
       sku: 'OIL-202',
       barcode: '8850000202',
       name: 'Pure Peanut Oil 1L',
       nameMm: 'ပဲဆီစစ် ၁ လီတာ',
+      brand: 'Shwe Oil',
       category: 'Groceries',
       unit: 'bottle',
       cost: 12000,
@@ -216,6 +239,12 @@ export function ImportExportView({
       wholesalePrice: 13500,
       stock: 25,
       minStock: 5,
+      batchNo: 'B-2026-08',
+      mfgDate: '2026-02-01',
+      expiryDate: '2027-08-01',
+      location: 'B2-Rack1',
+      supplier: 'Shwe Myanmar Trading',
+      description: 'Cold pressed pure groundnut oil',
     },
   ];
 
@@ -236,12 +265,32 @@ export function ImportExportView({
     if (importTarget === 'products') {
       exportToCsv(
         'nexora_products_template.csv',
-        ['sku', 'barcode', 'name', 'nameMm', 'category', 'unit', 'cost', 'retailPrice', 'wholesalePrice', 'stock', 'minStock'],
+        [
+          'sku',
+          'barcode',
+          'name',
+          'nameMm',
+          'brand',
+          'category',
+          'unit',
+          'cost',
+          'retailPrice',
+          'wholesalePrice',
+          'stock',
+          'minStock',
+          'batchNo',
+          'mfgDate',
+          'expiryDate',
+          'location',
+          'supplier',
+          'description',
+        ],
         sampleProductRows.map((r) => [
           r.sku,
           r.barcode,
           r.name,
           r.nameMm,
+          r.brand,
           r.category,
           r.unit,
           r.cost,
@@ -249,6 +298,12 @@ export function ImportExportView({
           r.wholesalePrice,
           r.stock,
           r.minStock,
+          r.batchNo,
+          r.mfgDate,
+          r.expiryDate,
+          r.location,
+          r.supplier,
+          r.description,
         ]),
       );
       return;
@@ -275,6 +330,7 @@ export function ImportExportView({
       barcode: p.barcode ?? '',
       name: p.name,
       nameMm: p.nameMm ?? '',
+      brand: p.brand ?? '',
       category: catMap.get(p.categoryId) ?? 'General',
       unit: p.unit,
       cost: p.lastCost,
@@ -282,6 +338,12 @@ export function ImportExportView({
       wholesalePrice: p.wholesalePrice,
       stock: p.stock,
       minStock: p.minStock,
+      batchNo: p.batchNo ?? '',
+      mfgDate: p.mfgDate ?? '',
+      expiryDate: p.expiryDate ?? '',
+      location: p.location ?? '',
+      supplier: p.supplierName ?? '',
+      description: p.description ?? '',
     }));
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
@@ -346,6 +408,12 @@ export function ImportExportView({
       const minStock = Number(val('minStock').replace(/,/g, '')) || 5;
       const skuLow = sku.toLowerCase();
 
+      const rawExp = val('expiryDate');
+      const normalizedExp = normalizeDateInput(rawExp);
+      const rawMfg = val('mfgDate');
+      const normalizedMfg = normalizeDateInput(rawMfg);
+      const expAlert = normalizedExp ? getExpiryStatus(normalizedExp, store.expiryAlertDays ?? 30) : 'none';
+
       let issue = '';
       let action: 'create' | 'update' | 'skip' | 'error' = 'create';
       if (!sku || !name) {
@@ -359,6 +427,10 @@ export function ImportExportView({
         if (existingSkus.has(skuLow)) {
           action = updateExisting ? 'update' : 'skip';
           issue = updateExisting ? 'Will update existing' : 'SKU exists (skip)';
+        } else if (expAlert === 'expired') {
+          issue = 'Expired date!';
+        } else if (rawExp && !normalizedExp) {
+          issue = 'Invalid Exp date';
         }
       }
 
@@ -366,11 +438,13 @@ export function ImportExportView({
         index: idx + 1,
         action,
         issue,
+        expAlert,
         mapped: {
           sku,
           barcode: val('barcode'),
           name,
           nameMm: val('nameMm'),
+          brand: val('brand'),
           categoryName: val('categoryName'),
           unit: val('unit') || 'pcs',
           cost,
@@ -378,6 +452,12 @@ export function ImportExportView({
           wholesalePrice,
           stock,
           minStock,
+          batchNo: val('batchNo'),
+          mfgDate: normalizedMfg,
+          expiryDate: normalizedExp,
+          location: val('location'),
+          supplierName: val('supplierName'),
+          description: val('description'),
         } satisfies ProductImportRow,
       };
     });
@@ -850,7 +930,8 @@ export function ImportExportView({
                       <th className="text-left px-3 py-2 font-medium">Action</th>
                       <th className="text-left px-3 py-2 font-medium">SKU</th>
                       <th className="text-left px-3 py-2 font-medium">Name</th>
-                      <th className="text-left px-3 py-2 font-medium">Category</th>
+                      <th className="text-left px-3 py-2 font-medium">Brand / Cat</th>
+                      <th className="text-left px-3 py-2 font-medium">Batch / Expire</th>
                       <th className="text-right px-3 py-2 font-medium">Cost</th>
                       <th className="text-right px-3 py-2 font-medium">Retail</th>
                       <th className="text-right px-3 py-2 font-medium">Stock</th>
@@ -858,13 +939,15 @@ export function ImportExportView({
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {productPreview.rows.slice(0, 25).map((r) => (
-                      <tr key={r.index} className={r.action === 'error' ? 'bg-red-50/50' : ''}>
+                      <tr key={r.index} className={r.action === 'error' ? 'bg-red-50/50' : r.expAlert === 'expired' ? 'bg-red-50/30' : ''}>
                         <td className="px-3 py-1.5 font-mono text-slate-400">{r.index}</td>
                         <td className="px-3 py-1.5 font-medium capitalize">
                           <span
                             className={
                               r.action === 'create'
-                                ? 'text-teal-700'
+                                ? r.expAlert === 'expired'
+                                  ? 'text-red-600'
+                                  : 'text-teal-700'
                                 : r.action === 'update'
                                   ? 'text-slate-800'
                                   : r.action === 'skip'
@@ -876,8 +959,36 @@ export function ImportExportView({
                           </span>
                         </td>
                         <td className="px-3 py-1.5 font-mono">{r.mapped.sku}</td>
-                        <td className="px-3 py-1.5">{r.mapped.name}</td>
-                        <td className="px-3 py-1.5 text-slate-500">{r.mapped.categoryName || '—'}</td>
+                        <td className="px-3 py-1.5">
+                          <div>{r.mapped.name}</div>
+                          {r.mapped.location && (
+                            <div className="text-[10px] text-slate-400 font-mono">{r.mapped.location}</div>
+                          )}
+                        </td>
+                        <td className="px-3 py-1.5 text-slate-500">
+                          {r.mapped.brand ? `${r.mapped.brand} · ` : ''}
+                          {r.mapped.categoryName || '—'}
+                        </td>
+                        <td className="px-3 py-1.5 font-mono whitespace-nowrap">
+                          {r.mapped.batchNo && (
+                            <div className="text-[10px] text-slate-500">{r.mapped.batchNo}</div>
+                          )}
+                          {r.mapped.expiryDate ? (
+                            <span
+                              className={
+                                r.expAlert === 'expired'
+                                  ? 'text-red-600 font-semibold'
+                                  : r.expAlert === 'expiring_soon'
+                                    ? 'text-amber-700 font-semibold'
+                                    : 'text-slate-700'
+                              }
+                            >
+                              {r.mapped.expiryDate}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
                         <td className="px-3 py-1.5 text-right font-mono">{r.mapped.cost}</td>
                         <td className="px-3 py-1.5 text-right font-mono">{r.mapped.retailPrice}</td>
                         <td className="px-3 py-1.5 text-right font-mono">{r.mapped.stock}</td>

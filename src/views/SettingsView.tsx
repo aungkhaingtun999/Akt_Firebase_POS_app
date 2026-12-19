@@ -29,6 +29,7 @@ import type {
   LanguageCode,
   OwnerSecurityConfig,
   PaymentMethod,
+  StockMethod,
   StoreSettings,
   Warehouse,
 } from '../types/erp';
@@ -73,6 +74,8 @@ export function SettingsView({
   const [currency, setCurrency] = useState<CurrencyCode>(store.currency);
   const [taxRate, setTaxRate] = useState(store.taxRate);
   const [lowStockThreshold, setLowStockThreshold] = useState(store.lowStockThreshold);
+  const [stockMethod, setStockMethod] = useState<StockMethod>(store.stockMethod ?? 'FIFO');
+  const [expiryAlertDays, setExpiryAlertDays] = useState<number>(store.expiryAlertDays ?? 30);
   const [receiptFooter, setReceiptFooter] = useState(store.receiptFooter ?? '');
   const [language, setLanguage] = useState<LanguageCode>(store.language ?? 'en');
   const [paymentAccounts, setPaymentAccounts] = useState(store.paymentAccounts ?? {});
@@ -133,6 +136,8 @@ export function SettingsView({
         currency,
         taxRate: safeTax,
         lowStockThreshold: Math.max(0, Number(lowStockThreshold) || 0),
+        stockMethod,
+        expiryAlertDays: Math.max(1, Math.min(365, Math.round(Number(expiryAlertDays) || 30))),
         receiptFooter: receiptFooter.trim(),
         language,
         paymentAccounts,
@@ -332,6 +337,40 @@ export function SettingsView({
             <div>
               <label className="block text-slate-600 mb-1">Default Low Stock Alert Threshold</label>
               <input type="number" min={0} value={lowStockThreshold} onChange={(e) => setLowStockThreshold(Number(e.target.value) || 0)} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
+            </div>
+            <div>
+              <label className="block text-slate-600 mb-1">
+                {language === 'my'
+                  ? 'ကုန်ပစ္စည်း ရောင်းချမှု စနစ် (FIFO / FEFO)'
+                  : 'Stock Dispatch Policy (FIFO / FEFO)'}
+              </label>
+              <select
+                value={stockMethod}
+                onChange={(e) => setStockMethod(e.target.value as StockMethod)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+              >
+                <option value="FIFO">
+                  FIFO — First In, First Out (အရင်ဝင် အရင်ထွက်)
+                </option>
+                <option value="FEFO">
+                  FEFO — First Expired, First Out (သက်တမ်းကုန်ခါနီး အရင်ထွက်)
+                </option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-slate-600 mb-1">
+                {language === 'my'
+                  ? 'သက်တမ်းကုန် ကြိုတင်သတိပေးရက် (Alarm Days)'
+                  : 'Expiry Alarm Lead Time (Days)'}
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={expiryAlertDays}
+                onChange={(e) => setExpiryAlertDays(Number(e.target.value) || 30)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+              />
             </div>
             <div className="sm:col-span-2">
               <label className="block text-slate-600 mb-1">Receipt Footer Message</label>

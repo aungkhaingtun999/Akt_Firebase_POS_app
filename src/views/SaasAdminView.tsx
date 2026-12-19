@@ -40,13 +40,16 @@ import {
   getEffectiveLicenseStatus,
 } from '../lib/saas';
 import {
+  deleteSignupRequest,
   deleteTenantLicense,
   renewTenantLicense,
   saveTenantLicense,
   setTenantStatus,
   setTenantSyncEnabled,
+  updateSignupRequestStatus,
 } from '../services/saasService';
 import type {
+  SignupRequest,
   SubscriptionPlan,
   SubscriptionStatus,
   TenantLicense,
@@ -56,6 +59,8 @@ import type {
 interface SaasAdminViewProps {
   licenses: TenantLicense[];
   payments: TenantPayment[];
+  signupRequests?: SignupRequest[];
+  onRefreshRequests?: () => Promise<void>;
   adminEmail?: string | null;
 }
 
@@ -92,11 +97,20 @@ function generateStoreId(): string {
   return `store_${suffix.slice(0, 6)}_${suffix.slice(6)}`;
 }
 
-export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewProps) {
+export function SaasAdminView({
+  licenses,
+  payments,
+  signupRequests = [],
+  onRefreshRequests,
+  adminEmail,
+}: SaasAdminViewProps) {
   const confirmAction = useCriticalAction();
-  const [tab, setTab] = useState<'tenants' | 'payments' | 'plans'>('tenants');
+  const [tab, setTab] = useState<'tenants' | 'requests' | 'payments' | 'plans'>('tenants');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | SubscriptionStatus | 'sync_allowed' | 'sync_locked'>('all');
+  const [requestFilter, setRequestFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [refreshingRequests, setRefreshingRequests] = useState(false);
+  const [approvingRequest, setApprovingRequest] = useState<SignupRequest | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
@@ -161,8 +175,22 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
       }
     }
     const collectedTotal = payments.reduce((acc, p) => acc + p.amount, 0);
-    return { total: licenses.length, activePaid, trial, expiringSoon, blocked, syncAllowed, mrr, collectedTotal };
-  }, [licenses, payments]);
+    const pendingRequests = signupRequests.filter((r) => r.status === 'pending').length;
+    return { total: licenses.length, activePaid, trial, expiringSoon, blocked, syncAllowed, pendingRequests, mrr, collectedTotal };
+  }, [licenses, payments, signupRequests]);
+
+  const filteredRequests = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return signupRequests.filter((r) => {
+      if (requestFilter !== 'all' && r.status !== requestFilter) return false;
+      if (!q) return true;
+      return (
+        r.storeName.toLowerCase().includes(q) ||
+        r.ownerEmail.toLowerCase().includes(q) ||
+        (r.contactPhone?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [signupRequests, requestFilter, search]);
 
   const filteredLicenses = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -185,6 +213,7 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
 
   const openCreateModal = () => {
     setEditing(null);
+    setApprovingRequest(null);
     setStoreId(generateStoreId());
     setCopiedStoreId(false);
     setOwnerEmail('');
@@ -200,6 +229,74 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
     setNote('');
     setErrorMsg('');
     setFormOpen(true);
+  };
+
+  const openApproveRequestModal = (req: SignupRequest, presetPlan: SubscriptionPlan = 'trial') => {
+    setEditing(null);
+    setApprovingRequest(req);
+    setStoreId(generateStoreId());
+    setCopiedStoreId(false);
+    setOwnerEmail(req.ownerEmail);
+    setStoreName(req.storeName);
+    setContactPhone(req.contactPhone ?? '');
+    setPlan(presetPlan);
+    setStatus(presetPlan === 'trial' ? 'trial' : 'active');
+    setMonthlyFee(String(SAAS_PLANS[presetPlan].monthlyFeeMmk));
+    setMaxProducts(String(SAAS_PLANS[presetPlan].maxProducts));
+    setMaxUsers(String(SAAS_PLANS[presetPlan].maxUsers));
+    const days = presetPlan === 'trial' ? 14 : 30;
+    setExpiryDate(msToDateInput(Date.now() + days * 86400000));
+    setSyncEnabled(false);
+    setNote('');
+    setErrorMsg('');
+    setFormOpen(true);
+  };
+
+  const handleRefreshRequests = async () => {
+    if (!onRefreshRequests) return;
+    setRefreshingRequests(true);
+    setErrorMsg('');
+    try {
+      await onRefreshRequests();
+      setFeedback('Sign-up requests refreshed from server.');
+    } catch {
+      setErrorMsg('Could not refresh sign-up requests.');
+    } finally {
+      setRefreshingRequests(false);
+    }
+  };
+
+  const handleRejectRequest = async (req: SignupRequest) => {
+    const check = await confirmAction({
+      severity: 'warning',
+      title: `Reject Sign-Up Request: ${req.storeName}`,
+      description: 'Marks this registration request as rejected. You can still delete it or approve it later.',
+      target: `${req.storeName} (${req.ownerEmail})`,
+      action: 'SAAS_REJECT_SIGNUP',
+      entity: 'signupRequest',
+      beforeAfter: `status=${req.status} → rejected`,
+      confirmLabel: 'Reject Request',
+    });
+    if (!check.confirmed) return;
+    try {
+      await updateSignupRequestStatus({
+        requestId: req.id,
+        status: 'rejected',
+        note: check.comment,
+      });
+      setFeedback(`Rejected sign-up request for ${req.storeName}.`);
+    } catch {
+      setErrorMsg('Could not update request status.');
+    }
+  };
+
+  const handleDeleteRequest = async (req: SignupRequest) => {
+    try {
+      await deleteSignupRequest(req.id);
+      setFeedback(`Removed sign-up request for ${req.storeName}.`);
+    } catch {
+      setErrorMsg('Could not remove sign-up request.');
+    }
   };
 
   const openEditModal = (lic: TenantLicense) => {
@@ -237,6 +334,11 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
     setMonthlyFee(String(SAAS_PLANS[next].monthlyFeeMmk));
     setMaxProducts(String(SAAS_PLANS[next].maxProducts));
     setMaxUsers(String(SAAS_PLANS[next].maxUsers));
+    if (!editing) {
+      setStatus(next === 'trial' ? 'trial' : 'active');
+      const days = next === 'trial' ? 14 : 30;
+      setExpiryDate(msToDateInput(Date.now() + days * 86400000));
+    }
   };
 
   const handleSaveLicense = async (e: React.FormEvent) => {
@@ -280,11 +382,24 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
         contactPhone,
         note,
       });
+      if (approvingRequest) {
+        await updateSignupRequestStatus({
+          requestId: approvingRequest.id,
+          status: 'approved',
+          assignedPlan: plan,
+          assignedStoreId: storeId.trim(),
+          note: note.trim() || `Assigned ${SAAS_PLANS[plan].label}`,
+        });
+      }
       setFormOpen(false);
+      const wasApproving = Boolean(approvingRequest);
+      setApprovingRequest(null);
       setFeedback(
         editing
           ? `Updated license for ${storeName}.`
-          : `Created tenant license for ${storeName}.`,
+          : wasApproving
+            ? `Approved ${storeName} on ${SAAS_PLANS[plan].label} (${storeId.trim()}).`
+            : `Created tenant license for ${storeName}.`,
       );
     } catch {
       setErrorMsg('Failed to save tenant license. Verify Store ID format (alphanumeric/underscore/dash).');
@@ -550,22 +665,28 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
 
       {/* Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200">
-        <div className="flex gap-1">
+        <div className="flex gap-1 overflow-x-auto">
           {([
             { id: 'tenants', label: 'Tenant Stores' },
+            { id: 'requests', label: 'Sign-Up Requests', badge: metrics.pendingRequests },
             { id: 'payments', label: 'Rental Payments' },
             { id: 'plans', label: 'Pricing Plans' },
-          ] as const).map((tItem) => (
+          ] as { id: 'tenants' | 'requests' | 'payments' | 'plans'; label: string; badge?: number }[]).map((tItem) => (
             <button
               key={tItem.id}
               onClick={() => setTab(tItem.id)}
-              className={`px-4 py-2.5 text-xs font-medium border-b-2 transition-colors cursor-pointer ${
+              className={`px-4 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer ${
                 tab === tItem.id
                   ? 'border-teal-700 text-teal-800'
                   : 'border-transparent text-slate-500 hover:text-slate-900'
               }`}
             >
-              {tItem.label}
+              <span>{tItem.label}</span>
+              {tItem.badge && tItem.badge > 0 ? (
+                <span className="px-1.5 py-0.5 text-[10px] font-mono font-semibold bg-amber-100 text-amber-800 border border-amber-200 rounded">
+                  {tItem.badge}
+                </span>
+              ) : null}
             </button>
           ))}
         </div>
@@ -797,6 +918,137 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
         </div>
       )}
 
+      {tab === 'requests' && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-3 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2.5 flex-1">
+              <div className="relative flex-1 min-w-[200px] max-w-xs">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search store name, email, phone..."
+                  className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <select
+                value={requestFilter}
+                onChange={(e) =>
+                  setRequestFilter(e.target.value as 'all' | 'pending' | 'approved' | 'rejected')
+                }
+                className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg"
+              >
+                <option value="all">All Requests</option>
+                <option value="pending">Pending</option>
+                <option value="approved">Approved</option>
+                <option value="rejected">Rejected</option>
+              </select>
+            </div>
+            {onRefreshRequests && (
+              <button
+                type="button"
+                disabled={refreshingRequests}
+                onClick={() => void handleRefreshRequests()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-60 rounded-lg cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingRequests ? 'animate-spin' : ''}`} />
+                <span>{refreshingRequests ? 'Refreshing...' : 'Refresh'}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                <tr>
+                  <th className="text-left px-4 py-2.5 font-medium">Requested</th>
+                  <th className="text-left px-4 py-2.5 font-medium">Store Name</th>
+                  <th className="text-left px-4 py-2.5 font-medium">Owner Google Email</th>
+                  <th className="text-left px-4 py-2.5 font-medium">Contact Phone</th>
+                  <th className="text-left px-4 py-2.5 font-medium">Status / Assigned Plan</th>
+                  <th className="text-right px-4 py-2.5 font-medium">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredRequests.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-12 text-center text-slate-400">
+                      No sign-up requests yet. New requests submitted from the Sign Up tab on the login screen appear here automatically.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredRequests.map((req) => (
+                    <tr key={req.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-3 text-slate-500 tabular-nums whitespace-nowrap">
+                        {formatTimestamp(req.createdAt)}
+                      </td>
+                      <td className="px-4 py-3 font-medium text-slate-900">
+                        {req.storeName}
+                        {req.assignedStoreId && (
+                          <div className="text-[10px] font-mono text-slate-400">
+                            ID: {req.assignedStoreId}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-slate-700">{req.ownerEmail}</td>
+                      <td className="px-4 py-3 font-mono text-slate-600">
+                        {req.contactPhone || '—'}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={`inline-block px-2 py-0.5 text-[10px] font-semibold capitalize rounded border ${
+                            req.status === 'approved'
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : req.status === 'rejected'
+                                ? 'bg-red-50 text-red-700 border-red-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                          }`}
+                        >
+                          {req.status}
+                          {req.assignedPlan ? ` · ${SAAS_PLANS[req.assignedPlan]?.label ?? req.assignedPlan}` : ''}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          {req.status !== 'approved' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openApproveRequestModal(req, 'trial')}
+                                className="px-2.5 py-1 text-[11px] font-medium text-white bg-teal-700 hover:bg-teal-800 rounded cursor-pointer whitespace-nowrap"
+                              >
+                                Assign Plan
+                              </button>
+                              {req.status === 'pending' && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRejectRequest(req)}
+                                  className="px-2 py-1 text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded cursor-pointer"
+                                >
+                                  Reject
+                                </button>
+                              )}
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteRequest(req)}
+                            title="Delete request"
+                            className="p-1.5 text-slate-400 hover:text-red-600 rounded cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {tab === 'payments' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
@@ -909,9 +1161,20 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
           >
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
               <h3 className="text-sm font-semibold text-slate-900">
-                {editing ? `Edit Tenant: ${editing.storeName}` : 'Add / Pre-Approve Tenant'}
+                {editing
+                  ? `Edit Tenant: ${editing.storeName}`
+                  : approvingRequest
+                    ? `Approve Request: ${approvingRequest.storeName}`
+                    : 'Add / Pre-Approve Tenant'}
               </h3>
-              <button type="button" onClick={() => setFormOpen(false)} className="cursor-pointer">
+              <button
+                type="button"
+                onClick={() => {
+                  setFormOpen(false);
+                  setApprovingRequest(null);
+                }}
+                className="cursor-pointer"
+              >
                 <X className="w-4 h-4 text-slate-400" />
               </button>
             </div>
@@ -1099,7 +1362,14 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
               </div>
             </div>
             <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
-              <button type="button" onClick={() => setFormOpen(false)} className="px-3 py-2 text-slate-600 cursor-pointer">
+              <button
+                type="button"
+                onClick={() => {
+                  setFormOpen(false);
+                  setApprovingRequest(null);
+                }}
+                className="px-3 py-2 text-slate-600 cursor-pointer"
+              >
                 Cancel
               </button>
               <button
@@ -1107,7 +1377,11 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
                 disabled={saving}
                 className="px-4 py-2 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
               >
-                {saving ? 'Saving...' : 'Save Tenant'}
+                {saving
+                  ? 'Saving...'
+                  : approvingRequest
+                    ? 'Approve & Create Tenant'
+                    : 'Save Tenant'}
               </button>
             </div>
           </form>
