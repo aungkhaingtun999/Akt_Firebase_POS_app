@@ -96,7 +96,7 @@ import {
   fetchTenantLicenseFromServer,
   findPreApprovedLicenseByEmail,
 } from './services/saasService';
-import { fetchMyMemberRecord, fetchMyStoreInvites } from './services/userControlService';
+import { fetchMyMemberRecord, fetchMyStoreInvitesStrict } from './services/userControlService';
 import type {
   AppRoute,
   AuditLog,
@@ -234,7 +234,7 @@ function NexoraWorkspace() {
       let discoverySucceeded = false;
       try {
         const [list, preApprovedLicense] = await Promise.all([
-          fetchMyStoreInvites(userEmail),
+          fetchMyStoreInvitesStrict(userEmail),
           findPreApprovedLicenseByEmail(userEmail),
         ]);
         if (!active) return;
