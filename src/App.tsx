@@ -83,10 +83,15 @@ import {
   daysUntilExpiry,
   isLicenseBlocked,
   isPlatformAdminEmail,
+  isTenantSyncAuthorized,
 } from './lib/saas';
 import { ensureStoreExists, seedSampleData } from './services/erpService';
 import { fetchOwnerSecurity, sortOwnerLogsDesc } from './services/ownerGovernanceService';
-import { ensureTenantTrialLicense, fetchTenantLicense } from './services/saasService';
+import {
+  ensureTenantTrialLicense,
+  fetchTenantLicense,
+  fetchTenantLicenseFromServer,
+} from './services/saasService';
 import { fetchMyMemberRecord, fetchMyStoreInvites } from './services/userControlService';
 import type {
   AppRoute,
@@ -197,6 +202,7 @@ function NexoraWorkspace() {
         setTwoFactorVerified(false);
         setEnroll2FAOpen(false);
         setOwnerChangeLogs([]);
+        syncManager.setSyncAuthorized(true);
         syncManager.clearCollectionMeta();
         clearWorkspaceCache();
       }
@@ -209,6 +215,8 @@ function NexoraWorkspace() {
   const uid = user?.uid ?? '';
   const isPlatformAdmin = isPlatformAdminEmail(userEmail);
   const isOwnerReadOnly = isPlatformAdmin;
+  const isSyncAuthorized = isTenantSyncAuthorized(storeLicense, userEmail);
+  const [checkingSyncAuth, setCheckingSyncAuth] = useState(false);
 
   useEffect(() => {
     if (!authReady || !uid || !userEmail) return;
@@ -389,6 +397,10 @@ function NexoraWorkspace() {
           });
           if (!active) return;
           setStoreLicense(lic);
+          syncManager.setSyncAuthorized(
+            isTenantSyncAuthorized(lic, userEmail),
+            'Cloud sync is pending App Owner authorization. Working in local-only mode.',
+          );
           setAccountRole('owner');
           setAccountMember(null);
           setStore(loadedStore);
@@ -435,6 +447,10 @@ function NexoraWorkspace() {
           return;
         }
         setStoreLicense(lic);
+        syncManager.setSyncAuthorized(
+          isTenantSyncAuthorized(lic, userEmail),
+          'Cloud sync is pending App Owner authorization. Working in local-only mode.',
+        );
         const loadedStore = { id: snap.id, ...(snap.data() as Omit<StoreSettings, 'id'>) };
         setAccountRole(memberRec.role);
         setAccountMember(memberRec);
@@ -460,6 +476,10 @@ function NexoraWorkspace() {
         const cached = loadWorkspaceCache(uid, activeStoreId);
         if (active && cached) {
           setStoreLicense(cached.license);
+          syncManager.setSyncAuthorized(
+            isTenantSyncAuthorized(cached.license, userEmail),
+            'Cloud sync is pending App Owner authorization. Working in local-only mode.',
+          );
           setAccountRole(cached.accountRole);
           setAccountMember(cached.accountMember);
           setStore(cached.store);
@@ -507,6 +527,38 @@ function NexoraWorkspace() {
       : roleDefaultDiscountCap(accountRole);
 
   const effectiveWarehouseId = activeOperator?.assignedWarehouseId || accountMember?.assignedWarehouseId;
+
+  // Keep syncManager authorization in lockstep with live license state
+  useEffect(() => {
+    if (!store) return;
+    syncManager.setSyncAuthorized(
+      isSyncAuthorized,
+      'Cloud sync is pending App Owner authorization. Working in local-only mode.',
+    );
+  }, [store, isSyncAuthorized]);
+
+  const handleCheckSyncAuthorization = async (): Promise<boolean> => {
+    if (!activeStoreId) return false;
+    setCheckingSyncAuth(true);
+    try {
+      const lic = await syncManager.runWithTemporaryNetwork(() =>
+        fetchTenantLicenseFromServer(activeStoreId),
+      );
+      if (lic) setStoreLicense(lic);
+      const authorized = isTenantSyncAuthorized(lic, userEmail);
+      syncManager.setSyncAuthorized(
+        authorized,
+        'Cloud sync is pending App Owner authorization. Working in local-only mode.',
+      );
+      if (authorized) {
+        setLicenseCheckTick((c) => c + 1);
+        void syncManager.triggerManualSync({ silent: true });
+      }
+      return authorized;
+    } finally {
+      setCheckingSyncAuth(false);
+    }
+  };
 
   // Keep user on a permitted route when operator/role switches
   useEffect(() => {
@@ -853,6 +905,7 @@ function NexoraWorkspace() {
           <div className="flex items-center gap-2 shrink-0">
             <SyncStatusControl
               lang={lang}
+              onCheckAuthorization={handleCheckSyncAuthorization}
               onSyncComplete={() => {
                 if (activeStoreId) {
                   void fetchTenantLicense(activeStoreId).then((lic) => {
@@ -902,6 +955,35 @@ function NexoraWorkspace() {
         </header>
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
+          {!isPlatformAdmin && !isSyncAuthorized && (
+            <div className="mb-4 px-4 py-3 bg-slate-100 border border-slate-300 text-slate-800 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2.5">
+                <Lock className="w-4 h-4 text-slate-600 shrink-0" />
+                <span>
+                  <span className="font-semibold">
+                    {lang === 'my' ? 'Local-Only Mode (Cloud Sync ပိတ်ထားသည်):' : 'Local-Only Mode (Cloud Sync Locked):'}
+                  </span>{' '}
+                  {lang === 'my'
+                    ? 'App Owner ခွင့်ပြုချက်ပေးထားသော Tenant များသာ Cloud Sync လုပ်ခွင့်ရှိပါသည်။ ဒေတာများကို စက်တွင်းတွင်သာ သိမ်းဆည်းနေပါသည်။'
+                    : 'Only App Owner-authorized tenants can sync to the cloud. Changes remain saved locally on this device.'}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={checkingSyncAuth}
+                onClick={() => void handleCheckSyncAuthorization()}
+                className="px-3 py-1.5 text-xs font-medium bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {checkingSyncAuth
+                  ? lang === 'my'
+                    ? 'စစ်ဆေးနေ...'
+                    : 'Checking...'
+                  : lang === 'my'
+                    ? 'ခွင့်ပြုချက် ပြန်စစ်မည်'
+                    : 'Check Approval'}
+              </button>
+            </div>
+          )}
           {isOwnerReadOnly && route !== 'saas_admin' && (
             <div className="mb-4 px-4 py-3 bg-slate-900 text-white rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2.5">
@@ -1076,11 +1158,16 @@ function NexoraWorkspace() {
               pricingRules={pricingRules}
               expenses={expenses}
               shifts={shifts}
+              members={members}
               license={storeLicense}
             />
           )}
           {route === 'saas_admin' && isPlatformAdmin && (
-            <SaasAdminView licenses={allLicenses} payments={allPayments} />
+            <SaasAdminView
+              licenses={allLicenses}
+              payments={allPayments}
+              adminEmail={user.email}
+            />
           )}
           {route === 'users' && isOwnerOrAdminRole(effectiveRole) && (
             <UsersView
@@ -1109,6 +1196,7 @@ function NexoraWorkspace() {
                   setTwoFactorVerified(true);
                 }
               }}
+              onCheckSyncAuthorization={handleCheckSyncAuthorization}
               onSaved={(updates) => {
                 setStore({ ...store, ...updates });
                 if (updates.language) setLang(updates.language);

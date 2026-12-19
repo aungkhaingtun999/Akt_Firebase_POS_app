@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocFromCache,
+  getDocFromServer,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -71,6 +72,7 @@ export async function ensureTenantTrialLicense(params: {
       maxProducts: SAAS_PLANS.trial.maxProducts,
       maxUsers: SAAS_PLANS.trial.maxUsers,
       expiresAtMs: trialExpiresAtMs,
+      syncEnabled: false,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -109,6 +111,7 @@ export interface SaveTenantLicenseInput {
   maxProducts: number;
   maxUsers: number;
   expiresAtMs: number;
+  syncEnabled?: boolean;
   contactPhone?: string;
   note?: string;
 }
@@ -127,6 +130,11 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       expiresAtMs: Math.max(Date.now() - 365 * DAY_MS, Math.round(input.expiresAtMs)),
       updatedAt: serverTimestamp(),
     };
+    if (input.syncEnabled !== undefined) {
+      base.syncEnabled = Boolean(input.syncEnabled);
+    } else if (!input.isEdit) {
+      base.syncEnabled = false;
+    }
     if (input.contactPhone !== undefined) {
       base.contactPhone = input.contactPhone.trim().slice(0, 40);
     }
@@ -208,6 +216,26 @@ export async function setTenantStatus(
   try {
     await updateDoc(licenseRef(storeId), {
       status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `tenantLicenses/${storeId}`);
+  }
+}
+
+export async function fetchTenantLicenseFromServer(storeId: string): Promise<TenantLicense | null> {
+  const snap = await getDocFromServer(licenseRef(storeId));
+  if (!snap.exists()) return null;
+  return { id: snap.id, ...(snap.data() as Omit<TenantLicense, 'id'>) };
+}
+
+export async function setTenantSyncEnabled(
+  storeId: string,
+  syncEnabled: boolean,
+): Promise<void> {
+  try {
+    await updateDoc(licenseRef(storeId), {
+      syncEnabled: Boolean(syncEnabled),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

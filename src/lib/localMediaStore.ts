@@ -282,3 +282,100 @@ export function useLocalProductImages(storeId: string) {
 
   return { images, loading, saveImage, removeImage, reload };
 }
+
+export interface LocalMediaBackupBundle {
+  schemaVersion: 1;
+  backupType: 'nexora_local_media';
+  exportedAt: string;
+  storeId: string;
+  images: LocalImageRecord[];
+  barcodes: LocalBarcodeRecord[];
+}
+
+export async function exportLocalMediaBundle(storeId: string): Promise<LocalMediaBackupBundle> {
+  try {
+    const db = await openMediaDb();
+    const [images, barcodes] = await Promise.all([
+      new Promise<LocalImageRecord[]>((resolve, reject) => {
+        const tx = db.transaction(STORE_IMAGES, 'readonly');
+        const idx = tx.objectStore(STORE_IMAGES).index('storeId');
+        const req = idx.getAll(IDBKeyRange.only(storeId));
+        req.onsuccess = () => resolve((req.result as LocalImageRecord[]) ?? []);
+        req.onerror = () => reject(req.error);
+      }),
+      new Promise<LocalBarcodeRecord[]>((resolve, reject) => {
+        const tx = db.transaction(STORE_BARCODES, 'readonly');
+        const idx = tx.objectStore(STORE_BARCODES).index('storeId');
+        const req = idx.getAll(IDBKeyRange.only(storeId));
+        req.onsuccess = () => resolve((req.result as LocalBarcodeRecord[]) ?? []);
+        req.onerror = () => reject(req.error);
+      }),
+    ]);
+    db.close();
+    return {
+      schemaVersion: 1,
+      backupType: 'nexora_local_media',
+      exportedAt: new Date().toISOString(),
+      storeId,
+      images,
+      barcodes,
+    };
+  } catch {
+    return {
+      schemaVersion: 1,
+      backupType: 'nexora_local_media',
+      exportedAt: new Date().toISOString(),
+      storeId,
+      images: [],
+      barcodes: [],
+    };
+  }
+}
+
+export async function importLocalMediaBundle(
+  storeId: string,
+  bundle: LocalMediaBackupBundle,
+): Promise<{ imagesRestored: number; barcodesRestored: number }> {
+  const images = Array.isArray(bundle.images) ? bundle.images : [];
+  const barcodes = Array.isArray(bundle.barcodes) ? bundle.barcodes : [];
+  const db = await openMediaDb();
+
+  let imagesRestored = 0;
+  let barcodesRestored = 0;
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_IMAGES, STORE_BARCODES], 'readwrite');
+    const imgStore = tx.objectStore(STORE_IMAGES);
+    const bcStore = tx.objectStore(STORE_BARCODES);
+
+    for (const img of images) {
+      if (!img || typeof img.productId !== 'string' || typeof img.dataUrl !== 'string') continue;
+      if (!img.dataUrl.startsWith('data:image/')) continue;
+      imgStore.put({
+        ...img,
+        storeId,
+        key: makeKey(storeId, img.productId),
+      });
+      imagesRestored += 1;
+    }
+
+    for (const bc of barcodes) {
+      if (!bc || typeof bc.productId !== 'string' || typeof bc.dataUrl !== 'string') continue;
+      if (!bc.dataUrl.startsWith('data:image/')) continue;
+      bcStore.put({
+        ...bc,
+        storeId,
+        key: makeKey(storeId, bc.productId),
+      });
+      barcodesRestored += 1;
+    }
+
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to restore local media.'));
+  });
+
+  db.close();
+  emitChange(storeId);
+  return { imagesRestored, barcodesRestored };
+}
+

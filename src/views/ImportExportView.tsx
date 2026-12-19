@@ -12,6 +12,17 @@ import { useCriticalAction } from '../components/CriticalActionModal';
 import { exportToCsv, todayIsoDate } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
 import {
+  exportLocalMediaBundle,
+  importLocalMediaBundle,
+  type LocalMediaBackupBundle,
+} from '../lib/localMediaStore';
+import {
+  buildTenantBackupFilename,
+  downloadJsonBackup,
+  sanitizeBackupFilename,
+  serializeForBackup,
+} from '../services/backupService';
+import {
   batchImportCustomers,
   batchImportProducts,
   batchImportSuppliers,
@@ -32,6 +43,7 @@ import type {
   Refund,
   Sale,
   Shift,
+  StoreMember,
   StoreSettings,
   Supplier,
   TenantLicense,
@@ -54,6 +66,7 @@ interface ImportExportViewProps {
   pricingRules: PricingRule[];
   expenses: Expense[];
   shifts: Shift[];
+  members?: StoreMember[];
   license?: TenantLicense | null;
 }
 
@@ -139,6 +152,7 @@ export function ImportExportView({
   pricingRules,
   expenses,
   shifts,
+  members = [],
   license,
 }: ImportExportViewProps) {
   const confirmAction = useCriticalAction();
@@ -172,6 +186,9 @@ export function ImportExportView({
   ]);
   const [restoring, setRestoring] = useState(false);
   const [restoreResult, setRestoreResult] = useState('');
+  const [mediaMsg, setMediaMsg] = useState('');
+  const [mediaErr, setMediaErr] = useState('');
+  const [mediaBusy, setMediaBusy] = useState(false);
 
   const sampleProductRows = [
     {
@@ -481,38 +498,93 @@ export function ImportExportView({
 
   const handleExportMasterBackup = () => {
     const payload = {
-      schemaVersion: 2,
+      schemaVersion: 3,
+      backupType: 'tenant',
       exportedAt: new Date().toISOString(),
+      storeId: store.id,
       storeName: store.name,
       storeCurrency: store.currency,
+      storeProfile: serializeForBackup(store),
+      counts: {
+        categories: categories.length,
+        warehouses: warehouses.length,
+        products: products.length,
+        fifoLots: fifoLots.length,
+        customers: customers.length,
+        suppliers: suppliers.length,
+        sales: sales.length,
+        purchases: purchases.length,
+        refunds: refunds.length,
+        inventoryMovements: movements.length,
+        auditLogs: auditLogs.length,
+        pricingRules: pricingRules.length,
+        expenses: expenses.length,
+        shifts: shifts.length,
+        members: members.length,
+      },
       data: {
-        categories,
-        warehouses,
-        products,
-        fifoLots,
-        customers,
-        suppliers,
-        sales,
-        purchases,
-        refunds,
-        inventoryMovements: movements,
-        auditLogs,
-        pricingRules,
-        expenses,
-        shifts,
+        categories: serializeForBackup(categories),
+        warehouses: serializeForBackup(warehouses),
+        products: serializeForBackup(products),
+        fifoLots: serializeForBackup(fifoLots),
+        customers: serializeForBackup(customers),
+        suppliers: serializeForBackup(suppliers),
+        sales: serializeForBackup(sales),
+        purchases: serializeForBackup(purchases),
+        refunds: serializeForBackup(refunds),
+        inventoryMovements: serializeForBackup(movements),
+        auditLogs: serializeForBackup(auditLogs),
+        pricingRules: serializeForBackup(pricingRules),
+        expenses: serializeForBackup(expenses),
+        shifts: serializeForBackup(shifts),
+        members: serializeForBackup(members),
       },
     };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], {
-      type: 'application/json;charset=utf-8;',
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `nexora_backup_${todayIsoDate()}.json`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    downloadJsonBackup(buildTenantBackupFilename(store.name), payload);
+  };
+
+  const handleExportLocalMedia = async () => {
+    setMediaBusy(true);
+    setMediaMsg('');
+    setMediaErr('');
+    try {
+      const bundle = await exportLocalMediaBundle(store.id);
+      downloadJsonBackup(
+        `nexora_local_media_${sanitizeBackupFilename(store.name)}_${todayIsoDate()}.json`,
+        bundle,
+      );
+      setMediaMsg(
+        `Exported ${bundle.images.length} local photo(s) and ${bundle.barcodes.length} saved barcode(s) directly from this device.`,
+      );
+    } catch {
+      setMediaErr('Could not export local photos/barcodes from browser storage.');
+    } finally {
+      setMediaBusy(false);
+    }
+  };
+
+  const handleRestoreLocalMedia = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setMediaBusy(true);
+    setMediaMsg('');
+    setMediaErr('');
+    try {
+      const parsed = JSON.parse(await file.text()) as LocalMediaBackupBundle;
+      if (!parsed || parsed.backupType !== 'nexora_local_media') {
+        setMediaErr('Invalid local media backup file.');
+        return;
+      }
+      const res = await importLocalMediaBundle(store.id, parsed);
+      setMediaMsg(
+        `Restored ${res.imagesRestored} product photo(s) and ${res.barcodesRestored} barcode label(s) into local IndexedDB (never uploaded to server).`,
+      );
+    } catch {
+      setMediaErr('Could not read local media backup JSON file.');
+    } finally {
+      setMediaBusy(false);
+      e.target.value = '';
+    }
   };
 
   const handleBackupFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -890,13 +962,15 @@ export function ImportExportView({
                 <span>Suppliers: {suppliers.length}</span>
                 <span>Expenses: {expenses.length}</span>
                 <span>Pricing Rules: {pricingRules.length}</span>
+                <span>Shifts: {shifts.length}</span>
+                <span>Staff: {members.length}</span>
               </div>
               <button
                 onClick={handleExportMasterBackup}
                 className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Download Full Backup (.json)</span>
+                <span>Download My Store Backup (.json)</span>
               </button>
             </div>
 
@@ -924,6 +998,52 @@ export function ImportExportView({
                 </>
               )}
             </div>
+          </div>
+
+          {/* Device-Only Local Photos & Barcodes Backup */}
+          <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <div className="font-semibold text-slate-900">
+                  Local Product Photos & Barcodes Backup (Device-Only)
+                </div>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Product photos and saved barcodes live only in this device’s browser storage (never uploaded to server). Export them separately when moving to another PC.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={mediaBusy}
+                  onClick={() => void handleExportLocalMedia()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export Local Media</span>
+                </button>
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Restore Local Media</span>
+                  <input
+                    type="file"
+                    accept=".json,application/json"
+                    disabled={mediaBusy}
+                    onChange={(e) => void handleRestoreLocalMedia(e)}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            </div>
+            {mediaErr && (
+              <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-lg">
+                {mediaErr}
+              </div>
+            )}
+            {mediaMsg && (
+              <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg">
+                {mediaMsg}
+              </div>
+            )}
           </div>
 
           {backupError && (

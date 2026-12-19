@@ -5,6 +5,7 @@ import {
   Cloud,
   CloudOff,
   HardDrive,
+  Lock,
   RefreshCw,
   Trash2,
   UploadCloud,
@@ -19,6 +20,7 @@ import type { LanguageCode } from '../types/erp';
 interface SyncStatusControlProps {
   lang?: LanguageCode;
   onSyncComplete?: () => void;
+  onCheckAuthorization?: () => Promise<boolean>;
 }
 
 export function useSyncState(): SyncState {
@@ -27,9 +29,11 @@ export function useSyncState(): SyncState {
   return state;
 }
 
-export function SyncStatusControl({ lang = 'en', onSyncComplete }: SyncStatusControlProps) {
+export function SyncStatusControl({ lang = 'en', onSyncComplete, onCheckAuthorization }: SyncStatusControlProps) {
   const state = useSyncState();
   const [open, setOpen] = useState(false);
+  const [checkingAuth, setCheckingAuth] = useState(false);
+  const [authNote, setAuthNote] = useState('');
   const [, setTick] = useState(0);
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -54,6 +58,14 @@ export function SyncStatusControl({ lang = 'en', onSyncComplete }: SyncStatusCon
   const isMy = lang === 'my';
 
   const statusMeta = (() => {
+    if (state.syncStatus === 'unauthorized') {
+      return {
+        label: isMy ? 'Sync ပိတ်ထားသည်' : 'Sync Locked',
+        className: 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200/70',
+        dotClass: 'bg-slate-500',
+        Icon: Lock,
+      };
+    }
     if (state.syncStatus === 'offline') {
       return {
         label:
@@ -110,6 +122,30 @@ export function SyncStatusControl({ lang = 'en', onSyncComplete }: SyncStatusCon
     }
   };
 
+  const handleCheckAuth = async () => {
+    if (!onCheckAuthorization) return;
+    setCheckingAuth(true);
+    setAuthNote('');
+    try {
+      const authorized = await onCheckAuthorization();
+      setAuthNote(
+        authorized
+          ? isMy
+            ? 'Sync ခွင့်ပြုချက် ရရှိပါပြီ။'
+            : 'Cloud sync is now authorized.'
+          : isMy
+            ? 'App Owner ၏ Sync ခွင့်ပြုချက် မရရှိသေးပါ။'
+            : 'Still waiting for App Owner sync approval.',
+      );
+    } catch {
+      setAuthNote(
+        isMy ? 'Server နှင့် ဆက်သွယ်၍မရပါ။' : 'Could not reach server to check approval.',
+      );
+    } finally {
+      setCheckingAuth(false);
+    }
+  };
+
   return (
     <div className="relative" ref={panelRef}>
       <button
@@ -161,40 +197,79 @@ export function SyncStatusControl({ lang = 'en', onSyncComplete }: SyncStatusCon
               </div>
             </div>
 
-            {state.lastError && (
+            {!state.syncAuthorized && (
+              <div className="p-2.5 bg-slate-50 border border-slate-200 text-slate-700 rounded-lg text-[11px] leading-relaxed space-y-1.5">
+                <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <span>{isMy ? 'Local-Only (Sync ခွင့်မပြုသေးပါ)' : 'Local-Only (Sync Locked)'}</span>
+                </div>
+                <p>
+                  {isMy
+                    ? 'App Owner က ခွင့်ပြုပေးထားသော Tenant များသာ Cloud Sync လုပ်ခွင့်ရှိပါသည်။ ခွင့်ပြုချက်ရယူရန် App Owner ထံ ဆက်သွယ်ပါ။'
+                    : 'Only App Owner-approved tenants can synchronize with the cloud. Contact the App Owner to enable cloud sync.'}
+                </p>
+                {authNote && (
+                  <p className="font-medium text-teal-800">{authNote}</p>
+                )}
+              </div>
+            )}
+
+            {state.lastError && state.syncAuthorized && (
               <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-lg text-[11px] leading-relaxed">
                 {state.lastError}
               </div>
             )}
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={state.isManualSyncing}
-                onClick={() => void handleManualSync()}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${state.isManualSyncing ? 'animate-spin' : ''}`} />
-                <span>{state.isManualSyncing ? (isMy ? 'Sync လုပ်နေ...' : 'Syncing...') : isMy ? 'ယခု Sync လုပ်မည်' : 'Sync Now'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void syncManager.setManualOffline(!state.manualOffline)}
-                className={`px-3 py-2 text-xs font-medium border rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                  state.manualOffline
-                    ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
-                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                {state.manualOffline
-                  ? isMy
-                    ? 'အွန်လိုင်းဖွင့်'
-                    : 'Go Online'
-                  : isMy
-                    ? 'အော့ဖ်လိုင်းသုံး'
-                    : 'Work Offline'}
-              </button>
-            </div>
+            {!state.syncAuthorized ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={checkingAuth || !onCheckAuthorization}
+                  onClick={() => void handleCheckAuth()}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingAuth ? 'animate-spin' : ''}`} />
+                  <span>
+                    {checkingAuth
+                      ? isMy
+                        ? 'စစ်ဆေးနေ...'
+                        : 'Checking...'
+                      : isMy
+                        ? 'ခွင့်ပြုချက် ပြန်စစ်မည်'
+                        : 'Check Approval'}
+                  </span>
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={state.isManualSyncing}
+                  onClick={() => void handleManualSync()}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${state.isManualSyncing ? 'animate-spin' : ''}`} />
+                  <span>{state.isManualSyncing ? (isMy ? 'Sync လုပ်နေ...' : 'Syncing...') : isMy ? 'ယခု Sync လုပ်မည်' : 'Sync Now'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void syncManager.setManualOffline(!state.manualOffline)}
+                  className={`px-3 py-2 text-xs font-medium border rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                    state.manualOffline
+                      ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {state.manualOffline
+                    ? isMy
+                      ? 'အွန်လိုင်းဖွင့်'
+                      : 'Go Online'
+                    : isMy
+                      ? 'အော့ဖ်လိုင်းသုံး'
+                      : 'Work Offline'}
+                </button>
+              </div>
+            )}
 
             <div className="pt-2 border-t border-slate-100">
               <div className="flex items-center justify-between mb-1.5">

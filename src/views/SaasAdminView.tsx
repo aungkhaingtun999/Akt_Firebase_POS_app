@@ -3,7 +3,10 @@ import {
   Ban,
   CalendarPlus,
   Check,
+  Cloud,
+  CloudOff,
   Copy,
+  DatabaseBackup,
   Download,
   Pencil,
   Plus,
@@ -13,6 +16,14 @@ import {
   X,
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import {
+  buildAllTenantsBackupFilename,
+  buildTenantBackupFilename,
+  downloadJsonBackup,
+  exportAllTenantsBackup,
+  exportSingleTenantBackup,
+  type BackupProgress,
+} from '../services/backupService';
 import {
   PAYMENT_METHOD_LABELS,
   exportToCsv,
@@ -32,6 +43,7 @@ import {
   renewTenantLicense,
   saveTenantLicense,
   setTenantStatus,
+  setTenantSyncEnabled,
 } from '../services/saasService';
 import type {
   SubscriptionPlan,
@@ -43,6 +55,7 @@ import type {
 interface SaasAdminViewProps {
   licenses: TenantLicense[];
   payments: TenantPayment[];
+  adminEmail?: string | null;
 }
 
 const PAY_METHODS: TenantPayment['paymentMethod'][] = [
@@ -61,14 +74,22 @@ function msToDateInput(ms: number): string {
   ).padStart(2, '0')}`;
 }
 
-export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
+export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewProps) {
   const confirmAction = useCriticalAction();
   const [tab, setTab] = useState<'tenants' | 'payments' | 'plans'>('tenants');
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | SubscriptionStatus>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | SubscriptionStatus | 'sync_allowed' | 'sync_locked'>('all');
   const [copiedLink, setCopiedLink] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [backingUpAll, setBackingUpAll] = useState(false);
+  const [backingUpStoreId, setBackingUpStoreId] = useState<string | null>(null);
+  const [backupProgress, setBackupProgress] = useState<BackupProgress | null>(null);
+  const [lastBackupSummary, setLastBackupSummary] = useState<{
+    at: string;
+    label: string;
+    warnings: number;
+  } | null>(null);
 
   // Add/Edit Modal
   const [formOpen, setFormOpen] = useState(false);
@@ -83,6 +104,7 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
   const [maxProducts, setMaxProducts] = useState('1000');
   const [maxUsers, setMaxUsers] = useState('5');
   const [expiryDate, setExpiryDate] = useState(msToDateInput(Date.now() + 30 * 86400000));
+  const [syncEnabled, setSyncEnabled] = useState(false);
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -101,11 +123,13 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
     let trial = 0;
     let expiringSoon = 0;
     let blocked = 0;
+    let syncAllowed = 0;
     let mrr = 0;
 
     for (const lic of licenses) {
       const eff = getEffectiveLicenseStatus(lic);
       const days = daysUntilExpiry(lic.expiresAtMs);
+      if (lic.syncEnabled === true) syncAllowed += 1;
       if (eff === 'active') {
         activePaid += 1;
         mrr += lic.monthlyFee;
@@ -118,7 +142,7 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
       }
     }
     const collectedTotal = payments.reduce((acc, p) => acc + p.amount, 0);
-    return { total: licenses.length, activePaid, trial, expiringSoon, blocked, mrr, collectedTotal };
+    return { total: licenses.length, activePaid, trial, expiringSoon, blocked, syncAllowed, mrr, collectedTotal };
   }, [licenses, payments]);
 
   const filteredLicenses = useMemo(() => {
@@ -126,7 +150,9 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
     return licenses
       .filter((l) => {
         const eff = getEffectiveLicenseStatus(l);
-        if (statusFilter !== 'all' && eff !== statusFilter) return false;
+        if (statusFilter === 'sync_allowed' && l.syncEnabled !== true) return false;
+        if (statusFilter === 'sync_locked' && l.syncEnabled === true) return false;
+        if (statusFilter !== 'all' && statusFilter !== 'sync_allowed' && statusFilter !== 'sync_locked' && eff !== statusFilter) return false;
         if (!q) return true;
         return (
           l.storeName.toLowerCase().includes(q) ||
@@ -150,6 +176,7 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
     setMaxProducts(String(SAAS_PLANS.starter.maxProducts));
     setMaxUsers(String(SAAS_PLANS.starter.maxUsers));
     setExpiryDate(msToDateInput(Date.now() + 30 * 86400000));
+    setSyncEnabled(false);
     setNote('');
     setErrorMsg('');
     setFormOpen(true);
@@ -167,6 +194,7 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
     setMaxProducts(String(lic.maxProducts));
     setMaxUsers(String(lic.maxUsers));
     setExpiryDate(msToDateInput(lic.expiresAtMs));
+    setSyncEnabled(lic.syncEnabled === true);
     setNote(lic.note ?? '');
     setErrorMsg('');
     setFormOpen(true);
@@ -198,12 +226,12 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
     const safeExpMs = Number.isFinite(expMs) ? expMs : Date.now() + 30 * 86400000;
 
     if (editing) {
-      const beforeSummary = `plan=${editing.plan}, status=${editing.status}, fee=${editing.monthlyFee}, maxSKU=${editing.maxProducts}, exp=${formatDateShort(editing.expiresAtMs)}`;
-      const afterSummary = `plan=${plan}, status=${status}, fee=${Number(monthlyFee) || 0}, maxSKU=${Number(maxProducts) || 200}, exp=${formatDateShort(safeExpMs)}`;
+      const beforeSummary = `plan=${editing.plan}, status=${editing.status}, sync=${editing.syncEnabled === true ? 'on' : 'off'}, fee=${editing.monthlyFee}, maxSKU=${editing.maxProducts}, exp=${formatDateShort(editing.expiresAtMs)}`;
+      const afterSummary = `plan=${plan}, status=${status}, sync=${syncEnabled ? 'on' : 'off'}, fee=${Number(monthlyFee) || 0}, maxSKU=${Number(maxProducts) || 200}, exp=${formatDateShort(safeExpMs)}`;
       const check = await confirmAction({
         severity: 'critical',
         title: `Update Tenant License: ${editing.storeName}`,
-        description: 'Modifying subscription plan, limits, status, or expiry date immediately affects live tenant access and billing.',
+        description: 'Modifying subscription plan, limits, cloud sync permission, status, or expiry date immediately affects live tenant access and billing.',
         target: `${editing.storeName} (${editing.storeId})`,
         action: 'SAAS_UPDATE_LICENSE',
         entity: 'tenantLicense',
@@ -228,6 +256,7 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
         maxProducts: Number(maxProducts) || 200,
         maxUsers: Number(maxUsers) || 3,
         expiresAtMs: safeExpMs,
+        syncEnabled,
         contactPhone,
         note,
       });
@@ -313,6 +342,35 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
     }
   };
 
+  const handleToggleSyncEnabled = async (lic: TenantLicense) => {
+    const next = !(lic.syncEnabled === true);
+    const check = await confirmAction({
+      severity: 'critical',
+      title: next ? `Authorize Cloud Sync: ${lic.storeName}` : `Lock Cloud Sync: ${lic.storeName}`,
+      description: next
+        ? 'Authorizing allows this tenant store to synchronize operational data (sales, inventory, products, and settings) with Firebase Cloud.'
+        : 'Locking immediately blocks cloud synchronization for this tenant. They will remain in local-only offline mode until re-authorized.',
+      target: `${lic.storeName} (${lic.ownerEmail})`,
+      action: next ? 'SAAS_ALLOW_SYNC' : 'SAAS_LOCK_SYNC',
+      entity: 'tenantLicense',
+      beforeAfter: `syncEnabled=${lic.syncEnabled === true} → ${next}`,
+      requireKeyword: next ? 'ALLOW' : 'LOCK',
+      confirmLabel: next ? 'Authorize Cloud Sync' : 'Lock Cloud Sync',
+    });
+    if (!check.confirmed) return;
+
+    try {
+      await setTenantSyncEnabled(lic.storeId, next);
+      setFeedback(
+        next
+          ? `Cloud sync authorized for ${lic.storeName}.`
+          : `Cloud sync locked for ${lic.storeName}. Store restricted to local-only mode.`,
+      );
+    } catch {
+      setErrorMsg('Could not update tenant cloud sync permission.');
+    }
+  };
+
   const handleDeleteLicense = async (lic: TenantLicense) => {
     const check = await confirmAction({
       severity: 'critical',
@@ -344,6 +402,76 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
     }
   };
 
+  const handleBackupAllTenants = async () => {
+    if (licenses.length === 0) {
+      setErrorMsg('No tenant stores found to back up.');
+      return;
+    }
+    const check = await confirmAction({
+      severity: 'warning',
+      title: `Backup All Tenants (${licenses.length} Stores)`,
+      description: 'Downloads a single master JSON backup containing all tenant licenses, rental payments, owner change logs, and every tenant store’s full ERP data (credential hashes excluded).',
+      target: `All ${licenses.length} Tenant Stores`,
+      action: 'SAAS_BACKUP_ALL_TENANTS',
+      entity: 'platformBackup',
+      beforeAfter: `tenants=${licenses.length}, payments=${payments.length}`,
+      confirmLabel: 'Start Full Backup',
+      commentPlaceholder: 'e.g. Weekly platform-wide backup snapshot',
+    });
+    if (!check.confirmed) return;
+
+    setBackingUpAll(true);
+    setErrorMsg('');
+    setFeedback('');
+    setBackupProgress({ current: 0, total: licenses.length, label: 'Starting backup...', percent: 2 });
+    try {
+      const snapshot = await exportAllTenantsBackup({
+        licenses,
+        payments,
+        exportedBy: adminEmail || 'platform-admin',
+        onProgress: setBackupProgress,
+      });
+      downloadJsonBackup(buildAllTenantsBackupFilename(), snapshot);
+      setLastBackupSummary({
+        at: new Date().toLocaleTimeString(),
+        label: `${snapshot.summary.tenantCount} tenants · ${snapshot.summary.totalRecords.toLocaleString()} records · ${snapshot.summary.totalPayments} payments`,
+        warnings: snapshot.summary.warningsCount,
+      });
+      setFeedback(
+        snapshot.summary.warningsCount > 0
+          ? `Master backup downloaded (${snapshot.summary.tenantCount} tenants, ${snapshot.summary.totalRecords.toLocaleString()} records) with ${snapshot.summary.warningsCount} warning(s) noted inside file.`
+          : `Master backup downloaded: ${snapshot.summary.tenantCount} tenants, ${snapshot.summary.totalRecords.toLocaleString()} records, ${snapshot.summary.totalPayments} payments.`,
+      );
+    } catch {
+      setErrorMsg('Platform-wide backup failed. Please verify connection and try again.');
+    } finally {
+      setBackingUpAll(false);
+      setBackupProgress(null);
+    }
+  };
+
+  const handleBackupSingleTenant = async (lic: TenantLicense) => {
+    setBackingUpStoreId(lic.storeId);
+    setErrorMsg('');
+    setFeedback('');
+    try {
+      const snapshot = await exportSingleTenantBackup(lic.storeId, {
+        storeName: lic.storeName,
+        ownerEmail: lic.ownerEmail,
+        plan: lic.plan,
+        status: lic.status,
+      });
+      downloadJsonBackup(buildTenantBackupFilename(lic.storeName), snapshot);
+      setFeedback(
+        `Downloaded backup for ${lic.storeName} (${snapshot.totalRecords.toLocaleString()} records across all 15 collections).`,
+      );
+    } catch {
+      setErrorMsg(`Could not back up ${lic.storeName}.`);
+    } finally {
+      setBackingUpStoreId(null);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* KPI Row */}
@@ -352,6 +480,9 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
           <div className="text-xs text-slate-500">Total Rented Stores</div>
           <div className="text-2xl font-semibold text-slate-900 font-mono tabular-nums mt-1">
             {metrics.total}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5 font-mono">
+            {metrics.syncAllowed} sync allowed
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -419,7 +550,15 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
           ))}
         </div>
 
-        <div className="flex items-center gap-2 pb-2">
+        <div className="flex flex-wrap items-center gap-2 pb-2">
+          <button
+            onClick={() => void handleBackupAllTenants()}
+            disabled={backingUpAll || licenses.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg cursor-pointer"
+          >
+            <DatabaseBackup className="w-3.5 h-3.5" />
+            <span>{backingUpAll ? 'Backing Up...' : 'Backup All Tenants'}</span>
+          </button>
           <button
             onClick={() => void handleCopySignupLink()}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 bg-white hover:bg-slate-50 rounded-lg cursor-pointer"
@@ -437,6 +576,32 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
         </div>
       </div>
 
+      {backupProgress && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-slate-800">{backupProgress.label}</span>
+            <span className="font-mono text-slate-500">{backupProgress.percent}%</span>
+          </div>
+          <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-teal-700 transition-all duration-200"
+              style={{ width: `${backupProgress.percent}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {lastBackupSummary && !backupProgress && (
+        <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+          <span>
+            Last master backup at <span className="font-mono font-medium text-slate-900">{lastBackupSummary.at}</span> — {lastBackupSummary.label}
+          </span>
+          {lastBackupSummary.warnings > 0 && (
+            <span className="text-amber-700 font-medium">{lastBackupSummary.warnings} warning(s)</span>
+          )}
+        </div>
+      )}
+
       {tab === 'tenants' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-5 py-3 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center gap-2.5 text-xs">
@@ -451,7 +616,11 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
             </div>
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as 'all' | SubscriptionStatus)}
+              onChange={(e) =>
+                setStatusFilter(
+                  e.target.value as 'all' | SubscriptionStatus | 'sync_allowed' | 'sync_locked',
+                )
+              }
               className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg"
             >
               <option value="all">All Status</option>
@@ -459,6 +628,8 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
               <option value="trial">Trial</option>
               <option value="expired">Expired</option>
               <option value="suspended">Suspended</option>
+              <option value="sync_allowed">Sync Allowed</option>
+              <option value="sync_locked">Sync Locked</option>
             </select>
           </div>
 
@@ -472,20 +643,22 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
                   <th className="text-right px-4 py-2.5 font-medium">Limits (SKU / Staff)</th>
                   <th className="text-left px-4 py-2.5 font-medium">Expiry Date</th>
                   <th className="text-left px-4 py-2.5 font-medium">Status</th>
+                  <th className="text-left px-4 py-2.5 font-medium">Cloud Sync</th>
                   <th className="text-right px-4 py-2.5 font-medium">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredLicenses.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-4 py-12 text-center text-slate-400">
-                      No rented tenant stores yet. When a new business owner signs in with Google, they automatically get a 14-day trial and appear here for you to manage.
+                    <td colSpan={8} className="px-4 py-12 text-center text-slate-400">
+                      No rented tenant stores match the current filter. When a new business owner signs in with Google, they automatically get a 14-day local trial and appear here for your approval.
                     </td>
                   </tr>
                 ) : (
                   filteredLicenses.map((lic) => {
                     const eff = getEffectiveLicenseStatus(lic);
                     const days = daysUntilExpiry(lic.expiresAtMs);
+                    const isSyncOn = lic.syncEnabled === true;
                     return (
                       <tr key={lic.storeId} className="hover:bg-slate-50">
                         <td className="px-4 py-3">
@@ -531,8 +704,35 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
                             {eff}
                           </span>
                         </td>
+                        <td className="px-4 py-3">
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleSyncEnabled(lic)}
+                            title={isSyncOn ? 'Click to lock cloud sync' : 'Click to authorize cloud sync'}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer transition-colors ${
+                              isSyncOn
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                                : 'bg-slate-100 border-slate-300 text-slate-600 hover:bg-slate-200/70'
+                            }`}
+                          >
+                            {isSyncOn ? (
+                              <Cloud className="w-3.5 h-3.5 shrink-0" />
+                            ) : (
+                              <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>{isSyncOn ? 'Allowed' : 'Locked'}</span>
+                          </button>
+                        </td>
                         <td className="px-4 py-3 text-right">
                           <div className="inline-flex items-center gap-1">
+                            <button
+                              onClick={() => void handleBackupSingleTenant(lic)}
+                              disabled={backingUpStoreId === lic.storeId || backingUpAll}
+                              title="Download this tenant's full backup (.json)"
+                              className="p-1.5 text-slate-600 hover:text-teal-700 hover:bg-slate-100 disabled:opacity-40 rounded cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </button>
                             <button
                               onClick={() => openRenewModal(lic)}
                               title="Renew / Extend Subscription"
@@ -800,6 +1000,29 @@ export function SaasAdminView({ licenses, payments }: SaasAdminViewProps) {
                   onChange={(e) => setContactPhone(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
                 />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="flex items-start gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={syncEnabled}
+                    onChange={(e) => setSyncEnabled(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                  />
+                  <div>
+                    <div className="font-medium text-slate-900 flex items-center gap-1.5">
+                      {syncEnabled ? (
+                        <Cloud className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <CloudOff className="w-3.5 h-3.5 text-slate-500" />
+                      )}
+                      <span>Authorize Cloud Synchronization</span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Only tenants with this permission enabled can sync sales, products, and inventory with Firebase Cloud. Unchecked tenants stay local-only.
+                    </p>
+                  </div>
+                </label>
               </div>
               <div className="sm:col-span-2">
                 <label className="block text-slate-600 mb-1">Note</label>

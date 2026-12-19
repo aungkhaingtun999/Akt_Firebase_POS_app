@@ -6,6 +6,7 @@ import {
   Copy,
   ExternalLink,
   HardDrive,
+  Lock,
   Plus,
   RefreshCw,
   Save,
@@ -40,6 +41,7 @@ interface SettingsViewProps {
   ownerSecurity?: OwnerSecurityConfig | null;
   onRequestEnroll2FA?: () => void;
   onOwnerSecurityChanged?: (next: OwnerSecurityConfig | null) => void;
+  onCheckSyncAuthorization?: () => Promise<boolean>;
   onSaved: (updates: Partial<StoreSettings>) => void;
 }
 
@@ -53,6 +55,7 @@ export function SettingsView({
   ownerSecurity,
   onRequestEnroll2FA,
   onOwnerSecurityChanged,
+  onCheckSyncAuthorization,
   onSaved,
 }: SettingsViewProps) {
   const confirmAction = useCriticalAction();
@@ -61,6 +64,8 @@ export function SettingsView({
   const [newRecoveryCodes, setNewRecoveryCodes] = useState<string[] | null>(null);
   const [copiedRecovery, setCopiedRecovery] = useState(false);
   const [twoFaMsg, setTwoFaMsg] = useState('');
+  const [checkingSyncAuth, setCheckingSyncAuth] = useState(false);
+  const [syncAuthFeedback, setSyncAuthFeedback] = useState('');
   const [name, setName] = useState(store.name);
   const [nameMm, setNameMm] = useState(store.nameMm ?? '');
   const [phone, setPhone] = useState(store.phone ?? '');
@@ -627,7 +632,9 @@ export function SettingsView({
       <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-xs">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            {syncState.isEffectivelyOnline ? (
+            {!syncState.syncAuthorized ? (
+              <Lock className="w-4 h-4 text-slate-600 shrink-0" />
+            ) : syncState.isEffectivelyOnline ? (
               <Cloud className="w-4 h-4 text-teal-700 shrink-0" />
             ) : (
               <CloudOff className="w-4 h-4 text-amber-600 shrink-0" />
@@ -635,43 +642,75 @@ export function SettingsView({
             <div>
               <h3 className="text-sm font-semibold text-slate-900">Offline-First & Cloud Synchronization</h3>
               <p className="text-xs text-slate-500">
-                All sales, inventory, and edits persist in local IndexedDB first and sync automatically to Firebase when online.
+                {syncState.syncAuthorized
+                  ? 'All sales, inventory, and edits persist in local IndexedDB first and sync automatically to Firebase when online.'
+                  : 'This tenant is currently in Local-Only mode. Only App Owner-authorized tenants can synchronize with Firebase Cloud.'}
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          {!syncState.syncAuthorized ? (
             <button
               type="button"
-              disabled={syncState.isManualSyncing}
-              onClick={() => void syncManager.triggerManualSync()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg cursor-pointer"
+              disabled={checkingSyncAuth || !onCheckSyncAuthorization}
+              onClick={async () => {
+                if (!onCheckSyncAuthorization) return;
+                setCheckingSyncAuth(true);
+                setSyncAuthFeedback('');
+                try {
+                  const ok = await onCheckSyncAuthorization();
+                  setSyncAuthFeedback(
+                    ok
+                      ? 'Cloud sync authorized! Syncing is now enabled.'
+                      : 'Still awaiting App Owner sync authorization.',
+                  );
+                } catch {
+                  setSyncAuthFeedback('Could not reach server to check approval.');
+                } finally {
+                  setCheckingSyncAuth(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg cursor-pointer"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncState.isManualSyncing ? 'animate-spin' : ''}`} />
-              <span>{syncState.isManualSyncing ? 'Syncing...' : 'Sync Now'}</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingSyncAuth ? 'animate-spin' : ''}`} />
+              <span>{checkingSyncAuth ? 'Checking...' : 'Check Approval'}</span>
             </button>
-            <button
-              type="button"
-              onClick={() => void syncManager.setManualOffline(!syncState.manualOffline)}
-              className={`px-3 py-2 text-xs font-medium border rounded-lg cursor-pointer ${
-                syncState.manualOffline
-                  ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
-                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              {syncState.manualOffline ? 'Go Online' : 'Work Offline'}
-            </button>
-          </div>
+          ) : (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={syncState.isManualSyncing}
+                onClick={() => void syncManager.triggerManualSync()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncState.isManualSyncing ? 'animate-spin' : ''}`} />
+                <span>{syncState.isManualSyncing ? 'Syncing...' : 'Sync Now'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void syncManager.setManualOffline(!syncState.manualOffline)}
+                className={`px-3 py-2 text-xs font-medium border rounded-lg cursor-pointer ${
+                  syncState.manualOffline
+                    ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                {syncState.manualOffline ? 'Go Online' : 'Work Offline'}
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-            <div className="text-[10px] text-slate-500">Connection</div>
-            <div className="font-semibold text-slate-900 mt-0.5">
-              {!syncState.browserOnline
-                ? 'No Internet'
-                : syncState.manualOffline
-                  ? 'Manual Offline'
-                  : 'Online'}
+            <div className="text-[10px] text-slate-500">Cloud Sync Permission</div>
+            <div className={`font-semibold mt-0.5 ${syncState.syncAuthorized ? 'text-emerald-700' : 'text-slate-700'}`}>
+              {!syncState.syncAuthorized
+                ? 'Locked (Local-Only)'
+                : !syncState.browserOnline
+                  ? 'No Internet'
+                  : syncState.manualOffline
+                    ? 'Manual Offline'
+                    : 'Authorized · Online'}
             </div>
           </div>
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
@@ -697,7 +736,13 @@ export function SettingsView({
           </div>
         </div>
 
-        {syncState.lastError && (
+        {syncAuthFeedback && !syncState.syncAuthorized && (
+          <div className="p-2.5 bg-slate-50 border border-slate-200 text-slate-700 rounded-lg">
+            {syncAuthFeedback}
+          </div>
+        )}
+
+        {syncState.lastError && syncState.syncAuthorized && (
           <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-lg">
             {syncState.lastError}
           </div>

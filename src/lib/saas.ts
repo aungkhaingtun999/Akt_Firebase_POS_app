@@ -83,6 +83,16 @@ export function isLicenseBlocked(
   return eff === 'suspended' || eff === 'expired';
 }
 
+export function isTenantSyncAuthorized(
+  license: TenantLicense | null,
+  userEmail?: string | null,
+): boolean {
+  if (isPlatformAdminEmail(userEmail)) return true;
+  if (!license) return false;
+  const eff = getEffectiveLicenseStatus(license);
+  return license.syncEnabled === true && (eff === 'trial' || eff === 'active');
+}
+
 export function formatDateShort(ms: number): string {
   if (!ms) return '—';
   return new Date(ms).toLocaleDateString('en-GB', {

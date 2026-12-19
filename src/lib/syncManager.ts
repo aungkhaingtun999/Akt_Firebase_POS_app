@@ -1,6 +1,6 @@
 import type { EffectiveRole, StoreInvite, StoreMember, StoreSettings, TenantLicense } from '../types/erp';
 
-export type SyncStatus = 'synced' | 'syncing' | 'offline' | 'pending' | 'error';
+export type SyncStatus = 'synced' | 'syncing' | 'offline' | 'pending' | 'error' | 'unauthorized';
 
 export interface SyncQueueItem {
   id: string;
@@ -13,6 +13,8 @@ export interface SyncQueueItem {
 export interface SyncState {
   browserOnline: boolean;
   manualOffline: boolean;
+  syncAuthorized: boolean;
+  syncAuthReason: string | null;
   isEffectivelyOnline: boolean;
   syncStatus: SyncStatus;
   persistenceReady: boolean;
@@ -81,6 +83,8 @@ function saveRecentOps(ops: SyncQueueItem[]) {
 class SyncManager {
   private browserOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
   private manualOffline = readStorageBool(MANUAL_OFFLINE_KEY);
+  private syncAuthorized = true;
+  private syncAuthReason: string | null = null;
   private persistenceReady = false;
   private pendingCollections = new Set<string>();
   private fromCacheCollections = new Set<string>();
@@ -101,7 +105,7 @@ class SyncManager {
       window.addEventListener('online', () => {
         this.browserOnline = true;
         this.emit();
-        if (!this.manualOffline) {
+        if (!this.manualOffline && this.syncAuthorized) {
           void this.triggerManualSync({ silent: true });
         }
       });
@@ -118,9 +122,47 @@ class SyncManager {
     waitForSync: () => Promise<void>;
   }) {
     this.networkController = ctrl;
-    if (this.manualOffline) {
+    if (this.manualOffline || !this.syncAuthorized) {
       void ctrl.disable().catch(() => {});
     }
+  }
+
+  setSyncAuthorized(authorized: boolean, reason?: string | null) {
+    const nextReason = authorized ? null : (reason ?? 'Cloud sync is not authorized for this tenant.');
+    const changed = this.syncAuthorized !== authorized || this.syncAuthReason !== nextReason;
+    this.syncAuthorized = authorized;
+    this.syncAuthReason = nextReason;
+    if (changed) {
+      if (authorized) {
+        this.lastError = null;
+      }
+      this.emit();
+    }
+    if (!this.networkController) return;
+    if (!authorized) {
+      void this.networkController.disable().catch(() => {});
+    } else if (!this.manualOffline && this.browserOnline) {
+      void this.networkController.enable().catch(() => {});
+    }
+  }
+
+  async runWithTemporaryNetwork<T>(fn: () => Promise<T>): Promise<T> {
+    if (!this.networkController) return fn();
+    const shouldStayDisabled = this.manualOffline || !this.syncAuthorized;
+    if (shouldStayDisabled) {
+      await this.networkController.enable();
+    }
+    try {
+      return await fn();
+    } finally {
+      if (this.manualOffline || !this.syncAuthorized) {
+        await this.networkController.disable().catch(() => {});
+      }
+    }
+  }
+
+  isSyncAuthorized(): boolean {
+    return this.syncAuthorized;
   }
 
   setPersistenceReady(ready: boolean) {
@@ -134,7 +176,7 @@ class SyncManager {
   }
 
   isEffectivelyOnline(): boolean {
-    return this.browserOnline && !this.manualOffline;
+    return this.browserOnline && !this.manualOffline && this.syncAuthorized;
   }
 
   reportCollectionMeta(collectionKey: string, hasPendingWrites: boolean, fromCache: boolean) {
@@ -251,6 +293,11 @@ class SyncManager {
   }
 
   async setManualOffline(offline: boolean): Promise<void> {
+    if (!offline && !this.syncAuthorized) {
+      this.lastError = this.syncAuthReason || 'Cloud sync is locked by the App Owner.';
+      this.emit();
+      return;
+    }
     this.manualOffline = offline;
     try {
       localStorage.setItem(MANUAL_OFFLINE_KEY, offline ? '1' : '0');
@@ -274,6 +321,13 @@ class SyncManager {
 
   async triggerManualSync(opts?: { silent?: boolean }): Promise<boolean> {
     if (!this.networkController) return false;
+    if (!this.syncAuthorized) {
+      if (!opts?.silent) {
+        this.lastError = this.syncAuthReason || 'Cloud sync is locked by the App Owner.';
+        this.emit();
+      }
+      return false;
+    }
     if (!this.browserOnline) {
       if (!opts?.silent) {
         this.lastError = 'No internet connection. Changes stay safely saved on this device.';
@@ -320,7 +374,9 @@ class SyncManager {
     const pendingCount = Math.max(pendingOpsCount, this.pendingCollections.size);
 
     let syncStatus: SyncStatus = 'synced';
-    if (!effectivelyOnline) {
+    if (!this.syncAuthorized) {
+      syncStatus = 'unauthorized';
+    } else if (!effectivelyOnline) {
       syncStatus = 'offline';
     } else if (this.isManualSyncing) {
       syncStatus = 'syncing';
@@ -335,6 +391,8 @@ class SyncManager {
     return {
       browserOnline: this.browserOnline,
       manualOffline: this.manualOffline,
+      syncAuthorized: this.syncAuthorized,
+      syncAuthReason: this.syncAuthReason,
       isEffectivelyOnline: effectivelyOnline,
       syncStatus,
       persistenceReady: this.persistenceReady,

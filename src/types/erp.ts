@@ -372,6 +372,7 @@ export interface TenantLicense {
   maxProducts: number;
   maxUsers: number;
   expiresAtMs: number;
+  syncEnabled?: boolean;
   contactPhone?: string;
   note?: string;
   createdAt?: unknown;
