@@ -66,9 +66,10 @@ async function main() {
       const snapshot = await query.get();
       if (snapshot.empty) break;
 
-      const lockRefs = snapshot.docs.map((doc) =>
-        db.collection("tenantLicenseEmailLocks").doc(lockIdFor(normalizeEmail(doc.get("ownerEmail")))),
-      );
+      const lockRefs = snapshot.docs
+        .map((doc) => lockIdFor(normalizeEmail(doc.get("ownerEmail"))))
+        .filter(Boolean)
+        .map((id) => db.collection("tenantLicenseEmailLocks").doc(id));
       const lockSnapshots = lockRefs.length ? await db.getAll(...lockRefs) : [];
       const lockById = new Map(lockSnapshots.map((doc) => [doc.id, doc]));
 
