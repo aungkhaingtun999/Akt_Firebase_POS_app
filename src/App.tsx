@@ -231,6 +231,7 @@ function NexoraWorkspace() {
     let active = true;
     setWorkspaceDiscoveryReady(false);
     const discoverWorkspaces = async () => {
+      let discoverySucceeded = false;
       try {
         const [list, preApprovedLicense] = await Promise.all([
           fetchMyStoreInvites(userEmail),
@@ -245,26 +246,26 @@ function NexoraWorkspace() {
           : undefined;
         if (invitedStore) {
           setActiveStoreId(invitedStore.storeId);
-          return;
-        }
-
-        // Prefer the existing active paid tenant assigned to this verified owner email.
-        // This prevents accidentally creating a second workspace under the Google UID.
-        if (
+        } else if (
           preApprovedLicense
           && preApprovedLicense.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
+          && preApprovedLicense.plan === 'starter'
           && preApprovedLicense.status === 'active'
           && preApprovedLicense.monthlyFee > 0
         ) {
           setActiveStoreId(preApprovedLicense.id);
         }
+        discoverySucceeded = true;
       } finally {
-        // Do not bootstrap the UID-keyed workspace until tenant discovery completes.
-        if (active) setWorkspaceDiscoveryReady(true);
+        // Fail closed: never create a UID-keyed workspace when tenant discovery failed.
+        if (active) setWorkspaceDiscoveryReady(discoverySucceeded);
       }
     };
     void discoverWorkspaces().catch((error) => {
-      console.warn('Could not discover the pre-approved tenant workspace:', error);
+      console.warn('Could not safely discover the tenant workspace:', error);
+      if (active) {
+        setAccessDeniedMsg('Could not verify your existing store assignment. No new workspace was created. Please contact the App Owner.');
+      }
     });
     return () => {
       active = false;
