@@ -24,6 +24,7 @@ import {
   handleFirestoreError,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
+import { normalizeTenantEmail, findLicenseByNormalizedEmail } from '../lib/tenantEmail.js';
 import { SAAS_PLANS, isPlatformAdminEmail } from '../lib/saas';
 import type {
   SignupRequest,
@@ -166,10 +167,13 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       const allExistingLicenses = await getDocsFromServer(
         collection(db, 'tenantLicenses'),
       );
-      const normalizedEmail = String(base.ownerEmail).trim().toLowerCase();
-      const existingByEmail = allExistingLicenses.docs.find(
-        (licenseDoc) =>
-          String(licenseDoc.data().ownerEmail ?? '').trim().toLowerCase() === normalizedEmail,
+      const normalizedEmail = normalizeTenantEmail(base.ownerEmail);
+      const existingByEmail = findLicenseByNormalizedEmail(
+        allExistingLicenses.docs.map((licenseDoc) => ({
+          id: licenseDoc.id,
+          ownerEmail: licenseDoc.data().ownerEmail,
+        })),
+        normalizedEmail,
       );
       if (existingByEmail) {
         throw new Error(
