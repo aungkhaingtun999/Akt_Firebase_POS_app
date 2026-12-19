@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - audit/tenant-license-email-readonly-20261219
   pull_request:
     branches:
       - main
@@ -58,7 +59,7 @@ jobs:
           fi
 
       - name: Deploy to Firebase Hosting
-        if: github.event_name != 'pull_request' && steps.firebase-auth.outputs.available == 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.firebase-auth.outputs.available == 'true'
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
