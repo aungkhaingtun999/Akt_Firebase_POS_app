@@ -1,4 +1,5 @@
 import { initializeApp } from 'firebase/app';
+import { getFunctions, httpsCallable } from 'firebase/functions';
 import {
   GoogleAuthProvider,
   getAuth,
@@ -47,6 +48,15 @@ function initPersistentDb(): Firestore {
 
 export const db = initPersistentDb();
 export const auth = getAuth(app);
+export const functions = getFunctions(app, 'us-central1');
+
+export async function initializeTenantTrialLicenseCallable(storeName: string) {
+  const callable = httpsCallable<{ storeName: string }, { created: boolean; license: Record<string, unknown> }>(
+    functions,
+    'initializeTenantTrialLicense',
+  );
+  return (await callable({ storeName })).data;
+}
 
 syncManager.registerNetworkController({
   enable: () => enableNetwork(db),
