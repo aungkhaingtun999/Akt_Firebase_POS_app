@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Ban,
   CalendarPlus,
   Check,
@@ -191,6 +192,20 @@ export function SaasAdminView({
       );
     });
   }, [signupRequests, requestFilter, search]);
+
+  const duplicateRequestEmails = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const request of signupRequests) {
+      const email = request.ownerEmail.trim().toLowerCase();
+      if (email) counts.set(email, (counts.get(email) ?? 0) + 1);
+    }
+    return counts;
+  }, [signupRequests]);
+
+  const duplicateRequestEmailCount = useMemo(
+    () => [...duplicateRequestEmails.values()].filter((count) => count > 1).length,
+    [duplicateRequestEmails],
+  );
 
   const filteredLicenses = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -957,6 +972,13 @@ export function SaasAdminView({
             )}
           </div>
 
+          {duplicateRequestEmailCount > 0 && (
+            <div className="mx-4 mt-4 p-3 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+              <div className="text-xs"><div className="font-semibold">Duplicate Gmail requests detected</div><p className="mt-1">{duplicateRequestEmailCount} email address(es) have submitted more than one sign-up request. Review the full request history before assigning a plan. Requests and existing tenant data have not been changed.</p></div>
+            </div>
+          )}
+
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
@@ -977,8 +999,12 @@ export function SaasAdminView({
                     </td>
                   </tr>
                 ) : (
-                  filteredRequests.map((req) => (
-                    <tr key={req.id} className="hover:bg-slate-50">
+                  filteredRequests.map((req) => {
+                    const normalizedEmail = req.ownerEmail.trim().toLowerCase();
+                    const duplicateCount = duplicateRequestEmails.get(normalizedEmail) ?? 0;
+                    const isDuplicateEmail = duplicateCount > 1;
+                    return (
+                    <tr key={req.id} className={isDuplicateEmail ? 'bg-amber-50/60 hover:bg-amber-50' : 'hover:bg-slate-50'}>
                       <td className="px-4 py-3 text-slate-500 tabular-nums whitespace-nowrap">
                         {formatTimestamp(req.createdAt)}
                       </td>
@@ -990,7 +1016,7 @@ export function SaasAdminView({
                           </div>
                         )}
                       </td>
-                      <td className="px-4 py-3 font-mono text-slate-700">{req.ownerEmail}</td>
+                      <td className="px-4 py-3 font-mono text-slate-700"><div>{req.ownerEmail}</div>{isDuplicateEmail && <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800"><AlertTriangle className="w-3 h-3" />Duplicate Gmail · {duplicateCount} requests</div>}</td>
                       <td className="px-4 py-3 font-mono text-slate-600">
                         {req.contactPhone || '—'}
                       </td>
@@ -1041,7 +1067,7 @@ export function SaasAdminView({
                         </div>
                       </td>
                     </tr>
-                  ))
+                  )})
                 )}
               </tbody>
             </table>
