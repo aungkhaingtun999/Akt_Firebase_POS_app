@@ -1,0 +1,373 @@
+import { useMemo, useState } from 'react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { AlertTriangle, ArrowRight, Database, Package, ReceiptText } from 'lucide-react';
+import {
+  PAYMENT_METHOD_LABELS,
+  formatMoney,
+  formatNumber,
+  todayIsoDate,
+} from '../lib/format';
+import { t } from '../lib/i18n';
+import type {
+  AppRoute,
+  LanguageCode,
+  Product,
+  Sale,
+  StoreSettings,
+} from '../types/erp';
+
+interface DashboardViewProps {
+  store: StoreSettings;
+  products: Product[];
+  sales: Sale[];
+  lang: LanguageCode;
+  onNavigate: (route: AppRoute) => void;
+  onSelectSale: (sale: Sale) => void;
+  onSeedSample: () => Promise<void>;
+}
+
+export function DashboardView({
+  store,
+  products,
+  sales,
+  lang,
+  onNavigate,
+  onSelectSale,
+  onSeedSample,
+}: DashboardViewProps) {
+  const [seeding, setSeeding] = useState(false);
+
+  const metrics = useMemo(() => {
+    const today = todayIsoDate();
+    let todayRevenue = 0;
+    let totalRevenue = 0;
+    let totalCogs = 0;
+    let totalRefunds = 0;
+    let todayCount = 0;
+
+    for (const s of sales) {
+      const netTotal = Math.max(0, s.total - s.refundedAmount);
+      totalRevenue += netTotal;
+      totalCogs += s.totalCogs;
+      totalRefunds += s.refundedAmount;
+      if (s.saleDate === today) {
+        todayRevenue += netTotal;
+        todayCount += 1;
+      }
+    }
+
+    const grossProfit = totalRevenue - totalCogs;
+    const marginPct = totalRevenue > 0 ? (grossProfit / totalRevenue) * 100 : 0;
+    const lowStock = products.filter((p) => p.isActive && p.stock <= p.minStock);
+
+    // 7-day trend
+    const dailyMap = new Map<string, { date: string; revenue: number; cogs: number }>();
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date();
+      d.setDate(d.getDate() - i);
+      const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      dailyMap.set(iso, { date: iso.slice(5), revenue: 0, cogs: 0 });
+    }
+    for (const s of sales) {
+      const entry = dailyMap.get(s.saleDate);
+      if (entry) {
+        entry.revenue += Math.max(0, s.total - s.refundedAmount);
+        entry.cogs += s.totalCogs;
+      }
+    }
+
+    // Top products
+    const prodAgg = new Map<string, { name: string; qty: number; revenue: number }>();
+    for (const s of sales) {
+      if (s.status === 'refunded') continue;
+      for (const item of s.items) {
+        const cur = prodAgg.get(item.productId) || { name: item.name, qty: 0, revenue: 0 };
+        cur.qty += item.qty;
+        cur.revenue += item.lineTotal;
+        prodAgg.set(item.productId, cur);
+      }
+    }
+    const topProducts = Array.from(prodAgg.values())
+      .sort((a, b) => b.revenue - a.revenue)
+      .slice(0, 5);
+
+    return {
+      todayRevenue,
+      todayCount,
+      totalRevenue,
+      grossProfit,
+      marginPct,
+      totalRefunds,
+      lowStock,
+      chartData: Array.from(dailyMap.values()),
+      topProducts,
+    };
+  }, [sales, products]);
+
+  const handleSeed = async () => {
+    setSeeding(true);
+    try {
+      await onSeedSample();
+    } finally {
+      setSeeding(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {!store.sampleSeeded && products.length === 0 && (
+        <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-slate-900">
+              Start with sample retail inventory
+            </h2>
+            <p className="text-sm text-slate-600">
+              Load 6 ready-to-sell products with studio photos, initial FIFO cost layers, categories, sample customers, and suppliers to test checkout immediately.
+            </p>
+          </div>
+          <button
+            onClick={handleSeed}
+            disabled={seeding}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Database className="w-4 h-4" />
+            <span>{seeding ? 'Loading...' : t(lang, 'dash.loadSample')}</span>
+          </button>
+        </div>
+      )}
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
+          <div className="text-xs font-medium text-slate-500">{t(lang, 'dash.todaySales')}</div>
+          <div className="text-2xl font-semibold text-slate-900 font-mono tabular-nums tracking-tight">
+            {formatMoney(metrics.todayRevenue, store.currency)}
+          </div>
+          <div className="text-xs text-slate-500 tabular-nums">
+            {metrics.todayCount} invoices today
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
+          <div className="text-xs font-medium text-slate-500">{t(lang, 'dash.monthSales')}</div>
+          <div className="text-2xl font-semibold text-slate-900 font-mono tabular-nums tracking-tight">
+            {formatMoney(metrics.totalRevenue, store.currency)}
+          </div>
+          <div className="text-xs text-slate-500 tabular-nums">
+            {sales.length} total · {formatMoney(metrics.totalRefunds, store.currency)} refunded
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
+          <div className="text-xs font-medium text-slate-500">{t(lang, 'dash.grossProfit')}</div>
+          <div className="text-2xl font-semibold text-emerald-700 font-mono tabular-nums tracking-tight">
+            {formatMoney(metrics.grossProfit, store.currency)}
+          </div>
+          <div className="text-xs text-slate-500 tabular-nums">
+            {metrics.marginPct.toFixed(1)}% gross margin
+          </div>
+        </div>
+
+        <button
+          onClick={() => onNavigate('inventory')}
+          className="text-left bg-white border border-slate-200 hover:border-slate-300 rounded-xl p-5 space-y-2 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+            <span>{t(lang, 'dash.lowStock')}</span>
+            {metrics.lowStock.length > 0 && <AlertTriangle className="w-4 h-4 text-amber-600" />}
+          </div>
+          <div
+            className={`text-2xl font-semibold font-mono tabular-nums tracking-tight ${
+              metrics.lowStock.length > 0 ? 'text-amber-700' : 'text-slate-900'
+            }`}
+          >
+            {formatNumber(metrics.lowStock.length)}
+          </div>
+          <div className="text-xs text-slate-500">
+            {formatNumber(products.length)} active SKUs tracked
+          </div>
+        </button>
+      </div>
+
+      {/* Main Analytics Split */}
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 items-stretch">
+        <div className="xl:col-span-2 bg-white border border-slate-200 rounded-xl p-5 flex flex-col">
+          <div className="flex items-center justify-between gap-4 pb-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">{t(lang, 'dash.salesTrend')}</h3>
+              <p className="text-xs text-slate-500">Last 7 days net revenue vs FIFO cost of goods</p>
+            </div>
+            <div className="flex items-center gap-4 text-xs text-slate-600">
+              <span className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 bg-teal-700 rounded-xs inline-block" />
+                Revenue
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 bg-slate-300 rounded-xs inline-block" />
+                FIFO COGS
+              </span>
+            </div>
+          </div>
+          <div className="h-[260px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={metrics.chartData} barGap={4}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                <XAxis dataKey="date" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                <YAxis
+                  tick={{ fontSize: 11, fill: '#64748B' }}
+                  axisLine={false}
+                  tickLine={false}
+                  tickFormatter={(v) => (v >= 1000 ? `${Math.round(v / 1000)}k` : String(v))}
+                />
+                <Tooltip
+                  formatter={(value) => formatMoney(Number(value), store.currency)}
+                  contentStyle={{
+                    borderRadius: 8,
+                    border: '1px solid #E2E8F0',
+                    fontSize: 12,
+                  }}
+                />
+                <Bar dataKey="revenue" name="Revenue" fill="#0F766E" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="cogs" name="FIFO COGS" fill="#CBD5E1" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between pb-4">
+              <h3 className="text-sm font-semibold text-slate-900">{t(lang, 'dash.topProducts')}</h3>
+              <button
+                onClick={() => onNavigate('products')}
+                className="text-xs font-medium text-teal-700 hover:text-teal-800 inline-flex items-center gap-1 cursor-pointer"
+              >
+                Catalog <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {metrics.topProducts.length === 0 ? (
+              <div className="py-12 text-center space-y-2">
+                <Package className="w-7 h-7 text-slate-300 mx-auto" />
+                <p className="text-xs text-slate-500">Complete a POS sale to see top-performing items.</p>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {metrics.topProducts.map((tp, idx) => (
+                  <div key={tp.name} className="py-3 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-slate-900 truncate">
+                        {idx + 1}. {tp.name}
+                      </div>
+                      <div className="text-xs text-slate-500 tabular-nums">
+                        {formatNumber(tp.qty)} units sold
+                      </div>
+                    </div>
+                    <div className="text-sm font-mono tabular-nums font-medium text-slate-900 shrink-0">
+                      {formatMoney(tp.revenue, store.currency)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Recent Invoices Table */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-slate-900">{t(lang, 'dash.recentSales')}</h3>
+          <button
+            onClick={() => onNavigate('sales')}
+            className="text-xs font-medium text-teal-700 hover:text-teal-800 inline-flex items-center gap-1 cursor-pointer"
+          >
+            View all <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {sales.length === 0 ? (
+          <div className="py-14 px-6 text-center space-y-3">
+            <ReceiptText className="w-8 h-8 text-slate-300 mx-auto" />
+            <div className="text-sm font-medium text-slate-900">No invoices yet</div>
+            <p className="text-xs text-slate-500">
+              Head to the POS Terminal to ring up your first customer sale.
+            </p>
+            <button
+              onClick={() => onNavigate('pos')}
+              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
+            >
+              Open POS Terminal
+            </button>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                  <th className="text-left px-5 py-2.5">Invoice</th>
+                  <th className="text-left px-5 py-2.5">Date</th>
+                  <th className="text-left px-5 py-2.5">Customer</th>
+                  <th className="text-left px-5 py-2.5">Payment</th>
+                  <th className="text-left px-5 py-2.5">Status</th>
+                  <th className="text-right px-5 py-2.5">Total</th>
+                  <th className="text-right px-5 py-2.5">FIFO Profit</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {sales.slice(0, 8).map((sale) => (
+                  <tr
+                    key={sale.id}
+                    onClick={() => onSelectSale(sale)}
+                    className="hover:bg-slate-50 transition-colors cursor-pointer"
+                  >
+                    <td className="px-5 py-3 font-mono text-xs font-medium text-slate-900">
+                      {sale.invoiceNo}
+                    </td>
+                    <td className="px-5 py-3 text-xs text-slate-600 tabular-nums">{sale.saleDate}</td>
+                    <td className="px-5 py-3 text-xs text-slate-700">
+                      {sale.customerName || 'Walk-in Customer'}
+                    </td>
+                    <td className="px-5 py-3 text-xs text-slate-600">
+                      {PAYMENT_METHOD_LABELS[sale.paymentMethod]}
+                    </td>
+                    <td className="px-5 py-3 text-xs font-medium">
+                      <span
+                        className={
+                          sale.status === 'completed'
+                            ? 'text-emerald-700'
+                            : sale.status === 'partial_refund'
+                              ? 'text-amber-700'
+                              : 'text-red-700'
+                        }
+                      >
+                        {sale.status === 'completed'
+                          ? 'Completed'
+                          : sale.status === 'partial_refund'
+                            ? 'Partial Refund'
+                            : 'Refunded'}
+                      </span>
+                    </td>
+                    <td className="px-5 py-3 text-right font-mono text-xs tabular-nums font-medium text-slate-900">
+                      {formatMoney(sale.total, store.currency)}
+                    </td>
+                    <td className="px-5 py-3 text-right font-mono text-xs tabular-nums text-emerald-700">
+                      {formatMoney(sale.grossProfit, store.currency)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

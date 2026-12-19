@@ -1,0 +1,27 @@
+appId: com.nexora.erp.pos
+productName: NEXORA ERP & POS
+directories:
+  output: release
+files:
+  - dist/**/*
+  - electron/**/*
+  - public/icon.png
+  - package.json
+win:
+  icon: public/icon.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: NEXORA ERP & POS
+  artifactName: NEXORA-ERP-POS-Setup-${version}.exe
+portable:
+  artifactName: NEXORA-ERP-POS-Portable-${version}.exe

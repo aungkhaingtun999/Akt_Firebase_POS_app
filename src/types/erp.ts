@@ -1,0 +1,440 @@
+export type CurrencyCode = 'MMK' | 'USD' | 'THB';
+export type LanguageCode = 'en' | 'my';
+export type CustomerTier = 'retail' | 'wholesale' | 'vip';
+export type PricingTier = 'retail' | 'wholesale';
+export type PaymentMethod =
+  | 'cash'
+  | 'kbzpay'
+  | 'wavepay'
+  | 'ayapay'
+  | 'cbpay'
+  | 'mmqr'
+  | 'bank'
+  | 'credit';
+export type SaleStatus = 'completed' | 'partial_refund' | 'refunded';
+export type PurchasePaymentStatus = 'paid' | 'partial' | 'credit';
+export type PurchaseStatus = 'received' | 'cancelled';
+export type LotSourceType = 'opening' | 'purchase' | 'adjustment' | 'refund';
+export type MovementType =
+  | 'sale'
+  | 'purchase'
+  | 'adjustment_in'
+  | 'adjustment_out'
+  | 'refund'
+  | 'opening';
+
+export interface PaymentAccountConfig {
+  accountName: string;
+  accountNo: string;
+}
+
+export interface StoreSettings {
+  id: string;
+  ownerId: string;
+  name: string;
+  nameMm?: string;
+  phone?: string;
+  address?: string;
+  currency: CurrencyCode;
+  taxRate: number;
+  lowStockThreshold: number;
+  receiptFooter?: string;
+  language?: LanguageCode;
+  paymentAccounts?: Partial<Record<PaymentMethod, PaymentAccountConfig>>;
+  adminPinHash?: string;
+  adminPinSalt?: string;
+  lockEnabled?: boolean;
+  sampleSeeded: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface Category {
+  id: string;
+  ownerId: string;
+  name: string;
+  nameMm?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface Warehouse {
+  id: string;
+  ownerId: string;
+  code: string;
+  name: string;
+  location?: string;
+  isDefault: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface Product {
+  id: string;
+  ownerId: string;
+  sku: string;
+  barcode?: string;
+  name: string;
+  nameMm?: string;
+  categoryId: string;
+  unit: string;
+  retailPrice: number;
+  wholesalePrice: number;
+  lastCost: number;
+  stock: number;
+  minStock: number;
+  imageUrl?: string;
+  isActive: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface FifoLot {
+  id: string;
+  ownerId: string;
+  productId: string;
+  warehouseId: string;
+  sourceType: LotSourceType;
+  sourceRef?: string;
+  unitCost: number;
+  qtyInitial: number;
+  qtyRemaining: number;
+  receivedAtMs: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface Customer {
+  id: string;
+  ownerId: string;
+  name: string;
+  phone?: string;
+  address?: string;
+  tier: CustomerTier;
+  balance: number;
+  totalSpent: number;
+  points: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface Supplier {
+  id: string;
+  ownerId: string;
+  name: string;
+  contactName?: string;
+  phone?: string;
+  address?: string;
+  balance: number;
+  totalPurchased: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface SaleItem {
+  productId: string;
+  sku: string;
+  name: string;
+  qty: number;
+  unitPrice: number;
+  discount: number;
+  lineTotal: number;
+  unitCogs: number;
+  lineCogs: number;
+}
+
+export interface Sale {
+  id: string;
+  ownerId: string;
+  invoiceNo: string;
+  warehouseId: string;
+  customerId?: string;
+  customerName?: string;
+  pricingTier: PricingTier;
+  items: SaleItem[];
+  subtotal: number;
+  discountAmount: number;
+  taxAmount: number;
+  total: number;
+  totalCogs: number;
+  grossProfit: number;
+  refundedAmount: number;
+  paymentMethod: PaymentMethod;
+  paymentRef?: string;
+  cashReceived?: number;
+  changeGiven?: number;
+  status: SaleStatus;
+  note?: string;
+  saleDate: string;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+  updatedAt?: unknown;
+}
+
+export interface PurchaseItem {
+  productId: string;
+  sku: string;
+  name: string;
+  qty: number;
+  unitCost: number;
+  lineTotal: number;
+}
+
+export interface Purchase {
+  id: string;
+  ownerId: string;
+  poNumber: string;
+  supplierId: string;
+  supplierName?: string;
+  warehouseId: string;
+  items: PurchaseItem[];
+  total: number;
+  paidAmount: number;
+  paymentStatus: PurchasePaymentStatus;
+  status: PurchaseStatus;
+  note?: string;
+  purchaseDate: string;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+  updatedAt?: unknown;
+}
+
+export interface RefundItem {
+  productId: string;
+  name: string;
+  qty: number;
+  unitPrice: number;
+  amount: number;
+}
+
+export interface Refund {
+  id: string;
+  ownerId: string;
+  saleId: string;
+  invoiceNo: string;
+  items: RefundItem[];
+  refundAmount: number;
+  restock: boolean;
+  reason: string;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+}
+
+export interface InventoryMovement {
+  id: string;
+  ownerId: string;
+  productId: string;
+  productName: string;
+  warehouseId: string;
+  type: MovementType;
+  qtyChange: number;
+  unitCost: number;
+  refNo?: string;
+  note?: string;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+}
+
+export interface AuditLog {
+  id: string;
+  ownerId: string;
+  action: string;
+  entity: string;
+  entityRef?: string;
+  summary: string;
+  actorEmail?: string;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+}
+
+export type PricingRuleType = 'volume' | 'promo' | 'tier';
+export type PricingRuleScope = 'all' | 'category' | 'product';
+export type PricingDiscountType = 'percent' | 'fixed';
+
+export interface PricingRule {
+  id: string;
+  ownerId: string;
+  name: string;
+  ruleType: PricingRuleType;
+  scope: PricingRuleScope;
+  targetId?: string;
+  customerTier: 'all' | CustomerTier;
+  minQty: number;
+  discountType: PricingDiscountType;
+  discountValue: number;
+  startDate?: string;
+  endDate?: string;
+  priority: number;
+  isActive: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type ExpenseCategory =
+  | 'rent'
+  | 'salary'
+  | 'utility'
+  | 'delivery'
+  | 'marketing'
+  | 'packaging'
+  | 'other';
+
+export interface Expense {
+  id: string;
+  ownerId: string;
+  category: ExpenseCategory;
+  title: string;
+  amount: number;
+  expenseDate: string;
+  paymentMethod: 'cash' | 'kbzpay' | 'wavepay' | 'ayapay' | 'cbpay' | 'bank';
+  note?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface Shift {
+  id: string;
+  ownerId: string;
+  status: 'open' | 'closed';
+  cashierEmail?: string;
+  openingCash: number;
+  cashSalesTotal: number;
+  expectedCash: number;
+  actualCash?: number;
+  variance?: number;
+  openedAtMs: number;
+  closedAtMs?: number;
+  note?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type UserRole = 'admin' | 'manager' | 'cashier' | 'warehouse' | 'viewer';
+export type EffectiveRole = 'owner' | UserRole;
+export type MemberStatus = 'active' | 'suspended';
+
+export interface RolePermissions {
+  pos: boolean;
+  sales: boolean;
+  refund: boolean;
+  products: boolean;
+  inventory: boolean;
+  pricing: boolean;
+  purchases: boolean;
+  expenses: boolean;
+  shifts: boolean;
+  customers: boolean;
+  suppliers: boolean;
+  reports: boolean;
+  importBackup: boolean;
+  audit: boolean;
+  settings: boolean;
+  users: boolean;
+}
+
+export interface StoreMember {
+  id: string;
+  ownerId: string;
+  email: string;
+  displayName: string;
+  phone?: string;
+  role: UserRole;
+  status: MemberStatus;
+  permissions: RolePermissions;
+  maxDiscountPct: number;
+  assignedWarehouseId?: string;
+  pinHash?: string;
+  pinSalt?: string;
+  note?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface StoreInvite {
+  id: string;
+  ownerId: string;
+  storeId: string;
+  storeName: string;
+  email: string;
+  memberId: string;
+  role: UserRole;
+  status: MemberStatus;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type SubscriptionPlan = 'trial' | 'starter' | 'business' | 'enterprise';
+export type SubscriptionStatus = 'trial' | 'active' | 'suspended' | 'expired';
+
+export interface TenantLicense {
+  id: string;
+  storeId: string;
+  ownerEmail: string;
+  storeName: string;
+  plan: SubscriptionPlan;
+  status: SubscriptionStatus;
+  monthlyFee: number;
+  maxProducts: number;
+  maxUsers: number;
+  expiresAtMs: number;
+  contactPhone?: string;
+  note?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface TenantPayment {
+  id: string;
+  storeId: string;
+  storeName: string;
+  ownerEmail: string;
+  plan: SubscriptionPlan;
+  monthsAdded: number;
+  amount: number;
+  paymentMethod: 'cash' | 'kbzpay' | 'wavepay' | 'ayapay' | 'cbpay' | 'bank';
+  paymentRef?: string;
+  newExpiresAtMs: number;
+  note?: string;
+  createdAt?: unknown;
+}
+
+export interface OwnerSecurityConfig {
+  id: string;
+  ownerUid: string;
+  email: string;
+  totpEnabled: boolean;
+  totpSecret?: string;
+  recoveryCodeHashes?: { salt: string; hash: string; used: boolean }[];
+  failedAttempts: number;
+  lockUntilMs: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface OwnerChangeLog {
+  id: string;
+  ownerUid: string;
+  storeId?: string;
+  action: string;
+  severity: 'warning' | 'critical';
+  entity: string;
+  target: string;
+  comment: string;
+  beforeAfter?: string;
+  actorEmail?: string;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+}
+
+export type AppRoute =
+  | 'dashboard'
+  | 'pos'
+  | 'sales'
+  | 'products'
+  | 'inventory'
+  | 'pricing'
+  | 'purchases'
+  | 'expenses'
+  | 'shifts'
+  | 'customers'
+  | 'suppliers'
+  | 'reports'
+  | 'import_backup'
+  | 'users'
+  | 'saas_admin'
+  | 'audit'
+  | 'settings';

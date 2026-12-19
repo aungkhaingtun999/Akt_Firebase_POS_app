@@ -1,0 +1,353 @@
+import { useMemo, useState } from 'react';
+import { ArrowDownRight, ArrowUpRight, SlidersHorizontal, X } from 'lucide-react';
+import { formatMoney, formatNumber, formatTimestamp } from '../lib/format';
+import { adjustStock } from '../services/erpService';
+import type {
+  FifoLot,
+  InventoryMovement,
+  Product,
+  StoreSettings,
+  Warehouse,
+} from '../types/erp';
+
+interface InventoryViewProps {
+  store: StoreSettings;
+  products: Product[];
+  warehouses: Warehouse[];
+  fifoLots: FifoLot[];
+  movements: InventoryMovement[];
+}
+
+export function InventoryView({
+  store,
+  products,
+  warehouses,
+  fifoLots,
+  movements,
+}: InventoryViewProps) {
+  const [tab, setTab] = useState<'lots' | 'movements'>('lots');
+  const [showAdjust, setShowAdjust] = useState(false);
+  const [productId, setProductId] = useState(products[0]?.id ?? '');
+  const [warehouseId, setWarehouseId] = useState(warehouses[0]?.id ?? 'wh_main');
+  const [direction, setDirection] = useState<'in' | 'out'>('in');
+  const [qty, setQty] = useState(1);
+  const [unitCost, setUnitCost] = useState(0);
+  const [note, setNote] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const valuation = useMemo(() => {
+    const activeLots = fifoLots.filter((l) => l.qtyRemaining > 0);
+    const totalValue = activeLots.reduce((acc, l) => acc + l.qtyRemaining * l.unitCost, 0);
+    const totalUnits = activeLots.reduce((acc, l) => acc + l.qtyRemaining, 0);
+    return { activeLots, totalValue, totalUnits };
+  }, [fifoLots]);
+
+  const prodName = (id: string) => products.find((p) => p.id === id)?.name ?? id;
+
+  const openAdjust = () => {
+    const first = products[0];
+    setProductId(first?.id ?? '');
+    setUnitCost(first?.lastCost ?? 0);
+    setWarehouseId(warehouses.find((w) => w.isDefault)?.id ?? warehouses[0]?.id ?? 'wh_main');
+    setDirection('in');
+    setQty(1);
+    setNote('');
+    setShowAdjust(true);
+  };
+
+  const handleAdjust = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const product = products.find((p) => p.id === productId);
+    if (!product) return;
+    setSaving(true);
+    try {
+      await adjustStock({
+        storeId: store.id,
+        product,
+        warehouseId,
+        fifoLots,
+        direction,
+        qty,
+        unitCost,
+        note: note || (direction === 'in' ? 'Manual restock' : 'Stock count deduction'),
+      });
+      setShowAdjust(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1">
+          <div className="text-xs text-slate-500">FIFO Inventory Valuation</div>
+          <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900">
+            {formatMoney(valuation.totalValue, store.currency)}
+          </div>
+          <div className="text-xs text-slate-500">Based on remaining cost lots</div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1">
+          <div className="text-xs text-slate-500">Units in Active Lots</div>
+          <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900">
+            {formatNumber(valuation.totalUnits)}
+          </div>
+          <div className="text-xs text-slate-500">{valuation.activeLots.length} open cost batches</div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
+          <div className="text-xs text-slate-500">Stock Adjustments</div>
+          <button
+            onClick={openAdjust}
+            disabled={products.length === 0}
+            className="mt-2 inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>Adjust Stock</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-3 border-b border-slate-200 flex items-center gap-2">
+          <button
+            onClick={() => setTab('lots')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+              tab === 'lots'
+                ? 'bg-teal-700 text-white'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            FIFO Cost Layers ({valuation.activeLots.length})
+          </button>
+          <button
+            onClick={() => setTab('movements')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+              tab === 'movements'
+                ? 'bg-teal-700 text-white'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            Movement Ledger ({movements.length})
+          </button>
+        </div>
+
+        {tab === 'lots' ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                  <th className="text-left px-4 py-2.5">Product</th>
+                  <th className="text-left px-4 py-2.5">Source</th>
+                  <th className="text-left px-4 py-2.5">Ref</th>
+                  <th className="text-right px-4 py-2.5">Unit Cost</th>
+                  <th className="text-right px-4 py-2.5">Remaining / Init</th>
+                  <th className="text-right px-4 py-2.5">Layer Value</th>
+                  <th className="text-right px-4 py-2.5">Received</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {fifoLots.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-12 text-center text-xs text-slate-500">
+                      No FIFO cost batches yet. Receive a purchase order or add opening stock.
+                    </td>
+                  </tr>
+                ) : (
+                  fifoLots
+                    .slice()
+                    .sort((a, b) => a.receivedAtMs - b.receivedAtMs)
+                    .map((lot) => (
+                      <tr key={lot.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-2.5 text-xs font-medium text-slate-900">
+                          {prodName(lot.productId)}
+                        </td>
+                        <td className="px-4 py-2.5 text-xs capitalize text-slate-600">
+                          {lot.sourceType}
+                        </td>
+                        <td className="px-4 py-2.5 text-xs font-mono text-slate-500">
+                          {lot.sourceRef || '—'}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-slate-700">
+                          {formatMoney(lot.unitCost, store.currency)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums font-medium text-slate-900">
+                          {lot.qtyRemaining} / {lot.qtyInitial}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-slate-900">
+                          {formatMoney(lot.qtyRemaining * lot.unitCost, store.currency)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right text-xs text-slate-500 tabular-nums">
+                          {formatTimestamp(lot.receivedAtMs)}
+                        </td>
+                      </tr>
+                    ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                  <th className="text-left px-4 py-2.5">Date</th>
+                  <th className="text-left px-4 py-2.5">Product</th>
+                  <th className="text-left px-4 py-2.5">Type</th>
+                  <th className="text-left px-4 py-2.5">Ref</th>
+                  <th className="text-right px-4 py-2.5">Qty Change</th>
+                  <th className="text-right px-4 py-2.5">Unit Cost</th>
+                  <th className="text-left px-4 py-2.5">Note</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {movements.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-12 text-center text-xs text-slate-500">
+                      No stock movements recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  movements.map((m) => (
+                    <tr key={m.id} className="hover:bg-slate-50/70">
+                      <td className="px-4 py-2.5 text-xs text-slate-500 tabular-nums">
+                        {formatTimestamp(m.createdAt)}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs font-medium text-slate-900">
+                        {m.productName}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs capitalize text-slate-600">
+                        {m.type.replace('_', ' ')}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs font-mono text-slate-500">
+                        {m.refNo || '—'}
+                      </td>
+                      <td
+                        className={`px-4 py-2.5 text-right font-mono text-xs tabular-nums font-medium ${
+                          m.qtyChange > 0 ? 'text-emerald-700' : 'text-red-700'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-0.5">
+                          {m.qtyChange > 0 ? (
+                            <ArrowUpRight className="w-3 h-3" />
+                          ) : (
+                            <ArrowDownRight className="w-3 h-3" />
+                          )}
+                          {m.qtyChange > 0 ? `+${m.qtyChange}` : m.qtyChange}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-slate-600">
+                        {formatMoney(m.unitCost, store.currency)}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-slate-500">{m.note || '—'}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {showAdjust && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form
+            onSubmit={handleAdjust}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-md overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900">Adjust Stock</h3>
+              <button
+                type="button"
+                onClick={() => setShowAdjust(false)}
+                className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <div>
+                <label className="block text-slate-600 mb-1">Product</label>
+                <select
+                  value={productId}
+                  onChange={(e) => {
+                    setProductId(e.target.value);
+                    const p = products.find((item) => item.id === e.target.value);
+                    if (p) setUnitCost(p.lastCost);
+                  }}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                >
+                  {products.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} (Stock: {p.stock})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1">Direction</label>
+                  <select
+                    value={direction}
+                    onChange={(e) => setDirection(e.target.value as 'in' | 'out')}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                  >
+                    <option value="in">Stock In (+)</option>
+                    <option value="out">Stock Out (-)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1">Quantity</label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={qty}
+                    onChange={(e) => setQty(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+              </div>
+              {direction === 'in' && (
+                <div>
+                  <label className="block text-slate-600 mb-1">Unit Cost (for FIFO layer)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={unitCost}
+                    onChange={(e) => setUnitCost(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block text-slate-600 mb-1">Reason / Note</label>
+                <input
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  placeholder="Damaged, recount, bonus stock..."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAdjust(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+              >
+                {saving ? 'Applying...' : 'Apply Adjustment'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

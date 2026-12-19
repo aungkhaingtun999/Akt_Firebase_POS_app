@@ -1,0 +1,1116 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocFromCache,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  where,
+} from 'firebase/firestore';
+import {
+  BarChart3,
+  Building2,
+  Clock,
+  ClipboardList,
+  DatabaseBackup,
+  Layers,
+  LayoutDashboard,
+  Lock,
+  LogOut,
+  Menu,
+  Package,
+  ReceiptText,
+  Settings,
+  ShieldOff,
+  ShoppingBag,
+  ShoppingCart,
+  Tag,
+  Truck,
+  UserCog,
+  Users,
+  Wallet,
+  X,
+} from 'lucide-react';
+import { AppLockModal } from './components/AppLockModal';
+import { AuthGate } from './components/AuthGate';
+import { CriticalActionProvider } from './components/CriticalActionModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { OperatorSwitchModal } from './components/OperatorSwitchModal';
+import { OwnerTwoFactorGate } from './components/OwnerTwoFactorGate';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { ReceiptModal } from './components/ReceiptModal';
+import { SubscriptionLockScreen } from './components/SubscriptionLockScreen';
+import { SyncStatusControl } from './components/SyncStatusControl';
+import {
+  OperationType,
+  auth,
+  db,
+  handleFirestoreError,
+  logOut,
+  testConnection,
+} from './lib/firebase';
+import {
+  clearWorkspaceCache,
+  loadWorkspaceCache,
+  saveWorkspaceCache,
+  syncManager,
+} from './lib/syncManager';
+import { t } from './lib/i18n';
+import {
+  OWNER_PERMISSIONS,
+  ROLE_DEFAULT_PERMISSIONS,
+  ROLE_LABELS,
+  canAccessRoute,
+  getDefaultRoute,
+  isManagerUpRole,
+  isOwnerOrAdminRole,
+  roleDefaultDiscountCap,
+} from './lib/rbac';
+import {
+  SAAS_PLANS,
+  daysUntilExpiry,
+  isLicenseBlocked,
+  isPlatformAdminEmail,
+} from './lib/saas';
+import { ensureStoreExists, seedSampleData } from './services/erpService';
+import { fetchOwnerSecurity, sortOwnerLogsDesc } from './services/ownerGovernanceService';
+import { ensureTenantTrialLicense, fetchTenantLicense } from './services/saasService';
+import { fetchMyMemberRecord, fetchMyStoreInvites } from './services/userControlService';
+import type {
+  AppRoute,
+  AuditLog,
+  Category,
+  Customer,
+  EffectiveRole,
+  Expense,
+  FifoLot,
+  InventoryMovement,
+  LanguageCode,
+  OwnerChangeLog,
+  OwnerSecurityConfig,
+  PricingRule,
+  Product,
+  Purchase,
+  Refund,
+  RolePermissions,
+  Sale,
+  Shift,
+  StoreInvite,
+  StoreMember,
+  StoreSettings,
+  Supplier,
+  TenantLicense,
+  TenantPayment,
+  Warehouse,
+} from './types/erp';
+import { AuditView } from './views/AuditView';
+import { DashboardView } from './views/DashboardView';
+import { CustomersView, SuppliersView } from './views/DirectoryView';
+import { ExpensesView } from './views/ExpensesView';
+import { ImportExportView } from './views/ImportExportView';
+import { InventoryView } from './views/InventoryView';
+import { PosView } from './views/PosView';
+import { PricingView } from './views/PricingView';
+import { ProductsView } from './views/ProductsView';
+import { PurchasesView } from './views/PurchasesView';
+import { ReportsView } from './views/ReportsView';
+import { SaasAdminView } from './views/SaasAdminView';
+import { SalesView } from './views/SalesView';
+import { SettingsView } from './views/SettingsView';
+import { ShiftsView } from './views/ShiftsView';
+import { UsersView } from './views/UsersView';
+
+function NexoraWorkspace() {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [activeStoreId, setActiveStoreId] = useState<string | null>(null);
+  const [invites, setInvites] = useState<StoreInvite[]>([]);
+  const [store, setStore] = useState<StoreSettings | null>(null);
+  const [accessDeniedMsg, setAccessDeniedMsg] = useState<string | null>(null);
+  const [accountRole, setAccountRole] = useState<EffectiveRole>('owner');
+  const [accountMember, setAccountMember] = useState<StoreMember | null>(null);
+  const [activeOperator, setActiveOperator] = useState<StoreMember | null>(null);
+  const [switchModalOpen, setSwitchModalOpen] = useState(false);
+
+  const [route, setRoute] = useState<AppRoute>('dashboard');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [lang, setLang] = useState<LanguageCode>('en');
+  const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
+  const [isLocked, setIsLocked] = useState(false);
+
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [fifoLots, setFifoLots] = useState<FifoLot[]>([]);
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [sales, setSales] = useState<Sale[]>([]);
+  const [purchases, setPurchases] = useState<Purchase[]>([]);
+  const [refunds, setRefunds] = useState<Refund[]>([]);
+  const [movements, setMovements] = useState<InventoryMovement[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [pricingRules, setPricingRules] = useState<PricingRule[]>([]);
+  const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [shifts, setShifts] = useState<Shift[]>([]);
+  const [members, setMembers] = useState<StoreMember[]>([]);
+  const [storeLicense, setStoreLicense] = useState<TenantLicense | null>(null);
+  const [licenseCheckTick, setLicenseCheckTick] = useState(0);
+  const [allLicenses, setAllLicenses] = useState<TenantLicense[]>([]);
+  const [allPayments, setAllPayments] = useState<TenantPayment[]>([]);
+  const [ownerSecurity, setOwnerSecurity] = useState<OwnerSecurityConfig | null>(null);
+  const [ownerSecurityReady, setOwnerSecurityReady] = useState(false);
+  const [twoFactorVerified, setTwoFactorVerified] = useState(false);
+  const [enroll2FAOpen, setEnroll2FAOpen] = useState(false);
+  const [twoFaBannerDismissed, setTwoFaBannerDismissed] = useState(false);
+  const [ownerChangeLogs, setOwnerChangeLogs] = useState<OwnerChangeLog[]>([]);
+
+  useEffect(() => {
+    void testConnection();
+    const unsub = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setAuthReady(true);
+      if (currentUser) {
+        setActiveStoreId(currentUser.uid);
+        setActiveOperator(null);
+      } else {
+        setActiveStoreId(null);
+        setStore(null);
+        setInvites([]);
+        setAccountMember(null);
+        setActiveOperator(null);
+        setAccessDeniedMsg(null);
+        setOwnerSecurity(null);
+        setOwnerSecurityReady(false);
+        setTwoFactorVerified(false);
+        setEnroll2FAOpen(false);
+        setOwnerChangeLogs([]);
+        syncManager.clearCollectionMeta();
+        clearWorkspaceCache();
+      }
+    });
+    return unsub;
+  }, []);
+
+  // Discover invited stores when signed in
+  const userEmail = user?.email ?? '';
+  const uid = user?.uid ?? '';
+  const isPlatformAdmin = isPlatformAdminEmail(userEmail);
+
+  useEffect(() => {
+    if (!authReady || !uid || !userEmail) return;
+    let active = true;
+    fetchMyStoreInvites(userEmail).then((list) => {
+      if (!active) return;
+      setInvites(list);
+      const urlStore = new URLSearchParams(window.location.search).get('store');
+      if (urlStore && list.some((inv) => inv.storeId === urlStore && inv.status === 'active')) {
+        setActiveStoreId(urlStore);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [authReady, uid, userEmail]);
+
+  // Load Owner-only 2FA security configuration (in-memory verification per session)
+  useEffect(() => {
+    if (!authReady || !uid) {
+      setOwnerSecurity(null);
+      setOwnerSecurityReady(false);
+      setTwoFactorVerified(false);
+      return;
+    }
+    let active = true;
+    setOwnerSecurityReady(false);
+    fetchOwnerSecurity(uid).then((cfg) => {
+      if (!active) return;
+      setOwnerSecurity(cfg);
+      setOwnerSecurityReady(true);
+      if (!cfg?.totpEnabled) {
+        setTwoFactorVerified(true);
+      } else {
+        setTwoFactorVerified(false);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [authReady, uid]);
+
+  // Immutable Owner Change Governance Logs (client-sorted to avoid composite index)
+  useEffect(() => {
+    if (!authReady || !uid || !twoFactorVerified) {
+      setOwnerChangeLogs([]);
+      return;
+    }
+    const q = query(
+      collection(db, 'ownerChangeLogs'),
+      where('ownerUid', '==', uid),
+      limit(150),
+    );
+    const unsub = onSnapshot(
+      q,
+      { includeMetadataChanges: true },
+      (snap) => {
+        const list = snap.docs.map(
+          (d) => ({ id: d.id, ...(d.data() as Omit<OwnerChangeLog, 'id'>) }),
+        );
+        setOwnerChangeLogs(sortOwnerLogsDesc(list));
+      },
+      (err) => {
+        console.warn('Could not load ownerChangeLogs:', err);
+      },
+    );
+    return unsub;
+  }, [authReady, uid, twoFactorVerified]);
+
+  // Platform Landlord Admin real-time tenant & payment feeds (only after 2FA passes)
+  useEffect(() => {
+    if (!authReady || !uid || !isPlatformAdmin || !ownerSecurityReady || !twoFactorVerified) {
+      setAllLicenses([]);
+      setAllPayments([]);
+      return;
+    }
+    const uLic = onSnapshot(
+      query(collection(db, 'tenantLicenses'), limit(300)),
+      (snap) => {
+        setAllLicenses(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) })),
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'tenantLicenses'),
+    );
+    const uPay = onSnapshot(
+      query(collection(db, 'tenantPayments'), orderBy('createdAt', 'desc'), limit(200)),
+      (snap) => {
+        setAllPayments(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TenantPayment, 'id'>) })),
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'tenantPayments'),
+    );
+    return () => {
+      uLic();
+      uPay();
+    };
+  }, [authReady, uid, isPlatformAdmin, ownerSecurityReady, twoFactorVerified]);
+
+  // Load store + verify membership role before attaching collection listeners
+  useEffect(() => {
+    if (!authReady || !uid || !activeStoreId || !ownerSecurityReady || !twoFactorVerified) {
+      setStore(null);
+      return;
+    }
+
+    let active = true;
+    let unsubscribers: (() => void)[] = [];
+    setStore(null);
+    setAccessDeniedMsg(null);
+    setActiveOperator(null);
+    setMembers([]);
+    setExpenses([]);
+    setAuditLogs([]);
+
+    const attachListeners = (storeId: string, role: EffectiveRole) => {
+      const listen = <T,>(
+        subName: string,
+        setter: (items: T[]) => void,
+        maxDocs: number,
+        orderField?: string,
+      ) => {
+        const path = `stores/${storeId}/${subName}`;
+        const baseRef = collection(db, 'stores', storeId, subName);
+        const q = orderField
+          ? query(baseRef, orderBy(orderField, 'desc'), limit(maxDocs))
+          : query(baseRef, limit(maxDocs));
+        const u = onSnapshot(
+          q,
+          { includeMetadataChanges: true },
+          (snap) => {
+            syncManager.reportCollectionMeta(
+              `${storeId}/${subName}`,
+              snap.metadata.hasPendingWrites,
+              snap.metadata.fromCache,
+            );
+            setter(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<T, 'id'>) }) as T));
+          },
+          (error) => {
+            handleFirestoreError(error, OperationType.LIST, path);
+          },
+        );
+        unsubscribers.push(u);
+      };
+
+      listen<Category>('categories', setCategories, 100);
+      listen<Warehouse>('warehouses', setWarehouses, 50);
+      listen<Product>('products', setProducts, 300);
+      listen<FifoLot>('fifoLots', setFifoLots, 400);
+      listen<Customer>('customers', setCustomers, 200);
+      listen<Supplier>('suppliers', setSuppliers, 200);
+      listen<Sale>('sales', setSales, 200, 'createdAt');
+      listen<Purchase>('purchases', setPurchases, 150, 'createdAt');
+      listen<Refund>('refunds', setRefunds, 150, 'createdAt');
+      listen<InventoryMovement>('inventoryMovements', setMovements, 200, 'createdAt');
+      listen<PricingRule>('pricingRules', setPricingRules, 150);
+      listen<Shift>('shifts', setShifts, 100);
+
+      if (isManagerUpRole(role)) {
+        listen<Expense>('expenses', setExpenses, 200);
+        listen<AuditLog>('auditLogs', setAuditLogs, 200, 'createdAt');
+      }
+      if (isOwnerOrAdminRole(role)) {
+        listen<StoreMember>('members', setMembers, 100);
+      }
+    };
+
+    const bootstrap = async () => {
+      try {
+        if (activeStoreId === uid) {
+          const loadedStore = await ensureStoreExists(uid, user?.displayName);
+          if (!active) return;
+          const lic = await ensureTenantTrialLicense({
+            storeId: uid,
+            storeName: loadedStore.name,
+            ownerEmail: userEmail,
+          });
+          if (!active) return;
+          setStoreLicense(lic);
+          setAccountRole('owner');
+          setAccountMember(null);
+          setStore(loadedStore);
+          saveWorkspaceCache({
+            uid,
+            email: userEmail,
+            storeId: uid,
+            store: loadedStore,
+            license: lic,
+            accountRole: 'owner',
+            accountMember: null,
+            invites,
+          });
+          if (loadedStore.language) setLang(loadedStore.language);
+          if (loadedStore.lockEnabled && loadedStore.adminPinHash) setIsLocked(true);
+          if (!isLicenseBlocked(lic, userEmail)) {
+            attachListeners(uid, 'owner');
+          }
+          return;
+        }
+
+        // Joining an invited store workspace
+        const memberRec = await fetchMyMemberRecord(activeStoreId, userEmail);
+        if (!active) return;
+        if (!memberRec || memberRec.status !== 'active') {
+          setAccessDeniedMsg(
+            memberRec?.status === 'suspended'
+              ? 'Your access to this store has been suspended by the store administrator.'
+              : 'You do not have active access to this store workspace.',
+          );
+          return;
+        }
+
+        const storeDocRef = doc(db, 'stores', activeStoreId);
+        const [snap, lic] = await Promise.all([
+          !syncManager.isEffectivelyOnline()
+            ? getDocFromCache(storeDocRef)
+            : getDoc(storeDocRef).catch(() => getDocFromCache(storeDocRef)),
+          fetchTenantLicense(activeStoreId),
+        ]);
+        if (!active) return;
+        if (!snap.exists()) {
+          setAccessDeniedMsg('The requested store workspace could not be found.');
+          return;
+        }
+        setStoreLicense(lic);
+        const loadedStore = { id: snap.id, ...(snap.data() as Omit<StoreSettings, 'id'>) };
+        setAccountRole(memberRec.role);
+        setAccountMember(memberRec);
+        setStore(loadedStore);
+        saveWorkspaceCache({
+          uid,
+          email: userEmail,
+          storeId: activeStoreId,
+          store: loadedStore,
+          license: lic,
+          accountRole: memberRec.role,
+          accountMember: memberRec,
+          invites,
+        });
+        if (loadedStore.language) setLang(loadedStore.language);
+        const effPerms = { ...ROLE_DEFAULT_PERMISSIONS[memberRec.role], ...memberRec.permissions };
+        setRoute(getDefaultRoute(memberRec.role, effPerms));
+        if (!isLicenseBlocked(lic, userEmail)) {
+          attachListeners(activeStoreId, memberRec.role);
+        }
+      } catch (err) {
+        // Offline cold-boot fallback from localStorage workspace snapshot
+        const cached = loadWorkspaceCache(uid, activeStoreId);
+        if (active && cached) {
+          setStoreLicense(cached.license);
+          setAccountRole(cached.accountRole);
+          setAccountMember(cached.accountMember);
+          setStore(cached.store);
+          if (cached.invites?.length) setInvites(cached.invites);
+          if (cached.store.language) setLang(cached.store.language);
+          if (cached.store.lockEnabled && cached.store.adminPinHash) setIsLocked(true);
+          if (!isLicenseBlocked(cached.license, userEmail)) {
+            attachListeners(activeStoreId, cached.accountRole);
+          }
+          return;
+        }
+        console.error('Failed to bootstrap store workspace:', err);
+        if (active) setAccessDeniedMsg('Unable to access this store workspace. Check permissions or connect once to cache data offline.');
+      }
+    };
+
+    void bootstrap();
+
+    return () => {
+      active = false;
+      for (const u of unsubscribers) u();
+    };
+  }, [authReady, uid, userEmail, activeStoreId, user?.displayName, licenseCheckTick, ownerSecurityReady, twoFactorVerified]);
+
+  // Compute effective operator role & permissions (supports local POS PIN switch)
+  const effectiveRole: EffectiveRole = activeOperator
+    ? activeOperator.role
+    : accountRole;
+
+  const effectivePermissions: RolePermissions = useMemo(() => {
+    if (activeOperator) {
+      return { ...ROLE_DEFAULT_PERMISSIONS[activeOperator.role], ...activeOperator.permissions };
+    }
+    if (accountRole === 'owner') return OWNER_PERMISSIONS;
+    if (accountMember) {
+      return { ...ROLE_DEFAULT_PERMISSIONS[accountMember.role], ...accountMember.permissions };
+    }
+    return ROLE_DEFAULT_PERMISSIONS[accountRole];
+  }, [activeOperator, accountRole, accountMember]);
+
+  const effectiveMaxDiscountPct = activeOperator
+    ? activeOperator.maxDiscountPct
+    : accountMember
+      ? accountMember.maxDiscountPct
+      : roleDefaultDiscountCap(accountRole);
+
+  const effectiveWarehouseId = activeOperator?.assignedWarehouseId || accountMember?.assignedWarehouseId;
+
+  // Keep user on a permitted route when operator/role switches
+  useEffect(() => {
+    if (!store) return;
+    if (route === 'saas_admin' && isPlatformAdmin) return;
+    if (!canAccessRoute(route, effectiveRole, effectivePermissions)) {
+      setRoute(getDefaultRoute(effectiveRole, effectivePermissions));
+    }
+  }, [store, route, effectiveRole, effectivePermissions, isPlatformAdmin]);
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
+        <div className="text-sm text-slate-500">Loading NEXORA...</div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthGate />;
+  }
+
+  if (!ownerSecurityReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
+        <div className="text-sm text-slate-500">Checking security verification...</div>
+      </div>
+    );
+  }
+
+  // Strict Owner 2FA Challenge Gate before rendering workspace
+  if (ownerSecurity?.totpEnabled && !twoFactorVerified) {
+    return (
+      <OwnerTwoFactorGate
+        mode="verify"
+        ownerUid={uid}
+        ownerEmail={userEmail}
+        securityConfig={ownerSecurity}
+        lang={lang}
+        onVerified={(updated) => {
+          if (updated) setOwnerSecurity(updated);
+          setTwoFactorVerified(true);
+        }}
+        onSignOut={() => void logOut()}
+      />
+    );
+  }
+
+  if (enroll2FAOpen) {
+    return (
+      <OwnerTwoFactorGate
+        mode="enroll"
+        ownerUid={uid}
+        ownerEmail={userEmail}
+        securityConfig={ownerSecurity}
+        lang={lang}
+        onVerified={(updated) => {
+          if (updated) setOwnerSecurity(updated);
+          setTwoFactorVerified(true);
+          setEnroll2FAOpen(false);
+        }}
+        onCancelEnroll={() => setEnroll2FAOpen(false)}
+        onSignOut={() => void logOut()}
+      />
+    );
+  }
+
+  if (accessDeniedMsg) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] p-4">
+        <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-6 text-center space-y-4">
+          <div className="w-10 h-10 rounded-full bg-red-50 text-red-600 flex items-center justify-center mx-auto">
+            <ShieldOff className="w-5 h-5" />
+          </div>
+          <h2 className="text-base font-semibold text-slate-900">Access Restricted</h2>
+          <p className="text-xs text-slate-500">{accessDeniedMsg}</p>
+          <div className="flex items-center justify-center gap-2 pt-2">
+            <button
+              onClick={() => setActiveStoreId(user.uid)}
+              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+            >
+              Open My Store
+            </button>
+            <button
+              onClick={() => void logOut()}
+              className="px-4 py-2 text-xs font-medium text-slate-600 border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!store) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
+        <div className="text-sm text-slate-500">Preparing your store workspace...</div>
+      </div>
+    );
+  }
+
+  if (storeLicense && isLicenseBlocked(storeLicense, user.email)) {
+    return (
+      <SubscriptionLockScreen
+        license={storeLicense}
+        onRetry={() => setLicenseCheckTick((c) => c + 1)}
+        onSignOut={() => void logOut()}
+      />
+    );
+  }
+
+  const rawNavGroups: {
+    label: string;
+    items: { id: AppRoute; label: string; icon: typeof LayoutDashboard }[];
+  }[] = [
+    {
+      label: t(lang, 'group.insights'),
+      items: [
+        { id: 'dashboard', label: t(lang, 'nav.overview'), icon: LayoutDashboard },
+        { id: 'reports', label: t(lang, 'nav.reports'), icon: BarChart3 },
+        { id: 'audit', label: t(lang, 'nav.audit'), icon: ClipboardList },
+      ],
+    },
+    {
+      label: t(lang, 'group.sales'),
+      items: [
+        { id: 'pos', label: t(lang, 'nav.pos'), icon: ShoppingCart },
+        { id: 'sales', label: t(lang, 'nav.sales'), icon: ReceiptText },
+      ],
+    },
+    {
+      label: t(lang, 'group.catalog'),
+      items: [
+        { id: 'products', label: t(lang, 'nav.products'), icon: Package },
+        { id: 'inventory', label: t(lang, 'nav.inventory'), icon: Layers },
+        { id: 'pricing', label: t(lang, 'nav.pricing'), icon: Tag },
+        { id: 'purchases', label: t(lang, 'nav.purchases'), icon: ShoppingBag },
+      ],
+    },
+    {
+      label: t(lang, 'group.finance'),
+      items: [
+        { id: 'expenses', label: t(lang, 'nav.expenses'), icon: Wallet },
+        { id: 'shifts', label: t(lang, 'nav.shifts'), icon: Clock },
+      ],
+    },
+    {
+      label: t(lang, 'group.directory'),
+      items: [
+        { id: 'customers', label: t(lang, 'nav.customers'), icon: Users },
+        { id: 'suppliers', label: t(lang, 'nav.suppliers'), icon: Truck },
+      ],
+    },
+    {
+      label: t(lang, 'group.system'),
+      items: [
+        ...(isPlatformAdmin
+          ? [{ id: 'saas_admin' as AppRoute, label: t(lang, 'nav.saasAdmin'), icon: Building2 }]
+          : []),
+        { id: 'users', label: t(lang, 'nav.users'), icon: UserCog },
+        { id: 'import_backup', label: t(lang, 'nav.importBackup'), icon: DatabaseBackup },
+        { id: 'settings', label: t(lang, 'nav.settings'), icon: Settings },
+      ],
+    },
+  ];
+
+  const navGroups = rawNavGroups
+    .map((g) => ({
+      ...g,
+      items: g.items.filter(
+        (item) =>
+          (item.id === 'saas_admin' && isPlatformAdmin) ||
+          canAccessRoute(item.id, effectiveRole, effectivePermissions),
+      ),
+    }))
+    .filter((g) => g.items.length > 0);
+
+  const routeTitle: Record<AppRoute, string> = {
+    dashboard: t(lang, 'nav.overview'),
+    pos: t(lang, 'nav.pos'),
+    sales: t(lang, 'nav.sales'),
+    products: t(lang, 'nav.products'),
+    inventory: t(lang, 'nav.inventory'),
+    pricing: t(lang, 'nav.pricing'),
+    purchases: t(lang, 'nav.purchases'),
+    expenses: t(lang, 'nav.expenses'),
+    shifts: t(lang, 'nav.shifts'),
+    customers: t(lang, 'nav.customers'),
+    suppliers: t(lang, 'nav.suppliers'),
+    reports: t(lang, 'nav.reports'),
+    import_backup: t(lang, 'nav.importBackup'),
+    users: t(lang, 'nav.users'),
+    saas_admin: t(lang, 'nav.saasAdmin'),
+    audit: t(lang, 'nav.audit'),
+    settings: t(lang, 'nav.settings'),
+  };
+
+  const navigate = (target: AppRoute) => {
+    if (target === 'saas_admin' && !isPlatformAdmin) return;
+    if (target !== 'saas_admin' && !canAccessRoute(target, effectiveRole, effectivePermissions)) return;
+    setRoute(target);
+    setMobileMenuOpen(false);
+  };
+
+  const handleSeedSample = async () => {
+    await seedSampleData(store.id);
+    setStore({ ...store, sampleSeeded: true });
+  };
+
+  const activeOperatorLabel = activeOperator
+    ? `${activeOperator.displayName} (${ROLE_LABELS[activeOperator.role]})`
+    : `${ROLE_LABELS[accountRole]}`;
+
+  const sidebarContent = (
+    <div className="h-full flex flex-col bg-white border-r border-slate-200 w-[240px]">
+      <div className="h-14 px-5 flex items-center justify-between border-b border-slate-200 shrink-0">
+        <span className="text-lg font-bold tracking-tight text-slate-900 font-[var(--font-display)] whitespace-nowrap">
+          NEXORA
+        </span>
+        <button
+          onClick={() => setMobileMenuOpen(false)}
+          className="lg:hidden p-1 text-slate-500 cursor-pointer"
+          aria-label="Close navigation"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      {invites.length > 0 && (
+        <div className="px-3 pt-3 pb-1 shrink-0">
+          <label className="block text-[10px] font-medium text-slate-400 px-1 mb-1">
+            Store Workspace
+          </label>
+          <select
+            value={activeStoreId ?? uid}
+            onChange={(e) => setActiveStoreId(e.target.value)}
+            className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
+          >
+            <option value={uid}>My Store (Owner)</option>
+            {invites.map((inv) => (
+              <option key={inv.id} value={inv.storeId}>
+                {inv.storeName} ({ROLE_LABELS[inv.role]}
+                {inv.status === 'suspended' ? ' · Suspended' : ''})
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
+        {navGroups.map((group) => (
+          <div key={group.label} className="space-y-1">
+            <div className="px-2.5 pb-1 text-[11px] font-medium text-slate-400">
+              {group.label}
+            </div>
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              const active = route === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => navigate(item.id)}
+                  className={`w-full flex items-center gap-2.5 px-2.5 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                    active
+                      ? 'bg-teal-50 text-teal-800'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        ))}
+      </nav>
+
+      <div className="p-3 border-t border-slate-200 space-y-2 shrink-0">
+        {storeLicense && (
+          <div className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[10px] text-slate-600 flex items-center justify-between">
+            <span>{SAAS_PLANS[storeLicense.plan]?.label}</span>
+            <span className="font-mono text-teal-700">
+              {daysUntilExpiry(storeLicense.expiresAtMs)}d left
+            </span>
+          </div>
+        )}
+        <div className="px-2.5">
+          <div className="text-xs font-medium text-slate-900 truncate">{store.name}</div>
+          <div className="text-[11px] text-teal-700 font-medium truncate">
+            {activeOperatorLabel}
+          </div>
+          <div className="text-[11px] text-slate-500 truncate">{user.email}</div>
+        </div>
+        <button
+          onClick={() => void logOut()}
+          className="w-full flex items-center gap-2 px-2.5 py-2 text-xs font-medium text-slate-600 hover:text-red-700 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          <span>{t(lang, 'common.signOut')}</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <CriticalActionProvider lang={lang}>
+    <div className="min-h-screen bg-[#F7F8FA] flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:block fixed inset-y-0 left-0 z-30">{sidebarContent}</aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-slate-900/40"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <div className="relative z-10 h-full">{sidebarContent}</div>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <div className="flex-1 lg:pl-[240px] min-w-0 flex flex-col">
+        <header className="sticky top-0 z-20 h-14 bg-white border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open navigation"
+              className="lg:hidden p-1.5 text-slate-600 hover:text-slate-900 cursor-pointer"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <h1 className="text-base font-semibold text-slate-900 truncate whitespace-nowrap">
+              {routeTitle[route]}
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <SyncStatusControl
+              lang={lang}
+              onSyncComplete={() => {
+                if (activeStoreId) {
+                  void fetchTenantLicense(activeStoreId).then((lic) => {
+                    if (lic) setStoreLicense(lic);
+                  });
+                }
+              }}
+            />
+            <PWAInstallButton />
+            {isOwnerOrAdminRole(accountRole) && members.some((m) => Boolean(m.pinHash) && m.status === 'active') && (
+              <button
+                onClick={() => setSwitchModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/70 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <UserCog className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">
+                  {activeOperator ? activeOperator.displayName : 'Switch User'}
+                </span>
+              </button>
+            )}
+            {store.adminPinHash && (
+              <button
+                onClick={() => setIsLocked(true)}
+                aria-label="Lock workspace"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/70 rounded-md transition-colors cursor-pointer"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Lock</span>
+              </button>
+            )}
+            <button
+              onClick={() => setLang((prev) => (prev === 'en' ? 'my' : 'en'))}
+              className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/70 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {lang === 'en' ? 'မြန်မာ' : 'EN'}
+            </button>
+            {route !== 'pos' && canAccessRoute('pos', effectiveRole, effectivePermissions) && (
+              <button
+                onClick={() => navigate('pos')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ShoppingCart className="w-3.5 h-3.5" />
+                <span>{t(lang, 'nav.pos')}</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
+          {isPlatformAdmin && !ownerSecurity?.totpEnabled && !twoFaBannerDismissed && (
+            <div className="mb-4 px-4 py-3 bg-amber-50 border border-amber-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="text-amber-900">
+                <span className="font-semibold">
+                  {lang === 'my' ? 'လုံခြုံရေး အကြံပြုချက်:' : 'Security Recommendation:'}
+                </span>{' '}
+                {lang === 'my'
+                  ? 'App Owner အကောင့်အတွက် 2FA (Authenticator App) ကို မဖွင့်ရသေးပါ။ ဝင်ရောက်မှုတိုင်းကို ကာကွယ်ရန် ယခုဖွင့်ပါ။'
+                  : 'Protect your Platform Owner account by enabling Two-Factor Authentication (TOTP).'}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setEnroll2FAOpen(true)}
+                  className="px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                >
+                  {lang === 'my' ? '2FA ဖွင့်မည်' : 'Enable 2FA Now'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTwoFaBannerDismissed(true)}
+                  className="px-2 py-1.5 text-xs text-amber-800 hover:underline cursor-pointer"
+                >
+                  {lang === 'my' ? 'နောက်မှ' : 'Dismiss'}
+                </button>
+              </div>
+            </div>
+          )}
+          {route === 'dashboard' && (
+            <DashboardView
+              store={store}
+              products={products}
+              sales={sales}
+              lang={lang}
+              onNavigate={navigate}
+              onSelectSale={(sale) => setReceiptSale(sale)}
+              onSeedSample={handleSeedSample}
+            />
+          )}
+          {route === 'pos' && effectivePermissions.pos && (
+            <PosView
+              store={store}
+              categories={categories}
+              warehouses={warehouses}
+              products={products}
+              customers={customers}
+              fifoLots={fifoLots}
+              pricingRules={pricingRules}
+              lang={lang}
+              maxDiscountPct={effectiveMaxDiscountPct}
+              defaultWarehouseId={effectiveWarehouseId}
+              onSaleCompleted={(sale) => setReceiptSale(sale)}
+            />
+          )}
+          {route === 'sales' && effectivePermissions.sales && (
+            <SalesView
+              store={store}
+              sales={sales}
+              refunds={refunds}
+              products={products}
+              onViewReceipt={(sale) => setReceiptSale(sale)}
+            />
+          )}
+          {route === 'products' && effectivePermissions.products && (
+            <ProductsView
+              store={store}
+              products={products}
+              categories={categories}
+              warehouses={warehouses}
+              lang={lang}
+              onOpenBatchImport={
+                effectivePermissions.importBackup ? () => navigate('import_backup') : undefined
+              }
+            />
+          )}
+          {route === 'inventory' && effectivePermissions.inventory && (
+            <InventoryView
+              store={store}
+              products={products}
+              warehouses={warehouses}
+              fifoLots={fifoLots}
+              movements={movements}
+            />
+          )}
+          {route === 'pricing' && effectivePermissions.pricing && (
+            <PricingView
+              store={store}
+              rules={pricingRules}
+              categories={categories}
+              products={products}
+            />
+          )}
+          {route === 'purchases' && effectivePermissions.purchases && (
+            <PurchasesView
+              store={store}
+              purchases={purchases}
+              suppliers={suppliers}
+              warehouses={warehouses}
+              products={products}
+            />
+          )}
+          {route === 'expenses' && effectivePermissions.expenses && (
+            <ExpensesView store={store} expenses={expenses} />
+          )}
+          {route === 'shifts' && effectivePermissions.shifts && (
+            <ShiftsView store={store} shifts={shifts} sales={sales} />
+          )}
+          {route === 'customers' && effectivePermissions.customers && (
+            <CustomersView store={store} customers={customers} />
+          )}
+          {route === 'suppliers' && effectivePermissions.suppliers && (
+            <SuppliersView store={store} suppliers={suppliers} />
+          )}
+          {route === 'reports' && effectivePermissions.reports && (
+            <ReportsView
+              store={store}
+              sales={sales}
+              purchases={purchases}
+              expenses={expenses}
+              products={products}
+              fifoLots={fifoLots}
+            />
+          )}
+          {route === 'import_backup' && effectivePermissions.importBackup && (
+            <ImportExportView
+              store={store}
+              categories={categories}
+              warehouses={warehouses}
+              products={products}
+              fifoLots={fifoLots}
+              customers={customers}
+              suppliers={suppliers}
+              sales={sales}
+              purchases={purchases}
+              refunds={refunds}
+              movements={movements}
+              auditLogs={auditLogs}
+              pricingRules={pricingRules}
+              expenses={expenses}
+              shifts={shifts}
+              license={storeLicense}
+            />
+          )}
+          {route === 'saas_admin' && isPlatformAdmin && (
+            <SaasAdminView licenses={allLicenses} payments={allPayments} />
+          )}
+          {route === 'users' && isOwnerOrAdminRole(effectiveRole) && (
+            <UsersView
+              store={store}
+              ownerEmail={accountRole === 'owner' ? user.email : null}
+              currentRole={effectiveRole}
+              members={members}
+              warehouses={warehouses}
+              auditLogs={auditLogs}
+            />
+          )}
+          {route === 'audit' && isManagerUpRole(effectiveRole) && (
+            <AuditView logs={auditLogs} ownerChangeLogs={ownerChangeLogs} />
+          )}
+          {route === 'settings' && isOwnerOrAdminRole(effectiveRole) && (
+            <SettingsView
+              store={store}
+              warehouses={warehouses}
+              isStoreOwner={accountRole === 'owner'}
+              ownerUid={uid}
+              ownerSecurity={ownerSecurity}
+              onRequestEnroll2FA={() => setEnroll2FAOpen(true)}
+              onOwnerSecurityChanged={(next) => {
+                setOwnerSecurity(next);
+                if (next && !next.totpEnabled) {
+                  setTwoFactorVerified(true);
+                }
+              }}
+              onSaved={(updates) => {
+                setStore({ ...store, ...updates });
+                if (updates.language) setLang(updates.language);
+              }}
+            />
+          )}
+        </main>
+      </div>
+
+      {receiptSale && (
+        <ReceiptModal
+          sale={receiptSale}
+          store={store}
+          onClose={() => setReceiptSale(null)}
+        />
+      )}
+      {switchModalOpen && (
+        <OperatorSwitchModal
+          store={store}
+          members={members}
+          activeOperator={activeOperator}
+          onSelectOperator={(op) => setActiveOperator(op)}
+          onClose={() => setSwitchModalOpen(false)}
+        />
+      )}
+      {isLocked && (
+        <AppLockModal
+          store={store}
+          onUnlock={() => setIsLocked(false)}
+          onSignOut={() => {
+            setIsLocked(false);
+            void logOut();
+          }}
+        />
+      )}
+      <OfflineIndicator />
+    </div>
+    </CriticalActionProvider>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <NexoraWorkspace />
+    </ErrorBoundary>
+  );
+}

@@ -1,0 +1,952 @@
+import { useMemo, useState } from 'react';
+import * as XLSX from 'xlsx';
+import {
+  AlertCircle,
+  CheckCircle2,
+  DatabaseBackup,
+  Download,
+  FileSpreadsheet,
+  Upload,
+} from 'lucide-react';
+import { useCriticalAction } from '../components/CriticalActionModal';
+import { exportToCsv, todayIsoDate } from '../lib/format';
+import {
+  batchImportCustomers,
+  batchImportProducts,
+  batchImportSuppliers,
+  restoreMasterBackup,
+  type ProductImportRow,
+  type StoreBackupPayload,
+} from '../services/erpAdvancedService';
+import type {
+  AuditLog,
+  Category,
+  Customer,
+  Expense,
+  FifoLot,
+  InventoryMovement,
+  PricingRule,
+  Product,
+  Purchase,
+  Refund,
+  Sale,
+  Shift,
+  StoreSettings,
+  Supplier,
+  TenantLicense,
+  Warehouse,
+} from '../types/erp';
+
+interface ImportExportViewProps {
+  store: StoreSettings;
+  categories: Category[];
+  warehouses: Warehouse[];
+  products: Product[];
+  fifoLots: FifoLot[];
+  customers: Customer[];
+  suppliers: Supplier[];
+  sales: Sale[];
+  purchases: Purchase[];
+  refunds: Refund[];
+  movements: InventoryMovement[];
+  auditLogs: AuditLog[];
+  pricingRules: PricingRule[];
+  expenses: Expense[];
+  shifts: Shift[];
+  license?: TenantLicense | null;
+}
+
+type ImportTarget = 'products' | 'customers' | 'suppliers';
+type BackupKey = keyof StoreBackupPayload['data'];
+
+const RESTORABLE_KEYS: { key: BackupKey; label: string }[] = [
+  { key: 'categories', label: 'Categories' },
+  { key: 'warehouses', label: 'Warehouses' },
+  { key: 'products', label: 'Products' },
+  { key: 'customers', label: 'Customers' },
+  { key: 'suppliers', label: 'Suppliers' },
+  { key: 'pricingRules', label: 'Pricing Rules' },
+  { key: 'expenses', label: 'Expenses' },
+];
+
+type ProductMapField =
+  | 'sku'
+  | 'barcode'
+  | 'name'
+  | 'nameMm'
+  | 'categoryName'
+  | 'unit'
+  | 'cost'
+  | 'retailPrice'
+  | 'wholesalePrice'
+  | 'stock'
+  | 'minStock';
+
+const PRODUCT_FIELDS: { key: ProductMapField; label: string; required?: boolean; aliases: string[] }[] = [
+  { key: 'sku', label: 'SKU / Code', required: true, aliases: ['sku', 'code', 'productcode', 'itemcode'] },
+  { key: 'name', label: 'Product Name', required: true, aliases: ['name', 'productname', 'title', 'itemname', 'ပစ္စည်းအမည်'] },
+  { key: 'nameMm', label: 'Myanmar Name', aliases: ['namemm', 'myanmarname', 'mmname', 'မြန်မာအမည်'] },
+  { key: 'barcode', label: 'Barcode', aliases: ['barcode', 'ean', 'upc'] },
+  { key: 'categoryName', label: 'Category', aliases: ['category', 'categoryname', 'group', 'အမျိုးအစား'] },
+  { key: 'unit', label: 'Unit', aliases: ['unit', 'uom', 'ယူနစ်'] },
+  { key: 'cost', label: 'Cost Price', aliases: ['cost', 'lastcost', 'unitcost', 'buyprice', 'အရင်းဈေး'] },
+  { key: 'retailPrice', label: 'Retail Price', required: true, aliases: ['retailprice', 'price', 'retail', 'sellprice', 'လက်လီဈေး'] },
+  { key: 'wholesalePrice', label: 'Wholesale Price', aliases: ['wholesaleprice', 'wholesale', 'လက်ကားဈေး'] },
+  { key: 'stock', label: 'Opening Stock', aliases: ['stock', 'qty', 'quantity', 'openingstock', 'လက်ကျန်'] },
+  { key: 'minStock', label: 'Min Stock Alert', aliases: ['minstock', 'reorderlevel', 'alertqty'] },
+];
+
+function normalizeHeader(h: string): string {
+  return h.trim().toLowerCase().replace(/[\s_-]+/g, '');
+}
+
+function autoMapProductHeaders(headers: string[]): Record<ProductMapField, number> {
+  const result = {} as Record<ProductMapField, number>;
+  const norm = headers.map((h) => normalizeHeader(h));
+  for (const field of PRODUCT_FIELDS) {
+    const idx = norm.findIndex((h) => field.aliases.includes(h));
+    result[field.key] = idx;
+  }
+  return result;
+}
+
+function getHeaderMap(headers: string[]) {
+  const map = new Map<string, number>();
+  headers.forEach((h, i) => map.set(normalizeHeader(h), i));
+  return (keys: string[], row: string[]) => {
+    for (const k of keys) {
+      const idx = map.get(normalizeHeader(k));
+      if (idx !== undefined && row[idx] !== undefined) return row[idx];
+    }
+    return '';
+  };
+}
+
+export function ImportExportView({
+  store,
+  categories,
+  warehouses,
+  products,
+  fifoLots,
+  customers,
+  suppliers,
+  sales,
+  purchases,
+  refunds,
+  movements,
+  auditLogs,
+  pricingRules,
+  expenses,
+  shifts,
+  license,
+}: ImportExportViewProps) {
+  const confirmAction = useCriticalAction();
+  const [importTarget, setImportTarget] = useState<ImportTarget>('products');
+  const [updateExisting, setUpdateExisting] = useState(true);
+  const [warehouseId, setWarehouseId] = useState(
+    warehouses.find((w) => w.isDefault)?.id ?? warehouses[0]?.id ?? 'wh_main',
+  );
+  const [parsedRows, setParsedRows] = useState<string[][]>([]);
+  const [headers, setHeaders] = useState<string[]>([]);
+  const [columnMap, setColumnMap] = useState<Record<ProductMapField, number>>(
+    () => autoMapProductHeaders([]),
+  );
+  const [fileName, setFileName] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [importResult, setImportResult] = useState('');
+  const [importError, setImportError] = useState('');
+
+  // Backup state
+  const [backupFile, setBackupFile] = useState<StoreBackupPayload | null>(null);
+  const [backupError, setBackupError] = useState('');
+  const [selectedBackupKeys, setSelectedBackupKeys] = useState<BackupKey[]>([
+    'categories',
+    'warehouses',
+    'products',
+    'customers',
+    'suppliers',
+    'pricingRules',
+    'expenses',
+  ]);
+  const [restoring, setRestoring] = useState(false);
+  const [restoreResult, setRestoreResult] = useState('');
+
+  const sampleProductRows = [
+    {
+      sku: 'TEA-101',
+      barcode: '8850000101',
+      name: 'Shan Green Tea 250g',
+      nameMm: 'ရှမ်းလက်ဖက်ခြောက် ၂၅၀ ဂရမ်',
+      category: 'Beverages',
+      unit: 'pack',
+      cost: 2500,
+      retailPrice: 3500,
+      wholesalePrice: 3000,
+      stock: 40,
+      minStock: 10,
+    },
+    {
+      sku: 'OIL-202',
+      barcode: '8850000202',
+      name: 'Pure Peanut Oil 1L',
+      nameMm: 'ပဲဆီစစ် ၁ လီတာ',
+      category: 'Groceries',
+      unit: 'bottle',
+      cost: 12000,
+      retailPrice: 14500,
+      wholesalePrice: 13500,
+      stock: 25,
+      minStock: 5,
+    },
+  ];
+
+  const handleDownloadExcelTemplate = () => {
+    const ws = XLSX.utils.json_to_sheet(
+      importTarget === 'products'
+        ? sampleProductRows
+        : importTarget === 'customers'
+          ? [{ name: 'Ko Min Thu', phone: '09450012345', address: 'Kamayut, Yangon', tier: 'wholesale' }]
+          : [{ name: 'Shwe Myanmar Trading', contactName: 'U Kyaw Zin', phone: '09770098765', address: 'Yangon' }],
+    );
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, importTarget);
+    XLSX.writeFile(wb, `nexora_${importTarget}_template.xlsx`);
+  };
+
+  const handleDownloadCsvTemplate = () => {
+    if (importTarget === 'products') {
+      exportToCsv(
+        'nexora_products_template.csv',
+        ['sku', 'barcode', 'name', 'nameMm', 'category', 'unit', 'cost', 'retailPrice', 'wholesalePrice', 'stock', 'minStock'],
+        sampleProductRows.map((r) => [
+          r.sku,
+          r.barcode,
+          r.name,
+          r.nameMm,
+          r.category,
+          r.unit,
+          r.cost,
+          r.retailPrice,
+          r.wholesalePrice,
+          r.stock,
+          r.minStock,
+        ]),
+      );
+      return;
+    }
+    if (importTarget === 'customers') {
+      exportToCsv(
+        'nexora_customers_template.csv',
+        ['name', 'phone', 'address', 'tier'],
+        [['Ko Min Thu', '09450012345', 'Kamayut, Yangon', 'wholesale']],
+      );
+      return;
+    }
+    exportToCsv(
+      'nexora_suppliers_template.csv',
+      ['name', 'contactName', 'phone', 'address'],
+      [['Shwe Myanmar Trading', 'U Kyaw Zin', '09770098765', 'Bayintnaung, Yangon']],
+    );
+  };
+
+  const handleExportProductsExcel = () => {
+    const catMap = new Map(categories.map((c) => [c.id, c.name]));
+    const rows = products.map((p) => ({
+      sku: p.sku,
+      barcode: p.barcode ?? '',
+      name: p.name,
+      nameMm: p.nameMm ?? '',
+      category: catMap.get(p.categoryId) ?? 'General',
+      unit: p.unit,
+      cost: p.lastCost,
+      retailPrice: p.retailPrice,
+      wholesalePrice: p.wholesalePrice,
+      stock: p.stock,
+      minStock: p.minStock,
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'products');
+    XLSX.writeFile(wb, `nexora_products_${todayIsoDate()}.xlsx`);
+  };
+
+  const handleSpreadsheetUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportResult('');
+    setImportError('');
+    setFileName(file.name);
+    try {
+      const buf = await file.arrayBuffer();
+      const workbook = XLSX.read(buf, { type: 'array' });
+      const firstSheet = workbook.SheetNames[0];
+      if (!firstSheet) {
+        setImportError('No worksheet found in the selected file.');
+        return;
+      }
+      const raw = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[firstSheet], {
+        header: 1,
+        defval: '',
+      });
+      const cleaned = raw
+        .map((r) => (Array.isArray(r) ? r.map((c) => String(c ?? '').trim()) : []))
+        .filter((r) => r.some((c) => c.length > 0));
+
+      if (cleaned.length < 2) {
+        setImportError('File must contain a header row and at least one data row.');
+        setHeaders([]);
+        setParsedRows([]);
+        return;
+      }
+      setHeaders(cleaned[0]);
+      setParsedRows(cleaned.slice(1));
+      setColumnMap(autoMapProductHeaders(cleaned[0]));
+    } catch {
+      setImportError('Could not read file. Supported formats: .xlsx, .xls, .csv');
+    }
+    e.target.value = '';
+  };
+
+  // Validate product rows before importing
+  const existingSkus = useMemo(
+    () => new Set(products.map((p) => p.sku.trim().toLowerCase())),
+    [products],
+  );
+
+  const productPreview = useMemo(() => {
+    if (importTarget !== 'products' || parsedRows.length === 0) return null;
+    const seen = new Set<string>();
+    const rows = parsedRows.map((r, idx) => {
+      const val = (f: ProductMapField) => (columnMap[f] >= 0 ? (r[columnMap[f]] ?? '') : '');
+      const sku = val('sku');
+      const name = val('name');
+      const retailPrice = Number(val('retailPrice').replace(/,/g, '')) || 0;
+      const cost = Number(val('cost').replace(/,/g, '')) || 0;
+      const wholesalePrice = Number(val('wholesalePrice').replace(/,/g, '')) || 0;
+      const stock = Number(val('stock').replace(/,/g, '')) || 0;
+      const minStock = Number(val('minStock').replace(/,/g, '')) || 5;
+      const skuLow = sku.toLowerCase();
+
+      let issue = '';
+      let action: 'create' | 'update' | 'skip' | 'error' = 'create';
+      if (!sku || !name) {
+        issue = 'Missing SKU or Name';
+        action = 'error';
+      } else if (seen.has(skuLow)) {
+        issue = 'Duplicate SKU in file';
+        action = 'skip';
+      } else {
+        seen.add(skuLow);
+        if (existingSkus.has(skuLow)) {
+          action = updateExisting ? 'update' : 'skip';
+          issue = updateExisting ? 'Will update existing' : 'SKU exists (skip)';
+        }
+      }
+
+      return {
+        index: idx + 1,
+        action,
+        issue,
+        mapped: {
+          sku,
+          barcode: val('barcode'),
+          name,
+          nameMm: val('nameMm'),
+          categoryName: val('categoryName'),
+          unit: val('unit') || 'pcs',
+          cost,
+          retailPrice,
+          wholesalePrice,
+          stock,
+          minStock,
+        } satisfies ProductImportRow,
+      };
+    });
+
+    const createCount = rows.filter((r) => r.action === 'create').length;
+    const updateCount = rows.filter((r) => r.action === 'update').length;
+    const errorCount = rows.filter((r) => r.action === 'error').length;
+    const skipCount = rows.filter((r) => r.action === 'skip').length;
+    return { rows, createCount, updateCount, errorCount, skipCount };
+  }, [importTarget, parsedRows, columnMap, existingSkus, updateExisting]);
+
+  const handleExecuteImport = async () => {
+    if (parsedRows.length === 0) return;
+    setImportResult('');
+    setImportError('');
+
+    if (importTarget === 'products' && productPreview) {
+      if (license && products.length + productPreview.createCount > license.maxProducts) {
+        setImportError(
+          `Your rental plan allows up to ${license.maxProducts.toLocaleString()} products (${products.length} currently used). Upgrade your plan or reduce new rows.`,
+        );
+        return;
+      }
+      const validRows = productPreview.rows
+        .filter((r) => r.action === 'create' || r.action === 'update')
+        .map((r) => r.mapped);
+      if (validRows.length === 0) {
+        setImportError('No valid rows ready to import. Check column mapping above.');
+        return;
+      }
+      setImporting(true);
+      try {
+        const res = await batchImportProducts({
+          storeId: store.id,
+          rows: validRows,
+          existingProducts: products,
+          categories,
+          warehouseId,
+          updateExisting,
+        });
+        setImportResult(
+          `Batch import complete: ${res.created} created, ${res.updated} updated, ${res.skipped} skipped.`,
+        );
+        setParsedRows([]);
+        setHeaders([]);
+        setFileName('');
+      } catch {
+        setImportError('Import failed. Please verify values and try again.');
+      } finally {
+        setImporting(false);
+      }
+      return;
+    }
+
+    setImporting(true);
+    const col = getHeaderMap(headers);
+    try {
+      if (importTarget === 'customers') {
+        const mapped = parsedRows.map((r) => ({
+          name: col(['name', 'customername'], r),
+          phone: col(['phone', 'tel', 'mobile'], r),
+          address: col(['address'], r),
+          tier: col(['tier', 'type'], r).toLowerCase(),
+        }));
+        const res = await batchImportCustomers(store.id, mapped, customers);
+        setImportResult(`Customers imported: ${res.created} created, ${res.skipped} skipped.`);
+      } else {
+        const mapped = parsedRows.map((r) => ({
+          name: col(['name', 'suppliername', 'company'], r),
+          contactName: col(['contactname', 'contact'], r),
+          phone: col(['phone', 'tel', 'mobile'], r),
+          address: col(['address'], r),
+        }));
+        const res = await batchImportSuppliers(store.id, mapped, suppliers);
+        setImportResult(`Suppliers imported: ${res.created} created, ${res.skipped} skipped.`);
+      }
+      setParsedRows([]);
+      setHeaders([]);
+      setFileName('');
+    } catch {
+      setImportError('Import failed. Please verify your file columns and try again.');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleExportMasterBackup = () => {
+    const payload = {
+      schemaVersion: 2,
+      exportedAt: new Date().toISOString(),
+      storeName: store.name,
+      storeCurrency: store.currency,
+      data: {
+        categories,
+        warehouses,
+        products,
+        fifoLots,
+        customers,
+        suppliers,
+        sales,
+        purchases,
+        refunds,
+        inventoryMovements: movements,
+        auditLogs,
+        pricingRules,
+        expenses,
+        shifts,
+      },
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `nexora_backup_${todayIsoDate()}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleBackupFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBackupError('');
+    setRestoreResult('');
+    try {
+      const json = JSON.parse(await file.text()) as StoreBackupPayload;
+      if (!json || typeof json !== 'object' || !json.data) {
+        setBackupError('Invalid backup JSON structure.');
+        setBackupFile(null);
+        return;
+      }
+      setBackupFile(json);
+    } catch {
+      setBackupError('Could not parse JSON backup file.');
+      setBackupFile(null);
+    }
+    e.target.value = '';
+  };
+
+  const handleRestoreBackup = async () => {
+    if (!backupFile || selectedBackupKeys.length === 0) return;
+    const check = await confirmAction({
+      severity: 'critical',
+      title: 'Restore Master Backup Snapshot',
+      description: `Restoring will insert records from "${backupFile.storeName}" (${backupFile.exportedAt}) across: ${selectedBackupKeys.join(', ')}.`,
+      target: `${store.name} (${selectedBackupKeys.length} collections)`,
+      action: 'RESTORE_MASTER_BACKUP',
+      entity: 'store',
+      storeId: store.id,
+      beforeAfter: `collections=[${selectedBackupKeys.join(', ')}]`,
+      requireKeyword: 'RESTORE',
+      confirmLabel: 'Restore Backup',
+    });
+    if (!check.confirmed) return;
+
+    setRestoring(true);
+    setRestoreResult('');
+    setBackupError('');
+    try {
+      const count = await restoreMasterBackup(store.id, backupFile, selectedBackupKeys);
+      setRestoreResult(`Successfully restored ${count} records into your store workspace.`);
+      setBackupFile(null);
+    } catch {
+      setBackupError('Restore failed. Please check permissions and retry.');
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  const toggleBackupKey = (key: BackupKey) => {
+    setSelectedBackupKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
+    );
+  };
+
+  return (
+    <div className="space-y-6 max-w-6xl">
+      {/* Batch Excel / CSV Import */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <FileSpreadsheet className="w-4 h-4 text-teal-700" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Batch Import (Excel .xlsx / .xls & CSV)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Upload products, customers, or suppliers in bulk with auto column mapping, validation preview, and opening FIFO lots.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {importTarget === 'products' && products.length > 0 && (
+              <button
+                onClick={handleExportProductsExcel}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Products (.xlsx)</span>
+              </button>
+            )}
+            <button
+              onClick={handleDownloadExcelTemplate}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Excel Template</span>
+            </button>
+            <button
+              onClick={handleDownloadCsvTemplate}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+            >
+              <span>CSV Template</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="p-6 space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {(['products', 'customers', 'suppliers'] as ImportTarget[]).map((target) => (
+                <button
+                  key={target}
+                  onClick={() => {
+                    setImportTarget(target);
+                    setParsedRows([]);
+                    setHeaders([]);
+                    setFileName('');
+                    setImportResult('');
+                    setImportError('');
+                  }}
+                  className={`px-3.5 py-1.5 rounded-lg border font-medium capitalize cursor-pointer ${
+                    importTarget === target
+                      ? 'bg-slate-900 border-slate-900 text-white'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  {target}
+                </button>
+              ))}
+            </div>
+            {license && importTarget === 'products' && (
+              <div className="text-[11px] text-slate-500 font-mono">
+                Plan Quota: {products.length.toLocaleString()} / {license.maxProducts.toLocaleString()} SKUs
+              </div>
+            )}
+          </div>
+
+          {importTarget === 'products' && (
+            <div className="flex flex-wrap items-center gap-4 pt-1">
+              <label className="inline-flex items-center gap-2 text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={updateExisting}
+                  onChange={(e) => setUpdateExisting(e.target.checked)}
+                  className="accent-teal-700"
+                />
+                <span>Update existing products when SKU matches</span>
+              </label>
+              <div className="flex items-center gap-2">
+                <span className="text-slate-500">Opening Stock Warehouse:</span>
+                <select
+                  value={warehouseId}
+                  onChange={(e) => setWarehouseId(e.target.value)}
+                  className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg"
+                >
+                  {warehouses.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.code} — {w.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
+          <label className="flex flex-col items-center justify-center border border-dashed border-slate-300 bg-slate-50 hover:bg-slate-100/70 rounded-xl py-8 px-4 cursor-pointer transition-colors">
+            <Upload className="w-5 h-5 text-slate-400 mb-2" />
+            <span className="font-medium text-slate-700">
+              {fileName
+                ? `Loaded: ${fileName} (${parsedRows.length} rows)`
+                : 'Choose an Excel (.xlsx / .xls) or CSV file to preview'}
+            </span>
+            <span className="text-[11px] text-slate-400 mt-0.5">
+              Supports English & Myanmar headers with auto column mapping
+            </span>
+            <input
+              type="file"
+              accept=".xlsx,.xls,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+              onChange={handleSpreadsheetUpload}
+              className="hidden"
+            />
+          </label>
+
+          {importError && (
+            <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded-lg flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{importError}</span>
+            </div>
+          )}
+          {importResult && (
+            <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{importResult}</span>
+            </div>
+          )}
+
+          {/* Column Mapping for Product Import */}
+          {importTarget === 'products' && headers.length > 0 && (
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+              <div className="font-semibold text-slate-900">Column Mapping</div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+                {PRODUCT_FIELDS.map((field) => (
+                  <div key={field.key}>
+                    <label className="block text-[11px] text-slate-500 mb-1">
+                      {field.label} {field.required ? '*' : ''}
+                    </label>
+                    <select
+                      value={columnMap[field.key]}
+                      onChange={(e) =>
+                        setColumnMap((prev) => ({
+                          ...prev,
+                          [field.key]: Number(e.target.value),
+                        }))
+                      }
+                      className="w-full px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-[11px]"
+                    >
+                      <option value={-1}>— Not mapped —</option>
+                      {headers.map((h, i) => (
+                        <option key={i} value={i}>
+                          {h || `Column ${i + 1}`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Preview Table */}
+          {importTarget === 'products' && productPreview && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-3 font-mono">
+                  <span className="text-teal-700 font-medium">
+                    New: {productPreview.createCount}
+                  </span>
+                  <span className="text-slate-700 font-medium">
+                    Update: {productPreview.updateCount}
+                  </span>
+                  <span className="text-amber-700 font-medium">
+                    Skip: {productPreview.skipCount}
+                  </span>
+                  <span className="text-red-600 font-medium">
+                    Error: {productPreview.errorCount}
+                  </span>
+                </div>
+                <button
+                  onClick={() => void handleExecuteImport()}
+                  disabled={importing || productPreview.createCount + productPreview.updateCount === 0}
+                  className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
+                >
+                  {importing
+                    ? 'Importing Batch...'
+                    : `Import ${productPreview.createCount + productPreview.updateCount} Valid Products`}
+                </button>
+              </div>
+              <div className="overflow-x-auto border border-slate-200 rounded-lg max-h-64">
+                <table className="w-full text-[11px]">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                    <tr>
+                      <th className="text-left px-3 py-2 font-medium">#</th>
+                      <th className="text-left px-3 py-2 font-medium">Action</th>
+                      <th className="text-left px-3 py-2 font-medium">SKU</th>
+                      <th className="text-left px-3 py-2 font-medium">Name</th>
+                      <th className="text-left px-3 py-2 font-medium">Category</th>
+                      <th className="text-right px-3 py-2 font-medium">Cost</th>
+                      <th className="text-right px-3 py-2 font-medium">Retail</th>
+                      <th className="text-right px-3 py-2 font-medium">Stock</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {productPreview.rows.slice(0, 25).map((r) => (
+                      <tr key={r.index} className={r.action === 'error' ? 'bg-red-50/50' : ''}>
+                        <td className="px-3 py-1.5 font-mono text-slate-400">{r.index}</td>
+                        <td className="px-3 py-1.5 font-medium capitalize">
+                          <span
+                            className={
+                              r.action === 'create'
+                                ? 'text-teal-700'
+                                : r.action === 'update'
+                                  ? 'text-slate-800'
+                                  : r.action === 'skip'
+                                    ? 'text-amber-700'
+                                    : 'text-red-600'
+                            }
+                          >
+                            {r.issue || r.action}
+                          </span>
+                        </td>
+                        <td className="px-3 py-1.5 font-mono">{r.mapped.sku}</td>
+                        <td className="px-3 py-1.5">{r.mapped.name}</td>
+                        <td className="px-3 py-1.5 text-slate-500">{r.mapped.categoryName || '—'}</td>
+                        <td className="px-3 py-1.5 text-right font-mono">{r.mapped.cost}</td>
+                        <td className="px-3 py-1.5 text-right font-mono">{r.mapped.retailPrice}</td>
+                        <td className="px-3 py-1.5 text-right font-mono">{r.mapped.stock}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {productPreview.rows.length > 25 && (
+                <div className="text-[11px] text-slate-400">
+                  Previewing first 25 of {productPreview.rows.length} rows. All valid rows will be imported.
+                </div>
+              )}
+            </div>
+          )}
+
+          {importTarget !== 'products' && parsedRows.length > 0 && (
+            <div className="space-y-3">
+              <div className="overflow-x-auto border border-slate-200 rounded-lg max-h-56">
+                <table className="w-full text-[11px]">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                    <tr>
+                      {headers.map((h, i) => (
+                        <th key={i} className="text-left px-3 py-2 font-medium whitespace-nowrap">
+                          {h}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {parsedRows.slice(0, 12).map((row, ri) => (
+                      <tr key={ri}>
+                        {headers.map((_, ci) => (
+                          <td key={ci} className="px-3 py-1.5 whitespace-nowrap text-slate-700">
+                            {row[ci] ?? ''}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500">
+                  Showing {Math.min(12, parsedRows.length)} of {parsedRows.length} rows
+                </span>
+                <button
+                  onClick={() => void handleExecuteImport()}
+                  disabled={importing}
+                  className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                >
+                  {importing ? 'Importing...' : `Import ${parsedRows.length} Rows`}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Full JSON Backup & Restore */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 flex items-center gap-2.5">
+          <DatabaseBackup className="w-4 h-4 text-teal-700" />
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">Full Store Backup & Restore</h2>
+            <p className="text-xs text-slate-500">
+              Export a complete JSON snapshot of your ERP data, or restore master collections from a saved backup.
+            </p>
+          </div>
+        </div>
+
+        <div className="p-6 space-y-5 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+              <div className="font-semibold text-slate-900">Create Snapshot Backup</div>
+              <div className="grid grid-cols-2 gap-1.5 text-[11px] text-slate-600 font-mono tabular-nums">
+                <span>Products: {products.length}</span>
+                <span>Sales: {sales.length}</span>
+                <span>Purchases: {purchases.length}</span>
+                <span>FIFO Lots: {fifoLots.length}</span>
+                <span>Customers: {customers.length}</span>
+                <span>Suppliers: {suppliers.length}</span>
+                <span>Expenses: {expenses.length}</span>
+                <span>Pricing Rules: {pricingRules.length}</span>
+              </div>
+              <button
+                onClick={handleExportMasterBackup}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download Full Backup (.json)</span>
+              </button>
+            </div>
+
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+              <div className="font-semibold text-slate-900">Restore from Backup File</div>
+              <p className="text-[11px] text-slate-500">
+                Restores selected master collections as fresh records without overwriting historical sales or audit logs.
+              </p>
+              <label className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer">
+                <Upload className="w-3.5 h-3.5" />
+                <span>Select Backup JSON File</span>
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleBackupFileSelect}
+                  className="hidden"
+                />
+              </label>
+            </div>
+          </div>
+
+          {backupError && (
+            <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded-lg">
+              {backupError}
+            </div>
+          )}
+          {restoreResult && (
+            <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg">
+              {restoreResult}
+            </div>
+          )}
+
+          {backupFile && (
+            <div className="border border-slate-200 rounded-xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-slate-900">
+                    Snapshot: {backupFile.storeName || 'NEXORA Store'}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Exported {backupFile.exportedAt}
+                  </div>
+                </div>
+                <button
+                  onClick={() => setBackupFile(null)}
+                  className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {RESTORABLE_KEYS.map(({ key, label }) => {
+                  const count = Array.isArray(backupFile.data[key])
+                    ? backupFile.data[key]!.length
+                    : 0;
+                  return (
+                    <label
+                      key={key}
+                      className="flex items-center justify-between p-2.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={selectedBackupKeys.includes(key)}
+                          onChange={() => toggleBackupKey(key)}
+                          disabled={count === 0}
+                          className="accent-teal-700"
+                        />
+                        <span className={count === 0 ? 'text-slate-400' : 'text-slate-800'}>
+                          {label}
+                        </span>
+                      </span>
+                      <span className="font-mono text-slate-500">{count}</span>
+                    </label>
+                  );
+                })}
+              </div>
+              <div className="flex justify-end">
+                <button
+                  onClick={() => void handleRestoreBackup()}
+                  disabled={restoring || selectedBackupKeys.length === 0}
+                  className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+                >
+                  {restoring ? 'Restoring...' : 'Restore Selected Collections'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

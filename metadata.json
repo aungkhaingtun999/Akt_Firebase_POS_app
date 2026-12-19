@@ -1,0 +1,6 @@
+{
+  "name": "NEXORA ERP & POS",
+  "description": "Multi-device retail ERP and point-of-sale platform with FIFO COGS inventory tracking, purchase orders, payment QR receipts, bilingual English/Myanmar interface, and cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

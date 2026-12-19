@@ -1,0 +1,1245 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocFromCache,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  OperationType,
+  auth,
+  commitOfflineSafe,
+  db,
+  handleFirestoreError,
+} from '../lib/firebase';
+import { syncManager } from '../lib/syncManager';
+import { generateDocCode, todayIsoDate } from '../lib/format';
+import type {
+  Category,
+  Customer,
+  CustomerTier,
+  FifoLot,
+  PaymentMethod,
+  PricingTier,
+  Product,
+  PurchaseItem,
+  PurchasePaymentStatus,
+  RefundItem,
+  Sale,
+  SaleItem,
+  StoreSettings,
+  Supplier,
+  Warehouse,
+} from '../types/erp';
+
+const SAMPLE_IMAGES = {
+  shanTea: '/src/assets/images/product_shan_tea_1797663014121.jpg',
+  coffee: '/src/assets/images/product_coffee_blend_1797663013745.jpg',
+  rice: '/src/assets/images/product_jasmine_rice_1797663012803.jpg',
+  sesameOil: '/src/assets/images/product_sesame_oil_1797663014665.jpg',
+  printer: '/src/assets/images/product_thermal_printer_1797663014037.jpg',
+  water: '/src/assets/images/product_bottled_water_1797663014606.jpg',
+};
+
+function storeRef(storeId: string) {
+  return doc(db, 'stores', storeId);
+}
+
+function subCol(storeId: string, name: string) {
+  return collection(db, 'stores', storeId, name);
+}
+
+function makeAuditPayload(
+  storeId: string,
+  action: string,
+  entity: string,
+  summary: string,
+  entityRef?: string,
+) {
+  const base: Record<string, unknown> = {
+    ownerId: storeId,
+    action: action.slice(0, 64),
+    entity: entity.slice(0, 64),
+    summary: summary.slice(0, 300),
+    createdAt: serverTimestamp(),
+  };
+  if (entityRef) base.entityRef = entityRef.slice(0, 80);
+  if (auth.currentUser?.email) base.actorEmail = auth.currentUser.email.slice(0, 120);
+  return base;
+}
+
+export async function ensureStoreExists(
+  storeId: string,
+  displayName?: string | null,
+): Promise<StoreSettings> {
+  const ref = storeRef(storeId);
+  try {
+    let snap;
+    if (!syncManager.isEffectivelyOnline()) {
+      snap = await getDocFromCache(ref);
+    } else {
+      try {
+        snap = await getDoc(ref);
+      } catch (err) {
+        try {
+          snap = await getDocFromCache(ref);
+        } catch {
+          throw err;
+        }
+      }
+    }
+    if (snap.exists()) {
+      return { id: snap.id, ...(snap.data() as Omit<StoreSettings, 'id'>) };
+    }
+    const defaultName = displayName ? `${displayName} Store` : 'NEXORA Store';
+    const payload = {
+      ownerId: storeId,
+      name: defaultName.slice(0, 120),
+      nameMm: 'နက်ဇိုရာ အရောင်းဆိုင်',
+      phone: '',
+      address: 'Yangon, Myanmar',
+      currency: 'MMK' as const,
+      taxRate: 5,
+      lowStockThreshold: 10,
+      receiptFooter: 'Thank you for shopping with us!',
+      language: 'en' as const,
+      paymentAccounts: {
+        kbzpay: { accountName: defaultName.slice(0, 60), accountNo: '09-000-000-000' },
+        wavepay: { accountName: defaultName.slice(0, 60), accountNo: '09-000-000-000' },
+      },
+      sampleSeeded: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    const batch = writeBatch(db);
+    batch.set(ref, payload);
+    const defaultWhRef = doc(subCol(storeId, 'warehouses'), 'wh_main');
+    batch.set(defaultWhRef, {
+      ownerId: storeId,
+      code: 'MAIN',
+      name: 'Main Store Warehouse',
+      location: 'Yangon HQ',
+      isDefault: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const defaultCatRef = doc(subCol(storeId, 'categories'), 'cat_general');
+    batch.set(defaultCatRef, {
+      ownerId: storeId,
+      name: 'General',
+      nameMm: 'အထွေထွေ',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await commitOfflineSafe(batch.commit(), 'Initialize store workspace');
+    return {
+      id: storeId,
+      ownerId: storeId,
+      name: payload.name,
+      nameMm: payload.nameMm,
+      phone: payload.phone,
+      address: payload.address,
+      currency: payload.currency,
+      taxRate: payload.taxRate,
+      lowStockThreshold: payload.lowStockThreshold,
+      receiptFooter: payload.receiptFooter,
+      language: payload.language,
+      paymentAccounts: payload.paymentAccounts,
+      sampleSeeded: false,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}`);
+  }
+}
+
+export async function updateStoreSettings(
+  storeId: string,
+  updates: Partial<
+    Pick<
+      StoreSettings,
+      | 'name'
+      | 'nameMm'
+      | 'phone'
+      | 'address'
+      | 'currency'
+      | 'taxRate'
+      | 'lowStockThreshold'
+      | 'receiptFooter'
+      | 'language'
+      | 'paymentAccounts'
+    >
+  >,
+) {
+  const path = `stores/${storeId}`;
+  try {
+    await commitOfflineSafe(
+      updateDoc(storeRef(storeId), {
+        ...updates,
+        updatedAt: serverTimestamp(),
+      }),
+      'Update store settings',
+    );
+    const auditRef = doc(subCol(storeId, 'auditLogs'));
+    await commitOfflineSafe(
+      setDoc(
+        auditRef,
+        makeAuditPayload(storeId, 'UPDATE', 'settings', 'Updated store settings and configuration.'),
+      ),
+      'Audit: update settings',
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function seedSampleData(storeId: string): Promise<void> {
+  const path = `stores/${storeId}`;
+  try {
+    const nowMs = Date.now();
+    const batch = writeBatch(db);
+
+    const categories = [
+      { id: 'cat_tea_coffee', name: 'Tea & Coffee', nameMm: 'လက်ဖက်ရည်နှင့် ကော်ဖီ' },
+      { id: 'cat_grocery', name: 'Rice & Oil', nameMm: 'ဆန်နှင့် ဆီ' },
+      { id: 'cat_beverage', name: 'Beverages', nameMm: 'အဖျော်ယမကာ' },
+      { id: 'cat_hardware', name: 'POS Hardware', nameMm: 'POS စက်ပစ္စည်း' },
+    ];
+    for (const c of categories) {
+      batch.set(doc(subCol(storeId, 'categories'), c.id), {
+        ownerId: storeId,
+        name: c.name,
+        nameMm: c.nameMm,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const whId = 'wh_main';
+
+    const sampleProducts = [
+      {
+        id: 'prod_shan_tea',
+        sku: 'NX-TEA-01',
+        barcode: '885000100101',
+        name: 'Shan Green Tea 50g',
+        nameMm: 'ရှမ်းလက်ဖက်ခြောက် ၅၀ ဂရမ်',
+        categoryId: 'cat_tea_coffee',
+        unit: 'pack',
+        retailPrice: 4500,
+        wholesalePrice: 3800,
+        lastCost: 2600,
+        stock: 48,
+        minStock: 10,
+        imageUrl: SAMPLE_IMAGES.shanTea,
+      },
+      {
+        id: 'prod_coffee_blend',
+        sku: 'NX-COF-02',
+        barcode: '885000100102',
+        name: 'Eclipse Coffee Beans 250g',
+        nameMm: 'ကော်ဖီစေ့အထူး ၂၅၀ ဂရမ်',
+        categoryId: 'cat_tea_coffee',
+        unit: 'bag',
+        retailPrice: 18500,
+        wholesalePrice: 15500,
+        lastCost: 11200,
+        stock: 28,
+        minStock: 8,
+        imageUrl: SAMPLE_IMAGES.coffee,
+      },
+      {
+        id: 'prod_jasmine_rice',
+        sku: 'NX-RICE-03',
+        barcode: '885000100103',
+        name: 'Premium Jasmine Rice 5kg',
+        nameMm: 'ပေါ်ဆန်းမွှေးဆန် ၅ ကီလို',
+        categoryId: 'cat_grocery',
+        unit: 'sack',
+        retailPrice: 24000,
+        wholesalePrice: 21500,
+        lastCost: 17000,
+        stock: 32,
+        minStock: 10,
+        imageUrl: SAMPLE_IMAGES.rice,
+      },
+      {
+        id: 'prod_sesame_oil',
+        sku: 'NX-OIL-04',
+        barcode: '885000100104',
+        name: 'Cold-Pressed Sesame Oil 500ml',
+        nameMm: 'နှမ်းဆီစစ် ၅၀၀ မီလီ',
+        categoryId: 'cat_grocery',
+        unit: 'bottle',
+        retailPrice: 14500,
+        wholesalePrice: 12800,
+        lastCost: 9500,
+        stock: 22,
+        minStock: 6,
+        imageUrl: SAMPLE_IMAGES.sesameOil,
+      },
+      {
+        id: 'prod_sparkling_water',
+        sku: 'NX-BEV-05',
+        barcode: '885000100105',
+        name: 'Sparkling Mineral Water 750ml',
+        nameMm: 'ဆိုဒါရေသန့် ၇၅၀ မီလီ',
+        categoryId: 'cat_beverage',
+        unit: 'bottle',
+        retailPrice: 3500,
+        wholesalePrice: 2800,
+        lastCost: 1900,
+        stock: 7,
+        minStock: 12,
+        imageUrl: SAMPLE_IMAGES.water,
+      },
+      {
+        id: 'prod_thermal_printer',
+        sku: 'NX-POS-06',
+        barcode: '885000100106',
+        name: '80mm Thermal Receipt Printer',
+        nameMm: '၈၀ မီလီ ဘောက်ချာပရင်တာ',
+        categoryId: 'cat_hardware',
+        unit: 'unit',
+        retailPrice: 135000,
+        wholesalePrice: 120000,
+        lastCost: 92000,
+        stock: 5,
+        minStock: 3,
+        imageUrl: SAMPLE_IMAGES.printer,
+      },
+    ];
+
+    for (let i = 0; i < sampleProducts.length; i++) {
+      const p = sampleProducts[i];
+      batch.set(doc(subCol(storeId, 'products'), p.id), {
+        ownerId: storeId,
+        sku: p.sku,
+        barcode: p.barcode,
+        name: p.name,
+        nameMm: p.nameMm,
+        categoryId: p.categoryId,
+        unit: p.unit,
+        retailPrice: p.retailPrice,
+        wholesalePrice: p.wholesalePrice,
+        lastCost: p.lastCost,
+        stock: p.stock,
+        minStock: p.minStock,
+        imageUrl: p.imageUrl,
+        isActive: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      // Initial FIFO opening cost lot
+      batch.set(doc(subCol(storeId, 'fifoLots'), `lot_open_${p.id}`), {
+        ownerId: storeId,
+        productId: p.id,
+        warehouseId: whId,
+        sourceType: 'opening',
+        sourceRef: 'OPENING-BAL',
+        unitCost: p.lastCost,
+        qtyInitial: p.stock,
+        qtyRemaining: p.stock,
+        receivedAtMs: nowMs - (6 - i) * 86400000,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(subCol(storeId, 'inventoryMovements'), `mov_open_${p.id}`), {
+        ownerId: storeId,
+        productId: p.id,
+        productName: p.name,
+        warehouseId: whId,
+        type: 'opening',
+        qtyChange: p.stock,
+        unitCost: p.lastCost,
+        refNo: 'OPENING-BAL',
+        note: 'Initial sample inventory batch',
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    const sampleCustomers = [
+      {
+        id: 'cust_mg_mg',
+        name: 'U Kyaw Min',
+        phone: '09-450011223',
+        address: 'Kamaryut, Yangon',
+        tier: 'vip' as CustomerTier,
+      },
+      {
+        id: 'cust_shwe_mart',
+        name: 'Shwe Yee Minimart',
+        phone: '09-798822334',
+        address: 'Sanchaung, Yangon',
+        tier: 'wholesale' as CustomerTier,
+      },
+    ];
+    for (const c of sampleCustomers) {
+      batch.set(doc(subCol(storeId, 'customers'), c.id), {
+        ownerId: storeId,
+        name: c.name,
+        phone: c.phone,
+        address: c.address,
+        tier: c.tier,
+        balance: 0,
+        totalSpent: 0,
+        points: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const sampleSuppliers = [
+      {
+        id: 'sup_shan_trading',
+        name: 'Shan Highland Trading Co.',
+        contactName: 'Ko Tun Aung',
+        phone: '09-421100998',
+        address: 'Taunggyi, Shan State',
+      },
+      {
+        id: 'sup_ayeyar_mills',
+        name: 'Ayeyarwady Rice & Oil Mills',
+        contactName: 'Daw Su Su',
+        phone: '09-770055441',
+        address: 'Bayintnaung, Yangon',
+      },
+    ];
+    for (const s of sampleSuppliers) {
+      batch.set(doc(subCol(storeId, 'suppliers'), s.id), {
+        ownerId: storeId,
+        name: s.name,
+        contactName: s.contactName,
+        phone: s.phone,
+        address: s.address,
+        balance: 0,
+        totalPurchased: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    batch.update(storeRef(storeId), {
+      sampleSeeded: true,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(
+      doc(subCol(storeId, 'auditLogs')),
+      makeAuditPayload(storeId, 'SEED', 'store', 'Loaded sample catalog, FIFO cost lots, customers, and suppliers.'),
+    );
+
+    await commitOfflineSafe(batch.commit(), 'Seed sample store data');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+// Categories CRUD
+export async function saveCategory(
+  storeId: string,
+  input: { id?: string; name: string; nameMm?: string },
+) {
+  const col = subCol(storeId, 'categories');
+  const ref = input.id ? doc(col, input.id) : doc(col);
+  try {
+    if (input.id) {
+      const payload: Record<string, unknown> = {
+        name: input.name.trim().slice(0, 80),
+        updatedAt: serverTimestamp(),
+      };
+      if (input.nameMm !== undefined) payload.nameMm = input.nameMm.trim().slice(0, 120);
+      await commitOfflineSafe(updateDoc(ref, payload), `Update category: ${input.name}`);
+    } else {
+      const payload: Record<string, unknown> = {
+        ownerId: storeId,
+        name: input.name.trim().slice(0, 80),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (input.nameMm?.trim()) payload.nameMm = input.nameMm.trim().slice(0, 120);
+      await commitOfflineSafe(setDoc(ref, payload), `Add category: ${input.name}`);
+    }
+  } catch (error) {
+    handleFirestoreError(error, input.id ? OperationType.UPDATE : OperationType.CREATE, `stores/${storeId}/categories/${ref.id}`);
+  }
+}
+
+export async function removeCategory(storeId: string, id: string) {
+  try {
+    await commitOfflineSafe(deleteDoc(doc(subCol(storeId, 'categories'), id)), 'Delete category');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `stores/${storeId}/categories/${id}`);
+  }
+}
+
+// Warehouses CRUD
+export async function saveWarehouse(
+  storeId: string,
+  input: { id?: string; code: string; name: string; location?: string; isDefault: boolean },
+) {
+  const col = subCol(storeId, 'warehouses');
+  const ref = input.id ? doc(col, input.id) : doc(col);
+  try {
+    if (input.id) {
+      const payload: Record<string, unknown> = {
+        code: input.code.trim().toUpperCase().slice(0, 32),
+        name: input.name.trim().slice(0, 100),
+        isDefault: input.isDefault,
+        updatedAt: serverTimestamp(),
+      };
+      if (input.location !== undefined) payload.location = input.location.trim().slice(0, 160);
+      await commitOfflineSafe(updateDoc(ref, payload), `Update warehouse: ${input.name}`);
+    } else {
+      const payload: Record<string, unknown> = {
+        ownerId: storeId,
+        code: input.code.trim().toUpperCase().slice(0, 32),
+        name: input.name.trim().slice(0, 100),
+        isDefault: input.isDefault,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (input.location?.trim()) payload.location = input.location.trim().slice(0, 160);
+      await commitOfflineSafe(setDoc(ref, payload), `Add warehouse: ${input.name}`);
+    }
+  } catch (error) {
+    handleFirestoreError(error, input.id ? OperationType.UPDATE : OperationType.CREATE, `stores/${storeId}/warehouses/${ref.id}`);
+  }
+}
+
+// Products CRUD
+export interface SaveProductInput {
+  id?: string;
+  sku: string;
+  barcode?: string;
+  name: string;
+  nameMm?: string;
+  categoryId: string;
+  unit: string;
+  retailPrice: number;
+  wholesalePrice: number;
+  lastCost: number;
+  initialStock?: number;
+  minStock: number;
+  imageUrl?: string;
+  isActive: boolean;
+  warehouseId?: string;
+}
+
+export async function saveProduct(storeId: string, input: SaveProductInput) {
+  const col = subCol(storeId, 'products');
+  const ref = input.id ? doc(col, input.id) : doc(col);
+  try {
+    const batch = writeBatch(db);
+    if (input.id) {
+      const payload: Record<string, unknown> = {
+        sku: input.sku.trim().slice(0, 64),
+        name: input.name.trim().slice(0, 140),
+        categoryId: input.categoryId,
+        unit: input.unit.trim().slice(0, 32),
+        retailPrice: Math.max(0, Number(input.retailPrice) || 0),
+        wholesalePrice: Math.max(0, Number(input.wholesalePrice) || 0),
+        lastCost: Math.max(0, Number(input.lastCost) || 0),
+        minStock: Math.max(0, Number(input.minStock) || 0),
+        isActive: input.isActive,
+        updatedAt: serverTimestamp(),
+      };
+      if (input.barcode !== undefined) payload.barcode = input.barcode.trim().slice(0, 64);
+      if (input.nameMm !== undefined) payload.nameMm = input.nameMm.trim().slice(0, 180);
+      if (input.imageUrl !== undefined) payload.imageUrl = input.imageUrl.trim().slice(0, 300);
+      batch.update(ref, payload);
+      batch.set(
+        doc(subCol(storeId, 'auditLogs')),
+        makeAuditPayload(storeId, 'UPDATE', 'product', `Updated product ${input.name}`, input.sku),
+      );
+    } else {
+      const openingQty = Math.max(0, Number(input.initialStock) || 0);
+      const unitCost = Math.max(0, Number(input.lastCost) || 0);
+      const payload: Record<string, unknown> = {
+        ownerId: storeId,
+        sku: input.sku.trim().slice(0, 64),
+        name: input.name.trim().slice(0, 140),
+        categoryId: input.categoryId,
+        unit: input.unit.trim().slice(0, 32),
+        retailPrice: Math.max(0, Number(input.retailPrice) || 0),
+        wholesalePrice: Math.max(0, Number(input.wholesalePrice) || 0),
+        lastCost: unitCost,
+        stock: openingQty,
+        minStock: Math.max(0, Number(input.minStock) || 0),
+        isActive: input.isActive,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (input.barcode?.trim()) payload.barcode = input.barcode.trim().slice(0, 64);
+      if (input.nameMm?.trim()) payload.nameMm = input.nameMm.trim().slice(0, 180);
+      if (input.imageUrl?.trim()) payload.imageUrl = input.imageUrl.trim().slice(0, 300);
+      batch.set(ref, payload);
+
+      if (openingQty > 0 && input.warehouseId) {
+        const lotRef = doc(subCol(storeId, 'fifoLots'));
+        batch.set(lotRef, {
+          ownerId: storeId,
+          productId: ref.id,
+          warehouseId: input.warehouseId,
+          sourceType: 'opening',
+          sourceRef: input.sku.trim().slice(0, 64),
+          unitCost,
+          qtyInitial: openingQty,
+          qtyRemaining: openingQty,
+          receivedAtMs: Date.now(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(doc(subCol(storeId, 'inventoryMovements')), {
+          ownerId: storeId,
+          productId: ref.id,
+          productName: input.name.trim().slice(0, 140),
+          warehouseId: input.warehouseId,
+          type: 'opening',
+          qtyChange: openingQty,
+          unitCost,
+          refNo: input.sku.trim().slice(0, 64),
+          note: 'Opening stock on creation',
+          createdAt: serverTimestamp(),
+        });
+      }
+      batch.set(
+        doc(subCol(storeId, 'auditLogs')),
+        makeAuditPayload(storeId, 'CREATE', 'product', `Added product ${input.name} (qty ${openingQty})`, input.sku),
+      );
+    }
+    await commitOfflineSafe(
+      batch.commit(),
+      `${input.id ? 'Update' : 'Add'} product: ${input.name}`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, input.id ? OperationType.UPDATE : OperationType.CREATE, `stores/${storeId}/products/${ref.id}`);
+  }
+}
+
+export async function removeProduct(storeId: string, product: Product) {
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(subCol(storeId, 'products'), product.id));
+    batch.set(
+      doc(subCol(storeId, 'auditLogs')),
+      makeAuditPayload(storeId, 'DELETE', 'product', `Deleted product ${product.name}`, product.sku),
+    );
+    await commitOfflineSafe(batch.commit(), `Delete product: ${product.name}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `stores/${storeId}/products/${product.id}`);
+  }
+}
+
+// Customers CRUD
+export async function saveCustomer(
+  storeId: string,
+  input: { id?: string; name: string; phone?: string; address?: string; tier: CustomerTier },
+) {
+  const col = subCol(storeId, 'customers');
+  const ref = input.id ? doc(col, input.id) : doc(col);
+  try {
+    if (input.id) {
+      const payload: Record<string, unknown> = {
+        name: input.name.trim().slice(0, 120),
+        tier: input.tier,
+        updatedAt: serverTimestamp(),
+      };
+      if (input.phone !== undefined) payload.phone = input.phone.trim().slice(0, 40);
+      if (input.address !== undefined) payload.address = input.address.trim().slice(0, 240);
+      await commitOfflineSafe(updateDoc(ref, payload), `Update customer: ${input.name}`);
+    } else {
+      const payload: Record<string, unknown> = {
+        ownerId: storeId,
+        name: input.name.trim().slice(0, 120),
+        tier: input.tier,
+        balance: 0,
+        totalSpent: 0,
+        points: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (input.phone?.trim()) payload.phone = input.phone.trim().slice(0, 40);
+      if (input.address?.trim()) payload.address = input.address.trim().slice(0, 240);
+      await commitOfflineSafe(setDoc(ref, payload), `Add customer: ${input.name}`);
+    }
+  } catch (error) {
+    handleFirestoreError(error, input.id ? OperationType.UPDATE : OperationType.CREATE, `stores/${storeId}/customers/${ref.id}`);
+  }
+}
+
+export async function settleCustomerBalance(storeId: string, customer: Customer, paymentAmount: number) {
+  const pay = Math.max(0, Math.min(customer.balance, paymentAmount));
+  if (pay <= 0) return;
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(subCol(storeId, 'customers'), customer.id), {
+      balance: Math.max(0, customer.balance - pay),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(
+      doc(subCol(storeId, 'auditLogs')),
+      makeAuditPayload(storeId, 'PAYMENT', 'customer', `Received credit payment of ${pay} from ${customer.name}`, customer.name),
+    );
+    await commitOfflineSafe(batch.commit(), `Customer payment: ${customer.name}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}/customers/${customer.id}`);
+  }
+}
+
+export async function removeCustomer(storeId: string, id: string) {
+  try {
+    await commitOfflineSafe(deleteDoc(doc(subCol(storeId, 'customers'), id)), 'Delete customer');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `stores/${storeId}/customers/${id}`);
+  }
+}
+
+// Suppliers CRUD
+export async function saveSupplier(
+  storeId: string,
+  input: { id?: string; name: string; contactName?: string; phone?: string; address?: string },
+) {
+  const col = subCol(storeId, 'suppliers');
+  const ref = input.id ? doc(col, input.id) : doc(col);
+  try {
+    if (input.id) {
+      const payload: Record<string, unknown> = {
+        name: input.name.trim().slice(0, 120),
+        updatedAt: serverTimestamp(),
+      };
+      if (input.contactName !== undefined) payload.contactName = input.contactName.trim().slice(0, 100);
+      if (input.phone !== undefined) payload.phone = input.phone.trim().slice(0, 40);
+      if (input.address !== undefined) payload.address = input.address.trim().slice(0, 240);
+      await commitOfflineSafe(updateDoc(ref, payload), `Update supplier: ${input.name}`);
+    } else {
+      const payload: Record<string, unknown> = {
+        ownerId: storeId,
+        name: input.name.trim().slice(0, 120),
+        balance: 0,
+        totalPurchased: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (input.contactName?.trim()) payload.contactName = input.contactName.trim().slice(0, 100);
+      if (input.phone?.trim()) payload.phone = input.phone.trim().slice(0, 40);
+      if (input.address?.trim()) payload.address = input.address.trim().slice(0, 240);
+      await commitOfflineSafe(setDoc(ref, payload), `Add supplier: ${input.name}`);
+    }
+  } catch (error) {
+    handleFirestoreError(error, input.id ? OperationType.UPDATE : OperationType.CREATE, `stores/${storeId}/suppliers/${ref.id}`);
+  }
+}
+
+export async function settleSupplierBalance(storeId: string, supplier: Supplier, paymentAmount: number) {
+  const pay = Math.max(0, Math.min(supplier.balance, paymentAmount));
+  if (pay <= 0) return;
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(subCol(storeId, 'suppliers'), supplier.id), {
+      balance: Math.max(0, supplier.balance - pay),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(
+      doc(subCol(storeId, 'auditLogs')),
+      makeAuditPayload(storeId, 'PAYMENT', 'supplier', `Paid supplier balance of ${pay} to ${supplier.name}`, supplier.name),
+    );
+    await commitOfflineSafe(batch.commit(), `Supplier payment: ${supplier.name}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}/suppliers/${supplier.id}`);
+  }
+}
+
+export async function removeSupplier(storeId: string, id: string) {
+  try {
+    await commitOfflineSafe(deleteDoc(doc(subCol(storeId, 'suppliers'), id)), 'Delete supplier');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `stores/${storeId}/suppliers/${id}`);
+  }
+}
+
+// FIFO COGS Sales Checkout
+export interface CheckoutCartLine {
+  product: Product;
+  qty: number;
+  unitPrice: number;
+  discount: number;
+}
+
+export interface CompleteSaleParams {
+  storeId: string;
+  warehouse: Warehouse;
+  customer?: Customer | null;
+  pricingTier: PricingTier;
+  cart: CheckoutCartLine[];
+  fifoLots: FifoLot[];
+  orderDiscount: number;
+  taxRate: number;
+  paymentMethod: PaymentMethod;
+  paymentRef?: string;
+  cashReceived?: number;
+  note?: string;
+}
+
+export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
+  const {
+    storeId,
+    warehouse,
+    customer,
+    pricingTier,
+    cart,
+    fifoLots,
+    orderDiscount,
+    taxRate,
+    paymentMethod,
+    paymentRef,
+    cashReceived,
+    note,
+  } = params;
+
+  const invoiceNo = generateDocCode('INV');
+  const saleRef = doc(subCol(storeId, 'sales'));
+
+  // Clone lot remaining quantities in memory to compute FIFO allocations cleanly
+  const lotTracker = new Map<string, { lot: FifoLot; remaining: number }>();
+  for (const lot of fifoLots) {
+    if (lot.qtyRemaining > 0) {
+      lotTracker.set(lot.id, { lot, remaining: lot.qtyRemaining });
+    }
+  }
+
+  let subtotal = 0;
+  let totalCogs = 0;
+  const saleItems: SaleItem[] = [];
+  const batch = writeBatch(db);
+  const changedLots = new Set<string>();
+
+  for (const line of cart) {
+    const qty = Math.max(1, Math.floor(line.qty));
+    const lineGross = Math.max(0, line.unitPrice * qty - Math.max(0, line.discount));
+    subtotal += lineGross;
+
+    // FIFO consumption ordered oldest first
+    const availableLots = Array.from(lotTracker.values())
+      .filter((entry) => entry.lot.productId === line.product.id && entry.remaining > 0)
+      .sort((a, b) => a.lot.receivedAtMs - b.lot.receivedAtMs);
+
+    let need = qty;
+    let lineCogs = 0;
+    for (const entry of availableLots) {
+      if (need <= 0) break;
+      const take = Math.min(entry.remaining, need);
+      lineCogs += take * entry.lot.unitCost;
+      entry.remaining -= take;
+      need -= take;
+      changedLots.add(entry.lot.id);
+    }
+    // Fallback to lastCost if selling beyond tracked FIFO lots
+    if (need > 0) {
+      lineCogs += need * line.product.lastCost;
+    }
+
+    const unitCogs = qty > 0 ? Math.round((lineCogs / qty) * 100) / 100 : 0;
+    totalCogs += lineCogs;
+
+    saleItems.push({
+      productId: line.product.id,
+      sku: line.product.sku,
+      name: line.product.name,
+      qty,
+      unitPrice: line.unitPrice,
+      discount: Math.max(0, line.discount),
+      lineTotal: lineGross,
+      unitCogs,
+      lineCogs: Math.round(lineCogs),
+    });
+
+    const newStock = Math.max(0, line.product.stock - qty);
+    batch.update(doc(subCol(storeId, 'products'), line.product.id), {
+      stock: newStock,
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(subCol(storeId, 'inventoryMovements')), {
+      ownerId: storeId,
+      productId: line.product.id,
+      productName: line.product.name.slice(0, 140),
+      warehouseId: warehouse.id,
+      type: 'sale',
+      qtyChange: -qty,
+      unitCost: unitCogs,
+      refNo: invoiceNo,
+      note: `POS sale (${pricingTier})`,
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  for (const lotId of changedLots) {
+    const entry = lotTracker.get(lotId);
+    if (entry) {
+      batch.update(doc(subCol(storeId, 'fifoLots'), lotId), {
+        qtyRemaining: Math.max(0, entry.remaining),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+
+  const safeOrderDiscount = Math.max(0, Math.min(subtotal, orderDiscount));
+  const taxableBase = Math.max(0, subtotal - safeOrderDiscount);
+  const taxAmount = Math.round((taxableBase * Math.max(0, taxRate)) / 100);
+  const total = Math.round(taxableBase + taxAmount);
+  const roundedCogs = Math.round(totalCogs);
+  const grossProfit = Math.round(taxableBase - roundedCogs);
+  const safeCash = paymentMethod === 'cash' ? Math.max(0, cashReceived ?? total) : total;
+  const changeGiven = paymentMethod === 'cash' ? Math.max(0, safeCash - total) : 0;
+
+  const salePayload: Record<string, unknown> = {
+    ownerId: storeId,
+    invoiceNo,
+    warehouseId: warehouse.id,
+    customerName: customer ? customer.name.slice(0, 120) : 'Walk-in Customer',
+    pricingTier,
+    items: saleItems,
+    subtotal: Math.round(subtotal),
+    discountAmount: Math.round(safeOrderDiscount),
+    taxAmount,
+    total,
+    totalCogs: roundedCogs,
+    grossProfit,
+    refundedAmount: 0,
+    paymentMethod,
+    cashReceived: safeCash,
+    changeGiven,
+    status: 'completed',
+    saleDate: todayIsoDate(),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (customer) salePayload.customerId = customer.id;
+  if (paymentRef?.trim()) salePayload.paymentRef = paymentRef.trim().slice(0, 80);
+  if (note?.trim()) salePayload.note = note.trim().slice(0, 240);
+
+  batch.set(saleRef, salePayload);
+
+  if (customer) {
+    const addedBalance = paymentMethod === 'credit' ? total : 0;
+    const earnedPoints = Math.floor(total / 1000);
+    batch.update(doc(subCol(storeId, 'customers'), customer.id), {
+      balance: customer.balance + addedBalance,
+      totalSpent: customer.totalSpent + total,
+      points: customer.points + earnedPoints,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  batch.set(
+    doc(subCol(storeId, 'auditLogs')),
+    makeAuditPayload(
+      storeId,
+      'SALE',
+      'sale',
+      `Completed ${invoiceNo} · ${total} via ${paymentMethod.toUpperCase()} (COGS: ${roundedCogs})`,
+      invoiceNo,
+    ),
+  );
+
+  try {
+    await commitOfflineSafe(batch.commit(), `Sale ${invoiceNo} (${total})`);
+    return {
+      id: saleRef.id,
+      ...(salePayload as unknown as Omit<Sale, 'id'>),
+      createdAt: { seconds: Math.floor(Date.now() / 1000), nanoseconds: 0 },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/sales/${saleRef.id}`);
+  }
+}
+
+// Purchases & FIFO Lot Creation
+export interface ReceivePurchaseParams {
+  storeId: string;
+  supplier: Supplier;
+  warehouse: Warehouse;
+  items: { product: Product; qty: number; unitCost: number }[];
+  paidAmount: number;
+  note?: string;
+}
+
+export async function receivePurchase(params: ReceivePurchaseParams) {
+  const { storeId, supplier, warehouse, items, paidAmount, note } = params;
+  const poNumber = generateDocCode('PO');
+  const poRef = doc(subCol(storeId, 'purchases'));
+  const batch = writeBatch(db);
+  const nowMs = Date.now();
+
+  let total = 0;
+  const poItems: PurchaseItem[] = [];
+
+  for (const line of items) {
+    const qty = Math.max(1, Math.floor(line.qty));
+    const unitCost = Math.max(0, Number(line.unitCost) || 0);
+    const lineTotal = Math.round(qty * unitCost);
+    total += lineTotal;
+
+    poItems.push({
+      productId: line.product.id,
+      sku: line.product.sku,
+      name: line.product.name,
+      qty,
+      unitCost,
+      lineTotal,
+    });
+
+    // Update product stock & last cost
+    batch.update(doc(subCol(storeId, 'products'), line.product.id), {
+      stock: line.product.stock + qty,
+      lastCost: unitCost,
+      updatedAt: serverTimestamp(),
+    });
+
+    // Create new FIFO cost lot
+    batch.set(doc(subCol(storeId, 'fifoLots')), {
+      ownerId: storeId,
+      productId: line.product.id,
+      warehouseId: warehouse.id,
+      sourceType: 'purchase',
+      sourceRef: poNumber,
+      unitCost,
+      qtyInitial: qty,
+      qtyRemaining: qty,
+      receivedAtMs: nowMs,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(subCol(storeId, 'inventoryMovements')), {
+      ownerId: storeId,
+      productId: line.product.id,
+      productName: line.product.name.slice(0, 140),
+      warehouseId: warehouse.id,
+      type: 'purchase',
+      qtyChange: qty,
+      unitCost,
+      refNo: poNumber,
+      note: `Received from ${supplier.name}`,
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  const safePaid = Math.max(0, Math.min(total, Math.round(paidAmount)));
+  const paymentStatus: PurchasePaymentStatus =
+    safePaid >= total ? 'paid' : safePaid > 0 ? 'partial' : 'credit';
+
+  const poPayload: Record<string, unknown> = {
+    ownerId: storeId,
+    poNumber,
+    supplierId: supplier.id,
+    supplierName: supplier.name.slice(0, 120),
+    warehouseId: warehouse.id,
+    items: poItems,
+    total,
+    paidAmount: safePaid,
+    paymentStatus,
+    status: 'received',
+    purchaseDate: todayIsoDate(),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (note?.trim()) poPayload.note = note.trim().slice(0, 240);
+
+  batch.set(poRef, poPayload);
+
+  const unpaid = Math.max(0, total - safePaid);
+  batch.update(doc(subCol(storeId, 'suppliers'), supplier.id), {
+    balance: supplier.balance + unpaid,
+    totalPurchased: supplier.totalPurchased + total,
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(
+    doc(subCol(storeId, 'auditLogs')),
+    makeAuditPayload(storeId, 'PURCHASE', 'purchase', `Received ${poNumber} from ${supplier.name} · Total ${total}`, poNumber),
+  );
+
+  try {
+    await commitOfflineSafe(batch.commit(), `Purchase ${poNumber}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/purchases/${poRef.id}`);
+  }
+}
+
+// Manual Inventory Adjustment
+export async function adjustStock(params: {
+  storeId: string;
+  product: Product;
+  warehouseId: string;
+  fifoLots: FifoLot[];
+  direction: 'in' | 'out';
+  qty: number;
+  unitCost: number;
+  note: string;
+}) {
+  const { storeId, product, warehouseId, fifoLots, direction, qty, unitCost, note } = params;
+  const amount = Math.max(1, Math.floor(qty));
+  const batch = writeBatch(db);
+  const newStock =
+    direction === 'in' ? product.stock + amount : Math.max(0, product.stock - amount);
+
+  batch.update(doc(subCol(storeId, 'products'), product.id), {
+    stock: newStock,
+    updatedAt: serverTimestamp(),
+  });
+
+  if (direction === 'in') {
+    batch.set(doc(subCol(storeId, 'fifoLots')), {
+      ownerId: storeId,
+      productId: product.id,
+      warehouseId,
+      sourceType: 'adjustment',
+      sourceRef: 'MANUAL-IN',
+      unitCost: Math.max(0, unitCost),
+      qtyInitial: amount,
+      qtyRemaining: amount,
+      receivedAtMs: Date.now(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    let need = amount;
+    const lots = fifoLots
+      .filter((l) => l.productId === product.id && l.qtyRemaining > 0)
+      .sort((a, b) => a.receivedAtMs - b.receivedAtMs);
+    for (const lot of lots) {
+      if (need <= 0) break;
+      const take = Math.min(lot.qtyRemaining, need);
+      batch.update(doc(subCol(storeId, 'fifoLots'), lot.id), {
+        qtyRemaining: Math.max(0, lot.qtyRemaining - take),
+        updatedAt: serverTimestamp(),
+      });
+      need -= take;
+    }
+  }
+
+  batch.set(doc(subCol(storeId, 'inventoryMovements')), {
+    ownerId: storeId,
+    productId: product.id,
+    productName: product.name.slice(0, 140),
+    warehouseId,
+    type: direction === 'in' ? 'adjustment_in' : 'adjustment_out',
+    qtyChange: direction === 'in' ? amount : -amount,
+    unitCost: Math.max(0, unitCost),
+    refNo: direction === 'in' ? 'ADJ-IN' : 'ADJ-OUT',
+    note: note.trim().slice(0, 200) || 'Manual adjustment',
+    createdAt: serverTimestamp(),
+  });
+
+  batch.set(
+    doc(subCol(storeId, 'auditLogs')),
+    makeAuditPayload(
+      storeId,
+      'ADJUST_STOCK',
+      'inventory',
+      `${direction === 'in' ? '+' : '-'}${amount} ${product.name}: ${note}`,
+      product.sku,
+    ),
+  );
+
+  try {
+    await commitOfflineSafe(batch.commit(), `Stock adjust: ${product.name}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/products/${product.id}`);
+  }
+}
+
+// Refund Processing
+export async function processRefund(params: {
+  storeId: string;
+  sale: Sale;
+  products: Product[];
+  refundItems: RefundItem[];
+  restock: boolean;
+  reason: string;
+}) {
+  const { storeId, sale, products, refundItems, restock, reason } = params;
+  const totalRefund = Math.round(refundItems.reduce((acc, i) => acc + i.amount, 0));
+  if (totalRefund <= 0) return;
+
+  const newRefunded = Math.min(sale.total, sale.refundedAmount + totalRefund);
+  const newStatus = newRefunded >= sale.total ? 'refunded' : 'partial_refund';
+
+  const batch = writeBatch(db);
+  batch.set(doc(subCol(storeId, 'refunds')), {
+    ownerId: storeId,
+    saleId: sale.id,
+    invoiceNo: sale.invoiceNo,
+    items: refundItems,
+    refundAmount: totalRefund,
+    restock,
+    reason: reason.trim().slice(0, 240) || 'Customer return',
+    createdAt: serverTimestamp(),
+  });
+
+  batch.update(doc(subCol(storeId, 'sales'), sale.id), {
+    refundedAmount: newRefunded,
+    status: newStatus,
+    updatedAt: serverTimestamp(),
+  });
+
+  if (restock) {
+    for (const ri of refundItems) {
+      const prod = products.find((p) => p.id === ri.productId);
+      const origLine = sale.items.find((l) => l.productId === ri.productId);
+      const unitCost = origLine?.unitCogs ?? prod?.lastCost ?? 0;
+      if (prod) {
+        batch.update(doc(subCol(storeId, 'products'), prod.id), {
+          stock: prod.stock + ri.qty,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      batch.set(doc(subCol(storeId, 'fifoLots')), {
+        ownerId: storeId,
+        productId: ri.productId,
+        warehouseId: sale.warehouseId,
+        sourceType: 'refund',
+        sourceRef: sale.invoiceNo,
+        unitCost,
+        qtyInitial: ri.qty,
+        qtyRemaining: ri.qty,
+        receivedAtMs: Date.now(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(subCol(storeId, 'inventoryMovements')), {
+        ownerId: storeId,
+        productId: ri.productId,
+        productName: ri.name.slice(0, 140),
+        warehouseId: sale.warehouseId,
+        type: 'refund',
+        qtyChange: ri.qty,
+        unitCost,
+        refNo: sale.invoiceNo,
+        note: `Refund restock: ${reason.trim().slice(0, 120)}`,
+        createdAt: serverTimestamp(),
+      });
+    }
+  }
+
+  batch.set(
+    doc(subCol(storeId, 'auditLogs')),
+    makeAuditPayload(
+      storeId,
+      'REFUND',
+      'sale',
+      `Refunded ${totalRefund} on ${sale.invoiceNo} (restock: ${restock ? 'yes' : 'no'})`,
+      sale.invoiceNo,
+    ),
+  );
+
+  try {
+    await commitOfflineSafe(batch.commit(), `Refund ${sale.invoiceNo}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/sales/${sale.id}`);
+  }
+}

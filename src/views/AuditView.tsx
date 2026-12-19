@@ -1,0 +1,187 @@
+import { useMemo, useState } from 'react';
+import { AlertTriangle, Search, ShieldAlert } from 'lucide-react';
+import { formatTimestamp } from '../lib/format';
+import type { AuditLog, OwnerChangeLog } from '../types/erp';
+
+interface AuditViewProps {
+  logs: AuditLog[];
+  ownerChangeLogs?: OwnerChangeLog[];
+}
+
+export function AuditView({ logs, ownerChangeLogs = [] }: AuditViewProps) {
+  const [tab, setTab] = useState<'store' | 'governance'>('store');
+  const [search, setSearch] = useState('');
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return logs;
+    return logs.filter(
+      (l) =>
+        l.summary.toLowerCase().includes(q) ||
+        l.action.toLowerCase().includes(q) ||
+        l.entity.toLowerCase().includes(q) ||
+        (l.entityRef?.toLowerCase().includes(q) ?? false),
+    );
+  }, [logs, search]);
+
+  const filteredOwnerLogs = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return ownerChangeLogs;
+    return ownerChangeLogs.filter(
+      (l) =>
+        l.comment.toLowerCase().includes(q) ||
+        l.action.toLowerCase().includes(q) ||
+        l.target.toLowerCase().includes(q) ||
+        l.entity.toLowerCase().includes(q) ||
+        (l.beforeAfter?.toLowerCase().includes(q) ?? false),
+    );
+  }, [ownerChangeLogs, search]);
+
+  return (
+    <div className="space-y-4">
+      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setTab('store')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg cursor-pointer transition-colors ${
+                tab === 'store'
+                  ? 'bg-teal-50 text-teal-800 border border-teal-200'
+                  : 'text-slate-600 hover:bg-slate-50 border border-transparent'
+              }`}
+            >
+              Store Audit Trail ({logs.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('governance')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg cursor-pointer transition-colors ${
+                tab === 'governance'
+                  ? 'bg-red-50 text-red-800 border border-red-200'
+                  : 'text-slate-600 hover:bg-slate-50 border border-transparent'
+              }`}
+            >
+              Owner Critical Comments ({ownerChangeLogs.length})
+            </button>
+          </div>
+          <p className="text-xs text-slate-500">
+            {tab === 'store'
+              ? 'Immutable chronological trail of sales, stock changes, refunds, and edits.'
+              : 'Permanent governance log storing mandatory owner reason comments and before/after diffs.'}
+          </p>
+        </div>
+        <div className="relative w-full sm:w-72">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={tab === 'store' ? 'Filter activity...' : 'Search reason comments...'}
+            className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700"
+          />
+        </div>
+      </div>
+
+      {tab === 'store' ? (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                  <th className="text-left px-4 py-2.5">Timestamp</th>
+                  <th className="text-left px-4 py-2.5">Action</th>
+                  <th className="text-left px-4 py-2.5">Entity</th>
+                  <th className="text-left px-4 py-2.5">Reference</th>
+                  <th className="text-left px-4 py-2.5">Details</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filtered.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-12 text-center text-xs text-slate-500">
+                      No activity recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  filtered.map((log) => (
+                    <tr key={log.id} className="hover:bg-slate-50/70">
+                      <td className="px-4 py-2.5 text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                        {formatTimestamp(log.createdAt)}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-xs font-medium text-slate-900">
+                        {log.action}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs capitalize text-slate-600">{log.entity}</td>
+                      <td className="px-4 py-2.5 font-mono text-xs text-slate-500">
+                        {log.entityRef || '—'}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-slate-700">{log.summary}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                  <th className="text-left px-4 py-2.5">Timestamp</th>
+                  <th className="text-left px-4 py-2.5">Severity</th>
+                  <th className="text-left px-4 py-2.5">Action / Target</th>
+                  <th className="text-left px-4 py-2.5">Mandatory Reason Comment</th>
+                  <th className="text-left px-4 py-2.5">Diff</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredOwnerLogs.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-12 text-center text-xs text-slate-500">
+                      No critical owner actions recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredOwnerLogs.map((log) => (
+                    <tr key={log.id} className="hover:bg-slate-50/70 align-top">
+                      <td className="px-4 py-3 text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                        <div>{formatTimestamp(log.createdAt)}</div>
+                        <div className="text-[10px] text-slate-400">{log.actorEmail || 'Owner'}</div>
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        {log.severity === 'critical' ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-red-700">
+                            <ShieldAlert className="w-3.5 h-3.5" />
+                            Critical
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700">
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                            Warning
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-xs">
+                        <div className="font-mono font-medium text-slate-900">{log.action}</div>
+                        <div className="text-slate-600 mt-0.5">{log.target}</div>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-800 max-w-md whitespace-pre-wrap">
+                        {log.comment}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[11px] text-slate-500 max-w-xs break-words">
+                        {log.beforeAfter || '—'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,516 @@
+import { useMemo, useState } from 'react';
+import { Calculator, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { formatMoney, todayIsoDate } from '../lib/format';
+import { evaluateProductPrice } from '../lib/pricingEngine';
+import { removePricingRule, savePricingRule } from '../services/erpAdvancedService';
+import type {
+  Category,
+  CustomerTier,
+  PricingDiscountType,
+  PricingRule,
+  PricingRuleScope,
+  PricingRuleType,
+  PricingTier,
+  Product,
+  StoreSettings,
+} from '../types/erp';
+
+interface PricingViewProps {
+  store: StoreSettings;
+  rules: PricingRule[];
+  products: Product[];
+  categories: Category[];
+}
+
+export function PricingView({ store, rules, products, categories }: PricingViewProps) {
+  const [showModal, setShowModal] = useState(false);
+  const [editing, setEditing] = useState<PricingRule | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const [form, setForm] = useState({
+    name: '',
+    ruleType: 'volume' as PricingRuleType,
+    scope: 'all' as PricingRuleScope,
+    targetId: '',
+    customerTier: 'all' as 'all' | CustomerTier,
+    minQty: 1,
+    discountType: 'percent' as PricingDiscountType,
+    discountValue: 5,
+    startDate: '',
+    endDate: '',
+    priority: 10,
+    isActive: true,
+  });
+
+  // Live price simulator state
+  const [simProductId, setSimProductId] = useState(products[0]?.id ?? '');
+  const [simQty, setSimQty] = useState(5);
+  const [simTier, setSimTier] = useState<CustomerTier>('retail');
+  const [simDate, setSimDate] = useState(todayIsoDate());
+
+  const simProduct = products.find((p) => p.id === simProductId) ?? products[0] ?? null;
+  const simResult = useMemo(() => {
+    if (!simProduct) return null;
+    const pricingTier: PricingTier = simTier === 'wholesale' ? 'wholesale' : 'retail';
+    return evaluateProductPrice({
+      product: simProduct,
+      qty: simQty,
+      pricingTier,
+      customerTier: simTier,
+      rules,
+      dateIso: simDate,
+    });
+  }, [simProduct, simQty, simTier, simDate, rules]);
+
+  const openNew = () => {
+    setEditing(null);
+    setForm({
+      name: '',
+      ruleType: 'volume',
+      scope: 'all',
+      targetId: '',
+      customerTier: 'all',
+      minQty: 5,
+      discountType: 'percent',
+      discountValue: 10,
+      startDate: '',
+      endDate: '',
+      priority: 10,
+      isActive: true,
+    });
+    setShowModal(true);
+  };
+
+  const openEdit = (r: PricingRule) => {
+    setEditing(r);
+    setForm({
+      name: r.name,
+      ruleType: r.ruleType,
+      scope: r.scope,
+      targetId: r.targetId ?? '',
+      customerTier: r.customerTier,
+      minQty: r.minQty,
+      discountType: r.discountType,
+      discountValue: r.discountValue,
+      startDate: r.startDate ?? '',
+      endDate: r.endDate ?? '',
+      priority: r.priority,
+      isActive: r.isActive,
+    });
+    setShowModal(true);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!form.name.trim()) return;
+    setSaving(true);
+    try {
+      await savePricingRule(store.id, {
+        id: editing?.id,
+        ...form,
+      });
+      setShowModal(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const targetLabel = (r: PricingRule) => {
+    if (r.scope === 'all') return 'All Products';
+    if (r.scope === 'category') {
+      return `Category: ${categories.find((c) => c.id === r.targetId)?.name ?? r.targetId ?? '—'}`;
+    }
+    return `Product: ${products.find((p) => p.id === r.targetId)?.name ?? r.targetId ?? '—'}`;
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-slate-900">Dynamic Pricing Engine</h2>
+          <p className="text-xs text-slate-500">
+            Configure volume breaks, promotional date windows, and customer-tier discounts applied automatically in POS.
+          </p>
+        </div>
+        <button
+          onClick={openNew}
+          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap cursor-pointer"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>New Rule</span>
+        </button>
+      </div>
+
+      {/* Rules Table */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                <th className="text-left px-4 py-2.5">Rule Name</th>
+                <th className="text-left px-4 py-2.5">Type</th>
+                <th className="text-left px-4 py-2.5">Applies To</th>
+                <th className="text-left px-4 py-2.5">Tier</th>
+                <th className="text-right px-4 py-2.5">Min Qty</th>
+                <th className="text-right px-4 py-2.5">Discount</th>
+                <th className="text-left px-4 py-2.5">Schedule</th>
+                <th className="text-left px-4 py-2.5">Status</th>
+                <th className="text-right px-4 py-2.5">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {rules.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className="py-12 text-center text-xs text-slate-500">
+                    No pricing rules yet. Create a volume discount, VIP rate, or seasonal promotion.
+                  </td>
+                </tr>
+              ) : (
+                rules
+                  .slice()
+                  .sort((a, b) => b.priority - a.priority)
+                  .map((r) => (
+                    <tr key={r.id} className="hover:bg-slate-50/70">
+                      <td className="px-4 py-3 text-xs font-medium text-slate-900">
+                        {r.name}
+                        <span className="ml-2 text-[11px] font-mono text-slate-400">
+                          P{r.priority}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-xs capitalize text-slate-600">{r.ruleType}</td>
+                      <td className="px-4 py-3 text-xs text-slate-600">{targetLabel(r)}</td>
+                      <td className="px-4 py-3 text-xs capitalize text-slate-600">{r.customerTier}</td>
+                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-700">
+                        {r.minQty}+
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums font-medium text-emerald-700">
+                        {r.discountType === 'percent'
+                          ? `${r.discountValue}%`
+                          : formatMoney(r.discountValue, store.currency)}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-500 tabular-nums">
+                        {r.startDate || r.endDate
+                          ? `${r.startDate || 'Any'} → ${r.endDate || 'Any'}`
+                          : 'Always'}
+                      </td>
+                      <td className="px-4 py-3 text-xs font-medium">
+                        <span className={r.isActive ? 'text-emerald-700' : 'text-slate-400'}>
+                          {r.isActive ? 'Active' : 'Paused'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            onClick={() => openEdit(r)}
+                            className="p-1.5 text-slate-500 hover:text-slate-900 rounded cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={() => void removePricingRule(store.id, r)}
+                            className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Live Price Simulator */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="flex items-center gap-2">
+          <Calculator className="w-4 h-4 text-teal-700" />
+          <h3 className="text-sm font-semibold text-slate-900">Price & Margin Simulator</h3>
+        </div>
+        {products.length === 0 ? (
+          <p className="text-xs text-slate-500">Add products first to simulate dynamic pricing rules.</p>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-end">
+            <div className="lg:col-span-4 text-xs">
+              <label className="block text-slate-600 mb-1">Product</label>
+              <select
+                value={simProduct?.id ?? ''}
+                onChange={(e) => setSimProductId(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+              >
+                {products.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="lg:col-span-2 text-xs">
+              <label className="block text-slate-600 mb-1">Quantity</label>
+              <input
+                type="number"
+                min={1}
+                value={simQty}
+                onChange={(e) => setSimQty(Math.max(1, Number(e.target.value) || 1))}
+                className="w-full px-3 py-2 font-mono bg-slate-50 border border-slate-200 rounded-lg"
+              />
+            </div>
+            <div className="lg:col-span-3 text-xs">
+              <label className="block text-slate-600 mb-1">Customer Tier</label>
+              <select
+                value={simTier}
+                onChange={(e) => setSimTier(e.target.value as CustomerTier)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+              >
+                <option value="retail">Retail</option>
+                <option value="wholesale">Wholesale</option>
+                <option value="vip">VIP</option>
+              </select>
+            </div>
+            <div className="lg:col-span-3 text-xs">
+              <label className="block text-slate-600 mb-1">Sale Date</label>
+              <input
+                type="date"
+                value={simDate}
+                onChange={(e) => setSimDate(e.target.value)}
+                className="w-full px-3 py-2 font-mono bg-slate-50 border border-slate-200 rounded-lg"
+              />
+            </div>
+
+            {simProduct && simResult && (
+              <div className="lg:col-span-12 grid grid-cols-2 sm:grid-cols-4 gap-4 pt-4 border-t border-slate-100 text-xs">
+                <div>
+                  <div className="text-slate-500">Base Unit Price</div>
+                  <div className="font-mono tabular-nums font-medium text-slate-900 text-sm mt-0.5">
+                    {formatMoney(simResult.baseUnitPrice, store.currency)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Auto Discount / Unit</div>
+                  <div className="font-mono tabular-nums font-medium text-emerald-700 text-sm mt-0.5">
+                    -{formatMoney(simResult.discountPerUnit, store.currency)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Final Unit / Total</div>
+                  <div className="font-mono tabular-nums font-semibold text-slate-900 text-sm mt-0.5">
+                    {formatMoney(simResult.finalUnitPrice, store.currency)} ({formatMoney(simResult.lineTotal, store.currency)})
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Est. Unit Margin vs Cost</div>
+                  <div
+                    className={`font-mono tabular-nums font-semibold text-sm mt-0.5 ${
+                      simResult.finalUnitPrice >= simProduct.lastCost ? 'text-emerald-700' : 'text-red-700'
+                    }`}
+                  >
+                    {simResult.finalUnitPrice > 0
+                      ? `${(((simResult.finalUnitPrice - simProduct.lastCost) / simResult.finalUnitPrice) * 100).toFixed(1)}%`
+                      : '—'}
+                  </div>
+                  <div className="text-[11px] text-slate-500 truncate">
+                    {simResult.appliedRule ? `Rule: ${simResult.appliedRule.name}` : 'No rule matched'}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Add / Edit Rule Modal */}
+      {showModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form
+            onSubmit={handleSave}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900">
+                {editing ? 'Edit Pricing Rule' : 'New Pricing Rule'}
+              </h3>
+              <button type="button" onClick={() => setShowModal(false)} className="cursor-pointer">
+                <X className="w-4 h-4 text-slate-500" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto grid grid-cols-2 gap-3.5 text-xs">
+              <div className="col-span-2">
+                <label className="block text-slate-600 mb-1">Rule Name *</label>
+                <input
+                  required
+                  value={form.name}
+                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  placeholder="Bulk Buy 5+ (10% Off)"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Rule Type</label>
+                <select
+                  value={form.ruleType}
+                  onChange={(e) => setForm({ ...form, ruleType: e.target.value as PricingRuleType })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                >
+                  <option value="volume">Volume Break</option>
+                  <option value="promo">Promotion</option>
+                  <option value="tier">Customer Tier</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Customer Tier</label>
+                <select
+                  value={form.customerTier}
+                  onChange={(e) => setForm({ ...form, customerTier: e.target.value as 'all' | CustomerTier })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                >
+                  <option value="all">All Customers</option>
+                  <option value="retail">Retail</option>
+                  <option value="wholesale">Wholesale</option>
+                  <option value="vip">VIP</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Applies To</label>
+                <select
+                  value={form.scope}
+                  onChange={(e) =>
+                    setForm({ ...form, scope: e.target.value as PricingRuleScope, targetId: '' })
+                  }
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                >
+                  <option value="all">All Products</option>
+                  <option value="category">Specific Category</option>
+                  <option value="product">Specific Product</option>
+                </select>
+              </div>
+              {form.scope === 'category' && (
+                <div>
+                  <label className="block text-slate-600 mb-1">Category</label>
+                  <select
+                    required
+                    value={form.targetId}
+                    onChange={(e) => setForm({ ...form, targetId: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                  >
+                    <option value="">Select...</option>
+                    {categories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {form.scope === 'product' && (
+                <div>
+                  <label className="block text-slate-600 mb-1">Product</label>
+                  <select
+                    required
+                    value={form.targetId}
+                    onChange={(e) => setForm({ ...form, targetId: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                  >
+                    <option value="">Select...</option>
+                    {products.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div>
+                <label className="block text-slate-600 mb-1">Minimum Quantity</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={form.minQty}
+                  onChange={(e) => setForm({ ...form, minQty: Math.max(1, Number(e.target.value) || 1) })}
+                  className="w-full px-3 py-2 font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Priority (higher wins)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={1000}
+                  value={form.priority}
+                  onChange={(e) => setForm({ ...form, priority: Number(e.target.value) || 0 })}
+                  className="w-full px-3 py-2 font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Discount Type</label>
+                <select
+                  value={form.discountType}
+                  onChange={(e) =>
+                    setForm({ ...form, discountType: e.target.value as PricingDiscountType })
+                  }
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                >
+                  <option value="percent">Percentage (%)</option>
+                  <option value="fixed">Fixed per unit</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Discount Value</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.5"
+                  value={form.discountValue}
+                  onChange={(e) => setForm({ ...form, discountValue: Number(e.target.value) || 0 })}
+                  className="w-full px-3 py-2 font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Start Date (optional)</label>
+                <input
+                  type="date"
+                  value={form.startDate}
+                  onChange={(e) => setForm({ ...form, startDate: e.target.value })}
+                  className="w-full px-3 py-2 font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">End Date (optional)</label>
+                <input
+                  type="date"
+                  value={form.endDate}
+                  onChange={(e) => setForm({ ...form, endDate: e.target.value })}
+                  className="w-full px-3 py-2 font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <label className="col-span-2 flex items-center gap-2 text-slate-700 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={form.isActive}
+                  onChange={(e) => setForm({ ...form, isActive: e.target.checked })}
+                />
+                <span>Rule is active in POS</span>
+              </label>
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowModal(false)}
+                className="px-4 py-2 text-xs border border-slate-200 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+              >
+                {saving ? 'Saving...' : 'Save Rule'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
