@@ -560,16 +560,7 @@ service cloud.firestore {
             && getAfter(/databases/$(database)/documents/tenantLicenseEmailLocks/$(incoming().ownerEmailLockId)).data.ownerEmail == incoming().ownerEmail
             && getAfter(/databases/$(database)/documents/tenantLicenseEmailLocks/$(incoming().ownerEmailLockId)).data.storeId == storeId
           )
-          || (
-            isStoreOwner(storeId)
-            && incoming().plan == 'trial'
-            && incoming().status == 'trial'
-            && incoming().monthlyFee == 0
-            && incoming().maxProducts <= 200
-            && incoming().maxUsers <= 3
-            && (!('syncEnabled' in incoming()) || incoming().syncEnabled == false)
-            && incoming().expiresAtMs <= request.time.toMillis() + 1296000000
-          )
+
         );
       allow update: if isValidTenantLicense(incoming(), storeId)
         && isValidId(storeId)
