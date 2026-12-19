@@ -3,6 +3,15 @@ export function normalizeTenantEmail(value) {
   return String(value ?? '').trim().toLowerCase();
 }
 
+/** Stable Firestore document ID for one normalized email authorization. */
+export function tenantEmailLockId(value) {
+  const email = normalizeTenantEmail(value);
+  if (!email) return '';
+  return Array.from(new TextEncoder().encode(email), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
 /** Count sign-up requests by normalized email, regardless of request status. */
 export function countDuplicateRequestEmails(requests) {
   const counts = new Map();
