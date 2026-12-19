@@ -1,0 +1,160 @@
+#!/usr/bin/env node
+"use strict";
+
+/**
+ * Read-only audit of legacy tenant owner email locks.
+ *
+ * Uses Application Default Credentials (for example, a locally authenticated
+ * Firebase CLI/service account). This script ONLY reads Firestore and writes
+ * its report to a local JSON file. It never creates, updates, or deletes
+ * Firestore documents.
+ */
+const fs = require("node:fs");
+const path = require("node:path");
+const { initializeApp, applicationDefault } = require("firebase-admin/app");
+const { FieldPath, getFirestore } = require("firebase-admin/firestore");
+
+const DATABASE_ID = "ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa";
+const COLLECTION = "tenantLicenses";
+const DEFAULT_PAGE_SIZE = 200;
+
+function normalizeEmail(value) {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+function lockIdFor(normalizedEmail) {
+  return Array.from(Buffer.from(normalizedEmail, "utf8"), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+function validEmail(value) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
+function argValue(name) {
+  const index = process.argv.indexOf(name);
+  return index >= 0 ? process.argv[index + 1] : undefined;
+}
+
+async function main() {
+  const pageSizeArg = Number(argValue("--page-size") || DEFAULT_PAGE_SIZE);
+  const pageSize = Number.isInteger(pageSizeArg)
+    ? Math.max(1, Math.min(pageSizeArg, 400))
+    : DEFAULT_PAGE_SIZE;
+  const outputArg = argValue("--output");
+  const outputPath = path.resolve(
+    outputArg || `legacy-tenant-email-audit-${new Date().toISOString().replace(/[:.]/g, "-")}.json`,
+  );
+
+  const app = initializeApp({ credential: applicationDefault() });
+  const db = getFirestore(app, DATABASE_ID);
+  const groups = new Map();
+  const records = [];
+  let scanned = 0;
+  let lastDoc = null;
+
+  console.log(`Read-only audit started. database=${DATABASE_ID}, pageSize=${pageSize}`);
+
+  try {
+    while (true) {
+      let query = db.collection(COLLECTION)
+        .orderBy(FieldPath.documentId())
+        .limit(pageSize);
+      if (lastDoc) query = query.startAfter(lastDoc);
+
+      const snapshot = await query.get();
+      if (snapshot.empty) break;
+
+      const lockRefs = snapshot.docs.map((doc) =>
+        db.collection("tenantLicenseEmailLocks").doc(lockIdFor(normalizeEmail(doc.get("ownerEmail")))),
+      );
+      const lockSnapshots = lockRefs.length ? await db.getAll(...lockRefs) : [];
+      const lockById = new Map(lockSnapshots.map((doc) => [doc.id, doc]));
+
+      for (const doc of snapshot.docs) {
+        const data = doc.data();
+        const rawEmail = typeof data.ownerEmail === "string" ? data.ownerEmail : "";
+        const normalized = normalizeEmail(rawEmail);
+        const expectedLockId = normalized ? lockIdFor(normalized) : "";
+        const lock = expectedLockId ? lockById.get(expectedLockId) : undefined;
+        const issues = [];
+
+        if (!normalized || !validEmail(normalized)) issues.push("missing_or_malformed_owner_email");
+        if (rawEmail !== normalized) issues.push("owner_email_needs_normalization");
+        if (normalized && data.ownerEmailNormalized !== normalized) {
+          issues.push(data.ownerEmailNormalized ? "normalized_email_mismatch" : "missing_normalized_email");
+        }
+        if (normalized && !lock?.exists) issues.push("missing_email_lock");
+        if (lock?.exists) {
+          const lockData = lock.data();
+          if (normalizeEmail(lockData.ownerEmail) !== normalized || lockData.storeId !== doc.id) {
+            issues.push("email_lock_owner_or_store_mismatch");
+          }
+        }
+
+        const record = {
+          storeId: doc.id,
+          ownerEmail: rawEmail,
+          normalizedEmail: normalized,
+          ownerEmailNormalized: data.ownerEmailNormalized ?? null,
+          expectedLockId: expectedLockId || null,
+          lockExists: Boolean(lock?.exists),
+          lockStoreId: lock?.exists ? lock.get("storeId") ?? null : null,
+          issues,
+        };
+        records.push(record);
+        if (normalized) {
+          const group = groups.get(normalized) || [];
+          group.push(doc.id);
+          groups.set(normalized, group);
+        }
+      }
+
+      scanned += snapshot.size;
+      lastDoc = snapshot.docs[snapshot.docs.length - 1];
+      console.log(`Scanned ${scanned} tenant licenses...`);
+      if (snapshot.size < pageSize) break;
+    }
+
+    const duplicateEmailGroups = [...groups.entries()]
+      .filter(([, storeIds]) => storeIds.length > 1)
+      .map(([normalizedEmail, storeIds]) => ({ normalizedEmail, storeIds }));
+
+    const issueCounts = {};
+    for (const record of records) {
+      for (const issue of record.issues) {
+        issueCounts[issue] = (issueCounts[issue] || 0) + 1;
+      }
+    }
+
+    const report = {
+      generatedAt: new Date().toISOString(),
+      databaseId: DATABASE_ID,
+      collection: COLLECTION,
+      mode: "READ_ONLY_NO_FIRESTORE_WRITES",
+      scannedTenantLicenses: scanned,
+      duplicateNormalizedEmailGroups: duplicateEmailGroups.length,
+      duplicateEmailGroups,
+      issueCounts,
+      records,
+      reviewWarning: "Do not backfill or resolve conflicts automatically. Human review is required before any separate migration.",
+    };
+
+    fs.writeFileSync(outputPath, JSON.stringify(report, null, 2), { flag: "wx" });
+    console.log(JSON.stringify({
+      scannedTenantLicenses: scanned,
+      duplicateNormalizedEmailGroups: duplicateEmailGroups.length,
+      issueCounts,
+      reportPath: outputPath,
+      firestoreWrites: 0,
+    }, null, 2));
+  } finally {
+    await app.delete();
+  }
+}
+
+main().catch((error) => {
+  console.error("Read-only tenant email audit failed:", error);
+  process.exitCode = 1;
+});
