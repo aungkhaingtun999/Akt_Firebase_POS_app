@@ -291,10 +291,13 @@ export async function findPreApprovedLicenseByEmail(
         && license.monthlyFee > 0
         && license.ownerEmail?.trim().toLowerCase() === email,
     );
-    return activeStarterMatches.length === 1 ? activeStarterMatches[0] : null;
+    if (activeStarterMatches.length > 1) {
+      throw new Error('Multiple active Starter tenant licenses match this owner email; manual App Owner review is required.');
+    }
+    return activeStarterMatches[0] ?? null;
   } catch (error) {
     console.warn('Could not check pre-approved license:', error);
-    return null;
+    throw error;
   }
 }
 
