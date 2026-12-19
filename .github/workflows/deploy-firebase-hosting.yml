@@ -15,38 +15,33 @@ permissions:
   contents: read
 
 concurrency:
-  group: firebase-hosting-live
-  cancel-in-progress: false
+  group: firebase-hosting-build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-and-deploy:
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 24
-
       - name: Install dependencies
         run: npm install --no-audit --no-fund
-
       - name: Typecheck
         run: npm run lint
-
       - name: Build website and PWA
         run: npm run build
-
       - name: Verify Firebase Hosting output
         run: |
           test -s dist/index.html
           test -s dist/manifest.webmanifest
           test -s dist/sw.js
-
       - name: Check Firebase deployment credentials
         id: firebase-auth
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         shell: bash
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
@@ -57,7 +52,6 @@ jobs:
             echo "available=false" >> "$GITHUB_OUTPUT"
             echo "::warning::Website build passed, but deployment was skipped because FIREBASE_SERVICE_ACCOUNT is not configured."
           fi
-
       - name: Deploy to Firebase Hosting
         if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.firebase-auth.outputs.available == 'true'
         uses: FirebaseExtended/action-hosting-deploy@v0
