@@ -8,6 +8,7 @@ on:
   pull_request:
     branches:
       - main
+      - fix/firestore-rules-deduplicate-email-lock-20261219
   workflow_dispatch:
 
 permissions:
