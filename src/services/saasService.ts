@@ -160,6 +160,21 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     if (input.isEdit) {
       await updateDoc(ref, base);
     } else {
+      // Re-check against the authoritative server immediately before creating a
+      // license. The UI performs the same check for an early, friendly warning.
+      const existingByEmail = await getDocsFromServer(
+        query(
+          collection(db, 'tenantLicenses'),
+          where('ownerEmail', '==', base.ownerEmail),
+          limit(2),
+        ),
+      );
+      if (!existingByEmail.empty) {
+        const existingStoreId = existingByEmail.docs[0].id;
+        throw new Error(
+          `A tenant license already exists for ${base.ownerEmail} (${existingStoreId}). Duplicate authorization is blocked.`,
+        );
+      }
       await setDoc(ref, {
         storeId: input.storeId.trim(),
         ...base,
