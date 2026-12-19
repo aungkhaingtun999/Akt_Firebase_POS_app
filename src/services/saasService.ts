@@ -160,6 +160,19 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     }
 
     if (input.isEdit) {
+      // Owner email changes must use a separately reviewed recovery workflow.
+      // A normal edit must never bypass the immutable per-email authorization lock.
+      const currentLicense = await getDocFromServer(ref);
+      if (!currentLicense.exists()) {
+        throw new Error('Cannot edit a tenant license that no longer exists.');
+      }
+      const currentOwnerEmail = normalizeTenantEmail(currentLicense.data().ownerEmail);
+      const requestedOwnerEmail = normalizeTenantEmail(base.ownerEmail);
+      if (!currentOwnerEmail || currentOwnerEmail !== requestedOwnerEmail) {
+        throw new Error(
+          'Owner Google Email cannot be changed in a normal license edit. Use the reviewed tenant email recovery process.',
+        );
+      }
       await updateDoc(ref, base);
     } else {
       // Re-check against the authoritative server immediately before creating a
