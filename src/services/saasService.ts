@@ -172,22 +172,37 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       base.ownerEmail = currentLicense.data().ownerEmail;
       await updateDoc(ref, base);
     } else {
-      // Re-check against the authoritative server immediately before creating a
-      // license. The UI performs the same check for an early, friendly warning.
-      const allExistingLicenses = await getDocsFromServer(
-        collection(db, 'tenantLicenses'),
-      );
+      // Use bounded exact-match lookups only; do not download the full
+      // tenantLicenses collection for each App Owner approval.
+      // Legacy mixed-case/whitespace records are handled by the explicit
+      // paginated audit/recovery workflow, never by an unbounded UI query.
       const normalizedEmail = normalizeTenantEmail(base.ownerEmail);
-      const existingByEmail = findLicenseByNormalizedEmail(
-        allExistingLicenses.docs.map((licenseDoc) => ({
-          id: licenseDoc.id,
-          ownerEmail: licenseDoc.data().ownerEmail,
-        })),
-        normalizedEmail,
-      );
-      if (existingByEmail) {
+      const [normalizedMatches, exactMatches] = await Promise.all([
+        getDocsFromServer(query(
+          collection(db, 'tenantLicenses'),
+          where('ownerEmailNormalized', '==', normalizedEmail),
+          limit(2),
+        )),
+        getDocsFromServer(query(
+          collection(db, 'tenantLicenses'),
+          where('ownerEmail', '==', normalizedEmail),
+          limit(2),
+        )),
+      ]);
+      const matchedIds = new Set([
+        ...normalizedMatches.docs,
+        ...exactMatches.docs,
+      ].filter((licenseDoc) =>
+        normalizeTenantEmail(licenseDoc.data().ownerEmail) === normalizedEmail,
+      ).map((licenseDoc) => licenseDoc.id));
+      if ([...matchedIds].some((existingId) => existingId !== input.storeId.trim())) {
         throw new Error(
-          `A tenant license already exists for ${normalizedEmail} (${existingByEmail.id}). Duplicate authorization is blocked.`,
+          `A tenant license already exists for ${normalizedEmail}. Duplicate authorization is blocked.`,
+        );
+      }
+      if (matchedIds.size > 1) {
+        throw new Error(
+          `Multiple legacy tenant licenses match ${normalizedEmail}. App Owner review is required.`,
         );
       }
       // A deterministic per-email lock document makes this check atomic:
