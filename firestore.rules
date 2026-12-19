@@ -190,7 +190,8 @@ service cloud.firestore {
 
     function isValidTenantLicense(data, storeId) {
       return data.keys().hasAll(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['storeId', 'ownerEmail', 'ownerEmailLockId', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'ownerEmail', 'ownerEmailNormalized', 'ownerEmailLockId', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
+        && (!('ownerEmailNormalized' in data) || (data.ownerEmailNormalized is string && data.ownerEmailNormalized == data.ownerEmail.lower()))
         && (!('ownerEmailLockId' in data) || (data.ownerEmailLockId is string && data.ownerEmailLockId.size() >= 6 && data.ownerEmailLockId.size() <= 240 && data.ownerEmailLockId.matches('[a-f0-9]+')))
         && data.storeId == storeId
         && isValidId(data.storeId)
