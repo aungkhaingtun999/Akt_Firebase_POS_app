@@ -19,7 +19,7 @@ function requireVerifiedEmail(request: CallableRequest<unknown>): string {
     throw new HttpsError("permission-denied", "A verified Google email is required.");
   }
   const email = normalizeEmail(request.auth.token.email);
-  if (!email || email.length > 120 || !/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(email)) {
+  if (!email || email.length > 120 || email.includes(" ") || email.includes("\t") || !email.includes("@") || email.lastIndexOf(".") < email.indexOf("@") + 2) {
     throw new HttpsError("permission-denied", "A valid verified account email is required.");
   }
   return email;
