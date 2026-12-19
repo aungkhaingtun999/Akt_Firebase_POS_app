@@ -8,13 +8,14 @@ on:
   pull_request:
     branches:
       - main
+      - fix/firestore-rules-deduplicate-email-lock-20261219
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-exe-build
+  group: windows-exe-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
