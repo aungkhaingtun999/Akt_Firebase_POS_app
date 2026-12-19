@@ -52,12 +52,23 @@ function asSafeLicense(id: string, data: DocumentData) {
  * License + email lock are committed atomically.
  */
 export const initializeTenantTrialLicense = onCall(
+  // Bound concurrent function instances until production traffic/cost is measured.
+  { maxInstances: 2 },
   async (request) => {
     if (!request.auth) {
       throw new HttpsError("unauthenticated", "Sign in before initializing a Trial license.");
     }
 
     const uid = request.auth.uid;
+    const firebaseClaims = request.auth.token.firebase as
+      | { sign_in_provider?: unknown }
+      | undefined;
+    if (firebaseClaims?.sign_in_provider !== "google.com") {
+      throw new HttpsError(
+        "failed-precondition",
+        "Sign in with Google before requesting a Trial license.",
+      );
+    }
     const verifiedEmail = normalizeEmail(request.auth.token.email);
     if (request.auth.token.email_verified !== true || !verifiedEmail) {
       throw new HttpsError(
