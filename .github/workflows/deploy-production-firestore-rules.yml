@@ -1,0 +1,55 @@
+name: Deploy Production Firestore Rules (Named Database)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_production_database_id:
+        description: "Type the exact Production Firestore Database ID to authorize this deployment"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-firestore-rules-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-rules:
+    if: ${{ github.ref == 'refs/heads/main' && inputs.confirm_production_database_id == 'ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Verify target database configuration
+        shell: bash
+        run: |
+          node -e "const c=require('./firebase.json'); const x=c.firestore; if(!Array.isArray(x) || x.length!==1 || x[0].database!=='ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa' || x[0].rules!=='firestore.rules') process.exit(1); console.log('Target database configuration verified.')"
+
+      - name: Verify Firebase credentials
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          test -n "$FIREBASE_SERVICE_ACCOUNT" || { echo "Missing FIREBASE_SERVICE_ACCOUNT secret"; exit 1; }
+          node -e "JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)"
+
+      - name: Authenticate Firebase CLI
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        shell: bash
+        run: |
+          umask 077
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/firebase-service-account.json"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-service-account.json" >> "$GITHUB_ENV"
+
+      - name: Deploy ONLY Firestore Rules to the named Production database
+        run: |
+          npx --yes firebase-tools deploy --only firestore:rules --project gen-lang-client-0297552690 --config firebase.json --non-interactive
+
+      - name: Remove temporary credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/firebase-service-account.json"
