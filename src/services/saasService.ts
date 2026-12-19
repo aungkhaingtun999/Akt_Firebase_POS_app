@@ -25,7 +25,7 @@ import {
   initializeTenantTrialLicenseCallable,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
-import { normalizeTenantEmail, tenantEmailLockId, findLicenseByNormalizedEmail, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail.js';
+import { normalizeTenantEmail, tenantEmailLockId, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail.js';
 import { SAAS_PLANS, isPlatformAdminEmail } from '../lib/saas';
 import type {
   SignupRequest,
