@@ -85,23 +85,37 @@ export const initializeTenantTrialLicense = onCall(
     const lockRef = firestore.collection("tenantLicenseEmailLocks").doc(emailLockId);
     const licenseRef = firestore.collection("tenantLicenses").doc(uid);
 
-    // Legacy licenses may predate locks or contain mixed-case/space-padded emails.
-    // Scan server-side only; never grant customers tenantLicenses list access.
-    const allLicenses = await firestore.collection("tenantLicenses").get();
-    const legacyMatch = allLicenses.docs.find((licenseDoc) =>
+    // Bounded exact-match compatibility checks only. Never scan the full
+    // tenantLicenses collection during customer login: legacy casing/whitespace
+    // variants must be handled by the separately initiated, paginated audit.
+    const [normalizedIndexMatches, exactLegacyMatches] = await Promise.all([
+      firestore.collection("tenantLicenses")
+        .where("ownerEmailNormalized", "==", verifiedEmail)
+        .limit(2)
+        .get(),
+      firestore.collection("tenantLicenses")
+        .where("ownerEmail", "==", verifiedEmail)
+        .limit(2)
+        .get(),
+    ]);
+    const matchingIds = new Set([
+      ...normalizedIndexMatches.docs,
+      ...exactLegacyMatches.docs,
+    ].filter((licenseDoc) =>
       normalizeEmail(licenseDoc.get("ownerEmail")) === verifiedEmail,
-    );
+    ).map((licenseDoc) => licenseDoc.id));
 
-    if (legacyMatch && legacyMatch.id !== uid) {
+    if ([...matchingIds].some((storeId) => storeId !== uid)) {
       throw new HttpsError(
         "already-exists",
         "This Google owner email is already assigned to another shop. Contact the App Owner; no second Trial was created.",
       );
     }
-
-    if (legacyMatch && legacyMatch.id === uid) {
-      const existing = legacyMatch.data();
-      return { created: false, license: asSafeLicense(legacyMatch.id, existing) };
+    if (matchingIds.size > 1) {
+      throw new HttpsError(
+        "failed-precondition",
+        "Multiple legacy licenses match this Google owner email. App Owner review is required.",
+      );
     }
 
     const result = await firestore.runTransaction(async (transaction) => {
@@ -142,6 +156,12 @@ export const initializeTenantTrialLicense = onCall(
       if (licenseSnapshot.exists) {
         const existingEmail = normalizeEmail(licenseSnapshot.get("ownerEmail"));
         if (existingEmail === verifiedEmail) {
+          // Adopt this same-UID legacy license into the lock system atomically.
+          transaction.create(lockRef, {
+            ownerEmail: verifiedEmail,
+            storeId: uid,
+            createdAt: FieldValue.serverTimestamp(),
+          });
           return { created: false, license: asSafeLicense(uid, licenseSnapshot.data()!) };
         }
         throw new HttpsError(
