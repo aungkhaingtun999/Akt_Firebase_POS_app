@@ -255,6 +255,11 @@ function NexoraWorkspace() {
           && preApprovedLicense.expiresAtMs > Date.now()
         ) {
           setActiveStoreId(preApprovedLicense.id);
+        } else if (userEmail.trim().toLowerCase() === 'aungkhaingtun1@gmail.com') {
+          // Aung must enter the pre-existing Starter Shop only. Never fall back
+          // to the Google UID workspace or create a blank replacement store.
+          setAccessDeniedMsg('The existing Starter Shop could not be verified for this Google account. No new store was created. Please contact the App Owner to verify the Starter license email and store ID.');
+          return;
         }
         discoverySucceeded = true;
       } finally {
@@ -743,12 +748,14 @@ function NexoraWorkspace() {
           <h2 className="text-base font-semibold text-slate-900">Access Restricted</h2>
           <p className="text-xs text-slate-500">{accessDeniedMsg}</p>
           <div className="flex items-center justify-center gap-2 pt-2">
-            <button
-              onClick={() => setActiveStoreId(user.uid)}
-              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
-            >
-              Open My Store
-            </button>
+            {user.email?.trim().toLowerCase() !== 'aungkhaingtun1@gmail.com' && (
+              <button
+                onClick={() => setActiveStoreId(user.uid)}
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+              >
+                Open My Store
+              </button>
+            )}
             <button
               onClick={() => void logOut()}
               className="px-4 py-2 text-xs font-medium text-slate-600 border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
