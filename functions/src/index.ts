@@ -1,5 +1,5 @@
 import { initializeApp } from "firebase-admin/app";
-import { FieldValue, getFirestore } from "firebase-admin/firestore";
+import { FieldValue, getFirestore, type DocumentData } from "firebase-admin/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 
 initializeApp();
@@ -29,7 +29,7 @@ function cleanStoreName(value: unknown): string {
   return value.trim().slice(0, MAX_STORE_NAME_LENGTH) || "NEXORA Store";
 }
 
-function asSafeLicense(id: string, data: FirebaseFirestore.DocumentData) {
+function asSafeLicense(id: string, data: DocumentData) {
   return {
     id,
     storeId: id,
@@ -102,7 +102,19 @@ export const initializeTenantTrialLicense = onCall(
       if (lockSnapshot.exists) {
         const lockedStoreId = String(lockSnapshot.get("storeId") ?? "");
         if (lockedStoreId === uid) {
+          if (normalizeEmail(lockSnapshot.get("ownerEmail")) !== verifiedEmail) {
+            throw new HttpsError(
+              "failed-precondition",
+              "The existing shop lock does not match the verified owner email. App Owner review is required.",
+            );
+          }
           if (licenseSnapshot.exists) {
+            if (normalizeEmail(licenseSnapshot.get("ownerEmail")) !== verifiedEmail) {
+              throw new HttpsError(
+                "failed-precondition",
+                "The existing shop license does not match the verified owner email. App Owner review is required.",
+              );
+            }
             return { created: false, license: asSafeLicense(uid, licenseSnapshot.data()!) };
           }
           throw new HttpsError(
