@@ -1,0 +1,32 @@
+name: Legacy Tenant Email Lock Backfill Tests
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - feature/production-email-lock-backfill-safe-20261219
+
+permissions:
+  contents: read
+
+jobs:
+  backfill-safety-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Functions dependencies
+        working-directory: functions
+        run: npm install --no-audit --no-fund
+      - name: Test backfill safety invariants
+        working-directory: functions
+        run: node --test scripts/backfill-legacy-tenant-email-locks.test.js
+      - name: Typecheck and build Functions
+        working-directory: functions
+        run: |
+          npm run typecheck
+          npm run build
