@@ -1818,7 +1818,6 @@ service cloud.firestore {
 )
         && incoming().keys().hasOnly(['ownerEmail', 'storeId', 'createdAt'])
         && incoming().ownerEmail is string
-        && incoming().ownerEmail == authEmailLower() == false
         && incoming().storeId is string
         && isValidId(incoming().storeId)
         && incoming().createdAt == request.time
