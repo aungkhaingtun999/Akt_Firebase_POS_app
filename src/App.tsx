@@ -244,22 +244,28 @@ function NexoraWorkspace() {
         const invitedStore = urlStore
           ? list.find((inv) => inv.storeId === urlStore && inv.status === 'active')
           : undefined;
-        if (invitedStore) {
-          setActiveStoreId(invitedStore.storeId);
-        } else if (
+        const isAungStarterOwner =
+          userEmail.trim().toLowerCase() === 'aungkhaingtun1@gmail.com';
+        const hasValidStarterLicense =
           preApprovedLicense
           && preApprovedLicense.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
           && preApprovedLicense.plan === 'starter'
           && preApprovedLicense.status === 'active'
           && preApprovedLicense.monthlyFee > 0
-          && preApprovedLicense.expiresAtMs > Date.now()
-        ) {
+          && preApprovedLicense.expiresAtMs > Date.now();
+
+        if (isAungStarterOwner) {
+          // Aung must always enter the exact pre-approved Starter tenant.
+          // Ignore URL-selected or other invited workspaces for this account.
+          if (!hasValidStarterLicense) {
+            setAccessDeniedMsg('The existing Starter Shop could not be verified for this Google account. No new store was created. Please contact the App Owner to verify the Starter license email and store ID.');
+            return;
+          }
           setActiveStoreId(preApprovedLicense.id);
-        } else if (userEmail.trim().toLowerCase() === 'aungkhaingtun1@gmail.com') {
-          // Aung must enter the pre-existing Starter Shop only. Never fall back
-          // to the Google UID workspace or create a blank replacement store.
-          setAccessDeniedMsg('The existing Starter Shop could not be verified for this Google account. No new store was created. Please contact the App Owner to verify the Starter license email and store ID.');
-          return;
+        } else if (invitedStore) {
+          setActiveStoreId(invitedStore.storeId);
+        } else if (hasValidStarterLicense) {
+          setActiveStoreId(preApprovedLicense.id);
         }
         discoverySucceeded = true;
       } finally {
