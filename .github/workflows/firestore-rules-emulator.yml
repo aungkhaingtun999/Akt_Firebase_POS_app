@@ -8,6 +8,7 @@ on:
   push:
     branches:
       - fix/firestore-rules-deduplicate-email-lock-20261219
+      - audit/tenant-license-email-readonly-20261219
   workflow_dispatch:
 
 permissions:
