@@ -4,6 +4,7 @@ import {
   normalizeTenantEmail,
   countDuplicateRequestEmails,
   findLicenseByNormalizedEmail,
+  assertTenantOwnerEmailUnchanged,
 } from '../src/lib/tenantEmail.js';
 
 test('normalizes email casing and surrounding whitespace', () => {
@@ -45,4 +46,24 @@ test('finds legacy license emails with uppercase letters and surrounding whitesp
 
 test('does not match an empty email to legacy empty fields', () => {
   assert.equal(findLicenseByNormalizedEmail([{ ownerEmail: ' ' }], '  '), undefined);
+});
+
+test('allows an existing tenant owner email to remain unchanged after normalization', () => {
+  assert.doesNotThrow(() =>
+    assertTenantOwnerEmailUnchanged(' Owner@Example.com ', 'owner@example.COM'),
+  );
+});
+
+test('blocks changing an existing tenant owner email through normal license edit', () => {
+  assert.throws(
+    () => assertTenantOwnerEmailUnchanged('owner@example.com', 'new-owner@example.com'),
+    /reviewed tenant email recovery process/,
+  );
+});
+
+test('blocks changing a missing legacy owner email through normal license edit', () => {
+  assert.throws(
+    () => assertTenantOwnerEmailUnchanged('', 'new-owner@example.com'),
+    /reviewed tenant email recovery process/,
+  );
 });
