@@ -94,6 +94,7 @@ import {
   fetchSignupRequestsFromServer,
   fetchTenantLicense,
   fetchTenantLicenseFromServer,
+  findPreApprovedLicenseByEmail,
 } from './services/saasService';
 import { fetchMyMemberRecord, fetchMyStoreInvites } from './services/userControlService';
 import type {
@@ -227,13 +228,36 @@ function NexoraWorkspace() {
   useEffect(() => {
     if (!authReady || !uid || !userEmail) return;
     let active = true;
-    fetchMyStoreInvites(userEmail).then((list) => {
+    const discoverWorkspaces = async () => {
+      const [list, preApprovedLicense] = await Promise.all([
+        fetchMyStoreInvites(userEmail),
+        findPreApprovedLicenseByEmail(userEmail),
+      ]);
       if (!active) return;
       setInvites(list);
+
       const urlStore = new URLSearchParams(window.location.search).get('store');
-      if (urlStore && list.some((inv) => inv.storeId === urlStore && inv.status === 'active')) {
-        setActiveStoreId(urlStore);
+      const invitedStore = urlStore
+        ? list.find((inv) => inv.storeId === urlStore && inv.status === 'active')
+        : undefined;
+      if (invitedStore) {
+        setActiveStoreId(invitedStore.storeId);
+        return;
       }
+
+      // Prefer the existing active paid tenant assigned to this verified owner email.
+      // This prevents accidentally creating a second workspace under the Google UID.
+      if (
+        preApprovedLicense
+        && preApprovedLicense.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
+        && preApprovedLicense.status === 'active'
+        && preApprovedLicense.monthlyFee > 0
+      ) {
+        setActiveStoreId(preApprovedLicense.id);
+      }
+    };
+    void discoverWorkspaces().catch((error) => {
+      console.warn('Could not discover the pre-approved tenant workspace:', error);
     });
     return () => {
       active = false;
@@ -435,6 +459,55 @@ function NexoraWorkspace() {
           if (loadedStore.lockEnabled && loadedStore.adminPinHash) setIsLocked(true);
           if (!isLicenseBlocked(lic, userEmail)) {
             attachListeners(uid, 'owner');
+          }
+          return;
+        }
+
+        // A pre-approved tenant owner signs in with Google UID, while the
+        // existing store document is keyed by the App Owner's tenant store ID.
+        // Verify ownership against the tenant license before treating this as Owner.
+        const tenantLicense = await fetchTenantLicense(activeStoreId);
+        if (!active) return;
+        const isLicensedTenantOwner =
+          tenantLicense?.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
+          && tenantLicense.status === 'active'
+          && tenantLicense.monthlyFee > 0;
+        if (isLicensedTenantOwner) {
+          const storeDocRef = doc(db, 'stores', activeStoreId);
+          const storeSnap = !syncManager.isEffectivelyOnline()
+            ? await getDocFromCache(storeDocRef)
+            : await getDoc(storeDocRef).catch(() => getDocFromCache(storeDocRef));
+          if (!active) return;
+          if (!storeSnap.exists()) {
+            setAccessDeniedMsg('The approved tenant license exists, but its store workspace is missing. Existing tenant data was not changed.');
+            return;
+          }
+          const loadedStore = {
+            id: storeSnap.id,
+            ...(storeSnap.data() as Omit<StoreSettings, 'id'>),
+          };
+          setStoreLicense(tenantLicense);
+          syncManager.setSyncAuthorized(
+            isTenantSyncAuthorized(tenantLicense, userEmail),
+            'Cloud sync is pending App Owner authorization. Working in local-only mode.',
+          );
+          setAccountRole('owner');
+          setAccountMember(null);
+          setStore(loadedStore);
+          saveWorkspaceCache({
+            uid,
+            email: userEmail,
+            storeId: activeStoreId,
+            store: loadedStore,
+            license: tenantLicense,
+            accountRole: 'owner',
+            accountMember: null,
+            invites,
+          });
+          if (loadedStore.language) setLang(loadedStore.language);
+          if (loadedStore.lockEnabled && loadedStore.adminPinHash) setIsLocked(true);
+          if (!isLicenseBlocked(tenantLicense, userEmail)) {
+            attachListeners(activeStoreId, 'owner');
           }
           return;
         }
