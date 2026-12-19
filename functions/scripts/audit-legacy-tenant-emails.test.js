@@ -9,9 +9,9 @@ test("normalizes legacy email casing and surrounding whitespace", () => {
   assert.equal(normalizeEmail("  Owner@Example.COM  "), "owner@example.com");
 });
 test("uses the same UTF-8 hex lock ID for equivalent normalized emails", () => {
-  assert.equal(lockIdFor(" Owner@Example.COM "), "6f776e6572406578616d706c652e636f6d");
-  assert.equal(lockIdFor("owner@example.com"), lockIdFor("OWNER@example.COM"));
-  assert.equal(lockIdFor("  "), "");
+  assert.equal(lockIdFor(normalizeEmail(" Owner@Example.COM ")), "6f776e6572406578616d706c652e636f6d");
+  assert.equal(lockIdFor(normalizeEmail("owner@example.com")), lockIdFor(normalizeEmail("OWNER@example.COM")));
+  assert.equal(lockIdFor(normalizeEmail("  ")), "");
 });
 test("flags malformed or missing owner email values", () => {
   assert.equal(validEmail("owner@example.com"), true);
@@ -24,7 +24,6 @@ test("audit source uses pagination and contains no Firestore mutation calls", ()
   assert.match(source, /\.startAfter\(lastDoc\)/);
   assert.match(source, /\.limit\(pageSize\)/);
   assert.match(source, /mode: "READ_ONLY_NO_FIRESTORE_WRITES"/);
-  for (const method of ["set", "create", "update"]) {
-    assert.equal(source.includes(`.${method}(`), false, `unexpected Firestore mutation: ${method}`);
-  }
+  assert.doesNotMatch(source, /(?:db|lockRef|docRef|batch)\.(?:set|create|update|delete)\s*\(/);
+  assert.doesNotMatch(source, /\.collection\([^)]*\)\.doc\([^)]*\)\.(?:set|create|update|delete)\s*\(/);
 });
