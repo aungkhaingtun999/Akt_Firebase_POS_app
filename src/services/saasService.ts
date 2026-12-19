@@ -135,6 +135,7 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
   try {
     const base: Record<string, unknown> = {
       ownerEmail: input.ownerEmail.trim().toLowerCase().slice(0, 120),
+      ownerEmailNormalized: normalizeTenantEmail(input.ownerEmail),
       storeName: input.storeName.trim().slice(0, 120) || 'Tenant Store',
       plan: input.plan,
       status: input.status,
