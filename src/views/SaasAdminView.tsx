@@ -247,6 +247,25 @@ export function SaasAdminView({
   };
 
   const openApproveRequestModal = (req: SignupRequest, presetPlan: SubscriptionPlan = 'trial') => {
+    const normalizedEmail = req.ownerEmail.trim().toLowerCase();
+    const existingLicense = licenses.find(
+      (license) => license.ownerEmail.trim().toLowerCase() === normalizedEmail,
+    );
+    const alreadyApprovedRequest = signupRequests.find(
+      (request) =>
+        request.id !== req.id &&
+        request.ownerEmail.trim().toLowerCase() === normalizedEmail &&
+        request.status === 'approved',
+    );
+    if (existingLicense || alreadyApprovedRequest) {
+      setErrorMsg(
+        existingLicense
+          ? `Cannot approve: ${normalizedEmail} already has a tenant license (${existingLicense.storeId}).`
+          : `Cannot approve: ${normalizedEmail} already has an approved sign-up request.`,
+      );
+      return;
+    }
+    setErrorMsg('');
     setEditing(null);
     setApprovingRequest(req);
     setStoreId(generateStoreId());
@@ -359,6 +378,32 @@ export function SaasAdminView({
   const handleSaveLicense = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!storeId.trim() || !ownerEmail.trim() || !storeName.trim()) return;
+
+    const normalizedEmail = ownerEmail.trim().toLowerCase();
+    if (!editing) {
+      const existingLicense = licenses.find(
+        (license) =>
+          license.storeId !== storeId.trim() &&
+          license.ownerEmail.trim().toLowerCase() === normalizedEmail,
+      );
+      const alreadyApprovedRequest = approvingRequest
+        ? signupRequests.find(
+            (request) =>
+              request.id !== approvingRequest.id &&
+              request.ownerEmail.trim().toLowerCase() === normalizedEmail &&
+              request.status === 'approved',
+          )
+        : undefined;
+      if (existingLicense || alreadyApprovedRequest) {
+        setErrorMsg(
+          existingLicense
+            ? `Blocked: ${normalizedEmail} already has a tenant license (${existingLicense.storeId}). One Gmail can only have one tenant authorization.`
+            : `Blocked: ${normalizedEmail} already has an approved sign-up request.`,
+        );
+        return;
+      }
+    }
+
     const expMs = new Date(`${expiryDate}T23:59:59`).getTime();
     const safeExpMs = Number.isFinite(expMs) ? expMs : Date.now() + 30 * 86400000;
 
