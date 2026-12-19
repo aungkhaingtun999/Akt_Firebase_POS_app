@@ -26,8 +26,13 @@ jobs:
           node --version
           npm --version
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Install dependencies and generate npm lockfile
+        run: npm install --no-audit --no-fund
+
+      - name: Validate generated npm lockfile
+        shell: pwsh
+        run: |
+          if (-not (Test-Path package-lock.json)) { throw "npm did not generate package-lock.json" }
 
       - name: Build web bundle
         run: npm run build
