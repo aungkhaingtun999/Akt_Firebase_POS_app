@@ -27,7 +27,7 @@ jobs:
           npm --version
 
       - name: Install dependencies and generate npm lockfile
-        run: npm install --no-audit --no-fund
+        run: npm install --no-audit --no-fund --verbose
 
       - name: Validate generated npm lockfile
         shell: pwsh
