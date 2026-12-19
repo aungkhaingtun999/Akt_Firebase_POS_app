@@ -282,16 +282,16 @@ export async function findPreApprovedLicenseByEmail(
     const matches = snap.docs.map(
       (d) => ({ id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) }),
     );
-    // If an email has multiple historical/trial records, select the active paid
-    // tenant rather than whichever document Firestore happens to return first.
-    matches.sort((a, b) => {
-      const aPaidActive = a.status === 'active' && a.monthlyFee > 0 ? 1 : 0;
-      const bPaidActive = b.status === 'active' && b.monthlyFee > 0 ? 1 : 0;
-      if (aPaidActive !== bPaidActive) return bPaidActive - aPaidActive;
-      if (a.status !== b.status) return a.status === 'active' ? -1 : 1;
-      return (b.monthlyFee || 0) - (a.monthlyFee || 0);
-    });
-    return matches[0] ?? null;
+    // This recovery path is intentionally scoped to the Starter Shop.
+    // Never guess between multiple active Starter tenants for one owner email.
+    const activeStarterMatches = matches.filter(
+      (license) =>
+        license.plan === 'starter'
+        && license.status === 'active'
+        && license.monthlyFee > 0
+        && license.ownerEmail?.trim().toLowerCase() === email,
+    );
+    return activeStarterMatches.length === 1 ? activeStarterMatches[0] : null;
   } catch (error) {
     console.warn('Could not check pre-approved license:', error);
     return null;
