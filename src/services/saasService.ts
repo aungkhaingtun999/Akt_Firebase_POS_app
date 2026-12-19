@@ -170,6 +170,9 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
         currentLicense.data().ownerEmail,
         base.ownerEmail,
       );
+      // Preserve the exact stored value for legacy casing/whitespace records;
+      // Rules enforce byte-for-byte immutability on every license update.
+      base.ownerEmail = currentLicense.data().ownerEmail;
       await updateDoc(ref, base);
     } else {
       // Re-check against the authoritative server immediately before creating a
@@ -229,7 +232,9 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     if (
       error instanceof Error &&
       (error.message.includes('Duplicate authorization is blocked') ||
-        error.message.includes('already has a tenant license'))
+        error.message.includes('already has a tenant license') ||
+        error.message.includes('Owner Google Email cannot be changed') ||
+        error.message.includes('Cannot edit a tenant license that no longer exists'))
     ) {
       throw error;
     }
