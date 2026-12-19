@@ -1,0 +1,36 @@
+name: Firestore Rules Emulator Tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches:
+      - fix/firestore-rules-deduplicate-email-lock-20261219
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firestore-rules-emulator-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  firestore-rules-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install test-only tools
+        run: npm install --no-save --package-lock=false --no-audit --no-fund firebase-tools @firebase/rules-unit-testing
+      - name: Run Firestore Rules Emulator tests
+        run: npx firebase emulators:exec --only firestore --project demo-nexora-email-lock --config firebase.rules-test.json "node --test tests/firestore-rules.test.mjs"
