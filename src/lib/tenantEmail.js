@@ -21,3 +21,14 @@ export function findLicenseByNormalizedEmail(licenses, email) {
     (license) => normalizeTenantEmail(license?.ownerEmail) === normalizedEmail,
   );
 }
+
+/** Reject normal edits that would move an existing tenant authorization to another email. */
+export function assertTenantOwnerEmailUnchanged(existingEmail, requestedEmail) {
+  const existing = normalizeTenantEmail(existingEmail);
+  const requested = normalizeTenantEmail(requestedEmail);
+  if (!existing || existing !== requested) {
+    throw new Error(
+      'Owner Google Email cannot be changed in a normal license edit. Use the reviewed tenant email recovery process.',
+    );
+  }
+}
