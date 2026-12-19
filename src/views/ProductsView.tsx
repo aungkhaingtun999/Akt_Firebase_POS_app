@@ -18,6 +18,7 @@ import { exportToCsv, formatMoney, formatNumber } from '../lib/format';
 import { t } from '../lib/i18n';
 import { useLocalProductImages } from '../lib/localMediaStore';
 import { useReadOnly } from '../lib/readOnly';
+import { PRODUCT_UNIT_GROUPS, isPresetUnit } from '../lib/units';
 import {
   removeCategory,
   removeProduct,
@@ -65,6 +66,7 @@ export function ProductsView({
   const [saving, setSaving] = useState(false);
   const [catName, setCatName] = useState('');
   const [catNameMm, setCatNameMm] = useState('');
+  const [customUnitMode, setCustomUnitMode] = useState(false);
 
   const [form, setForm] = useState({
     sku: '',
@@ -102,6 +104,7 @@ export function ProductsView({
     setPendingImageFile(null);
     setPendingPreviewUrl(null);
     setImageError('');
+    setCustomUnitMode(false);
     setForm({
       sku: `SKU-${Math.floor(1000 + Math.random() * 9000)}`,
       barcode: '',
@@ -126,6 +129,7 @@ export function ProductsView({
     setPendingImageFile(null);
     setPendingPreviewUrl(null);
     setImageError('');
+    setCustomUnitMode(!isPresetUnit(p.unit));
     setForm({
       sku: p.sku,
       barcode: p.barcode ?? '',
@@ -540,13 +544,45 @@ export function ProductsView({
               </div>
               <div>
                 <label className="block text-slate-600 mb-1">Unit *</label>
-                <input
-                  required
-                  value={form.unit}
-                  onChange={(e) => setForm({ ...form, unit: e.target.value })}
-                  placeholder="pcs, box, kg"
+                <select
+                  value={customUnitMode ? '__custom__' : form.unit}
+                  onChange={(e) => {
+                    if (e.target.value === '__custom__') {
+                      setCustomUnitMode(true);
+                      if (isPresetUnit(form.unit)) setForm({ ...form, unit: '' });
+                    } else {
+                      setCustomUnitMode(false);
+                      setForm({ ...form, unit: e.target.value });
+                    }
+                  }}
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
-                />
+                >
+                  {PRODUCT_UNIT_GROUPS.map((group) => (
+                    <optgroup
+                      key={group.id}
+                      label={lang === 'my' ? `${group.labelMm} (${group.label})` : group.label}
+                    >
+                      {group.options.map((u) => (
+                        <option key={u.value} value={u.value}>
+                          {u.value} — {lang === 'my' ? `${u.labelMm} (${u.label})` : `${u.label} (${u.labelMm})`}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                  <option value="__custom__">
+                    {lang === 'my' ? 'အခြား ယူနစ် ထည့်ရန် (Custom)' : 'Custom unit...'}
+                  </option>
+                </select>
+                {customUnitMode && (
+                  <input
+                    required
+                    maxLength={32}
+                    value={form.unit}
+                    onChange={(e) => setForm({ ...form, unit: e.target.value })}
+                    placeholder="e.g. carton-24, bundle-10"
+                    className="mt-1.5 w-full px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs"
+                  />
+                )}
               </div>
               <div>
                 <label className="block text-slate-600 mb-1">Cost Price *</label>

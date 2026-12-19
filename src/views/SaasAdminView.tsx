@@ -10,6 +10,7 @@ import {
   Download,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   UserCheck,
@@ -74,6 +75,23 @@ function msToDateInput(ms: number): string {
   ).padStart(2, '0')}`;
 }
 
+function generateStoreId(): string {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  const bytes = new Uint8Array(12);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let suffix = '';
+  for (let i = 0; i < bytes.length; i++) {
+    suffix += alphabet[bytes[i] % alphabet.length];
+  }
+  return `store_${suffix.slice(0, 6)}_${suffix.slice(6)}`;
+}
+
 export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewProps) {
   const confirmAction = useCriticalAction();
   const [tab, setTab] = useState<'tenants' | 'payments' | 'plans'>('tenants');
@@ -105,6 +123,7 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
   const [maxUsers, setMaxUsers] = useState('5');
   const [expiryDate, setExpiryDate] = useState(msToDateInput(Date.now() + 30 * 86400000));
   const [syncEnabled, setSyncEnabled] = useState(false);
+  const [copiedStoreId, setCopiedStoreId] = useState(false);
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -166,7 +185,8 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
 
   const openCreateModal = () => {
     setEditing(null);
-    setStoreId('');
+    setStoreId(generateStoreId());
+    setCopiedStoreId(false);
     setOwnerEmail('');
     setStoreName('');
     setContactPhone('');
@@ -897,15 +917,60 @@ export function SaasAdminView({ licenses, payments, adminEmail }: SaasAdminViewP
             </div>
             <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div className="sm:col-span-2">
-                <label className="block text-slate-600 mb-1">Store ID (Firebase UID) *</label>
-                <input
-                  required
-                  disabled={Boolean(editing)}
-                  value={storeId}
-                  onChange={(e) => setStoreId(e.target.value)}
-                  placeholder="Copied from renter's screen"
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono disabled:opacity-60"
-                />
+                <label className="block text-slate-600 mb-1">
+                  Store ID {editing ? '(Locked)' : '(Auto-Generated)'} *
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    required
+                    disabled={Boolean(editing)}
+                    value={storeId}
+                    onChange={(e) => setStoreId(e.target.value)}
+                    placeholder="store_xxxxxx_xxxxxx"
+                    className="flex-1 min-w-0 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono disabled:opacity-60"
+                  />
+                  {!editing && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStoreId(generateStoreId());
+                        setCopiedStoreId(false);
+                      }}
+                      title="Generate a new Store ID"
+                      className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg shrink-0 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Regenerate</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!storeId.trim()) return;
+                      try {
+                        await navigator.clipboard.writeText(storeId.trim());
+                        setCopiedStoreId(true);
+                        setTimeout(() => setCopiedStoreId(false), 1800);
+                      } catch {
+                        // ignore clipboard errors
+                      }
+                    }}
+                    title="Copy Store ID"
+                    className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg shrink-0 cursor-pointer"
+                  >
+                    {copiedStoreId ? (
+                      <Check className="w-3.5 h-3.5 text-teal-700" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span className="hidden sm:inline">{copiedStoreId ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+                {!editing && (
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    Automatically generated. Keep this ID or replace it with the renter&apos;s Firebase UID if linking an existing account.
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-slate-600 mb-1">Store Name *</label>
