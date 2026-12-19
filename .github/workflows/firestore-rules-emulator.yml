@@ -2,7 +2,9 @@ name: Firestore Rules Emulator Tests
 
 on:
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      - fix/firestore-rules-deduplicate-email-lock-20261219
   push:
     branches:
       - fix/firestore-rules-deduplicate-email-lock-20261219
