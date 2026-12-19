@@ -1,0 +1,40 @@
+name: Legacy Tenant Email Audit Tests
+
+on:
+  pull_request:
+    branches:
+      - main
+      - feature/trial-email-lock-backend-20261219
+  push:
+    branches:
+      - feature/legacy-tenant-email-audit-readonly-20261219
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: legacy-email-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit-script-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Functions dependencies
+        working-directory: functions
+        run: npm install --no-audit --no-fund
+      - name: Test read-only audit helpers and safety invariants
+        working-directory: functions
+        run: node --test scripts/audit-legacy-tenant-emails.test.js
+      - name: Typecheck and build Functions
+        working-directory: functions
+        run: |
+          npm run typecheck
+          npm run build
