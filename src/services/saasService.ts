@@ -22,6 +22,7 @@ import {
   commitOfflineSafe,
   db,
   handleFirestoreError,
+  initializeTenantTrialLicenseCallable,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
 import { normalizeTenantEmail, tenantEmailLockId, findLicenseByNormalizedEmail, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail.js';
@@ -78,26 +79,16 @@ export async function ensureTenantTrialLicense(params: {
         return preApproved;
       }
     }
-    const trialExpiresAtMs = Date.now() + 14 * DAY_MS;
-    const payload = {
-      storeId,
-      ownerEmail: ownerEmail.trim().toLowerCase().slice(0, 120),
-      storeName: storeName.trim().slice(0, 120) || 'NEXORA Store',
-      plan: 'trial' as const,
-      status: 'trial' as const,
-      monthlyFee: 0,
-      maxProducts: SAAS_PLANS.trial.maxProducts,
-      maxUsers: SAAS_PLANS.trial.maxUsers,
-      expiresAtMs: trialExpiresAtMs,
-      syncEnabled: false,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    await commitOfflineSafe(setDoc(ref, payload), 'Initialize trial license');
-    return {
-      id: storeId,
-      ...payload,
-    };
+    // New Trial issuance is an online-only trusted backend operation.
+    // Never queue a license write in IndexedDB: the backend derives owner identity
+    // from the verified Firebase Auth token and atomically creates the email lock.
+    if (!syncManager.isEffectivelyOnline()) {
+      return null;
+    }
+    const response = await initializeTenantTrialLicenseCallable(storeName);
+    const license = response.license as Omit<TenantLicense, 'id'>;
+    return { id: storeId, ...license };
+
   } catch (error) {
     console.warn('Could not load/init tenant license:', error);
     return null;
