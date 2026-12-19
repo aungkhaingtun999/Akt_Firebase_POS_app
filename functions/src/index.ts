@@ -51,7 +51,6 @@ function asSafeLicense(id: string, data: DocumentData) {
  * License + email lock are committed atomically.
  */
 export const initializeTenantTrialLicense = onCall(
-  { enforceAppCheck: true },
   async (request) => {
     if (!request.auth) {
       throw new HttpsError("unauthenticated", "Sign in before initializing a Trial license.");
