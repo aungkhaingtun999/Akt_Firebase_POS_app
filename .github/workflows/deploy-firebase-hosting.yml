@@ -40,7 +40,21 @@ jobs:
           test -s dist/manifest.webmanifest
           test -s dist/sw.js
 
+      - name: Check Firebase deployment credentials
+        id: firebase-auth
+        shell: bash
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          if [ -n "$FIREBASE_SERVICE_ACCOUNT" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Website build passed, but deployment was skipped because FIREBASE_SERVICE_ACCOUNT is not configured."
+          fi
+
       - name: Deploy to Firebase Hosting
+        if: steps.firebase-auth.outputs.available == 'true'
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
