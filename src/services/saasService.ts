@@ -24,7 +24,7 @@ import {
   handleFirestoreError,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
-import { normalizeTenantEmail, findLicenseByNormalizedEmail, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail.js';
+import { normalizeTenantEmail, tenantEmailLockId, findLicenseByNormalizedEmail, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail.js';
 import { SAAS_PLANS, isPlatformAdminEmail } from '../lib/saas';
 import type {
   SignupRequest,
@@ -196,10 +196,10 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       // A deterministic per-email lock document makes this check atomic:
       // concurrent App Owner approvals for the same normalized email cannot
       // both create a tenant license.
-      const emailKey = Array.from(
-        new TextEncoder().encode(String(base.ownerEmail)),
-        (byte) => byte.toString(16).padStart(2, '0'),
-      ).join('');
+      const emailKey = tenantEmailLockId(base.ownerEmail);
+      if (!emailKey) {
+        throw new Error('A valid owner email is required before creating a tenant license.');
+      }
       base.ownerEmailLockId = emailKey;
       const emailLockRef = doc(db, 'tenantLicenseEmailLocks', emailKey);
       await runTransaction(db, async (transaction) => {
