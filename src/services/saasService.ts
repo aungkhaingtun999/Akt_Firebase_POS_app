@@ -183,6 +183,7 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
         new TextEncoder().encode(String(base.ownerEmail)),
         (byte) => byte.toString(16).padStart(2, '0'),
       ).join('');
+      base.ownerEmailLockId = emailKey;
       const emailLockRef = doc(db, 'tenantLicenseEmailLocks', emailKey);
       await runTransaction(db, async (transaction) => {
         const [lockSnap, licenseSnap] = await Promise.all([
