@@ -147,6 +147,7 @@ function NexoraWorkspace() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [activeStoreId, setActiveStoreId] = useState<string | null>(null);
+  const [workspaceDiscoveryReady, setWorkspaceDiscoveryReady] = useState(false);
   const [invites, setInvites] = useState<StoreInvite[]>([]);
   const [store, setStore] = useState<StoreSettings | null>(null);
   const [accessDeniedMsg, setAccessDeniedMsg] = useState<string | null>(null);
@@ -228,32 +229,38 @@ function NexoraWorkspace() {
   useEffect(() => {
     if (!authReady || !uid || !userEmail) return;
     let active = true;
+    setWorkspaceDiscoveryReady(false);
     const discoverWorkspaces = async () => {
-      const [list, preApprovedLicense] = await Promise.all([
-        fetchMyStoreInvites(userEmail),
-        findPreApprovedLicenseByEmail(userEmail),
-      ]);
-      if (!active) return;
-      setInvites(list);
+      try {
+        const [list, preApprovedLicense] = await Promise.all([
+          fetchMyStoreInvites(userEmail),
+          findPreApprovedLicenseByEmail(userEmail),
+        ]);
+        if (!active) return;
+        setInvites(list);
 
-      const urlStore = new URLSearchParams(window.location.search).get('store');
-      const invitedStore = urlStore
-        ? list.find((inv) => inv.storeId === urlStore && inv.status === 'active')
-        : undefined;
-      if (invitedStore) {
-        setActiveStoreId(invitedStore.storeId);
-        return;
-      }
+        const urlStore = new URLSearchParams(window.location.search).get('store');
+        const invitedStore = urlStore
+          ? list.find((inv) => inv.storeId === urlStore && inv.status === 'active')
+          : undefined;
+        if (invitedStore) {
+          setActiveStoreId(invitedStore.storeId);
+          return;
+        }
 
-      // Prefer the existing active paid tenant assigned to this verified owner email.
-      // This prevents accidentally creating a second workspace under the Google UID.
-      if (
-        preApprovedLicense
-        && preApprovedLicense.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
-        && preApprovedLicense.status === 'active'
-        && preApprovedLicense.monthlyFee > 0
-      ) {
-        setActiveStoreId(preApprovedLicense.id);
+        // Prefer the existing active paid tenant assigned to this verified owner email.
+        // This prevents accidentally creating a second workspace under the Google UID.
+        if (
+          preApprovedLicense
+          && preApprovedLicense.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
+          && preApprovedLicense.status === 'active'
+          && preApprovedLicense.monthlyFee > 0
+        ) {
+          setActiveStoreId(preApprovedLicense.id);
+        }
+      } finally {
+        // Do not bootstrap the UID-keyed workspace until tenant discovery completes.
+        if (active) setWorkspaceDiscoveryReady(true);
       }
     };
     void discoverWorkspaces().catch((error) => {
@@ -360,7 +367,7 @@ function NexoraWorkspace() {
 
   // Load store + verify membership role before attaching collection listeners
   useEffect(() => {
-    if (!authReady || !uid || !activeStoreId || !ownerSecurityReady || !twoFactorVerified) {
+    if (!authReady || !uid || !activeStoreId || !workspaceDiscoveryReady || !ownerSecurityReady || !twoFactorVerified) {
       setStore(null);
       return;
     }
@@ -592,7 +599,7 @@ function NexoraWorkspace() {
       active = false;
       for (const u of unsubscribers) u();
     };
-  }, [authReady, uid, userEmail, activeStoreId, user?.displayName, licenseCheckTick, ownerSecurityReady, twoFactorVerified]);
+  }, [authReady, uid, userEmail, activeStoreId, user?.displayName, licenseCheckTick, ownerSecurityReady, twoFactorVerified, workspaceDiscoveryReady]);
 
   // Compute effective operator role & permissions (supports local POS PIN switch)
   const effectiveRole: EffectiveRole = activeOperator
