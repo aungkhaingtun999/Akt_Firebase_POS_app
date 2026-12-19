@@ -289,6 +289,7 @@ export async function findPreApprovedLicenseByEmail(
         license.plan === 'starter'
         && license.status === 'active'
         && license.monthlyFee > 0
+        && license.expiresAtMs > Date.now()
         && license.ownerEmail?.trim().toLowerCase() === email,
     );
     if (activeStarterMatches.length > 1) {
