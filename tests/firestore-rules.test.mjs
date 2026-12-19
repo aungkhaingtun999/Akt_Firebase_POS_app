@@ -264,3 +264,101 @@ test("cashier retains transaction read and sale creation access but cannot edit 
     updatedAt: serverTimestamp()
   }));
 });
+
+
+test("licensed Starter owner can read the existing store and transaction history", async () => {
+  const storeId = "existing_starter_shop";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "tenantLicenses", storeId), {
+      storeId,
+      ownerEmail: OWNER_EMAIL,
+      ownerEmailLockId: LOCK_ID,
+      storeName: "Existing Starter Shop",
+      plan: "starter",
+      status: "active",
+      monthlyFee: 25000,
+      maxProducts: 1000,
+      maxUsers: 5,
+      expiresAtMs: Date.now() + 86400000,
+      syncEnabled: true,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
+    await setDoc(doc(db, "stores", storeId), {
+      ownerId: storeId,
+      name: "Existing Starter Shop"
+    });
+    await setDoc(doc(db, "stores", storeId, "sales", "sale_existing_001"), {
+      ownerId: storeId,
+      invoiceNo: "INV-001",
+      total: 12500
+    });
+  });
+
+  const ownerDb = env.authenticatedContext("existing-owner-uid", {
+    email: OWNER_EMAIL,
+    email_verified: true
+  }).firestore();
+  await assertSucceeds(getDoc(doc(ownerDb, "stores", storeId)));
+  await assertSucceeds(getDoc(doc(ownerDb, "stores", storeId, "sales", "sale_existing_001")));
+});
+
+test("verified non-owner cannot read another tenant store or transaction history", async () => {
+  const storeId = "existing_starter_shop";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "tenantLicenses", storeId), {
+      storeId,
+      ownerEmail: OWNER_EMAIL,
+      ownerEmailLockId: LOCK_ID,
+      storeName: "Existing Starter Shop",
+      plan: "starter",
+      status: "active",
+      monthlyFee: 25000,
+      maxProducts: 1000,
+      maxUsers: 5,
+      expiresAtMs: Date.now() + 86400000,
+      syncEnabled: true,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
+    await setDoc(doc(db, "stores", storeId), { ownerId: storeId, name: "Existing Starter Shop" });
+    await setDoc(doc(db, "stores", storeId, "sales", "sale_existing_001"), { ownerId: storeId });
+  });
+
+  const otherDb = env.authenticatedContext("unrelated-uid", {
+    email: "other@example.com",
+    email_verified: true
+  }).firestore();
+  await assertFails(getDoc(doc(otherDb, "stores", storeId)));
+  await assertFails(getDoc(doc(otherDb, "stores", storeId, "sales", "sale_existing_001")));
+});
+
+test("existing active cashier member keeps read access to store transaction records", async () => {
+  const storeId = "existing_starter_shop";
+  const memberEmail = "cashier@example.com";
+  const memberId = "cashier_example_com";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "stores", storeId), { ownerId: storeId, name: "Existing Starter Shop" });
+    await setDoc(doc(db, "stores", storeId, "members", memberId), {
+      ownerId: storeId,
+      email: memberEmail,
+      displayName: "Existing Cashier",
+      role: "cashier",
+      status: "active",
+      permissions: {},
+      maxDiscountPct: 0,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
+    await setDoc(doc(db, "stores", storeId, "sales", "sale_existing_002"), { ownerId: storeId });
+  });
+
+  const cashierDb = env.authenticatedContext("cashier-uid", {
+    email: memberEmail,
+    email_verified: true
+  }).firestore();
+  await assertSucceeds(getDoc(doc(cashierDb, "stores", storeId, "sales", "sale_existing_002")));
+});
