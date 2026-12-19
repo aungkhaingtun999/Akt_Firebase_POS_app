@@ -6,6 +6,9 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -16,24 +19,42 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
+          cache: npm
+
+      - name: Verify build environment
+        run: |
+          node --version
+          npm --version
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Build web bundle
         run: npm run build
 
-      - name: Install Electron packager
-        run: npm install --no-save electron electron-builder
-
       - name: Package Windows Installer & Portable EXE
-        run: npx electron-builder --win --publish never
+        run: npm run build:exe --if-present
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Verify EXE outputs
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path release -Filter *.exe -File -ErrorAction SilentlyContinue
+          if (-not $files) {
+            throw "No Windows .exe files were produced in release/."
+          }
+          $files | Select-Object Name, Length | Format-Table -AutoSize
+          $installer = $files | Where-Object { $_.Name -like '*Setup*.exe' }
+          $portable = $files | Where-Object { $_.Name -like '*Portable*.exe' }
+          if (-not $installer) { throw "Windows installer EXE is missing." }
+          if (-not $portable) { throw "Portable EXE is missing." }
 
       - name: Upload Windows EXE artifacts
         uses: actions/upload-artifact@v4
         with:
           name: NEXORA-ERP-POS-Windows-EXE
-          path: |
-            release/*.exe
+          path: release/*.exe
           if-no-files-found: error
+          retention-days: 14
