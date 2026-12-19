@@ -174,6 +174,7 @@ export const initializeTenantTrialLicense = onCall(
       const license = {
         storeId: uid,
         ownerEmail: verifiedEmail,
+        ownerEmailNormalized: verifiedEmail,
         storeName: requestedStoreName,
         plan: "trial",
         status: "trial",
