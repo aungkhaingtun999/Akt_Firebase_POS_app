@@ -82,7 +82,7 @@ async function main() {
     }
 
     const lockResults = [];
-    const lockRefs = lockDocs.map(d => db.collection(LICENSES).doc(String(d.get("storeId") || "")));
+    const lockRefs = lockDocs\n      .map(d => String(d.get("storeId") || ""))\n      .filter(Boolean)\n      .map(storeId => db.collection(LICENSES).doc(storeId));
     const referencedLicenses = await getByRefs(db, lockRefs);
     const referencedById = new Map(referencedLicenses.map(d => [d.id, d]));
 
