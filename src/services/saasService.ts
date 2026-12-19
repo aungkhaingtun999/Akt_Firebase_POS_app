@@ -66,7 +66,13 @@ export async function ensureTenantTrialLicense(params: {
       }
     }
     if (snap.exists()) {
-      return { id: snap.id, ...(snap.data() as Omit<TenantLicense, 'id'>) };
+      const existing = { id: snap.id, ...(snap.data() as Omit<TenantLicense, 'id'>) };
+      if (normalizeTenantEmail(existing.ownerEmail) !== normalizeTenantEmail(ownerEmail)) {
+        throw new Error(
+          'The existing tenant license email does not match the signed-in Google account. App Owner review is required; no new workspace was created.',
+        );
+      }
+      return existing;
     }
     // Platform admin's own store doesn't need a restricting trial license
     if (isPlatformAdminEmail(ownerEmail)) {
