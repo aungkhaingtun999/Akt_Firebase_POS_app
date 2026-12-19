@@ -1,0 +1,39 @@
+name: Trial Backend Typecheck
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - feature/trial-email-lock-backend-20261219
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trial-backend-typecheck-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  functions-typecheck:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: functions
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: functions/package-lock.json
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Typecheck Functions
+        run: npm run typecheck
+      - name: Build Functions
+        run: npm run build
