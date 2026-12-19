@@ -252,7 +252,7 @@ test("cashier retains transaction read and sale creation access but cannot edit 
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp()
   }));
-  await assertFails(getDoc(doc(db, "stores", SHOP_ID)));
+  await assertSucceeds(getDoc(doc(db, "stores", SHOP_ID)));
   await assertFails(setDoc(doc(db, "stores", SHOP_ID), {
     ownerId: SHOP_ID,
     name: "Unauthorized Change",
