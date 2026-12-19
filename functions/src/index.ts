@@ -2,8 +2,10 @@ import { initializeApp } from "firebase-admin/app";
 import { FieldPath, getFirestore } from "firebase-admin/firestore";
 import { HttpsError, onCall, type CallableRequest } from "firebase-functions/v2/https";
 
-initializeApp();
-const db = getFirestore();
+const adminApp = initializeApp();
+// Match the exact named Firestore database used by the browser client.
+const FIRESTORE_DATABASE_ID = "ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa";
+const db = getFirestore(adminApp, FIRESTORE_DATABASE_ID);
 const PAGE_SIZE = 100;
 const MAX_PAGE_TOKEN_LENGTH = 256;
 
