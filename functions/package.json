@@ -1,0 +1,9 @@
+{
+  "name": "nexora-production-functions",
+  "private": true,
+  "main": "lib/index.js",
+  "engines": { "node": "22" },
+  "scripts": { "build": "tsc -p tsconfig.json", "typecheck": "tsc --noEmit -p tsconfig.json" },
+  "dependencies": { "firebase-admin": "^13.6.0", "firebase-functions": "^6.5.0" },
+  "devDependencies": { "typescript": "^5.8.3" }
+}
