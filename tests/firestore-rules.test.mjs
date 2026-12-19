@@ -243,7 +243,15 @@ test("existing verified Starter owner can update allowed shop settings without r
 test("cashier retains transaction read and sale creation access but cannot edit owner settings", async () => {
   await seedExistingShop();
   const db = cashierDb();
-  await assertSucceeds(getDoc(doc(db, "stores", SHOP_ID, "sales", "sale_history_001")));
+  const historyRef = doc(db, "stores", SHOP_ID, "sales", "sale_history_001");
+  await assertSucceeds(getDoc(historyRef));
+  const history = (await getDoc(historyRef)).data();
+  await assertSucceeds(setDoc(doc(db, "stores", SHOP_ID, "sales", "cashier_sale_002"), {
+    ...history,
+    invoiceNo: "INV-002",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
   await assertFails(getDoc(doc(db, "stores", SHOP_ID)));
   await assertFails(setDoc(doc(db, "stores", SHOP_ID), {
     ownerId: SHOP_ID,
