@@ -68,8 +68,17 @@ service cloud.firestore {
         );
     }
 
+    function isLicensedTenantOwner(storeId) {
+      return hasAuthEmail()
+        && exists(licensePath(storeId))
+        && get(licensePath(storeId)).data.ownerEmail == authEmailLower()
+        && get(licensePath(storeId)).data.status in ['trial', 'active']
+        && get(licensePath(storeId)).data.expiresAtMs > request.time.toMillis();
+    }
+
     function isStoreOwner(storeId) {
-      return isVerified() && request.auth.uid == storeId;
+      return isVerified()
+        && (request.auth.uid == storeId || isLicensedTenantOwner(storeId));
     }
 
     function memberPath(storeId) {
