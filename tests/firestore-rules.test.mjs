@@ -41,7 +41,7 @@ function license(storeId, lockId = LOCK_ID) {
 }
 
 function adminDb() {
-  return env.authenticatedContext(ADMIN_EMAIL, { email_verified: true }).firestore();
+  return env.authenticatedContext("platform-admin-test-uid", { email: ADMIN_EMAIL, email_verified: true }).firestore();
 }
 
 before(async () => {
