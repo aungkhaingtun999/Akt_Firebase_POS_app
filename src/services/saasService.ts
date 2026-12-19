@@ -212,6 +212,13 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       });
     }
   } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('Duplicate authorization is blocked') ||
+        error.message.includes('already has a tenant license'))
+    ) {
+      throw error;
+    }
     handleFirestoreError(
       error,
       input.isEdit ? OperationType.UPDATE : OperationType.CREATE,
