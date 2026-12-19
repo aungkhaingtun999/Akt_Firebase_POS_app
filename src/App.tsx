@@ -451,13 +451,28 @@ function NexoraWorkspace() {
     const bootstrap = async () => {
       try {
         if (activeStoreId === uid) {
-          const loadedStore = await ensureStoreExists(uid, user?.displayName);
-          if (!active) return;
+          // Verify or atomically issue the tenant license before creating any
+          // cloud workspace documents. This prevents a duplicate-email account
+          // from leaving a second Store/Warehouse/Category behind.
+          const requestedStoreName = user?.displayName
+            ? `${user.displayName.trim().slice(0, 100)} Store`
+            : 'NEXORA Store';
           const lic = await ensureTenantTrialLicense({
             storeId: uid,
-            storeName: loadedStore.name,
+            storeName: requestedStoreName,
             ownerEmail: userEmail,
           });
+          if (!active) return;
+          // A null license is allowed only for the Platform Admin's own workspace.
+          // For customers, fail closed: do not create or queue a new workspace
+          // until the trusted backend confirms the email lock/license.
+          if (!lic && !isPlatformAdmin) {
+            setAccessDeniedMsg(
+              'Your tenant license could not be verified or issued. Connect to the internet or contact the App Owner. No new cloud workspace was created.',
+            );
+            return;
+          }
+          const loadedStore = await ensureStoreExists(uid, user?.displayName);
           if (!active) return;
           setStoreLicense(lic);
           syncManager.setSyncAuthorized(
