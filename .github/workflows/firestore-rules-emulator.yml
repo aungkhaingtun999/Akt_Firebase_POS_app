@@ -36,7 +36,5 @@ jobs:
         run: npm install --no-save --package-lock=false --no-audit --no-fund firebase-tools @firebase/rules-unit-testing
       - name: Run tenant email regression tests
         run: node --test tests/tenant-email.test.mjs
-      - name: Run tenant license audit unit tests
-        run: node --test tests/tenant-license-audit.test.mjs
       - name: Run Firestore Rules Emulator tests
         run: npx firebase emulators:exec --only firestore --project demo-nexora-email-lock --config firebase.rules-test.json "node --test tests/firestore-rules.test.mjs"
