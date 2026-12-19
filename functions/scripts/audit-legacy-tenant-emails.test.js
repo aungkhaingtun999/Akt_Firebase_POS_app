@@ -18,12 +18,13 @@ test("flags malformed or missing owner email values", () => {
   assert.equal(validEmail("not-an-email"), false);
   assert.equal(validEmail(""), false);
 });
-test("audit source uses pagination and contains no Firestore write operations", () => {
+test("audit source uses pagination and contains no Firestore mutation calls", () => {
   const source = fs.readFileSync(path.join(__dirname, "audit-legacy-tenant-emails.js"), "utf8");
   assert.match(source, /\.orderBy\(FieldPath\.documentId\(\)\)/);
   assert.match(source, /\.startAfter\(lastDoc\)/);
   assert.match(source, /\.limit\(pageSize\)/);
   assert.match(source, /mode: "READ_ONLY_NO_FIRESTORE_WRITES"/);
-  assert.doesNotMatch(source, /\.\s*(set|create|update)\s*\(/);
-  assert.doesNotMatch(source, /db\.collection\([^\n]*\)\.delete\s*\(/);
+  for (const method of ["set", "create", "update", "delete"]) {
+    assert.equal(source.includes(`.${method}(`), false, `unexpected Firestore mutation: ${method}`);
+  }
 });
