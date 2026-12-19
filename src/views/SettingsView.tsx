@@ -17,6 +17,7 @@ import { useCriticalAction } from '../components/CriticalActionModal';
 import { useSyncState } from '../components/SyncStatusControl';
 import { generateSaltHex, hashSecret, verifySecret } from '../lib/crypto';
 import { PAYMENT_METHOD_LABELS } from '../lib/format';
+import { useReadOnly } from '../lib/readOnly';
 import { formatRelativeSyncTime, syncManager } from '../lib/syncManager';
 import { generateRecoveryCodes } from '../lib/totp';
 import { toggleStoreLock, updateStoreAdminPin } from '../services/erpAdvancedService';
@@ -55,6 +56,7 @@ export function SettingsView({
   onSaved,
 }: SettingsViewProps) {
   const confirmAction = useCriticalAction();
+  const readOnly = useReadOnly();
   const syncState = useSyncState();
   const [newRecoveryCodes, setNewRecoveryCodes] = useState<string[] | null>(null);
   const [copiedRecovery, setCopiedRecovery] = useState(false);
@@ -87,6 +89,7 @@ export function SettingsView({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     const safeTax = Math.max(0, Math.min(50, Number(taxRate) || 0));
     const financialChanged =
       currency !== store.currency ||
@@ -139,7 +142,7 @@ export function SettingsView({
 
   const handleAddWarehouse = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!whCode.trim() || !whName.trim()) return;
+    if (readOnly || !whCode.trim() || !whName.trim()) return;
     await saveWarehouse(store.id, {
       code: whCode,
       name: whName,
@@ -153,6 +156,7 @@ export function SettingsView({
 
   const handleSavePassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     setSecMsg('');
     setSecErr('');
     if (newPin.trim().length < 4) {
@@ -246,6 +250,7 @@ export function SettingsView({
   };
 
   const handleToggleLock = async (next: boolean) => {
+    if (readOnly) return;
     setLockEnabled(next);
     if (!store.adminPinHash) return;
     await toggleStoreLock(store.id, next);
@@ -260,17 +265,23 @@ export function SettingsView({
             <h2 className="text-sm font-semibold text-slate-900">Store Profile & ERP Configuration</h2>
             <p className="text-xs text-slate-500">Printed on receipts and applied across POS checkout.</p>
           </div>
-          <button
-            type="submit"
-            disabled={saving}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
-          >
-            <Save className="w-3.5 h-3.5" />
-            <span>{saving ? 'Saving...' : 'Save Changes'}</span>
-          </button>
+          {readOnly ? (
+            <span className="px-2.5 py-1 text-[11px] font-medium text-slate-600 bg-slate-100 border border-slate-200 rounded-md">
+              Read-Only Mode
+            </span>
+          ) : (
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{saving ? 'Saving...' : 'Save Changes'}</span>
+            </button>
+          )}
         </div>
 
-        <div className="p-6 space-y-6 text-xs">
+        <fieldset disabled={readOnly} className="p-6 space-y-6 text-xs disabled:opacity-75">
           {savedMsg && (
             <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg">
               {savedMsg}
@@ -361,7 +372,7 @@ export function SettingsView({
               ))}
             </div>
           </div>
-        </div>
+        </fieldset>
       </form>
 
       <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-xs">
@@ -381,15 +392,17 @@ export function SettingsView({
             </div>
           ))}
         </div>
-        <form onSubmit={handleAddWarehouse} className="grid grid-cols-1 sm:grid-cols-4 gap-2">
-          <input required value={whCode} onChange={(e) => setWhCode(e.target.value)} placeholder="Code (e.g. MDY)" className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
-          <input required value={whName} onChange={(e) => setWhName(e.target.value)} placeholder="Warehouse Name" className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg" />
-          <input value={whLoc} onChange={(e) => setWhLoc(e.target.value)} placeholder="City / Address" className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg" />
-          <button type="submit" className="inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer">
-            <Plus className="w-3.5 h-3.5" />
-            <span>Add Branch</span>
-          </button>
-        </form>
+        {!readOnly && (
+          <form onSubmit={handleAddWarehouse} className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+            <input required value={whCode} onChange={(e) => setWhCode(e.target.value)} placeholder="Code (e.g. MDY)" className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
+            <input required value={whName} onChange={(e) => setWhName(e.target.value)} placeholder="Warehouse Name" className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg" />
+            <input value={whLoc} onChange={(e) => setWhLoc(e.target.value)} placeholder="City / Address" className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg" />
+            <button type="submit" className="inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer">
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add Branch</span>
+            </button>
+          </form>
+        )}
       </div>
 
       {/* Security & Password Change */}
@@ -404,7 +417,7 @@ export function SettingsView({
               </p>
             </div>
           </div>
-          {store.adminPinHash && (
+          {store.adminPinHash && !readOnly && (
             <label className="inline-flex items-center gap-2 text-slate-700 cursor-pointer shrink-0">
               <input
                 type="checkbox"
@@ -417,82 +430,90 @@ export function SettingsView({
           )}
         </div>
 
-        {secErr && (
-          <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-lg">
-            {secErr}
+        {readOnly ? (
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-slate-500">
+            Store PIN editing is disabled in App Owner Read-Only mode. Manage your Owner 2FA security below.
           </div>
-        )}
-        {secMsg && (
-          <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg">
-            {secMsg}
-          </div>
-        )}
+        ) : (
+          <>
+            {secErr && (
+              <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-lg">
+                {secErr}
+              </div>
+            )}
+            {secMsg && (
+              <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg">
+                {secMsg}
+              </div>
+            )}
 
-        <form onSubmit={handleSavePassword} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          {store.adminPinHash ? (
-            <div>
-              <label className="block text-slate-600 mb-1">Current Password / PIN *</label>
-              <input
-                required
-                type="password"
-                value={currentPin}
-                onChange={(e) => setCurrentPin(e.target.value)}
-                placeholder="Enter current PIN"
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
-              />
-            </div>
-          ) : (
-            <div className="flex items-end pb-2 text-slate-500">
-              No store lock password set yet.
-            </div>
-          )}
-          <div>
-            <label className="block text-slate-600 mb-1">New Password / PIN *</label>
-            <input
-              required
-              type="password"
-              minLength={4}
-              value={newPin}
-              onChange={(e) => setNewPin(e.target.value)}
-              placeholder="Min 4 characters"
-              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
-            />
-          </div>
-          <div>
-            <label className="block text-slate-600 mb-1">Confirm New Password *</label>
-            <input
-              required
-              type="password"
-              minLength={4}
-              value={confirmPin}
-              onChange={(e) => setConfirmPin(e.target.value)}
-              placeholder="Re-enter password"
-              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
-            />
-          </div>
-          <div className="sm:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-1">
-            <a
-              href="https://myaccount.google.com/security"
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 text-slate-500 hover:text-teal-700"
-            >
-              <span>Manage Google Sign-In account password</span>
-              <ExternalLink className="w-3 h-3" />
-            </a>
-            <button
-              type="submit"
-              disabled={secSaving}
-              className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
-            >
-              {secSaving
-                ? 'Updating...'
-                : store.adminPinHash
-                  ? 'Change Store Password'
-                  : 'Set Store Password'}
-            </button>
-          </div>
-        </form>
+            <form onSubmit={handleSavePassword} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {store.adminPinHash ? (
+                <div>
+                  <label className="block text-slate-600 mb-1">Current Password / PIN *</label>
+                  <input
+                    required
+                    type="password"
+                    value={currentPin}
+                    onChange={(e) => setCurrentPin(e.target.value)}
+                    placeholder="Enter current PIN"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+              ) : (
+                <div className="flex items-end pb-2 text-slate-500">
+                  No store lock password set yet.
+                </div>
+              )}
+              <div>
+                <label className="block text-slate-600 mb-1">New Password / PIN *</label>
+                <input
+                  required
+                  type="password"
+                  minLength={4}
+                  value={newPin}
+                  onChange={(e) => setNewPin(e.target.value)}
+                  placeholder="Min 4 characters"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Confirm New Password *</label>
+                <input
+                  required
+                  type="password"
+                  minLength={4}
+                  value={confirmPin}
+                  onChange={(e) => setConfirmPin(e.target.value)}
+                  placeholder="Re-enter password"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                />
+              </div>
+              <div className="sm:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-1">
+                <a
+                  href="https://myaccount.google.com/security"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-slate-500 hover:text-teal-700"
+                >
+                  <span>Manage Google Sign-In account password</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+                <button
+                  type="submit"
+                  disabled={secSaving}
+                  className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+                >
+                  {secSaving
+                    ? 'Updating...'
+                    : store.adminPinHash
+                      ? 'Change Store Password'
+                      : 'Set Store Password'}
+                </button>
+              </div>
+            </form>
+          </>
+        )}
       </div>
 
       {/* Owner Two-Factor Authentication (2FA) */}

@@ -62,13 +62,13 @@ export function AuditView({ logs, ownerChangeLogs = [] }: AuditViewProps) {
                   : 'text-slate-600 hover:bg-slate-50 border border-transparent'
               }`}
             >
-              Owner Critical Comments ({ownerChangeLogs.length})
+              My Critical Comments ({ownerChangeLogs.length})
             </button>
           </div>
           <p className="text-xs text-slate-500">
             {tab === 'store'
-              ? 'Immutable chronological trail of sales, stock changes, refunds, and edits.'
-              : 'Permanent governance log storing mandatory owner reason comments and before/after diffs.'}
+              ? 'Immutable trail of all users’ sales, refunds, stock adjustments, and critical reason comments.'
+              : 'Permanent personal log storing mandatory reason comments and before/after diffs you submitted.'}
           </p>
         </div>
         <div className="relative w-full sm:w-72">
@@ -116,7 +116,21 @@ export function AuditView({ logs, ownerChangeLogs = [] }: AuditViewProps) {
                       <td className="px-4 py-2.5 font-mono text-xs text-slate-500">
                         {log.entityRef || '—'}
                       </td>
-                      <td className="px-4 py-2.5 text-xs text-slate-700">{log.summary}</td>
+                      <td className="px-4 py-2.5 text-xs text-slate-700">
+                        {log.summary.startsWith('[CRITICAL]') ? (
+                          <span className="inline-flex items-start gap-1.5 text-red-800">
+                            <ShieldAlert className="w-3.5 h-3.5 text-red-700 shrink-0 mt-0.5" />
+                            <span>{log.summary}</span>
+                          </span>
+                        ) : log.summary.startsWith('[WARNING]') ? (
+                          <span className="inline-flex items-start gap-1.5 text-amber-900">
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                            <span>{log.summary}</span>
+                          </span>
+                        ) : (
+                          log.summary
+                        )}
+                      </td>
                     </tr>
                   ))
                 )}
@@ -141,7 +155,7 @@ export function AuditView({ logs, ownerChangeLogs = [] }: AuditViewProps) {
                 {filteredOwnerLogs.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="py-12 text-center text-xs text-slate-500">
-                      No critical owner actions recorded yet.
+                      No critical or warning actions recorded yet.
                     </td>
                   </tr>
                 ) : (

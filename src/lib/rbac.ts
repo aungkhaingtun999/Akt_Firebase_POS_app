@@ -191,6 +191,8 @@ export function canAccessRoute(
       return perms.products;
     case 'inventory':
       return perms.inventory;
+    case 'barcodes':
+      return perms.products || perms.inventory;
     case 'pricing':
       return perms.pricing;
     case 'purchases':

@@ -16,6 +16,7 @@ import {
   todayIsoDate,
 } from '../lib/format';
 import { t } from '../lib/i18n';
+import { useReadOnly } from '../lib/readOnly';
 import type {
   AppRoute,
   LanguageCode,
@@ -43,6 +44,7 @@ export function DashboardView({
   onSelectSale,
   onSeedSample,
 }: DashboardViewProps) {
+  const readOnly = useReadOnly();
   const [seeding, setSeeding] = useState(false);
 
   const metrics = useMemo(() => {
@@ -123,7 +125,7 @@ export function DashboardView({
 
   return (
     <div className="space-y-6">
-      {!store.sampleSeeded && products.length === 0 && (
+      {!readOnly && !store.sampleSeeded && products.length === 0 && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
             <h2 className="text-base font-semibold text-slate-900">
@@ -300,12 +302,14 @@ export function DashboardView({
             <p className="text-xs text-slate-500">
               Head to the POS Terminal to ring up your first customer sale.
             </p>
-            <button
-              onClick={() => onNavigate('pos')}
-              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
-            >
-              Open POS Terminal
-            </button>
+            {!readOnly && (
+              <button
+                onClick={() => onNavigate('pos')}
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
+              >
+                Open POS Terminal
+              </button>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto">

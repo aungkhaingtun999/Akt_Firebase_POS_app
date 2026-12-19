@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import { LockOpen, Printer, Square } from 'lucide-react';
+import { useCriticalAction } from '../components/CriticalActionModal';
 import { formatMoney, formatTimestamp } from '../lib/format';
+import { useReadOnly } from '../lib/readOnly';
 import { closeShift, openShift } from '../services/erpAdvancedService';
 import type { Sale, Shift, StoreSettings } from '../types/erp';
 
@@ -19,6 +21,8 @@ function getSaleTimestampMs(sale: Sale): number {
 }
 
 export function ShiftsView({ store, shifts, sales }: ShiftsViewProps) {
+  const confirmAction = useCriticalAction();
+  const readOnly = useReadOnly();
   const [openingCash, setOpeningCash] = useState('100000');
   const [actualCash, setActualCash] = useState('');
   const [closeNote, setCloseNote] = useState('');
@@ -66,6 +70,7 @@ export function ShiftsView({ store, shifts, sales }: ShiftsViewProps) {
 
   const handleOpen = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     setBusy(true);
     try {
       await openShift(store.id, Number(openingCash) || 0);
@@ -77,25 +82,46 @@ export function ShiftsView({ store, shifts, sales }: ShiftsViewProps) {
 
   const handleClose = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeShift) return;
+    if (readOnly || !activeShift) return;
+    const counted = Number(actualCash) || 0;
+    const variance = Math.round(counted - expectedCash);
+    const hasVariance = variance !== 0;
+    const check = await confirmAction({
+      severity: hasVariance ? 'critical' : 'warning',
+      title: hasVariance
+        ? 'Close Shift with Cash Variance'
+        : 'Close Register Shift & Finalize Z-Report',
+      description: hasVariance
+        ? 'Counted cash does not match expected drawer cash. Explain the over/short difference clearly before closing.'
+        : 'Closing this shift locks cash sales totals and generates the final Z-Report.',
+      target: activeShift.cashierEmail || 'Active Register Shift',
+      action: hasVariance ? 'CLOSE_SHIFT_VARIANCE' : 'CLOSE_SHIFT',
+      entity: 'shift',
+      storeId: store.id,
+      beforeAfter: `expected=${formatMoney(expectedCash, store.currency)}, counted=${formatMoney(counted, store.currency)}, variance=${variance > 0 ? '+' : ''}${formatMoney(variance, store.currency)}`,
+      confirmLabel: hasVariance ? 'Close Shift with Variance' : 'Close Shift',
+    });
+    if (!check.confirmed) return;
+
+    const finalNote = closeNote.trim() ? `${closeNote.trim()} — ${check.comment}` : check.comment;
     setBusy(true);
     try {
       await closeShift(
         store.id,
         activeShift,
         liveCashSales,
-        Number(actualCash) || 0,
-        closeNote,
+        counted,
+        finalNote,
       );
       setZReportShift({
         ...activeShift,
         status: 'closed',
         cashSalesTotal: liveCashSales,
         expectedCash,
-        actualCash: Number(actualCash) || 0,
-        variance: (Number(actualCash) || 0) - expectedCash,
+        actualCash: counted,
+        variance,
         closedAtMs: Date.now(),
-        note: closeNote,
+        note: finalNote,
       });
       setActualCash('');
       setCloseNote('');
@@ -107,6 +133,11 @@ export function ShiftsView({ store, shifts, sales }: ShiftsViewProps) {
   return (
     <div className="space-y-5">
       {!activeShift ? (
+        readOnly ? (
+          <div className="bg-white border border-slate-200 rounded-xl p-6 text-xs text-slate-500">
+            No active cash register shift is open right now. (Read-only inspection mode)
+          </div>
+        ) : (
         <form
           onSubmit={handleOpen}
           className="bg-white border border-slate-200 rounded-xl p-6 max-w-xl space-y-4 text-xs"
@@ -139,8 +170,9 @@ export function ShiftsView({ store, shifts, sales }: ShiftsViewProps) {
             <span>{busy ? 'Opening...' : 'Start Shift'}</span>
           </button>
         </form>
+        )
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <div className={readOnly ? 'grid grid-cols-1 gap-5' : 'grid grid-cols-1 lg:grid-cols-2 gap-5'}>
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-slate-900">Active Register Shift</h2>
@@ -177,6 +209,7 @@ export function ShiftsView({ store, shifts, sales }: ShiftsViewProps) {
             </div>
           </div>
 
+          {!readOnly && (
           <form
             onSubmit={handleClose}
             className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-xs"
@@ -231,6 +264,7 @@ export function ShiftsView({ store, shifts, sales }: ShiftsViewProps) {
               <span>{busy ? 'Closing...' : 'Close Shift & Generate Z-Report'}</span>
             </button>
           </form>
+          )}
         </div>
       )}
 

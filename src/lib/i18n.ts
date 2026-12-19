@@ -6,6 +6,7 @@ type TranslationKey =
   | 'nav.sales'
   | 'nav.products'
   | 'nav.inventory'
+  | 'nav.barcodes'
   | 'nav.pricing'
   | 'nav.purchases'
   | 'nav.expenses'
@@ -69,6 +70,7 @@ const dict: Record<LanguageCode, Record<TranslationKey, string>> = {
     'nav.sales': 'Sales & Refunds',
     'nav.products': 'Products',
     'nav.inventory': 'Inventory & FIFO',
+    'nav.barcodes': 'Barcode Labels',
     'nav.pricing': 'Pricing Engine',
     'nav.purchases': 'Purchases',
     'nav.expenses': 'Expenses',
@@ -131,6 +133,7 @@ const dict: Record<LanguageCode, Record<TranslationKey, string>> = {
     'nav.sales': 'အရောင်းနှင့် ပြန်အမ်း',
     'nav.products': 'ကုန်ပစ္စည်းများ',
     'nav.inventory': 'ကုန်လှောင်ရုံနှင့် FIFO',
+    'nav.barcodes': 'Barcode ထုတ်ရန်',
     'nav.pricing': 'ဈေးနှုန်းစနစ် (Pricing)',
     'nav.purchases': 'အဝယ်စာရင်း',
     'nav.expenses': 'ကုန်ကျစရိတ်များ',

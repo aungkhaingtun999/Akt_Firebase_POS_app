@@ -75,24 +75,28 @@ service cloud.firestore {
       return get(memberPath(storeId)).data.role;
     }
 
+    function isStoreWriter(storeId) {
+      return isStoreOwner(storeId) && !isPlatformAdmin();
+    }
+
     function isStoreMember(storeId) {
       return isStoreOwner(storeId) || isActiveMember(storeId) || isPlatformAdmin();
     }
 
     function isStoreOwnerOrAdmin(storeId) {
-      return isStoreOwner(storeId) || (isActiveMember(storeId) && memberRole(storeId) == 'admin');
+      return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) == 'admin');
     }
 
     function isManagerUp(storeId) {
-      return isStoreOwner(storeId) || (isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager']);
+      return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager']);
     }
 
     function canSell(storeId) {
-      return isStoreOwner(storeId) || (isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'cashier']);
+      return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'cashier']);
     }
 
     function canManageStock(storeId) {
-      return isStoreOwner(storeId) || (isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'warehouse']);
+      return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'warehouse']);
     }
 
     function optStr(data, field, maxLen) {
@@ -461,14 +465,14 @@ service cloud.firestore {
       allow create: if isValidId(inviteId)
         && isValidStoreInvite(incoming())
         && isStoreOwnerOrAdmin(incoming().storeId)
-        && (incoming().role != 'admin' || isStoreOwner(incoming().storeId))
+        && (incoming().role != 'admin' || isStoreWriter(incoming().storeId))
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidStoreInvite(incoming())
         && isValidId(inviteId)
         && isStoreOwnerOrAdmin(existing().storeId)
-        && (existing().role != 'admin' || isStoreOwner(existing().storeId))
-        && (incoming().role != 'admin' || isStoreOwner(existing().storeId))
+        && (existing().role != 'admin' || isStoreWriter(existing().storeId))
+        && (incoming().role != 'admin' || isStoreWriter(existing().storeId))
         && incoming().ownerId == existing().ownerId
         && incoming().storeId == existing().storeId
         && incoming().email == existing().email
@@ -478,7 +482,7 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'role', 'status', 'updatedAt']);
       allow delete: if isValidId(inviteId)
         && isStoreOwnerOrAdmin(existing().storeId)
-        && (existing().role != 'admin' || isStoreOwner(existing().storeId));
+        && (existing().role != 'admin' || isStoreWriter(existing().storeId));
     }
 
     // SaaS Rental Tenant Licenses (Landlord super-admin controls all upgrades/renewals/suspensions)
@@ -560,7 +564,7 @@ service cloud.firestore {
       allow get: if isValidId(storeId) && isStoreMember(storeId);
       allow list: if false;
       allow create: if isValidId(storeId)
-        && isStoreOwner(storeId)
+        && isStoreWriter(storeId)
         && isValidStore(incoming(), storeId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -571,29 +575,29 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (isStoreOwnerOrAdmin(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'receiptFooter', 'language', 'paymentAccounts', 'updatedAt']))
-          || (isStoreOwner(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['adminPinHash', 'adminPinSalt', 'lockEnabled', 'updatedAt']))
-          || (isStoreOwner(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['lockEnabled', 'updatedAt']))
-          || (isStoreOwner(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sampleSeeded', 'updatedAt']))
+          || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['adminPinHash', 'adminPinSalt', 'lockEnabled', 'updatedAt']))
+          || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['lockEnabled', 'updatedAt']))
+          || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sampleSeeded', 'updatedAt']))
         );
       allow delete: if false;
 
       // Store Members / RBAC Staff Control
       match /members/{memberId} {
         allow get: if isValidId(memberId)
-          && (isStoreOwnerOrAdmin(storeId) || (hasAuthEmail() && authEmailKey() == memberId));
-        allow list: if isStoreOwnerOrAdmin(storeId);
+          && (isStoreOwnerOrAdmin(storeId) || isPlatformAdmin() || (hasAuthEmail() && authEmailKey() == memberId));
+        allow list: if isStoreOwnerOrAdmin(storeId) || isPlatformAdmin();
         allow create: if isValidId(memberId)
           && isValidStoreMember(incoming(), storeId)
           && isStoreOwnerOrAdmin(storeId)
           && isTenantOperational(storeId)
-          && (incoming().role != 'admin' || isStoreOwner(storeId))
+          && (incoming().role != 'admin' || isStoreWriter(storeId))
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidStoreMember(incoming(), storeId)
           && isValidId(memberId)
           && isStoreOwnerOrAdmin(storeId)
-          && (existing().role != 'admin' || isStoreOwner(storeId))
-          && (incoming().role != 'admin' || isStoreOwner(storeId))
+          && (existing().role != 'admin' || isStoreWriter(storeId))
+          && (incoming().role != 'admin' || isStoreWriter(storeId))
           && incoming().ownerId == existing().ownerId
           && incoming().email == existing().email
           && incoming().createdAt == existing().createdAt
@@ -601,7 +605,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'role', 'status', 'permissions', 'maxDiscountPct', 'assignedWarehouseId', 'pinHash', 'pinSalt', 'note', 'updatedAt']);
         allow delete: if isValidId(memberId)
           && isStoreOwnerOrAdmin(storeId)
-          && (existing().role != 'admin' || isStoreOwner(storeId));
+          && (existing().role != 'admin' || isStoreWriter(storeId));
       }
 
       // Categories
@@ -806,11 +810,12 @@ service cloud.firestore {
 
       // Audit Logs (immutable; readable by managers/admins/owner)
       match /auditLogs/{logId} {
-        allow get: if isValidId(logId) && isManagerUp(storeId);
-        allow list: if isManagerUp(storeId);
+        allow get: if isValidId(logId) && (isManagerUp(storeId) || isPlatformAdmin());
+        allow list: if isManagerUp(storeId) || isPlatformAdmin();
         allow create: if isValidId(logId)
           && isValidAuditLog(incoming(), storeId)
           && isStoreMember(storeId)
+          && !isPlatformAdmin()
           && incoming().createdAt == request.time;
         allow update, delete: if false;
       }
@@ -836,8 +841,8 @@ service cloud.firestore {
 
       // Operating Expenses
       match /expenses/{expenseId} {
-        allow get: if isValidId(expenseId) && isManagerUp(storeId);
-        allow list: if isManagerUp(storeId);
+        allow get: if isValidId(expenseId) && (isManagerUp(storeId) || isPlatformAdmin());
+        allow list: if isManagerUp(storeId) || isPlatformAdmin();
         allow create: if isValidId(expenseId)
           && isValidExpense(incoming(), storeId)
           && isManagerUp(storeId)

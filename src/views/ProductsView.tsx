@@ -2,17 +2,22 @@ import { useMemo, useState } from 'react';
 import {
   Download,
   FolderPlus,
-  Package,
+  HardDrive,
+  ImagePlus,
   Pencil,
   Plus,
+  ScanBarcode,
   Search,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import { ProductImage } from '../components/ProductImage';
 import { exportToCsv, formatMoney, formatNumber } from '../lib/format';
 import { t } from '../lib/i18n';
+import { useLocalProductImages } from '../lib/localMediaStore';
+import { useReadOnly } from '../lib/readOnly';
 import {
   removeCategory,
   removeProduct,
@@ -34,6 +39,7 @@ interface ProductsViewProps {
   warehouses: Warehouse[];
   lang: LanguageCode;
   onOpenBatchImport?: () => void;
+  onOpenBarcodes?: () => void;
 }
 
 export function ProductsView({
@@ -43,8 +49,14 @@ export function ProductsView({
   warehouses,
   lang,
   onOpenBatchImport,
+  onOpenBarcodes,
 }: ProductsViewProps) {
   const confirmAction = useCriticalAction();
+  const readOnly = useReadOnly();
+  const { images: localImages, saveImage, removeImage } = useLocalProductImages(store.id);
+  const [imageError, setImageError] = useState('');
+  const [pendingImageFile, setPendingImageFile] = useState<File | null>(null);
+  const [pendingPreviewUrl, setPendingPreviewUrl] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [editing, setEditing] = useState<Product | null>(null);
@@ -85,7 +97,11 @@ export function ProductsView({
   }, [products, search, categoryFilter]);
 
   const openNew = () => {
+    if (readOnly) return;
     setEditing(null);
+    setPendingImageFile(null);
+    setPendingPreviewUrl(null);
+    setImageError('');
     setForm({
       sku: `SKU-${Math.floor(1000 + Math.random() * 9000)}`,
       barcode: '',
@@ -105,7 +121,11 @@ export function ProductsView({
   };
 
   const openEdit = (p: Product) => {
+    if (readOnly) return;
     setEditing(p);
+    setPendingImageFile(null);
+    setPendingPreviewUrl(null);
+    setImageError('');
     setForm({
       sku: p.sku,
       barcode: p.barcode ?? '',
@@ -124,12 +144,54 @@ export function ProductsView({
     setShowProductModal(true);
   };
 
+  const handleQuickLocalUpload = async (productId: string, file?: File | null) => {
+    if (!file) return;
+    setImageError('');
+    try {
+      await saveImage(productId, file);
+    } catch (err) {
+      setImageError(err instanceof Error ? err.message : 'Failed to save image locally.');
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.name.trim() || !form.sku.trim()) return;
+    if (readOnly || !form.name.trim() || !form.sku.trim()) return;
+    if (editing) {
+      const priceDiffs: string[] = [];
+      if (editing.lastCost !== form.lastCost) {
+        priceDiffs.push(
+          `cost: ${formatMoney(editing.lastCost, store.currency)} → ${formatMoney(form.lastCost, store.currency)}`,
+        );
+      }
+      if (editing.retailPrice !== form.retailPrice) {
+        priceDiffs.push(
+          `retail: ${formatMoney(editing.retailPrice, store.currency)} → ${formatMoney(form.retailPrice, store.currency)}`,
+        );
+      }
+      if (editing.wholesalePrice !== form.wholesalePrice) {
+        priceDiffs.push(
+          `wholesale: ${formatMoney(editing.wholesalePrice, store.currency)} → ${formatMoney(form.wholesalePrice, store.currency)}`,
+        );
+      }
+      if (priceDiffs.length > 0) {
+        const check = await confirmAction({
+          severity: 'warning',
+          title: `Change Prices: ${editing.name}`,
+          description: 'Updating cost or selling prices immediately affects POS checkout and profit margin reporting.',
+          target: `${editing.name} (${editing.sku})`,
+          action: 'UPDATE_PRODUCT_PRICE',
+          entity: 'product',
+          storeId: store.id,
+          beforeAfter: priceDiffs.join(' | '),
+          confirmLabel: 'Confirm Price Update',
+        });
+        if (!check.confirmed) return;
+      }
+    }
     setSaving(true);
     try {
-      await saveProduct(store.id, {
+      const savedId = await saveProduct(store.id, {
         id: editing?.id,
         sku: form.sku,
         barcode: form.barcode,
@@ -142,10 +204,15 @@ export function ProductsView({
         lastCost: form.lastCost,
         initialStock: editing ? undefined : form.initialStock,
         minStock: form.minStock,
-        imageUrl: form.imageUrl,
+        imageUrl: form.imageUrl.startsWith('data:') ? '' : form.imageUrl,
         isActive: form.isActive,
         warehouseId: warehouses.find((w) => w.isDefault)?.id ?? warehouses[0]?.id,
       });
+      if (pendingImageFile && savedId) {
+        await saveImage(savedId, pendingImageFile);
+      }
+      setPendingImageFile(null);
+      setPendingPreviewUrl(null);
       setShowProductModal(false);
     } finally {
       setSaving(false);
@@ -154,7 +221,7 @@ export function ProductsView({
 
   const handleAddCategory = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!catName.trim()) return;
+    if (readOnly || !catName.trim()) return;
     await saveCategory(store.id, { name: catName, nameMm: catNameMm });
     setCatName('');
     setCatNameMm('');
@@ -164,6 +231,20 @@ export function ProductsView({
 
   return (
     <div className="space-y-4">
+      <div className="px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl flex items-center gap-2 text-[11px] text-slate-600">
+        <HardDrive className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+        <span>
+          {lang === 'my'
+            ? 'ကုန်ပစ္စည်းပုံများကို ဤစက်ထဲ (Local IndexedDB) တွင်သာ သိမ်းဆည်းပါသည် — Server ပေါ်မတင်ပါ။'
+            : 'Product photos are stored locally on this device only (IndexedDB) — never uploaded to the server.'}
+        </span>
+      </div>
+      {imageError && (
+        <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center justify-between">
+          <span>{imageError}</span>
+          <button onClick={() => setImageError('')} className="cursor-pointer"><X className="w-3.5 h-3.5" /></button>
+        </div>
+      )}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex flex-col sm:flex-row gap-2.5 flex-1">
           <div className="relative flex-1 max-w-md">
@@ -190,14 +271,25 @@ export function ProductsView({
           </select>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            onClick={() => setShowCatModal(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <FolderPlus className="w-3.5 h-3.5" />
-            <span>Categories</span>
-          </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onOpenBarcodes && (
+            <button
+              onClick={onOpenBarcodes}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <ScanBarcode className="w-3.5 h-3.5" />
+              <span>{lang === 'my' ? 'Barcode ထုတ်' : 'Barcodes'}</span>
+            </button>
+          )}
+          {!readOnly && (
+            <button
+              onClick={() => setShowCatModal(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <FolderPlus className="w-3.5 h-3.5" />
+              <span>Categories</span>
+            </button>
+          )}
           <button
             onClick={() =>
               exportToCsv(
@@ -221,7 +313,7 @@ export function ProductsView({
             <Download className="w-3.5 h-3.5" />
             <span>{t(lang, 'common.exportCsv')}</span>
           </button>
-          {onOpenBatchImport && (
+          {!readOnly && onOpenBatchImport && (
             <button
               onClick={onOpenBatchImport}
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
@@ -230,20 +322,22 @@ export function ProductsView({
               <span>Batch Import</span>
             </button>
           )}
-          <button
-            onClick={openNew}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Add Product</span>
-          </button>
+          {!readOnly && (
+            <button
+              onClick={openNew}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add Product</span>
+            </button>
+          )}
         </div>
       </div>
 
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         {filtered.length === 0 ? (
           <div className="py-16 text-center space-y-2">
-            <Package className="w-8 h-8 text-slate-300 mx-auto" />
+            <ImagePlus className="w-8 h-8 text-slate-300 mx-auto" />
             <div className="text-sm font-medium text-slate-900">No products found</div>
             <p className="text-xs text-slate-500">Create your first SKU or load sample data from Overview.</p>
           </div>
@@ -267,22 +361,20 @@ export function ProductsView({
                   <tr key={p.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-2.5">
                       <div className="flex items-center gap-3">
-                        <div className="w-10 h-10 rounded-lg bg-slate-100 overflow-hidden flex items-center justify-center shrink-0">
-                          {p.imageUrl ? (
-                            <img
-                              src={p.imageUrl}
-                              alt={p.name}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            <Package className="w-4 h-4 text-slate-300" />
-                          )}
+                        <div className="relative w-10 h-10 rounded-lg bg-slate-100 overflow-hidden flex items-center justify-center shrink-0">
+                          <ProductImage
+                            product={p}
+                            localSrc={localImages[p.id]}
+                            iconClassName="w-4 h-4 text-slate-300"
+                          />
                         </div>
                         <div className="min-w-0">
                           <div className="text-xs font-medium text-slate-900 truncate">{p.name}</div>
                           {p.nameMm && (
                             <div className="text-[11px] text-slate-500 truncate">{p.nameMm}</div>
+                          )}
+                          {localImages[p.id] && (
+                            <div className="text-[10px] text-teal-700">Local photo</div>
                           )}
                         </div>
                       </div>
@@ -311,34 +403,63 @@ export function ProductsView({
                     </td>
                     <td className="px-4 py-2.5 text-right">
                       <div className="inline-flex items-center gap-1">
-                        <button
-                          onClick={() => openEdit(p)}
-                          aria-label="Edit product"
-                          className="p-1.5 text-slate-500 hover:text-slate-900 rounded cursor-pointer"
+                        <label
+                          title={lang === 'my' ? 'ပုံတင်မည် (Local သာ)' : 'Upload local photo (never sent to server)'}
+                          className="p-1.5 text-teal-700 hover:bg-teal-50 rounded cursor-pointer"
                         >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={async () => {
-                            const check = await confirmAction({
-                              severity: 'critical',
-                              title: `Delete Product: ${p.name}`,
-                              description: 'Removing this product hides it permanently from POS and catalog lists. Past invoices keep their historical record.',
-                              target: `${p.name} (${p.sku})`,
-                              action: 'DELETE_PRODUCT',
-                              entity: 'product',
-                              storeId: store.id,
-                              beforeAfter: `stock=${p.stock} ${p.unit}, retail=${p.retailPrice} → DELETED`,
-                              confirmLabel: 'Delete Product',
-                            });
-                            if (!check.confirmed) return;
-                            void removeProduct(store.id, p);
-                          }}
-                          aria-label="Delete product"
-                          className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                          <ImagePlus className="w-3.5 h-3.5" />
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={(e) => {
+                              void handleQuickLocalUpload(p.id, e.target.files?.[0]);
+                              e.target.value = '';
+                            }}
+                            className="hidden"
+                          />
+                        </label>
+                        {localImages[p.id] && (
+                          <button
+                            type="button"
+                            onClick={() => void removeImage(p.id)}
+                            title="Remove local photo"
+                            className="p-1.5 text-slate-400 hover:text-amber-700 rounded cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {!readOnly && (
+                          <>
+                            <button
+                              onClick={() => openEdit(p)}
+                              aria-label="Edit product"
+                              className="p-1.5 text-slate-500 hover:text-slate-900 rounded cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={async () => {
+                                const check = await confirmAction({
+                                  severity: 'critical',
+                                  title: `Delete Product: ${p.name}`,
+                                  description: 'Removing this product hides it permanently from POS and catalog lists. Past invoices keep their historical record.',
+                                  target: `${p.name} (${p.sku})`,
+                                  action: 'DELETE_PRODUCT',
+                                  entity: 'product',
+                                  storeId: store.id,
+                                  beforeAfter: `stock=${p.stock} ${p.unit}, retail=${p.retailPrice} → DELETED`,
+                                  confirmLabel: 'Delete Product',
+                                });
+                                if (!check.confirmed) return;
+                                void removeProduct(store.id, p);
+                              }}
+                              aria-label="Delete product"
+                              className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -488,13 +609,54 @@ export function ProductsView({
                   />
                 </div>
               )}
-              <div className="col-span-2">
-                <label className="block text-slate-600 mb-1">Image URL (optional)</label>
-                <input
-                  value={form.imageUrl}
-                  onChange={(e) => setForm({ ...form, imageUrl: e.target.value })}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
-                />
+              <div className="col-span-2 space-y-2">
+                <label className="block text-slate-600">
+                  {lang === 'my'
+                    ? 'ကုန်ပစ္စည်းပုံ တင်ရန် (ဤစက်ထဲ Local သာ သိမ်းမည် — Server ပေါ်မတင်ပါ)'
+                    : 'Local Product Photo (Saved on this device only — never uploaded to server)'}
+                </label>
+                <div className="flex items-center gap-3 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="w-14 h-14 rounded-lg bg-white border border-slate-200 overflow-hidden flex items-center justify-center shrink-0">
+                    {pendingPreviewUrl || (editing && localImages[editing.id]) || form.imageUrl ? (
+                      <img
+                        src={pendingPreviewUrl || (editing ? localImages[editing.id] : '') || form.imageUrl}
+                        alt="Preview"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <ImagePlus className="w-5 h-5 text-slate-300" />
+                    )}
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg cursor-pointer w-fit">
+                      <ImagePlus className="w-3.5 h-3.5" />
+                      <span>{lang === 'my' ? 'ပုံရွေးမည် (Local)' : 'Choose Image (Local)'}</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          if (!file.type.startsWith('image/')) {
+                            setImageError('Please select a valid image file.');
+                            return;
+                          }
+                          setPendingImageFile(file);
+                          setPendingPreviewUrl(URL.createObjectURL(file));
+                          e.target.value = '';
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+                    <span className="text-[10px] text-slate-500">
+                      {pendingImageFile
+                        ? `Ready to save locally: ${pendingImageFile.name}`
+                        : editing && localImages[editing.id]
+                          ? 'Local image saved on this device.'
+                          : 'PNG / JPG / WebP — compressed and stored in browser IndexedDB.'}
+                    </span>
+                  </div>
+                </div>
               </div>
             </div>
             <div className="px-5 py-3.5 border-t border-slate-200 flex justify-end gap-2">
@@ -564,7 +726,21 @@ export function ProductsView({
                     </div>
                     {categories.length > 1 && (
                       <button
-                        onClick={() => removeCategory(store.id, c.id)}
+                        onClick={async () => {
+                          const check = await confirmAction({
+                            severity: 'critical',
+                            title: `Delete Category: ${c.name}`,
+                            description: 'Removing this category affects product filtering and grouping across catalog and reports.',
+                            target: c.name,
+                            action: 'DELETE_CATEGORY',
+                            entity: 'category',
+                            storeId: store.id,
+                            requireKeyword: 'DELETE',
+                            confirmLabel: 'Delete Category',
+                          });
+                          if (!check.confirmed) return;
+                          void removeCategory(store.id, c.id);
+                        }}
                         className="p-1 text-slate-400 hover:text-red-700 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />

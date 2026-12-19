@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { Banknote, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { useCriticalAction } from '../components/CriticalActionModal';
 import { formatMoney } from '../lib/format';
+import { useReadOnly } from '../lib/readOnly';
 import {
   removeCustomer,
   removeSupplier,
@@ -22,6 +24,8 @@ interface CustomersViewProps {
 }
 
 export function CustomersView({ store, customers }: CustomersViewProps) {
+  const confirmAction = useCriticalAction();
+  const readOnly = useReadOnly();
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<Customer | null>(null);
   const [form, setForm] = useState({ name: '', phone: '', address: '', tier: 'retail' as CustomerTier });
@@ -47,14 +51,43 @@ export function CustomersView({ store, customers }: CustomersViewProps) {
 
   const submitForm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
+    if (editing && editing.tier !== form.tier) {
+      const check = await confirmAction({
+        severity: 'warning',
+        title: `Change Customer Tier: ${editing.name}`,
+        description: 'Changing a customer pricing tier automatically changes their eligible prices and discounts at POS.',
+        target: editing.name,
+        action: 'UPDATE_CUSTOMER_TIER',
+        entity: 'customer',
+        storeId: store.id,
+        beforeAfter: `tier: ${editing.tier} → ${form.tier}`,
+        confirmLabel: 'Confirm Tier Change',
+      });
+      if (!check.confirmed) return;
+    }
     await saveCustomer(store.id, { id: editing?.id, ...form });
     setShowForm(false);
   };
 
   const submitSettle = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!settling) return;
-    await settleCustomerBalance(store.id, settling, Number(payAmount) || 0);
+    if (readOnly || !settling) return;
+    const amount = Number(payAmount) || 0;
+    const nextBal = Math.max(0, settling.balance - amount);
+    const check = await confirmAction({
+      severity: 'warning',
+      title: `Record Customer Payment: ${settling.name}`,
+      description: 'Confirm the payment amount received before reducing the customer receivable balance.',
+      target: settling.name,
+      action: 'SETTLE_CUSTOMER_BALANCE',
+      entity: 'customer',
+      storeId: store.id,
+      beforeAfter: `receivable: ${formatMoney(settling.balance, store.currency)} → ${formatMoney(nextBal, store.currency)} (-${formatMoney(amount, store.currency)})`,
+      confirmLabel: 'Confirm Payment Received',
+    });
+    if (!check.confirmed) return;
+    await settleCustomerBalance(store.id, settling, amount);
     setSettling(null);
     setPayAmount('');
   };
@@ -66,13 +99,15 @@ export function CustomersView({ store, customers }: CustomersViewProps) {
           <h2 className="text-sm font-semibold text-slate-900">Customers</h2>
           <p className="text-xs text-slate-500">Track retail, wholesale, VIP pricing tiers, and receivables.</p>
         </div>
-        <button
-          onClick={openNew}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Add Customer</span>
-        </button>
+        {!readOnly && (
+          <button
+            onClick={openNew}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Customer</span>
+          </button>
+        )}
       </div>
 
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -119,26 +154,48 @@ export function CustomersView({ store, customers }: CustomersViewProps) {
                       {formatMoney(c.balance, store.currency)}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <div className="inline-flex items-center gap-1">
-                        {c.balance > 0 && (
-                          <button
-                            onClick={() => {
-                              setSettling(c);
-                              setPayAmount(String(c.balance));
-                            }}
-                            title="Record payment"
-                            className="p-1.5 text-teal-700 hover:bg-teal-50 rounded cursor-pointer"
-                          >
-                            <Banknote className="w-3.5 h-3.5" />
+                      {readOnly ? (
+                        <span className="text-[11px] text-slate-400">View only</span>
+                      ) : (
+                        <div className="inline-flex items-center gap-1">
+                          {c.balance > 0 && (
+                            <button
+                              onClick={() => {
+                                setSettling(c);
+                                setPayAmount(String(c.balance));
+                              }}
+                              title="Record payment"
+                              className="p-1.5 text-teal-700 hover:bg-teal-50 rounded cursor-pointer"
+                            >
+                              <Banknote className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button onClick={() => openEdit(c)} className="p-1.5 text-slate-500 hover:text-slate-900 rounded cursor-pointer">
+                            <Pencil className="w-3.5 h-3.5" />
                           </button>
-                        )}
-                        <button onClick={() => openEdit(c)} className="p-1.5 text-slate-500 hover:text-slate-900 rounded cursor-pointer">
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button onClick={() => removeCustomer(store.id, c.id)} className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer">
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                          <button
+                            onClick={async () => {
+                              const check = await confirmAction({
+                                severity: 'critical',
+                                title: `Delete Customer: ${c.name}`,
+                                description: 'Removing this customer permanently deletes their directory profile and remaining receivable tracking.',
+                                target: c.name,
+                                action: 'DELETE_CUSTOMER',
+                                entity: 'customer',
+                                storeId: store.id,
+                                beforeAfter: `balance=${formatMoney(c.balance, store.currency)}, points=${c.points} → DELETED`,
+                                requireKeyword: 'DELETE',
+                                confirmLabel: 'Delete Customer',
+                              });
+                              if (!check.confirmed) return;
+                              void removeCustomer(store.id, c.id);
+                            }}
+                            className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))
@@ -201,6 +258,8 @@ interface SuppliersViewProps {
 }
 
 export function SuppliersView({ store, suppliers }: SuppliersViewProps) {
+  const confirmAction = useCriticalAction();
+  const readOnly = useReadOnly();
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<Supplier | null>(null);
   const [form, setForm] = useState({ name: '', contactName: '', phone: '', address: '' });
@@ -226,14 +285,29 @@ export function SuppliersView({ store, suppliers }: SuppliersViewProps) {
 
   const submitForm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     await saveSupplier(store.id, { id: editing?.id, ...form });
     setShowForm(false);
   };
 
   const submitSettle = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!settling) return;
-    await settleSupplierBalance(store.id, settling, Number(payAmount) || 0);
+    if (readOnly || !settling) return;
+    const amount = Number(payAmount) || 0;
+    const nextBal = Math.max(0, settling.balance - amount);
+    const check = await confirmAction({
+      severity: 'warning',
+      title: `Pay Supplier Balance: ${settling.name}`,
+      description: 'Confirm the payout amount before reducing the supplier payable balance.',
+      target: settling.name,
+      action: 'SETTLE_SUPPLIER_BALANCE',
+      entity: 'supplier',
+      storeId: store.id,
+      beforeAfter: `payable: ${formatMoney(settling.balance, store.currency)} → ${formatMoney(nextBal, store.currency)} (-${formatMoney(amount, store.currency)})`,
+      confirmLabel: 'Confirm Supplier Payment',
+    });
+    if (!check.confirmed) return;
+    await settleSupplierBalance(store.id, settling, amount);
     setSettling(null);
     setPayAmount('');
   };
@@ -245,13 +319,15 @@ export function SuppliersView({ store, suppliers }: SuppliersViewProps) {
           <h2 className="text-sm font-semibold text-slate-900">Suppliers</h2>
           <p className="text-xs text-slate-500">Manage vendors, contacts, total purchases, and payable balances.</p>
         </div>
-        <button
-          onClick={openNew}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Add Supplier</span>
-        </button>
+        {!readOnly && (
+          <button
+            onClick={openNew}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Supplier</span>
+          </button>
+        )}
       </div>
 
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -294,26 +370,48 @@ export function SuppliersView({ store, suppliers }: SuppliersViewProps) {
                       {formatMoney(s.balance, store.currency)}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <div className="inline-flex items-center gap-1">
-                        {s.balance > 0 && (
-                          <button
-                            onClick={() => {
-                              setSettling(s);
-                              setPayAmount(String(s.balance));
-                            }}
-                            title="Pay supplier"
-                            className="p-1.5 text-teal-700 hover:bg-teal-50 rounded cursor-pointer"
-                          >
-                            <Banknote className="w-3.5 h-3.5" />
+                      {readOnly ? (
+                        <span className="text-[11px] text-slate-400">View only</span>
+                      ) : (
+                        <div className="inline-flex items-center gap-1">
+                          {s.balance > 0 && (
+                            <button
+                              onClick={() => {
+                                setSettling(s);
+                                setPayAmount(String(s.balance));
+                              }}
+                              title="Pay supplier"
+                              className="p-1.5 text-teal-700 hover:bg-teal-50 rounded cursor-pointer"
+                            >
+                              <Banknote className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button onClick={() => openEdit(s)} className="p-1.5 text-slate-500 hover:text-slate-900 rounded cursor-pointer">
+                            <Pencil className="w-3.5 h-3.5" />
                           </button>
-                        )}
-                        <button onClick={() => openEdit(s)} className="p-1.5 text-slate-500 hover:text-slate-900 rounded cursor-pointer">
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button onClick={() => removeSupplier(store.id, s.id)} className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer">
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                          <button
+                            onClick={async () => {
+                              const check = await confirmAction({
+                                severity: 'critical',
+                                title: `Delete Supplier: ${s.name}`,
+                                description: 'Removing this supplier permanently deletes their profile and payable tracking record.',
+                                target: s.name,
+                                action: 'DELETE_SUPPLIER',
+                                entity: 'supplier',
+                                storeId: store.id,
+                                beforeAfter: `payable=${formatMoney(s.balance, store.currency)}, totalPurchased=${formatMoney(s.totalPurchased, store.currency)} → DELETED`,
+                                requireKeyword: 'DELETE',
+                                confirmLabel: 'Delete Supplier',
+                              });
+                              if (!check.confirmed) return;
+                              void removeSupplier(store.id, s.id);
+                            }}
+                            className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))

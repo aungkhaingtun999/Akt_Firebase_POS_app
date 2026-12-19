@@ -426,6 +426,7 @@ export type AppRoute =
   | 'sales'
   | 'products'
   | 'inventory'
+  | 'barcodes'
   | 'pricing'
   | 'purchases'
   | 'expenses'

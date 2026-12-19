@@ -11,6 +11,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
+import { useCriticalAction } from '../components/CriticalActionModal';
+import { ProductImage } from '../components/ProductImage';
 import {
   PAYMENT_METHOD_LABELS,
   buildPaymentQrPayload,
@@ -19,7 +21,9 @@ import {
   todayIsoDate,
 } from '../lib/format';
 import { t } from '../lib/i18n';
+import { useLocalProductImages } from '../lib/localMediaStore';
 import { evaluateProductPrice } from '../lib/pricingEngine';
+import { useReadOnly } from '../lib/readOnly';
 import { completeSale, type CheckoutCartLine } from '../services/erpService';
 import type {
   Category,
@@ -85,6 +89,9 @@ export function PosView({
   defaultWarehouseId,
   onSaleCompleted,
 }: PosViewProps) {
+  const confirmAction = useCriticalAction();
+  const readOnly = useReadOnly();
+  const { images: localImages } = useLocalProductImages(store.id);
   const searchRef = useRef<HTMLInputElement>(null);
   const [search, setSearch] = useState('');
   const [categoryId, setCategoryId] = useState<string>('all');
@@ -251,6 +258,10 @@ export function PosView({
   };
 
   const handleCheckout = async () => {
+    if (readOnly) {
+      setError('Read-Only Mode: App Owner cannot process sales in the user app.');
+      return;
+    }
     setError(null);
     if (evaluatedCart.length === 0) return;
     if (!activeWarehouse) {
@@ -272,6 +283,44 @@ export function PosView({
       setError('Cash received is less than the grand total.');
       return;
     }
+
+    const totalManualLineDiscount = evaluatedCart.reduce(
+      (acc, l) => acc + Math.max(0, l.manualDiscount),
+      0,
+    );
+    const hasManualDiscount = safeDiscount > 0 || totalManualLineDiscount > 0;
+    const isCreditSale = paymentMethod === 'credit';
+    if (hasManualDiscount || isCreditSale) {
+      const reasons: string[] = [];
+      if (hasManualDiscount) {
+        reasons.push(
+          `manual discount=${formatMoney(safeDiscount + totalManualLineDiscount, store.currency)}`,
+        );
+      }
+      if (isCreditSale) {
+        reasons.push(`credit receivable=${formatMoney(grandTotal, store.currency)}`);
+      }
+      const check = await confirmAction({
+        severity: 'warning',
+        title: isCreditSale && hasManualDiscount
+          ? 'Confirm Credit Sale & Manual Discount'
+          : isCreditSale
+            ? `Confirm Credit Sale: ${activeCustomer?.name ?? 'Customer'}`
+            : 'Confirm Manual Discount at POS',
+        description: isCreditSale
+          ? 'This sale adds an unpaid receivable balance to the customer account. Confirm carefully with a short reason.'
+          : 'You applied a manual price discount beyond automatic pricing rules. Enter a brief reason for audit review.',
+        target: activeCustomer?.name ?? 'Walk-in Customer',
+        action: isCreditSale ? 'POS_CREDIT_SALE' : 'POS_MANUAL_DISCOUNT',
+        entity: 'sale',
+        storeId: store.id,
+        beforeAfter: `${reasons.join(', ')}, total=${formatMoney(grandTotal, store.currency)}`,
+        minCommentLength: 5,
+        confirmLabel: 'Confirm & Complete Sale',
+      });
+      if (!check.confirmed) return;
+    }
+
     setSubmitting(true);
     try {
       const checkoutLines: CheckoutCartLine[] = evaluatedCart.map((l) => ({
@@ -471,16 +520,12 @@ export function PosView({
                   }`}
                 >
                   <div className="aspect-[4/3] w-full bg-slate-100 overflow-hidden relative flex items-center justify-center">
-                    {product.imageUrl ? (
-                      <img
-                        src={product.imageUrl}
-                        alt={product.name}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
-                      />
-                    ) : (
-                      <Package className="w-8 h-8 text-slate-300" />
-                    )}
+                    <ProductImage
+                      product={product}
+                      localSrc={localImages[product.id]}
+                      className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
+                      iconClassName="w-8 h-8 text-slate-300"
+                    />
                   </div>
                   <div className="p-3.5 flex-1 flex flex-col justify-between gap-2">
                     <div>
@@ -795,12 +840,14 @@ export function PosView({
 
           <button
             onClick={() => void handleCheckout()}
-            disabled={cart.length === 0 || submitting}
+            disabled={readOnly || cart.length === 0 || submitting}
             className="w-full py-2.5 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
           >
-            {submitting
-              ? 'Processing...'
-              : `${t(lang, 'pos.checkout')} · ${formatMoney(grandTotal, store.currency)}`}
+            {readOnly
+              ? 'Read-Only Mode (View Only)'
+              : submitting
+                ? 'Processing...'
+                : `${t(lang, 'pos.checkout')} · ${formatMoney(grandTotal, store.currency)}`}
           </button>
         </div>
       </div>

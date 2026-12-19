@@ -181,7 +181,7 @@ export function CriticalActionProvider({
                     {isCritical
                       ? isMy
                         ? 'အလွန်အရေးကြီးသော ပြုပြင်မှု — သတိပေးချက်'
-                        : 'Critical Owner Action — Review Carefully'
+                        : 'Critical Change — Review Carefully'
                       : isMy
                         ? 'သတိရှိရှိ အတည်ပြုပါ'
                         : 'Mindful Change Confirmation'}
@@ -259,8 +259,8 @@ export function CriticalActionProvider({
                 />
                 <div className="text-[10px] text-slate-400 mt-1">
                   {isMy
-                    ? 'ဤ comment ကို ပြန်ပြင်၍/ဖျက်၍မရသော Owner Governance Audit Log ထဲတွင် အမြဲတမ်း မှတ်တမ်းတင်ပါမည်။'
-                    : 'This reason comment is permanently recorded in the immutable Owner Change Audit Log.'}
+                    ? 'ဤ comment ကို ပြန်ပြင်၍/ဖျက်၍မရသော Audit Log ထဲတွင် အမြဲတမ်း မှတ်တမ်းတင်ပါမည်။'
+                    : 'This reason comment is permanently recorded in the immutable Audit Log.'}
                 </div>
               </div>
 

@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react';
 import { Calculator, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { useCriticalAction } from '../components/CriticalActionModal';
 import { formatMoney, todayIsoDate } from '../lib/format';
 import { evaluateProductPrice } from '../lib/pricingEngine';
+import { useReadOnly } from '../lib/readOnly';
 import { removePricingRule, savePricingRule } from '../services/erpAdvancedService';
 import type {
   Category,
@@ -23,6 +25,8 @@ interface PricingViewProps {
 }
 
 export function PricingView({ store, rules, products, categories }: PricingViewProps) {
+  const confirmAction = useCriticalAction();
+  const readOnly = useReadOnly();
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState<PricingRule | null>(null);
   const [saving, setSaving] = useState(false);
@@ -102,7 +106,25 @@ export function PricingView({ store, rules, products, categories }: PricingViewP
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.name.trim()) return;
+    if (readOnly || !form.name.trim()) return;
+    if (editing || form.isActive) {
+      const discountLabel =
+        form.discountType === 'percent'
+          ? `${form.discountValue}%`
+          : formatMoney(form.discountValue, store.currency);
+      const check = await confirmAction({
+        severity: 'warning',
+        title: editing ? `Update Pricing Rule: ${editing.name}` : `Activate Pricing Rule: ${form.name}`,
+        description: 'Active pricing rules automatically apply discounts at POS checkout and impact gross margin.',
+        target: form.name,
+        action: editing ? 'UPDATE_PRICING_RULE' : 'CREATE_ACTIVE_PRICING_RULE',
+        entity: 'pricingRule',
+        storeId: store.id,
+        beforeAfter: `type=${form.ruleType}, tier=${form.customerTier}, minQty=${form.minQty}, discount=${discountLabel}, active=${form.isActive ? 'yes' : 'no'}`,
+        confirmLabel: editing ? 'Confirm Rule Update' : 'Activate Rule',
+      });
+      if (!check.confirmed) return;
+    }
     setSaving(true);
     try {
       await savePricingRule(store.id, {
@@ -132,13 +154,15 @@ export function PricingView({ store, rules, products, categories }: PricingViewP
             Configure volume breaks, promotional date windows, and customer-tier discounts applied automatically in POS.
           </p>
         </div>
-        <button
-          onClick={openNew}
-          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>New Rule</span>
-        </button>
+        {!readOnly && (
+          <button
+            onClick={openNew}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>New Rule</span>
+          </button>
+        )}
       </div>
 
       {/* Rules Table */}
@@ -199,20 +223,39 @@ export function PricingView({ store, rules, products, categories }: PricingViewP
                         </span>
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          <button
-                            onClick={() => openEdit(r)}
-                            className="p-1.5 text-slate-500 hover:text-slate-900 rounded cursor-pointer"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={() => void removePricingRule(store.id, r)}
-                            className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                        {readOnly ? (
+                          <span className="text-[11px] text-slate-400">View only</span>
+                        ) : (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              onClick={() => openEdit(r)}
+                              className="p-1.5 text-slate-500 hover:text-slate-900 rounded cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={async () => {
+                                const check = await confirmAction({
+                                  severity: 'critical',
+                                  title: `Delete Pricing Rule: ${r.name}`,
+                                  description: 'Deleting this rule removes its automatic discount from POS immediately.',
+                                  target: r.name,
+                                  action: 'DELETE_PRICING_RULE',
+                                  entity: 'pricingRule',
+                                  storeId: store.id,
+                                  beforeAfter: `discount=${r.discountType === 'percent' ? `${r.discountValue}%` : formatMoney(r.discountValue, store.currency)} → DELETED`,
+                                  requireKeyword: 'DELETE',
+                                  confirmLabel: 'Delete Rule',
+                                });
+                                if (!check.confirmed) return;
+                                void removePricingRule(store.id, r);
+                              }}
+                              className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   ))

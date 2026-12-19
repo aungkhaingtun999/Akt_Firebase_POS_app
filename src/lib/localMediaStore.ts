@@ -1,0 +1,284 @@
+import { useCallback, useEffect, useState } from 'react';
+
+/**
+ * Strictly local IndexedDB storage for product photos and generated barcode label PNGs.
+ * Nothing stored here is ever uploaded to Firebase, Firestore, or any remote server.
+ */
+
+const DB_NAME = 'nexora_local_media_v1';
+const DB_VERSION = 1;
+const STORE_IMAGES = 'product_images';
+const STORE_BARCODES = 'barcode_labels';
+
+const MAX_INPUT_BYTES = 12 * 1024 * 1024; // 12 MB raw upload guard
+const MAX_OUTPUT_DIM = 640;
+
+export interface LocalImageRecord {
+  key: string; // `${storeId}:${productId}`
+  storeId: string;
+  productId: string;
+  dataUrl: string;
+  mimeType: string;
+  byteSize: number;
+  updatedAtMs: number;
+}
+
+export interface LocalBarcodeRecord {
+  key: string; // `${storeId}:${productId}`
+  storeId: string;
+  productId: string;
+  code: string;
+  name: string;
+  category: string;
+  dataUrl: string;
+  updatedAtMs: number;
+}
+
+type MediaListener = (storeId: string) => void;
+const listeners = new Set<MediaListener>();
+
+function emitChange(storeId: string) {
+  for (const fn of listeners) fn(storeId);
+}
+
+export function onLocalMediaChange(listener: MediaListener): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function makeKey(storeId: string, productId: string): string {
+  return `${storeId}:${productId}`;
+}
+
+function openMediaDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('Local IndexedDB is not supported in this browser.'));
+      return;
+    }
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_IMAGES)) {
+        const imgStore = db.createObjectStore(STORE_IMAGES, { keyPath: 'key' });
+        imgStore.createIndex('storeId', 'storeId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_BARCODES)) {
+        const bcStore = db.createObjectStore(STORE_BARCODES, { keyPath: 'key' });
+        bcStore.createIndex('storeId', 'storeId', { unique: false });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error('Failed to open local media store.'));
+  });
+}
+
+function estimateDataUrlBytes(dataUrl: string): number {
+  const comma = dataUrl.indexOf(',');
+  if (comma === -1) return dataUrl.length;
+  return Math.round(((dataUrl.length - comma - 1) * 3) / 4);
+}
+
+export async function compressImageToDataUrl(
+  file: File,
+  maxDim = MAX_OUTPUT_DIM,
+  quality = 0.82,
+): Promise<{ dataUrl: string; mimeType: string; byteSize: number }> {
+  if (!file.type || !file.type.startsWith('image/')) {
+    throw new Error('Please choose a valid image file (PNG, JPG, WebP, etc.).');
+  }
+  if (file.size > MAX_INPUT_BYTES) {
+    throw new Error('Image is too large (max 12 MB).');
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode the selected image file.'));
+      el.src = objectUrl;
+    });
+
+    const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+    const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
+    const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas is unavailable in this browser.');
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+
+    let mimeType = 'image/webp';
+    let dataUrl = canvas.toDataURL(mimeType, quality);
+    if (!dataUrl.startsWith('data:image/webp')) {
+      mimeType = 'image/jpeg';
+      dataUrl = canvas.toDataURL(mimeType, quality);
+    }
+    return {
+      dataUrl,
+      mimeType,
+      byteSize: estimateDataUrlBytes(dataUrl),
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export async function saveLocalProductImage(
+  storeId: string,
+  productId: string,
+  file: File,
+): Promise<LocalImageRecord> {
+  const { dataUrl, mimeType, byteSize } = await compressImageToDataUrl(file);
+  const record: LocalImageRecord = {
+    key: makeKey(storeId, productId),
+    storeId,
+    productId,
+    dataUrl,
+    mimeType,
+    byteSize,
+    updatedAtMs: Date.now(),
+  };
+  const db = await openMediaDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_IMAGES, 'readwrite');
+    tx.objectStore(STORE_IMAGES).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Could not save image locally.'));
+  });
+  db.close();
+  emitChange(storeId);
+  return record;
+}
+
+export async function deleteLocalProductImage(storeId: string, productId: string): Promise<void> {
+  const db = await openMediaDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_IMAGES, 'readwrite');
+    tx.objectStore(STORE_IMAGES).delete(makeKey(storeId, productId));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Could not delete local image.'));
+  });
+  db.close();
+  emitChange(storeId);
+}
+
+export async function listLocalProductImages(storeId: string): Promise<Record<string, string>> {
+  try {
+    const db = await openMediaDb();
+    const rows = await new Promise<LocalImageRecord[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_IMAGES, 'readonly');
+      const idx = tx.objectStore(STORE_IMAGES).index('storeId');
+      const req = idx.getAll(IDBKeyRange.only(storeId));
+      req.onsuccess = () => resolve((req.result as LocalImageRecord[]) ?? []);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    const map: Record<string, string> = {};
+    for (const r of rows) {
+      map[r.productId] = r.dataUrl;
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+export async function saveLocalBarcodeImage(
+  storeId: string,
+  productId: string,
+  payload: Omit<LocalBarcodeRecord, 'key' | 'storeId' | 'productId'>,
+): Promise<LocalBarcodeRecord> {
+  const record: LocalBarcodeRecord = {
+    key: makeKey(storeId, productId),
+    storeId,
+    productId,
+    ...payload,
+  };
+  const db = await openMediaDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_BARCODES, 'readwrite');
+    tx.objectStore(STORE_BARCODES).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Could not save barcode locally.'));
+  });
+  db.close();
+  emitChange(storeId);
+  return record;
+}
+
+export async function deleteLocalBarcodeImage(storeId: string, productId: string): Promise<void> {
+  const db = await openMediaDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_BARCODES, 'readwrite');
+    tx.objectStore(STORE_BARCODES).delete(makeKey(storeId, productId));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Could not remove local barcode.'));
+  });
+  db.close();
+  emitChange(storeId);
+}
+
+export async function listLocalBarcodeImages(
+  storeId: string,
+): Promise<Record<string, LocalBarcodeRecord>> {
+  try {
+    const db = await openMediaDb();
+    const rows = await new Promise<LocalBarcodeRecord[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_BARCODES, 'readonly');
+      const idx = tx.objectStore(STORE_BARCODES).index('storeId');
+      const req = idx.getAll(IDBKeyRange.only(storeId));
+      req.onsuccess = () => resolve((req.result as LocalBarcodeRecord[]) ?? []);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    const map: Record<string, LocalBarcodeRecord> = {};
+    for (const r of rows) {
+      map[r.productId] = r;
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+export function useLocalProductImages(storeId: string) {
+  const [images, setImages] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(true);
+
+  const reload = useCallback(async () => {
+    if (!storeId) return;
+    const map = await listLocalProductImages(storeId);
+    setImages(map);
+    setLoading(false);
+  }, [storeId]);
+
+  useEffect(() => {
+    void reload();
+    return onLocalMediaChange((changedStoreId) => {
+      if (changedStoreId === storeId) {
+        void reload();
+      }
+    });
+  }, [storeId, reload]);
+
+  const saveImage = useCallback(
+    async (productId: string, file: File) => {
+      const rec = await saveLocalProductImage(storeId, productId, file);
+      return rec.dataUrl;
+    },
+    [storeId],
+  );
+
+  const removeImage = useCallback(
+    async (productId: string) => {
+      await deleteLocalProductImage(storeId, productId);
+    },
+    [storeId],
+  );
+
+  return { images, loading, saveImage, removeImage, reload };
+}

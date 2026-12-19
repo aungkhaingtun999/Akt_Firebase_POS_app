@@ -32,7 +32,9 @@
     visibility: hidden;
   }
   #nexora-print-receipt,
-  #nexora-print-receipt * {
+  #nexora-print-receipt *,
+  #nexora-print-barcodes,
+  #nexora-print-barcodes * {
     visibility: visible;
   }
   #nexora-print-receipt {
@@ -46,5 +48,32 @@
     color: #000000;
     box-shadow: none;
     border: none;
+  }
+  #nexora-print-barcodes {
+    display: grid !important;
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    background: #ffffff;
+    padding: 4mm;
+    gap: 3mm;
+  }
+  #nexora-print-barcodes.barcode-sheet-a4 {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  #nexora-print-barcodes.barcode-sheet-thermal {
+    grid-template-columns: 1fr;
+    width: 52mm;
+    padding: 1mm;
+  }
+  .barcode-print-item {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .barcode-print-item img {
+    width: 100%;
+    height: auto;
+    display: block;
   }
 }

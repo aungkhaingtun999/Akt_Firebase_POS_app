@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
 import { Download, Pencil, Plus, Trash2 } from 'lucide-react';
+import { useCriticalAction } from '../components/CriticalActionModal';
 import {
   PAYMENT_METHOD_LABELS,
   exportToCsv,
   formatMoney,
   todayIsoDate,
 } from '../lib/format';
+import { useReadOnly } from '../lib/readOnly';
 import { removeExpense, saveExpense } from '../services/erpAdvancedService';
 import type { Expense, ExpenseCategory, StoreSettings } from '../types/erp';
 
@@ -34,6 +36,8 @@ const PAYMENT_OPTIONS: Expense['paymentMethod'][] = [
 ];
 
 export function ExpensesView({ store, expenses }: ExpensesViewProps) {
+  const confirmAction = useCriticalAction();
+  const readOnly = useReadOnly();
   const [filterCat, setFilterCat] = useState<'all' | ExpenseCategory>('all');
   const [editingId, setEditingId] = useState<string | undefined>();
   const [category, setCategory] = useState<ExpenseCategory>('rent');
@@ -86,8 +90,26 @@ export function ExpensesView({ store, expenses }: ExpensesViewProps) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     const numericAmount = Number(amount);
     if (!title.trim() || !Number.isFinite(numericAmount) || numericAmount <= 0) return;
+    if (editingId) {
+      const prev = expenses.find((x) => x.id === editingId);
+      const check = await confirmAction({
+        severity: 'warning',
+        title: `Modify Expense: ${prev?.title ?? title}`,
+        description: 'Editing an existing expense changes historical profit & loss figures. Explain why this entry is being corrected.',
+        target: prev?.title ?? title,
+        action: 'UPDATE_EXPENSE',
+        entity: 'expense',
+        storeId: store.id,
+        beforeAfter: prev
+          ? `amount: ${formatMoney(prev.amount, store.currency)} → ${formatMoney(numericAmount, store.currency)}, category: ${prev.category} → ${category}`
+          : `amount: ${formatMoney(numericAmount, store.currency)}`,
+        confirmLabel: 'Confirm Expense Edit',
+      });
+      if (!check.confirmed) return;
+    }
     setSaving(true);
     try {
       await saveExpense(store.id, {
@@ -106,6 +128,20 @@ export function ExpensesView({ store, expenses }: ExpensesViewProps) {
   };
 
   const handleDelete = async (exp: Expense) => {
+    if (readOnly) return;
+    const check = await confirmAction({
+      severity: 'critical',
+      title: `Delete Expense: ${exp.title}`,
+      description: 'Deleting this expense removes it permanently and increases recorded net profit.',
+      target: `${exp.title} (${exp.expenseDate})`,
+      action: 'DELETE_EXPENSE',
+      entity: 'expense',
+      storeId: store.id,
+      beforeAfter: `amount=${formatMoney(exp.amount, store.currency)}, category=${exp.category} → DELETED`,
+      requireKeyword: 'DELETE',
+      confirmLabel: 'Delete Expense',
+    });
+    if (!check.confirmed) return;
     await removeExpense(store.id, exp);
     if (editingId === exp.id) resetForm();
   };
@@ -133,10 +169,11 @@ export function ExpensesView({ store, expenses }: ExpensesViewProps) {
         </div>
       </div>
 
-      <form
-        onSubmit={handleSubmit}
-        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 text-xs"
-      >
+      {!readOnly && (
+        <form
+          onSubmit={handleSubmit}
+          className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 text-xs"
+        >
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold text-slate-900">
             {editingId ? 'Edit Expense Entry' : 'Record Operating Expense'}
@@ -235,6 +272,7 @@ export function ExpensesView({ store, expenses }: ExpensesViewProps) {
           </button>
         </div>
       </form>
+      )}
 
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -320,22 +358,26 @@ export function ExpensesView({ store, expenses }: ExpensesViewProps) {
                       {formatMoney(exp.amount, store.currency)}
                     </td>
                     <td className="px-4 py-2.5 text-right">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          onClick={() => handleEdit(exp)}
-                          className="p-1 text-slate-400 hover:text-teal-700 cursor-pointer"
-                          aria-label="Edit expense"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => void handleDelete(exp)}
-                          className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                          aria-label="Delete expense"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                      {readOnly ? (
+                        <span className="text-[11px] text-slate-400">View only</span>
+                      ) : (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            onClick={() => handleEdit(exp)}
+                            className="p-1 text-slate-400 hover:text-teal-700 cursor-pointer"
+                            aria-label="Edit expense"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={() => void handleDelete(exp)}
+                            className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                            aria-label="Delete expense"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))

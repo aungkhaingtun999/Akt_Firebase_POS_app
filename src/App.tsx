@@ -22,6 +22,7 @@ import {
   Clock,
   ClipboardList,
   DatabaseBackup,
+  Eye,
   Layers,
   LayoutDashboard,
   Lock,
@@ -29,6 +30,7 @@ import {
   Menu,
   Package,
   ReceiptText,
+  ScanBarcode,
   Settings,
   ShieldOff,
   ShoppingBag,
@@ -65,6 +67,7 @@ import {
   syncManager,
 } from './lib/syncManager';
 import { t } from './lib/i18n';
+import { ReadOnlyProvider } from './lib/readOnly';
 import {
   OWNER_PERMISSIONS,
   ROLE_DEFAULT_PERMISSIONS,
@@ -113,6 +116,7 @@ import type {
   Warehouse,
 } from './types/erp';
 import { AuditView } from './views/AuditView';
+import { BarcodesView } from './views/BarcodesView';
 import { DashboardView } from './views/DashboardView';
 import { CustomersView, SuppliersView } from './views/DirectoryView';
 import { ExpensesView } from './views/ExpensesView';
@@ -204,6 +208,7 @@ function NexoraWorkspace() {
   const userEmail = user?.email ?? '';
   const uid = user?.uid ?? '';
   const isPlatformAdmin = isPlatformAdminEmail(userEmail);
+  const isOwnerReadOnly = isPlatformAdmin;
 
   useEffect(() => {
     if (!authReady || !uid || !userEmail) return;
@@ -363,11 +368,11 @@ function NexoraWorkspace() {
       listen<PricingRule>('pricingRules', setPricingRules, 150);
       listen<Shift>('shifts', setShifts, 100);
 
-      if (isManagerUpRole(role)) {
+      if (isManagerUpRole(role) || isPlatformAdmin) {
         listen<Expense>('expenses', setExpenses, 200);
         listen<AuditLog>('auditLogs', setAuditLogs, 200, 'createdAt');
       }
-      if (isOwnerOrAdminRole(role)) {
+      if (isOwnerOrAdminRole(role) || isPlatformAdmin) {
         listen<StoreMember>('members', setMembers, 100);
       }
     };
@@ -639,6 +644,7 @@ function NexoraWorkspace() {
       items: [
         { id: 'products', label: t(lang, 'nav.products'), icon: Package },
         { id: 'inventory', label: t(lang, 'nav.inventory'), icon: Layers },
+        { id: 'barcodes', label: t(lang, 'nav.barcodes'), icon: ScanBarcode },
         { id: 'pricing', label: t(lang, 'nav.pricing'), icon: Tag },
         { id: 'purchases', label: t(lang, 'nav.purchases'), icon: ShoppingBag },
       ],
@@ -687,6 +693,7 @@ function NexoraWorkspace() {
     sales: t(lang, 'nav.sales'),
     products: t(lang, 'nav.products'),
     inventory: t(lang, 'nav.inventory'),
+    barcodes: t(lang, 'nav.barcodes'),
     pricing: t(lang, 'nav.pricing'),
     purchases: t(lang, 'nav.purchases'),
     expenses: t(lang, 'nav.expenses'),
@@ -709,6 +716,7 @@ function NexoraWorkspace() {
   };
 
   const handleSeedSample = async () => {
+    if (isOwnerReadOnly) return;
     await seedSampleData(store.id);
     setStore({ ...store, sampleSeeded: true });
   };
@@ -809,6 +817,7 @@ function NexoraWorkspace() {
   );
 
   return (
+    <ReadOnlyProvider value={isOwnerReadOnly}>
     <CriticalActionProvider lang={lang}>
     <div className="min-h-screen bg-[#F7F8FA] flex">
       {/* Desktop Sidebar */}
@@ -880,7 +889,7 @@ function NexoraWorkspace() {
             >
               {lang === 'en' ? 'မြန်မာ' : 'EN'}
             </button>
-            {route !== 'pos' && canAccessRoute('pos', effectiveRole, effectivePermissions) && (
+            {!isOwnerReadOnly && route !== 'pos' && canAccessRoute('pos', effectiveRole, effectivePermissions) && (
               <button
                 onClick={() => navigate('pos')}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -893,6 +902,28 @@ function NexoraWorkspace() {
         </header>
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
+          {isOwnerReadOnly && route !== 'saas_admin' && (
+            <div className="mb-4 px-4 py-3 bg-slate-900 text-white rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2.5">
+                <Eye className="w-4 h-4 text-teal-300 shrink-0" />
+                <span>
+                  <span className="font-semibold">
+                    {lang === 'my' ? 'App Owner (Read-Only Mode):' : 'App Owner (Read-Only Mode):'}
+                  </span>{' '}
+                  {lang === 'my'
+                    ? 'User App ထဲတွင် ကြည့်ရှုစစ်ဆေးခြင်း (Read) နှင့် Local ပစ္စည်းပုံ / Barcode ထုတ်ယူခြင်းသာ ပြုလုပ်နိုင်ပါသည်။ ဆိုင်ဒေတာ ပြုပြင်ပြောင်းလဲမှုကို ကန့်သတ်ထားပါသည်။'
+                    : 'Inspecting store data in read-only mode. Operational writes are blocked. Local-only product images & barcode labels remain available.'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => navigate('saas_admin')}
+                className="px-3 py-1.5 text-xs font-medium bg-teal-700 hover:bg-teal-600 text-white rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {lang === 'my' ? 'Rental Tenants သို့' : 'Rental Admin Console'}
+              </button>
+            </div>
+          )}
           {isPlatformAdmin && !ownerSecurity?.totpEnabled && !twoFaBannerDismissed && (
             <div className="mb-4 px-4 py-3 bg-amber-50 border border-amber-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="text-amber-900">
@@ -964,8 +995,11 @@ function NexoraWorkspace() {
               warehouses={warehouses}
               lang={lang}
               onOpenBatchImport={
-                effectivePermissions.importBackup ? () => navigate('import_backup') : undefined
+                !isOwnerReadOnly && effectivePermissions.importBackup
+                  ? () => navigate('import_backup')
+                  : undefined
               }
+              onOpenBarcodes={() => navigate('barcodes')}
             />
           )}
           {route === 'inventory' && effectivePermissions.inventory && (
@@ -975,6 +1009,15 @@ function NexoraWorkspace() {
               warehouses={warehouses}
               fifoLots={fifoLots}
               movements={movements}
+              onOpenBarcodes={() => navigate('barcodes')}
+            />
+          )}
+          {route === 'barcodes' && (effectivePermissions.products || effectivePermissions.inventory) && (
+            <BarcodesView
+              store={store}
+              products={products}
+              categories={categories}
+              lang={lang}
             />
           )}
           {route === 'pricing' && effectivePermissions.pricing && (
@@ -1104,6 +1147,7 @@ function NexoraWorkspace() {
       <OfflineIndicator />
     </div>
     </CriticalActionProvider>
+    </ReadOnlyProvider>
   );
 }
 

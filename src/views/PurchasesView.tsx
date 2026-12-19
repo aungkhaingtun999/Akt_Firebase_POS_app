@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import { formatMoney } from '../lib/format';
+import { useReadOnly } from '../lib/readOnly';
 import { receivePurchase } from '../services/erpService';
 import type {
   Product,
@@ -25,6 +26,7 @@ export function PurchasesView({
   warehouses,
   products,
 }: PurchasesViewProps) {
+  const readOnly = useReadOnly();
   const [showModal, setShowModal] = useState(false);
   const [supplierId, setSupplierId] = useState(suppliers[0]?.id ?? '');
   const [warehouseId, setWarehouseId] = useState(
@@ -51,6 +53,7 @@ export function PurchasesView({
 
   const handleReceive = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     const supplier = suppliers.find((s) => s.id === supplierId);
     const warehouse = warehouses.find((w) => w.id === warehouseId);
     if (!supplier || !warehouse || lines.length === 0) return;
@@ -88,17 +91,19 @@ export function PurchasesView({
             Receiving stock creates a new FIFO cost layer for accurate profit tracking.
           </p>
         </div>
-        <button
-          onClick={openModal}
-          disabled={suppliers.length === 0 || products.length === 0}
-          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Receive Purchase</span>
-        </button>
+        {!readOnly && (
+          <button
+            onClick={openModal}
+            disabled={suppliers.length === 0 || products.length === 0}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Receive Purchase</span>
+          </button>
+        )}
       </div>
 
-      {(suppliers.length === 0 || products.length === 0) && (
+      {!readOnly && (suppliers.length === 0 || products.length === 0) && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-800">
           Add at least one supplier and one product before receiving a purchase order.
         </div>

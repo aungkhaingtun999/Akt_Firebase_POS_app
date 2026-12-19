@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
-import { ArrowDownRight, ArrowUpRight, SlidersHorizontal, X } from 'lucide-react';
+import { SlidersHorizontal, ArrowDownRight, ArrowUpRight, ScanBarcode, X } from 'lucide-react';
+import { useCriticalAction } from '../components/CriticalActionModal';
 import { formatMoney, formatNumber, formatTimestamp } from '../lib/format';
+import { useReadOnly } from '../lib/readOnly';
 import { adjustStock } from '../services/erpService';
 import type {
   FifoLot,
@@ -16,6 +18,7 @@ interface InventoryViewProps {
   warehouses: Warehouse[];
   fifoLots: FifoLot[];
   movements: InventoryMovement[];
+  onOpenBarcodes?: () => void;
 }
 
 export function InventoryView({
@@ -24,7 +27,10 @@ export function InventoryView({
   warehouses,
   fifoLots,
   movements,
+  onOpenBarcodes,
 }: InventoryViewProps) {
+  const confirmAction = useCriticalAction();
+  const readOnly = useReadOnly();
   const [tab, setTab] = useState<'lots' | 'movements'>('lots');
   const [showAdjust, setShowAdjust] = useState(false);
   const [productId, setProductId] = useState(products[0]?.id ?? '');
@@ -57,8 +63,30 @@ export function InventoryView({
 
   const handleAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     const product = products.find((p) => p.id === productId);
     if (!product) return;
+    const isOut = direction === 'out';
+    const nextStock = isOut ? Math.max(0, product.stock - qty) : product.stock + qty;
+    const check = await confirmAction({
+      severity: isOut ? 'critical' : 'warning',
+      title: isOut
+        ? `Deduct Stock: ${product.name}`
+        : `Add Manual Stock: ${product.name}`,
+      description: isOut
+        ? 'Manual stock deduction reduces live inventory and records a write-off/adjustment in the FIFO ledger.'
+        : 'Manual stock addition creates a new FIFO cost layer and increases available inventory.',
+      target: `${product.name} (${product.sku})`,
+      action: isOut ? 'STOCK_ADJUST_OUT' : 'STOCK_ADJUST_IN',
+      entity: 'inventory',
+      storeId: store.id,
+      beforeAfter: `stock: ${product.stock} → ${nextStock} ${product.unit} (${isOut ? '-' : '+'}${qty})`,
+      requireKeyword: isOut ? 'ADJUST' : undefined,
+      confirmLabel: isOut ? 'Confirm Stock Deduction' : 'Confirm Stock Addition',
+    });
+    if (!check.confirmed) return;
+
+    const finalNote = note.trim() ? `${note.trim()} — ${check.comment}` : check.comment;
     setSaving(true);
     try {
       await adjustStock({
@@ -69,7 +97,7 @@ export function InventoryView({
         direction,
         qty,
         unitCost,
-        note: note || (direction === 'in' ? 'Manual restock' : 'Stock count deduction'),
+        note: finalNote,
       });
       setShowAdjust(false);
     } finally {
@@ -94,16 +122,32 @@ export function InventoryView({
           </div>
           <div className="text-xs text-slate-500">{valuation.activeLots.length} open cost batches</div>
         </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
-          <div className="text-xs text-slate-500">Stock Adjustments</div>
-          <button
-            onClick={openAdjust}
-            disabled={products.length === 0}
-            className="mt-2 inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>Adjust Stock</span>
-          </button>
+        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-2">
+          <div className="text-xs text-slate-500">
+            {readOnly ? 'Barcode Labels (Local)' : 'Stock Actions & Barcodes'}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {!readOnly && (
+              <button
+                onClick={openAdjust}
+                disabled={products.length === 0}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Adjust Stock</span>
+              </button>
+            )}
+            {onOpenBarcodes && (
+              <button
+                onClick={onOpenBarcodes}
+                disabled={products.length === 0}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg cursor-pointer"
+              >
+                <ScanBarcode className="w-3.5 h-3.5" />
+                <span>Barcodes</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

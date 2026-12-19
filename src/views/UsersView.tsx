@@ -14,6 +14,7 @@ import {
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { generateSaltHex, hashSecret } from '../lib/crypto';
 import { formatTimestamp } from '../lib/format';
+import { useReadOnly } from '../lib/readOnly';
 import {
   ALL_PERMISSION_KEYS,
   PERMISSION_LABELS,
@@ -59,6 +60,7 @@ export function UsersView({
   auditLogs,
 }: UsersViewProps) {
   const confirmAction = useCriticalAction();
+  const readOnly = useReadOnly();
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | MemberStatus>('all');
@@ -172,6 +174,7 @@ export function UsersView({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     setErrorMsg('');
     setFeedback('');
     const cleanEmail = email.trim().toLowerCase();
@@ -243,7 +246,7 @@ export function UsersView({
   };
 
   const handleToggleStatus = async (m: StoreMember) => {
-    if (m.role === 'admin' && !isOwner) return;
+    if (readOnly || (m.role === 'admin' && !isOwner)) return;
     const next: MemberStatus = m.status === 'active' ? 'suspended' : 'active';
     const check = await confirmAction({
       severity: 'critical',
@@ -275,7 +278,7 @@ export function UsersView({
   };
 
   const handleDelete = async (m: StoreMember) => {
-    if (m.role === 'admin' && !isOwner) return;
+    if (readOnly || (m.role === 'admin' && !isOwner)) return;
     const check = await confirmAction({
       severity: 'critical',
       title: `Remove Staff Account: ${m.displayName}`,
@@ -312,7 +315,7 @@ export function UsersView({
 
   const handleResetPin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pinTarget || newPin.trim().length < 4) return;
+    if (readOnly || !pinTarget || newPin.trim().length < 4) return;
     setPinSaving(true);
     try {
       const salt = generateSaltHex();
@@ -399,13 +402,15 @@ export function UsersView({
               {copiedId === 'store' ? <Check className="w-3.5 h-3.5 text-teal-700" /> : <Copy className="w-3.5 h-3.5" />}
               <span>{copiedId === 'store' ? 'Copied Link' : 'Copy Store Link'}</span>
             </button>
-            <button
-              onClick={openCreateForm}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add User</span>
-            </button>
+            {!readOnly && (
+              <button
+                onClick={openCreateForm}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add User</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -517,7 +522,9 @@ export function UsersView({
                         {m.pinHash ? 'Set' : 'Not set'}
                       </td>
                       <td className="px-4 py-3 text-right">
-                        {lockedByRole ? (
+                        {readOnly ? (
+                          <span className="text-[11px] text-slate-400">View only</span>
+                        ) : lockedByRole ? (
                           <span className="text-[11px] text-slate-400">Owner only</span>
                         ) : (
                           <div className="inline-flex items-center gap-1">

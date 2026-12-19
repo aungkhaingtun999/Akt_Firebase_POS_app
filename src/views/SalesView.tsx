@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
 import { Download, Printer, RotateCcw, Search, X } from 'lucide-react';
+import { useCriticalAction } from '../components/CriticalActionModal';
 import {
   PAYMENT_METHOD_LABELS,
   exportToCsv,
   formatMoney,
   formatTimestamp,
 } from '../lib/format';
+import { useReadOnly } from '../lib/readOnly';
 import { processRefund } from '../services/erpService';
 import type { Product, Refund, RefundItem, Sale, StoreSettings } from '../types/erp';
 
@@ -24,6 +26,8 @@ export function SalesView({
   products,
   onViewReceipt,
 }: SalesViewProps) {
+  const confirmAction = useCriticalAction();
+  const readOnly = useReadOnly();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'completed' | 'partial_refund' | 'refunded'>('all');
   const [refundTarget, setRefundTarget] = useState<Sale | null>(null);
@@ -65,7 +69,7 @@ export function SalesView({
 
   const handleRefundSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!refundTarget) return;
+    if (readOnly || !refundTarget) return;
     const items: RefundItem[] = refundTarget.items
       .map((item) => {
         const q = Math.min(item.qty, Math.max(0, refundQty[item.productId] ?? 0));
@@ -82,6 +86,22 @@ export function SalesView({
       .filter((x): x is RefundItem => x !== null);
 
     if (items.length === 0) return;
+    const totalRefundAmount = items.reduce((acc, i) => acc + i.amount, 0);
+    const check = await confirmAction({
+      severity: 'critical',
+      title: `Issue Refund: ${refundTarget.invoiceNo}`,
+      description: 'Refunding reverses revenue and gross profit permanently and records a refund entry in the immutable audit log.',
+      target: `${refundTarget.invoiceNo} (${items.length} item${items.length === 1 ? '' : 's'})`,
+      action: 'PROCESS_REFUND',
+      entity: 'sale',
+      storeId: store.id,
+      beforeAfter: `refund=${formatMoney(totalRefundAmount, store.currency)}, restock=${restock ? 'yes' : 'no'}`,
+      requireKeyword: 'REFUND',
+      confirmLabel: 'Approve Refund',
+    });
+    if (!check.confirmed) return;
+
+    const finalReason = reason.trim() ? `${reason.trim()} — ${check.comment}` : check.comment;
     setProcessing(true);
     try {
       await processRefund({
@@ -90,7 +110,7 @@ export function SalesView({
         products,
         refundItems: items,
         restock,
-        reason: reason.trim() || 'Customer return',
+        reason: finalReason,
       });
       setRefundTarget(null);
     } finally {
@@ -222,7 +242,7 @@ export function SalesView({
                         >
                           <Printer className="w-3.5 h-3.5" />
                         </button>
-                        {s.status !== 'refunded' && (
+                        {!readOnly && s.status !== 'refunded' && (
                           <button
                             onClick={() => openRefund(s)}
                             title="Issue refund"
@@ -331,9 +351,10 @@ export function SalesView({
                 <span>Return refunded quantities back into FIFO inventory</span>
               </label>
               <div>
-                <label className="block text-slate-600 mb-1">Reason *</label>
+                <label className="block text-slate-600 mb-1">
+                  Return Note (optional — required comment asked next)
+                </label>
                 <input
-                  required
                   value={reason}
                   onChange={(e) => setReason(e.target.value)}
                   placeholder="Damaged item, wrong size, customer changed mind..."

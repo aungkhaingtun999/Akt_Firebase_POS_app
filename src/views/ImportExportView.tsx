@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { exportToCsv, todayIsoDate } from '../lib/format';
+import { useReadOnly } from '../lib/readOnly';
 import {
   batchImportCustomers,
   batchImportProducts,
@@ -141,6 +142,7 @@ export function ImportExportView({
   license,
 }: ImportExportViewProps) {
   const confirmAction = useCriticalAction();
+  const readOnly = useReadOnly();
   const [importTarget, setImportTarget] = useState<ImportTarget>('products');
   const [updateExisting, setUpdateExisting] = useState(true);
   const [warehouseId, setWarehouseId] = useState(
@@ -371,7 +373,7 @@ export function ImportExportView({
   }, [importTarget, parsedRows, columnMap, existingSkus, updateExisting]);
 
   const handleExecuteImport = async () => {
-    if (parsedRows.length === 0) return;
+    if (readOnly || parsedRows.length === 0) return;
     setImportResult('');
     setImportError('');
 
@@ -389,6 +391,25 @@ export function ImportExportView({
         setImportError('No valid rows ready to import. Check column mapping above.');
         return;
       }
+      const willOverwrite = updateExisting && productPreview.updateCount > 0;
+      const check = await confirmAction({
+        severity: willOverwrite ? 'critical' : 'warning',
+        title: willOverwrite
+          ? 'Batch Import & Overwrite Existing Products'
+          : 'Confirm Batch Product Import',
+        description: willOverwrite
+          ? `This import will overwrite ${productPreview.updateCount} existing SKU(s) and create ${productPreview.createCount} new product(s). Review column mapping carefully before proceeding.`
+          : `This import will create ${productPreview.createCount} new product(s) in your store catalog and opening FIFO lots.`,
+        target: fileName || `${validRows.length} product rows`,
+        action: willOverwrite ? 'BATCH_IMPORT_PRODUCTS_OVERWRITE' : 'BATCH_IMPORT_PRODUCTS',
+        entity: 'product',
+        storeId: store.id,
+        beforeAfter: `create=${productPreview.createCount}, update=${productPreview.updateCount}, skip=${productPreview.skipCount}`,
+        requireKeyword: willOverwrite ? 'IMPORT' : undefined,
+        confirmLabel: willOverwrite ? 'Import & Overwrite SKUs' : 'Confirm Batch Import',
+      });
+      if (!check.confirmed) return;
+
       setImporting(true);
       try {
         const res = await batchImportProducts({
@@ -412,6 +433,19 @@ export function ImportExportView({
       }
       return;
     }
+
+    const dirCheck = await confirmAction({
+      severity: 'warning',
+      title: `Confirm Batch ${importTarget === 'customers' ? 'Customer' : 'Supplier'} Import`,
+      description: `Importing ${parsedRows.length} rows will add new records into your ${importTarget} directory.`,
+      target: fileName || `${parsedRows.length} ${importTarget} rows`,
+      action: importTarget === 'customers' ? 'BATCH_IMPORT_CUSTOMERS' : 'BATCH_IMPORT_SUPPLIERS',
+      entity: importTarget === 'customers' ? 'customer' : 'supplier',
+      storeId: store.id,
+      beforeAfter: `rows=${parsedRows.length}`,
+      confirmLabel: 'Confirm Import',
+    });
+    if (!dirCheck.confirmed) return;
 
     setImporting(true);
     const col = getHeaderMap(headers);
@@ -502,7 +536,7 @@ export function ImportExportView({
   };
 
   const handleRestoreBackup = async () => {
-    if (!backupFile || selectedBackupKeys.length === 0) return;
+    if (readOnly || !backupFile || selectedBackupKeys.length === 0) return;
     const check = await confirmAction({
       severity: 'critical',
       title: 'Restore Master Backup Snapshot',
@@ -638,23 +672,29 @@ export function ImportExportView({
             </div>
           )}
 
-          <label className="flex flex-col items-center justify-center border border-dashed border-slate-300 bg-slate-50 hover:bg-slate-100/70 rounded-xl py-8 px-4 cursor-pointer transition-colors">
-            <Upload className="w-5 h-5 text-slate-400 mb-2" />
-            <span className="font-medium text-slate-700">
-              {fileName
-                ? `Loaded: ${fileName} (${parsedRows.length} rows)`
-                : 'Choose an Excel (.xlsx / .xls) or CSV file to preview'}
-            </span>
-            <span className="text-[11px] text-slate-400 mt-0.5">
-              Supports English & Myanmar headers with auto column mapping
-            </span>
-            <input
-              type="file"
-              accept=".xlsx,.xls,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
-              onChange={handleSpreadsheetUpload}
-              className="hidden"
-            />
-          </label>
+          {readOnly ? (
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-500">
+              Batch import upload is disabled in App Owner Read-Only mode. You can still export products (.xlsx) and download templates above.
+            </div>
+          ) : (
+            <label className="flex flex-col items-center justify-center border border-dashed border-slate-300 bg-slate-50 hover:bg-slate-100/70 rounded-xl py-8 px-4 cursor-pointer transition-colors">
+              <Upload className="w-5 h-5 text-slate-400 mb-2" />
+              <span className="font-medium text-slate-700">
+                {fileName
+                  ? `Loaded: ${fileName} (${parsedRows.length} rows)`
+                  : 'Choose an Excel (.xlsx / .xls) or CSV file to preview'}
+              </span>
+              <span className="text-[11px] text-slate-400 mt-0.5">
+                Supports English & Myanmar headers with auto column mapping
+              </span>
+              <input
+                type="file"
+                accept=".xlsx,.xls,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+                onChange={handleSpreadsheetUpload}
+                className="hidden"
+              />
+            </label>
+          )}
 
           {importError && (
             <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded-lg flex items-center gap-2">
@@ -862,19 +902,27 @@ export function ImportExportView({
 
             <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
               <div className="font-semibold text-slate-900">Restore from Backup File</div>
-              <p className="text-[11px] text-slate-500">
-                Restores selected master collections as fresh records without overwriting historical sales or audit logs.
-              </p>
-              <label className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer">
-                <Upload className="w-3.5 h-3.5" />
-                <span>Select Backup JSON File</span>
-                <input
-                  type="file"
-                  accept=".json,application/json"
-                  onChange={handleBackupFileSelect}
-                  className="hidden"
-                />
-              </label>
+              {readOnly ? (
+                <p className="text-[11px] text-slate-500">
+                  Backup restore is disabled in App Owner Read-Only mode. Full JSON backup download remains available.
+                </p>
+              ) : (
+                <>
+                  <p className="text-[11px] text-slate-500">
+                    Restores selected master collections as fresh records without overwriting historical sales or audit logs.
+                  </p>
+                  <label className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Select Backup JSON File</span>
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={handleBackupFileSelect}
+                      className="hidden"
+                    />
+                  </label>
+                </>
+              )}
             </div>
           </div>
 

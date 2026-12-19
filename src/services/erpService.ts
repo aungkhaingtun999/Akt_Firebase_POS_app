@@ -17,6 +17,7 @@ import {
   handleFirestoreError,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
+import { isPlatformAdminEmail } from '../lib/saas';
 import { generateDocCode, todayIsoDate } from '../lib/format';
 import type {
   Category,
@@ -96,6 +97,23 @@ export async function ensureStoreExists(
       return { id: snap.id, ...(snap.data() as Omit<StoreSettings, 'id'>) };
     }
     const defaultName = displayName ? `${displayName} Store` : 'NEXORA Store';
+    if (isPlatformAdminEmail(auth.currentUser?.email)) {
+      return {
+        id: storeId,
+        ownerId: storeId,
+        name: defaultName.slice(0, 120),
+        nameMm: 'နက်ဇိုရာ အရောင်းဆိုင်',
+        phone: '',
+        address: 'Yangon, Myanmar',
+        currency: 'MMK',
+        taxRate: 5,
+        lowStockThreshold: 10,
+        receiptFooter: 'Thank you for shopping with us!',
+        language: 'en',
+        paymentAccounts: {},
+        sampleSeeded: false,
+      };
+    }
     const payload = {
       ownerId: storeId,
       name: defaultName.slice(0, 120),
@@ -528,7 +546,7 @@ export interface SaveProductInput {
   warehouseId?: string;
 }
 
-export async function saveProduct(storeId: string, input: SaveProductInput) {
+export async function saveProduct(storeId: string, input: SaveProductInput): Promise<string> {
   const col = subCol(storeId, 'products');
   const ref = input.id ? doc(col, input.id) : doc(col);
   try {
@@ -614,6 +632,7 @@ export async function saveProduct(storeId: string, input: SaveProductInput) {
       batch.commit(),
       `${input.id ? 'Update' : 'Add'} product: ${input.name}`,
     );
+    return ref.id;
   } catch (error) {
     handleFirestoreError(error, input.id ? OperationType.UPDATE : OperationType.CREATE, `stores/${storeId}/products/${ref.id}`);
   }
