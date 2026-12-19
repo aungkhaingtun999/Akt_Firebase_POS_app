@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - fix/firestore-rules-deduplicate-email-lock-20261219
   pull_request:
     branches:
       - main
@@ -41,6 +42,9 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path package-lock.json)) { throw "npm did not generate package-lock.json" }
+
+      - name: TypeScript typecheck
+        run: npm run lint
 
       - name: Build web bundle
         run: npm run build
