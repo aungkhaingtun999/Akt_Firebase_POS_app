@@ -275,12 +275,23 @@ export async function findPreApprovedLicenseByEmail(
     const q = query(
       collection(db, 'tenantLicenses'),
       where('ownerEmail', '==', email),
-      limit(1),
     );
     const snap = await getDocs(q);
     if (snap.empty) return null;
-    const d = snap.docs[0];
-    return { id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) };
+
+    const matches = snap.docs.map(
+      (d) => ({ id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) }),
+    );
+    // If an email has multiple historical/trial records, select the active paid
+    // tenant rather than whichever document Firestore happens to return first.
+    matches.sort((a, b) => {
+      const aPaidActive = a.status === 'active' && a.monthlyFee > 0 ? 1 : 0;
+      const bPaidActive = b.status === 'active' && b.monthlyFee > 0 ? 1 : 0;
+      if (aPaidActive !== bPaidActive) return bPaidActive - aPaidActive;
+      if (a.status !== b.status) return a.status === 'active' ? -1 : 1;
+      return (b.monthlyFee || 0) - (a.monthlyFee || 0);
+    });
+    return matches[0] ?? null;
   } catch (error) {
     console.warn('Could not check pre-approved license:', error);
     return null;
