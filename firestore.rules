@@ -72,9 +72,18 @@ service cloud.firestore {
       return hasAuthEmail()
         && exists(licensePath(storeId))
         && get(licensePath(storeId)).data.ownerEmail == authEmailLower()
-        && get(licensePath(storeId)).data.plan == 'starter'
-        && get(licensePath(storeId)).data.status == 'active'
-        && get(licensePath(storeId)).data.monthlyFee > 0
+        && (
+          (
+            get(licensePath(storeId)).data.plan in ['starter', 'business', 'enterprise']
+            && get(licensePath(storeId)).data.status == 'active'
+            && get(licensePath(storeId)).data.monthlyFee > 0
+          )
+          || (
+            get(licensePath(storeId)).data.plan == 'trial'
+            && get(licensePath(storeId)).data.status == 'trial'
+            && get(licensePath(storeId)).data.monthlyFee == 0
+          )
+        )
         && get(licensePath(storeId)).data.expiresAtMs > request.time.toMillis();
     }
 

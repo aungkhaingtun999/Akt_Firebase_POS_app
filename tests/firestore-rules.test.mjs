@@ -348,6 +348,59 @@ test("licensed Starter owner can read the existing store and transaction history
   await assertSucceeds(getDoc(doc(ownerDb, "stores", storeId, "sales", "sale_existing_001")));
 });
 
+for (const plan of ["business", "enterprise"]) {
+  test(`verified ${plan} owner can read existing store and transaction history`, async () => {
+    const storeId = `existing_${plan}_shop`;
+    await env.withSecurityRulesDisabled(async (context) => {
+      const db = context.firestore();
+      await setDoc(doc(db, "tenantLicenses", storeId), {
+        storeId,
+        ownerEmail: OWNER_EMAIL,
+        ownerEmailLockId: LOCK_ID,
+        storeName: `Existing ${plan} Shop`,
+        plan,
+        status: "active",
+        monthlyFee: plan === "business" ? 55000 : 95000,
+        maxProducts: plan === "business" ? 10000 : 100000,
+        maxUsers: plan === "business" ? 20 : 100,
+        expiresAtMs: Date.now() + 86400000,
+        syncEnabled: true,
+        createdAt: new Date(),
+        updatedAt: new Date()
+      });
+      await setDoc(doc(db, "stores", storeId), { ownerId: storeId, name: `Existing ${plan} Shop` });
+      await setDoc(doc(db, "stores", storeId, "sales", "sale_existing_001"), { ownerId: storeId });
+    });
+    const db = ownerDb();
+    await assertSucceeds(getDoc(doc(db, "stores", storeId)));
+    await assertSucceeds(getDoc(doc(db, "stores", storeId, "sales", "sale_existing_001")));
+  });
+}
+
+test("verified Trial owner can read existing store while Trial is valid", async () => {
+  const storeId = "existing_trial_shop";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "tenantLicenses", storeId), {
+      storeId,
+      ownerEmail: OWNER_EMAIL,
+      ownerEmailLockId: LOCK_ID,
+      storeName: "Existing Trial Shop",
+      plan: "trial",
+      status: "trial",
+      monthlyFee: 0,
+      maxProducts: 200,
+      maxUsers: 3,
+      expiresAtMs: Date.now() + 86400000,
+      syncEnabled: false,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
+    await setDoc(doc(db, "stores", storeId), { ownerId: storeId, name: "Existing Trial Shop" });
+  });
+  await assertSucceeds(getDoc(doc(ownerDb(), "stores", storeId)));
+});
+
 test("verified non-owner cannot read another tenant store or transaction history", async () => {
   const storeId = "existing_starter_shop";
   await env.withSecurityRulesDisabled(async (context) => {

@@ -244,30 +244,27 @@ function NexoraWorkspace() {
         const invitedStore = urlStore
           ? list.find((inv) => inv.storeId === urlStore && inv.status === 'active')
           : undefined;
-        const isAungStarterOwner =
-          userEmail.trim().toLowerCase() === 'aungkhaingtun1@gmail.com';
-        const validStarterLicense =
+        const validTenantLicense =
           preApprovedLicense
           && preApprovedLicense.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
-          && preApprovedLicense.plan === 'starter'
-          && preApprovedLicense.status === 'active'
-          && preApprovedLicense.monthlyFee > 0
+          && (
+            (['starter', 'business', 'enterprise'].includes(preApprovedLicense.plan)
+              && preApprovedLicense.status === 'active'
+              && preApprovedLicense.monthlyFee > 0)
+            || (preApprovedLicense.plan === 'trial'
+              && preApprovedLicense.status === 'trial'
+              && preApprovedLicense.monthlyFee === 0)
+          )
           && preApprovedLicense.expiresAtMs > Date.now()
             ? preApprovedLicense
             : null;
 
-        if (isAungStarterOwner) {
-          // Aung must always enter the exact pre-approved Starter tenant.
-          // Ignore URL-selected or other invited workspaces for this account.
-          if (!validStarterLicense) {
-            setAccessDeniedMsg('The existing Starter Shop could not be verified for this Google account. No new store was created. Please contact the App Owner to verify the Starter license email and store ID.');
-            return;
-          }
-          setActiveStoreId(validStarterLicense.id);
+        // A verified, uniquely matched pre-approved tenant takes precedence
+        // over a URL-selected invitation. No email-specific account exceptions.
+        if (validTenantLicense) {
+          setActiveStoreId(validTenantLicense.id);
         } else if (invitedStore) {
           setActiveStoreId(invitedStore.storeId);
-        } else if (validStarterLicense) {
-          setActiveStoreId(validStarterLicense.id);
         }
         discoverySucceeded = true;
       } finally {
@@ -507,9 +504,14 @@ function NexoraWorkspace() {
         if (!active) return;
         const isLicensedTenantOwner =
           tenantLicense?.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
-          && tenantLicense.plan === 'starter'
-          && tenantLicense.status === 'active'
-          && tenantLicense.monthlyFee > 0
+          && (
+            (['starter', 'business', 'enterprise'].includes(tenantLicense.plan)
+              && tenantLicense.status === 'active'
+              && tenantLicense.monthlyFee > 0)
+            || (tenantLicense.plan === 'trial'
+              && tenantLicense.status === 'trial'
+              && tenantLicense.monthlyFee === 0)
+          )
           && tenantLicense.expiresAtMs > Date.now();
         if (isLicensedTenantOwner) {
           const storeDocRef = doc(db, 'stores', activeStoreId);
