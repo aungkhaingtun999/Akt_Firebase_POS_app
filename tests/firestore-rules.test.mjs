@@ -98,6 +98,28 @@ test("denies a second license for the same email lock", async () => {
   await assertFails(second.commit());
 });
 
+test("Platform Admin cannot change a tenant owner email but can edit other license fields", async () => {
+  const db = adminDb();
+  const batch = writeBatch(db);
+  batch.set(doc(db, "tenantLicenseEmailLocks", LOCK_ID), {
+    ownerEmail: OWNER_EMAIL,
+    storeId: "shop_immutable_email",
+    createdAt: serverTimestamp()
+  });
+  batch.set(doc(db, "tenantLicenses", "shop_immutable_email"), license("shop_immutable_email"));
+  await assertSucceeds(batch.commit());
+
+  const ref = doc(db, "tenantLicenses", "shop_immutable_email");
+  await assertFails(updateDoc(ref, {
+    ownerEmail: "new-owner@example.com",
+    updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(ref, {
+    storeName: "Renamed Shop",
+    updatedAt: serverTimestamp()
+  }));
+});
+
 test("denies unrelated users from reading or creating email locks", async () => {
   const db = env.authenticatedContext("unrelated-user", {
     email: "other@example.com",
