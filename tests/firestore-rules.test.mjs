@@ -77,6 +77,28 @@ test("denies Platform Admin license creation without an email lock", async () =>
   await assertFails(setDoc(doc(db, "tenantLicenses", "shop_without_lock"), license("shop_without_lock")));
 });
 
+test("verified store owner cannot create a Trial license directly from the client", async () => {
+  const ownerDb = env.authenticatedContext("new-trial-owner-uid", {
+    email: OWNER_EMAIL,
+    email_verified: true
+  }).firestore();
+
+  await assertFails(setDoc(doc(ownerDb, "tenantLicenses", "new-trial-owner-uid"), {
+    storeId: "new-trial-owner-uid",
+    ownerEmail: OWNER_EMAIL,
+    storeName: "Client Created Trial",
+    plan: "trial",
+    status: "trial",
+    monthlyFee: 0,
+    maxProducts: 200,
+    maxUsers: 3,
+    expiresAtMs: Date.now() + 14 * 86400000,
+    syncEnabled: false,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
 test("denies a second license for the same email lock", async () => {
   const db = adminDb();
   const first = writeBatch(db);
