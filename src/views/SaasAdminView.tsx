@@ -461,8 +461,12 @@ export function SaasAdminView({
             ? `Approved ${storeName} on ${SAAS_PLANS[plan].label} (${storeId.trim()}).`
             : `Created tenant license for ${storeName}.`,
       );
-    } catch {
-      setErrorMsg('Failed to save tenant license. Verify Store ID format (alphanumeric/underscore/dash).');
+    } catch (error) {
+      setErrorMsg(
+        error instanceof Error
+          ? error.message
+          : 'Failed to save tenant license. Verify Store ID format (alphanumeric/underscore/dash).',
+      );
     } finally {
       setSaving(false);
     }
