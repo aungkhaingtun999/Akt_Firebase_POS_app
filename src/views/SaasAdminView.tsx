@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
-import { countDuplicateRequestEmails, normalizeTenantEmail, findLicenseByNormalizedEmail } from '../lib/tenantEmail.js';
+import { countDuplicateRequestEmails, normalizeTenantEmail } from '../lib/tenantEmail.js';
 import {
   buildAllTenantsBackupFilename,
   buildTenantBackupFilename,
@@ -246,7 +246,7 @@ export function SaasAdminView({
   const openApproveRequestModal = (req: SignupRequest, presetPlan: SubscriptionPlan = 'trial') => {
     const normalizedEmail = normalizeTenantEmail(req.ownerEmail);
     const existingLicense = licenses.find(
-      (license) => license.normalizeTenantEmail(ownerEmail) === normalizedEmail,
+      (license) => normalizeTenantEmail(license.ownerEmail) === normalizedEmail,
     );
     const alreadyApprovedRequest = signupRequests.find(
       (request) =>
@@ -381,7 +381,7 @@ export function SaasAdminView({
       const existingLicense = licenses.find(
         (license) =>
           license.storeId !== storeId.trim() &&
-          license.normalizeTenantEmail(ownerEmail) === normalizedEmail,
+          normalizeTenantEmail(license.ownerEmail) === normalizedEmail,
       );
       const alreadyApprovedRequest = approvingRequest
         ? signupRequests.find(
