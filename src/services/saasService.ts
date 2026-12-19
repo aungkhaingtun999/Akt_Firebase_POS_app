@@ -358,30 +358,42 @@ export async function findPreApprovedLicenseByEmail(
   const email = ownerEmail.trim().toLowerCase();
   if (!email) return null;
   try {
+    // Bounded lookup: existing installations may contain legacy duplicate Trial
+    // rows. Prefer one uniquely matching active paid tenant; never choose between
+    // multiple paid tenants, and only use Trial when exactly one Trial matches.
     const q = query(
       collection(db, 'tenantLicenses'),
       where('ownerEmail', '==', email),
+      limit(50),
     );
     const snap = await getDocs(q);
     if (snap.empty) return null;
 
     const matches = snap.docs.map(
       (d) => ({ id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) }),
+    ).filter((license) =>
+      license.ownerEmail?.trim().toLowerCase() === email
+      && license.expiresAtMs > Date.now(),
     );
-    // This recovery path is intentionally scoped to the Starter Shop.
-    // Never guess between multiple active Starter tenants for one owner email.
-    const activeStarterMatches = matches.filter(
-      (license) =>
-        license.plan === 'starter'
-        && license.status === 'active'
-        && license.monthlyFee > 0
-        && license.expiresAtMs > Date.now()
-        && license.ownerEmail?.trim().toLowerCase() === email,
+    const activePaidMatches = matches.filter((license) =>
+      ['starter', 'business', 'enterprise'].includes(license.plan)
+      && license.status === 'active'
+      && license.monthlyFee > 0,
     );
-    if (activeStarterMatches.length > 1) {
-      throw new Error('Multiple active Starter tenant licenses match this owner email; manual App Owner review is required.');
+    if (activePaidMatches.length > 1) {
+      throw new Error('Multiple active paid tenant licenses match this owner email; manual App Owner review is required.');
     }
-    return activeStarterMatches[0] ?? null;
+    if (activePaidMatches.length === 1) return activePaidMatches[0];
+
+    const activeTrialMatches = matches.filter((license) =>
+      license.plan === 'trial'
+      && license.status === 'trial'
+      && license.monthlyFee === 0,
+    );
+    if (activeTrialMatches.length > 1) {
+      throw new Error('Multiple active Trial tenant licenses match this owner email; manual App Owner review is required.');
+    }
+    return activeTrialMatches[0] ?? null;
   } catch (error) {
     console.warn('Could not check pre-approved license:', error);
     throw error;
