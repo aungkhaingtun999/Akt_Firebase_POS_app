@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import { countDuplicateRequestEmails, normalizeTenantEmail, findLicenseByNormalizedEmail } from '../lib/tenantEmail.js';
 import {
   buildAllTenantsBackupFilename,
   buildTenantBackupFilename,
@@ -193,14 +194,10 @@ export function SaasAdminView({
     });
   }, [signupRequests, requestFilter, search]);
 
-  const duplicateRequestEmails = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const request of signupRequests) {
-      const email = request.ownerEmail.trim().toLowerCase();
-      if (email) counts.set(email, (counts.get(email) ?? 0) + 1);
-    }
-    return counts;
-  }, [signupRequests]);
+  const duplicateRequestEmails = useMemo(
+    () => countDuplicateRequestEmails(signupRequests),
+    [signupRequests],
+  );
 
   const duplicateRequestEmailCount = useMemo(
     () => [...duplicateRequestEmails.values()].filter((count) => count > 1).length,
@@ -247,14 +244,14 @@ export function SaasAdminView({
   };
 
   const openApproveRequestModal = (req: SignupRequest, presetPlan: SubscriptionPlan = 'trial') => {
-    const normalizedEmail = req.ownerEmail.trim().toLowerCase();
+    const normalizedEmail = normalizeTenantEmail(req.ownerEmail);
     const existingLicense = licenses.find(
-      (license) => license.ownerEmail.trim().toLowerCase() === normalizedEmail,
+      (license) => license.normalizeTenantEmail(ownerEmail) === normalizedEmail,
     );
     const alreadyApprovedRequest = signupRequests.find(
       (request) =>
         request.id !== req.id &&
-        request.ownerEmail.trim().toLowerCase() === normalizedEmail &&
+        normalizeTenantEmail(request.ownerEmail) === normalizedEmail &&
         request.status === 'approved',
     );
     if (existingLicense || alreadyApprovedRequest) {
@@ -379,18 +376,18 @@ export function SaasAdminView({
     e.preventDefault();
     if (!storeId.trim() || !ownerEmail.trim() || !storeName.trim()) return;
 
-    const normalizedEmail = ownerEmail.trim().toLowerCase();
+    const normalizedEmail = normalizeTenantEmail(ownerEmail);
     if (!editing) {
       const existingLicense = licenses.find(
         (license) =>
           license.storeId !== storeId.trim() &&
-          license.ownerEmail.trim().toLowerCase() === normalizedEmail,
+          license.normalizeTenantEmail(ownerEmail) === normalizedEmail,
       );
       const alreadyApprovedRequest = approvingRequest
         ? signupRequests.find(
             (request) =>
               request.id !== approvingRequest.id &&
-              request.ownerEmail.trim().toLowerCase() === normalizedEmail &&
+              normalizeTenantEmail(request.ownerEmail) === normalizedEmail &&
               request.status === 'approved',
           )
         : undefined;
@@ -1049,7 +1046,7 @@ export function SaasAdminView({
                   </tr>
                 ) : (
                   filteredRequests.map((req) => {
-                    const normalizedEmail = req.ownerEmail.trim().toLowerCase();
+                    const normalizedEmail = normalizeTenantEmail(req.ownerEmail);
                     const duplicateCount = duplicateRequestEmails.get(normalizedEmail) ?? 0;
                     const isDuplicateEmail = duplicateCount > 1;
                     return (
