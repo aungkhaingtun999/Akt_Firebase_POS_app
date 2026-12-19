@@ -24,7 +24,7 @@ import {
   handleFirestoreError,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
-import { normalizeTenantEmail, findLicenseByNormalizedEmail } from '../lib/tenantEmail.js';
+import { normalizeTenantEmail, findLicenseByNormalizedEmail, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail.js';
 import { SAAS_PLANS, isPlatformAdminEmail } from '../lib/saas';
 import type {
   SignupRequest,
@@ -166,13 +166,10 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       if (!currentLicense.exists()) {
         throw new Error('Cannot edit a tenant license that no longer exists.');
       }
-      const currentOwnerEmail = normalizeTenantEmail(currentLicense.data().ownerEmail);
-      const requestedOwnerEmail = normalizeTenantEmail(base.ownerEmail);
-      if (!currentOwnerEmail || currentOwnerEmail !== requestedOwnerEmail) {
-        throw new Error(
-          'Owner Google Email cannot be changed in a normal license edit. Use the reviewed tenant email recovery process.',
-        );
-      }
+      assertTenantOwnerEmailUnchanged(
+        currentLicense.data().ownerEmail,
+        base.ownerEmail,
+      );
       await updateDoc(ref, base);
     } else {
       // Re-check against the authoritative server immediately before creating a
