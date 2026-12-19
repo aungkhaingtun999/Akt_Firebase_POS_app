@@ -1,0 +1,159 @@
+import { initializeApp } from "firebase-admin/app";
+import { FieldValue, getFirestore } from "firebase-admin/firestore";
+import { HttpsError, onCall } from "firebase-functions/v2/https";
+
+initializeApp();
+const firestore = getFirestore();
+
+const TRIAL_DAYS = 14;
+const MAX_OWNER_EMAIL_LENGTH = 120;
+const MAX_STORE_NAME_LENGTH = 120;
+
+function normalizeEmail(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+/**
+ * Compatibility with the existing client lock ID format.
+ * NOTE: this is UTF-8 hex encoding, NOT a cryptographic hash.
+ * Changing it requires a separately reviewed dual-read migration.
+ */
+function legacyCompatibleEmailLockId(normalizedEmail: string): string {
+  return Array.from(new TextEncoder().encode(normalizedEmail), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+function cleanStoreName(value: unknown): string {
+  if (typeof value !== "string") return "NEXORA Store";
+  return value.trim().slice(0, MAX_STORE_NAME_LENGTH) || "NEXORA Store";
+}
+
+function asSafeLicense(id: string, data: FirebaseFirestore.DocumentData) {
+  return {
+    id,
+    storeId: id,
+    ownerEmail: data.ownerEmail,
+    storeName: data.storeName,
+    plan: data.plan,
+    status: data.status,
+    monthlyFee: data.monthlyFee,
+    maxProducts: data.maxProducts,
+    maxUsers: data.maxUsers,
+    expiresAtMs: data.expiresAtMs,
+    syncEnabled: data.syncEnabled === true,
+  };
+}
+
+/**
+ * Creates a Trial license only for the verified Firebase Auth owner.
+ * The client cannot choose the owner email, store ID, plan, limits, or expiry.
+ * License + email lock are committed atomically.
+ */
+export const initializeTenantTrialLicense = onCall(
+  { enforceAppCheck: true },
+  async (request) => {
+    if (!request.auth) {
+      throw new HttpsError("unauthenticated", "Sign in before initializing a Trial license.");
+    }
+
+    const uid = request.auth.uid;
+    const verifiedEmail = normalizeEmail(request.auth.token.email);
+    if (request.auth.token.email_verified !== true || !verifiedEmail) {
+      throw new HttpsError(
+        "failed-precondition",
+        "A verified Google email is required before a Trial license can be issued.",
+      );
+    }
+    if (verifiedEmail.length > MAX_OWNER_EMAIL_LENGTH) {
+      throw new HttpsError("invalid-argument", "The verified owner email is too long.");
+    }
+
+    const requestedStoreName = cleanStoreName(request.data?.storeName);
+    const emailLockId = legacyCompatibleEmailLockId(verifiedEmail);
+    const lockRef = firestore.collection("tenantLicenseEmailLocks").doc(emailLockId);
+    const licenseRef = firestore.collection("tenantLicenses").doc(uid);
+
+    // Legacy licenses may predate locks or contain mixed-case/space-padded emails.
+    // Scan server-side only; never grant customers tenantLicenses list access.
+    const allLicenses = await firestore.collection("tenantLicenses").get();
+    const legacyMatch = allLicenses.docs.find((licenseDoc) =>
+      normalizeEmail(licenseDoc.get("ownerEmail")) === verifiedEmail,
+    );
+
+    if (legacyMatch && legacyMatch.id !== uid) {
+      throw new HttpsError(
+        "already-exists",
+        "This Google owner email is already assigned to another shop. Contact the App Owner; no second Trial was created.",
+      );
+    }
+
+    if (legacyMatch && legacyMatch.id === uid) {
+      const existing = legacyMatch.data();
+      return { created: false, license: asSafeLicense(legacyMatch.id, existing) };
+    }
+
+    const result = await firestore.runTransaction(async (transaction) => {
+      const [lockSnapshot, licenseSnapshot] = await Promise.all([
+        transaction.get(lockRef),
+        transaction.get(licenseRef),
+      ]);
+
+      if (lockSnapshot.exists) {
+        const lockedStoreId = String(lockSnapshot.get("storeId") ?? "");
+        if (lockedStoreId === uid) {
+          if (licenseSnapshot.exists) {
+            return { created: false, license: asSafeLicense(uid, licenseSnapshot.data()!) };
+          }
+          throw new HttpsError(
+            "failed-precondition",
+            "The owner email lock exists but its shop license is missing. App Owner review is required.",
+          );
+        }
+        throw new HttpsError(
+          "already-exists",
+          "This Google owner email is already assigned to another shop. Contact the App Owner.",
+        );
+      }
+
+      if (licenseSnapshot.exists) {
+        const existingEmail = normalizeEmail(licenseSnapshot.get("ownerEmail"));
+        if (existingEmail === verifiedEmail) {
+          return { created: false, license: asSafeLicense(uid, licenseSnapshot.data()!) };
+        }
+        throw new HttpsError(
+          "already-exists",
+          "This shop ID already has a different tenant license. App Owner review is required.",
+        );
+      }
+
+      const now = Date.now();
+      const license = {
+        storeId: uid,
+        ownerEmail: verifiedEmail,
+        storeName: requestedStoreName,
+        plan: "trial",
+        status: "trial",
+        monthlyFee: 0,
+        maxProducts: 200,
+        maxUsers: 3,
+        expiresAtMs: now + TRIAL_DAYS * 24 * 60 * 60 * 1000,
+        syncEnabled: false,
+        ownerEmailLockId: emailLockId,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+
+      transaction.create(lockRef, {
+        ownerEmail: verifiedEmail,
+        storeId: uid,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+      transaction.create(licenseRef, license);
+
+      return { created: true, license: asSafeLicense(uid, license) };
+    });
+
+    return result;
+  },
+);
