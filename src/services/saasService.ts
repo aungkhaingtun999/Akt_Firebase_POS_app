@@ -171,6 +171,8 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       // Preserve the exact stored value for legacy casing/whitespace records;
       // Rules enforce byte-for-byte immutability on every license update.
       base.ownerEmail = currentLicense.data().ownerEmail;
+      // Do not mutate/backfill legacy index fields during ordinary plan edits.
+      delete base.ownerEmailNormalized;
       await updateDoc(ref, base);
     } else {
       // Use bounded exact-match lookups only; do not download the full
