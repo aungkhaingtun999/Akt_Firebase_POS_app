@@ -10,6 +10,7 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -21,8 +22,10 @@ import {
   commitOfflineSafe,
   db,
   handleFirestoreError,
+  initializeTenantTrialLicenseCallable,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
+import { normalizeTenantEmail, tenantEmailLockId, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail.js';
 import { SAAS_PLANS, isPlatformAdminEmail } from '../lib/saas';
 import type {
   SignupRequest,
@@ -63,7 +66,13 @@ export async function ensureTenantTrialLicense(params: {
       }
     }
     if (snap.exists()) {
-      return { id: snap.id, ...(snap.data() as Omit<TenantLicense, 'id'>) };
+      const existing = { id: snap.id, ...(snap.data() as Omit<TenantLicense, 'id'>) };
+      if (normalizeTenantEmail(existing.ownerEmail) !== normalizeTenantEmail(ownerEmail)) {
+        throw new Error(
+          'The existing tenant license email does not match the signed-in Google account. App Owner review is required; no new workspace was created.',
+        );
+      }
+      return existing;
     }
     // Platform admin's own store doesn't need a restricting trial license
     if (isPlatformAdminEmail(ownerEmail)) {
@@ -76,26 +85,16 @@ export async function ensureTenantTrialLicense(params: {
         return preApproved;
       }
     }
-    const trialExpiresAtMs = Date.now() + 14 * DAY_MS;
-    const payload = {
-      storeId,
-      ownerEmail: ownerEmail.trim().toLowerCase().slice(0, 120),
-      storeName: storeName.trim().slice(0, 120) || 'NEXORA Store',
-      plan: 'trial' as const,
-      status: 'trial' as const,
-      monthlyFee: 0,
-      maxProducts: SAAS_PLANS.trial.maxProducts,
-      maxUsers: SAAS_PLANS.trial.maxUsers,
-      expiresAtMs: trialExpiresAtMs,
-      syncEnabled: false,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    await commitOfflineSafe(setDoc(ref, payload), 'Initialize trial license');
-    return {
-      id: storeId,
-      ...payload,
-    };
+    // New Trial issuance is an online-only trusted backend operation.
+    // Never queue a license write in IndexedDB: the backend derives owner identity
+    // from the verified Firebase Auth token and atomically creates the email lock.
+    if (!syncManager.isEffectivelyOnline()) {
+      return null;
+    }
+    const response = await initializeTenantTrialLicenseCallable(storeName);
+    const license = response.license as Omit<TenantLicense, 'id'>;
+    return { id: storeId, ...license };
+
   } catch (error) {
     console.warn('Could not load/init tenant license:', error);
     return null;
@@ -136,6 +135,7 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
   try {
     const base: Record<string, unknown> = {
       ownerEmail: input.ownerEmail.trim().toLowerCase().slice(0, 120),
+      ownerEmailNormalized: normalizeTenantEmail(input.ownerEmail),
       storeName: input.storeName.trim().slice(0, 120) || 'Tenant Store',
       plan: input.plan,
       status: input.status,
@@ -158,15 +158,101 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     }
 
     if (input.isEdit) {
+      // Owner email changes must use a separately reviewed recovery workflow.
+      // A normal edit must never bypass the immutable per-email authorization lock.
+      const currentLicense = await getDocFromServer(ref);
+      if (!currentLicense.exists()) {
+        throw new Error('Cannot edit a tenant license that no longer exists.');
+      }
+      assertTenantOwnerEmailUnchanged(
+        currentLicense.data().ownerEmail,
+        base.ownerEmail,
+      );
+      // Preserve the exact stored value for legacy casing/whitespace records;
+      // Rules enforce byte-for-byte immutability on every license update.
+      base.ownerEmail = currentLicense.data().ownerEmail;
+      // Do not mutate/backfill legacy index fields during ordinary plan edits.
+      delete base.ownerEmailNormalized;
       await updateDoc(ref, base);
     } else {
-      await setDoc(ref, {
-        storeId: input.storeId.trim(),
-        ...base,
-        createdAt: serverTimestamp(),
+      // Use bounded exact-match lookups only; do not download the full
+      // tenantLicenses collection for each App Owner approval.
+      // Legacy mixed-case/whitespace records are handled by the explicit
+      // paginated audit/recovery workflow, never by an unbounded UI query.
+      const normalizedEmail = normalizeTenantEmail(base.ownerEmail);
+      const [normalizedMatches, exactMatches] = await Promise.all([
+        getDocsFromServer(query(
+          collection(db, 'tenantLicenses'),
+          where('ownerEmailNormalized', '==', normalizedEmail),
+          limit(2),
+        )),
+        getDocsFromServer(query(
+          collection(db, 'tenantLicenses'),
+          where('ownerEmail', '==', normalizedEmail),
+          limit(2),
+        )),
+      ]);
+      const matchedIds = new Set([
+        ...normalizedMatches.docs,
+        ...exactMatches.docs,
+      ].filter((licenseDoc) =>
+        normalizeTenantEmail(licenseDoc.data().ownerEmail) === normalizedEmail,
+      ).map((licenseDoc) => licenseDoc.id));
+      if ([...matchedIds].some((existingId) => existingId !== input.storeId.trim())) {
+        throw new Error(
+          `A tenant license already exists for ${normalizedEmail}. Duplicate authorization is blocked.`,
+        );
+      }
+      if (matchedIds.size > 1) {
+        throw new Error(
+          `Multiple legacy tenant licenses match ${normalizedEmail}. App Owner review is required.`,
+        );
+      }
+      // A deterministic per-email lock document makes this check atomic:
+      // concurrent App Owner approvals for the same normalized email cannot
+      // both create a tenant license.
+      const emailKey = tenantEmailLockId(base.ownerEmail);
+      if (!emailKey) {
+        throw new Error('A valid owner email is required before creating a tenant license.');
+      }
+      base.ownerEmailLockId = emailKey;
+      const emailLockRef = doc(db, 'tenantLicenseEmailLocks', emailKey);
+      await runTransaction(db, async (transaction) => {
+        const [lockSnap, licenseSnap] = await Promise.all([
+          transaction.get(emailLockRef),
+          transaction.get(ref),
+        ]);
+        if (lockSnap.exists()) {
+          const lockedStoreId = String(lockSnap.data().storeId ?? 'unknown');
+          throw new Error(
+            `A tenant authorization already exists for ${base.ownerEmail} (${lockedStoreId}). Duplicate authorization is blocked.`,
+          );
+        }
+        if (licenseSnap.exists()) {
+          throw new Error(`Store ID ${input.storeId.trim()} already has a tenant license.`);
+        }
+        transaction.set(emailLockRef, {
+          ownerEmail: base.ownerEmail,
+          storeId: input.storeId.trim(),
+          createdAt: serverTimestamp(),
+        });
+        transaction.set(ref, {
+          storeId: input.storeId.trim(),
+          ...base,
+          createdAt: serverTimestamp(),
+        });
       });
     }
   } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('Duplicate authorization is blocked') ||
+        error.message.includes('already has a tenant license') ||
+        error.message.includes('Owner Google Email cannot be changed') ||
+        error.message.includes('Cannot edit a tenant license that no longer exists'))
+    ) {
+      throw error;
+    }
     handleFirestoreError(
       error,
       input.isEdit ? OperationType.UPDATE : OperationType.CREATE,
@@ -275,15 +361,30 @@ export async function findPreApprovedLicenseByEmail(
     const q = query(
       collection(db, 'tenantLicenses'),
       where('ownerEmail', '==', email),
-      limit(1),
     );
     const snap = await getDocs(q);
     if (snap.empty) return null;
-    const d = snap.docs[0];
-    return { id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) };
+
+    const matches = snap.docs.map(
+      (d) => ({ id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) }),
+    );
+    // This recovery path is intentionally scoped to the Starter Shop.
+    // Never guess between multiple active Starter tenants for one owner email.
+    const activeStarterMatches = matches.filter(
+      (license) =>
+        license.plan === 'starter'
+        && license.status === 'active'
+        && license.monthlyFee > 0
+        && license.expiresAtMs > Date.now()
+        && license.ownerEmail?.trim().toLowerCase() === email,
+    );
+    if (activeStarterMatches.length > 1) {
+      throw new Error('Multiple active Starter tenant licenses match this owner email; manual App Owner review is required.');
+    }
+    return activeStarterMatches[0] ?? null;
   } catch (error) {
     console.warn('Could not check pre-approved license:', error);
-    return null;
+    throw error;
   }
 }
 

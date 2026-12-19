@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
+      - fix/firestore-rules-deduplicate-email-lock-20261219
   workflow_dispatch:
 
 permissions:
@@ -54,7 +58,7 @@ jobs:
           fi
 
       - name: Deploy to Firebase Hosting
-        if: steps.firebase-auth.outputs.available == 'true'
+        if: github.event_name != 'pull_request' && steps.firebase-auth.outputs.available == 'true'
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}

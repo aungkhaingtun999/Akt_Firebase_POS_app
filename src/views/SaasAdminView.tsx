@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Ban,
   CalendarPlus,
   Check,
@@ -17,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import { countDuplicateRequestEmails, normalizeTenantEmail } from '../lib/tenantEmail.js';
 import {
   buildAllTenantsBackupFilename,
   buildTenantBackupFilename,
@@ -192,6 +194,16 @@ export function SaasAdminView({
     });
   }, [signupRequests, requestFilter, search]);
 
+  const duplicateRequestEmails = useMemo(
+    () => countDuplicateRequestEmails(signupRequests),
+    [signupRequests],
+  );
+
+  const duplicateRequestEmailCount = useMemo(
+    () => [...duplicateRequestEmails.values()].filter((count) => count > 1).length,
+    [duplicateRequestEmails],
+  );
+
   const filteredLicenses = useMemo(() => {
     const q = search.trim().toLowerCase();
     return licenses
@@ -232,6 +244,25 @@ export function SaasAdminView({
   };
 
   const openApproveRequestModal = (req: SignupRequest, presetPlan: SubscriptionPlan = 'trial') => {
+    const normalizedEmail = normalizeTenantEmail(req.ownerEmail);
+    const existingLicense = licenses.find(
+      (license) => normalizeTenantEmail(license.ownerEmail) === normalizedEmail,
+    );
+    const alreadyApprovedRequest = signupRequests.find(
+      (request) =>
+        request.id !== req.id &&
+        normalizeTenantEmail(request.ownerEmail) === normalizedEmail &&
+        request.status === 'approved',
+    );
+    if (existingLicense || alreadyApprovedRequest) {
+      setErrorMsg(
+        existingLicense
+          ? `Cannot approve: ${normalizedEmail} already has a tenant license (${existingLicense.storeId}).`
+          : `Cannot approve: ${normalizedEmail} already has an approved sign-up request.`,
+      );
+      return;
+    }
+    setErrorMsg('');
     setEditing(null);
     setApprovingRequest(req);
     setStoreId(generateStoreId());
@@ -344,6 +375,32 @@ export function SaasAdminView({
   const handleSaveLicense = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!storeId.trim() || !ownerEmail.trim() || !storeName.trim()) return;
+
+    const normalizedEmail = normalizeTenantEmail(ownerEmail);
+    if (!editing) {
+      const existingLicense = licenses.find(
+        (license) =>
+          license.storeId !== storeId.trim() &&
+          normalizeTenantEmail(license.ownerEmail) === normalizedEmail,
+      );
+      const alreadyApprovedRequest = approvingRequest
+        ? signupRequests.find(
+            (request) =>
+              request.id !== approvingRequest.id &&
+              normalizeTenantEmail(request.ownerEmail) === normalizedEmail &&
+              request.status === 'approved',
+          )
+        : undefined;
+      if (existingLicense || alreadyApprovedRequest) {
+        setErrorMsg(
+          existingLicense
+            ? `Blocked: ${normalizedEmail} already has a tenant license (${existingLicense.storeId}). One Gmail can only have one tenant authorization.`
+            : `Blocked: ${normalizedEmail} already has an approved sign-up request.`,
+        );
+        return;
+      }
+    }
+
     const expMs = new Date(`${expiryDate}T23:59:59`).getTime();
     const safeExpMs = Number.isFinite(expMs) ? expMs : Date.now() + 30 * 86400000;
 
@@ -401,8 +458,12 @@ export function SaasAdminView({
             ? `Approved ${storeName} on ${SAAS_PLANS[plan].label} (${storeId.trim()}).`
             : `Created tenant license for ${storeName}.`,
       );
-    } catch {
-      setErrorMsg('Failed to save tenant license. Verify Store ID format (alphanumeric/underscore/dash).');
+    } catch (error) {
+      setErrorMsg(
+        error instanceof Error
+          ? error.message
+          : 'Failed to save tenant license. Verify Store ID format (alphanumeric/underscore/dash).',
+      );
     } finally {
       setSaving(false);
     }
@@ -957,6 +1018,13 @@ export function SaasAdminView({
             )}
           </div>
 
+          {duplicateRequestEmailCount > 0 && (
+            <div className="mx-4 mt-4 p-3 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+              <div className="text-xs"><div className="font-semibold">Duplicate Gmail requests detected</div><p className="mt-1">{duplicateRequestEmailCount} email address(es) have submitted more than one sign-up request. Review the full request history before assigning a plan. Requests and existing tenant data have not been changed.</p></div>
+            </div>
+          )}
+
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
@@ -977,8 +1045,12 @@ export function SaasAdminView({
                     </td>
                   </tr>
                 ) : (
-                  filteredRequests.map((req) => (
-                    <tr key={req.id} className="hover:bg-slate-50">
+                  filteredRequests.map((req) => {
+                    const normalizedEmail = normalizeTenantEmail(req.ownerEmail);
+                    const duplicateCount = duplicateRequestEmails.get(normalizedEmail) ?? 0;
+                    const isDuplicateEmail = duplicateCount > 1;
+                    return (
+                    <tr key={req.id} className={isDuplicateEmail ? 'bg-amber-50/60 hover:bg-amber-50' : 'hover:bg-slate-50'}>
                       <td className="px-4 py-3 text-slate-500 tabular-nums whitespace-nowrap">
                         {formatTimestamp(req.createdAt)}
                       </td>
@@ -990,7 +1062,7 @@ export function SaasAdminView({
                           </div>
                         )}
                       </td>
-                      <td className="px-4 py-3 font-mono text-slate-700">{req.ownerEmail}</td>
+                      <td className="px-4 py-3 font-mono text-slate-700"><div>{req.ownerEmail}</div>{isDuplicateEmail && <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800"><AlertTriangle className="w-3 h-3" />Duplicate Gmail · {duplicateCount} requests</div>}</td>
                       <td className="px-4 py-3 font-mono text-slate-600">
                         {req.contactPhone || '—'}
                       </td>
@@ -1041,7 +1113,7 @@ export function SaasAdminView({
                         </div>
                       </td>
                     </tr>
-                  ))
+                  )})
                 )}
               </tbody>
             </table>
@@ -1249,10 +1321,16 @@ export function SaasAdminView({
                 <input
                   required
                   type="email"
+                  disabled={Boolean(editing)}
                   value={ownerEmail}
                   onChange={(e) => setOwnerEmail(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono disabled:opacity-60"
                 />
+                {editing && (
+                  <p className="text-[11px] text-amber-700 mt-1">
+                    Owner email is locked after authorization. Changing it requires the reviewed recovery process.
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-slate-600 mb-1">Plan</label>

@@ -241,17 +241,21 @@ export async function updateMemberPin(
   }
 }
 
-export async function fetchMyStoreInvites(userEmail: string): Promise<StoreInvite[]> {
+export async function fetchMyStoreInvitesStrict(userEmail: string): Promise<StoreInvite[]> {
   const cleanEmail = userEmail.trim().toLowerCase();
   if (!cleanEmail) return [];
+  const q = query(
+    collection(db, 'storeInvites'),
+    where('email', '==', cleanEmail),
+    limit(15),
+  );
+  const snap = await getDocs(q);
+  return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StoreInvite, 'id'>) }));
+}
+
+export async function fetchMyStoreInvites(userEmail: string): Promise<StoreInvite[]> {
   try {
-    const q = query(
-      collection(db, 'storeInvites'),
-      where('email', '==', cleanEmail),
-      limit(15),
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StoreInvite, 'id'>) }));
+    return await fetchMyStoreInvitesStrict(userEmail);
   } catch (error) {
     console.warn('Could not load store invites:', error);
     return [];

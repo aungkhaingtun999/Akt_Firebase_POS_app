@@ -94,8 +94,9 @@ import {
   fetchSignupRequestsFromServer,
   fetchTenantLicense,
   fetchTenantLicenseFromServer,
+  findPreApprovedLicenseByEmail,
 } from './services/saasService';
-import { fetchMyMemberRecord, fetchMyStoreInvites } from './services/userControlService';
+import { fetchMyMemberRecord, fetchMyStoreInvitesStrict } from './services/userControlService';
 import type {
   AppRoute,
   AuditLog,
@@ -146,6 +147,7 @@ function NexoraWorkspace() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [activeStoreId, setActiveStoreId] = useState<string | null>(null);
+  const [workspaceDiscoveryReady, setWorkspaceDiscoveryReady] = useState(false);
   const [invites, setInvites] = useState<StoreInvite[]>([]);
   const [store, setStore] = useState<StoreSettings | null>(null);
   const [accessDeniedMsg, setAccessDeniedMsg] = useState<string | null>(null);
@@ -227,12 +229,56 @@ function NexoraWorkspace() {
   useEffect(() => {
     if (!authReady || !uid || !userEmail) return;
     let active = true;
-    fetchMyStoreInvites(userEmail).then((list) => {
-      if (!active) return;
-      setInvites(list);
-      const urlStore = new URLSearchParams(window.location.search).get('store');
-      if (urlStore && list.some((inv) => inv.storeId === urlStore && inv.status === 'active')) {
-        setActiveStoreId(urlStore);
+    setWorkspaceDiscoveryReady(false);
+    const discoverWorkspaces = async () => {
+      let discoverySucceeded = false;
+      try {
+        const [list, preApprovedLicense] = await Promise.all([
+          fetchMyStoreInvitesStrict(userEmail),
+          findPreApprovedLicenseByEmail(userEmail),
+        ]);
+        if (!active) return;
+        setInvites(list);
+
+        const urlStore = new URLSearchParams(window.location.search).get('store');
+        const invitedStore = urlStore
+          ? list.find((inv) => inv.storeId === urlStore && inv.status === 'active')
+          : undefined;
+        const isAungStarterOwner =
+          userEmail.trim().toLowerCase() === 'aungkhaingtun1@gmail.com';
+        const validStarterLicense =
+          preApprovedLicense
+          && preApprovedLicense.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
+          && preApprovedLicense.plan === 'starter'
+          && preApprovedLicense.status === 'active'
+          && preApprovedLicense.monthlyFee > 0
+          && preApprovedLicense.expiresAtMs > Date.now()
+            ? preApprovedLicense
+            : null;
+
+        if (isAungStarterOwner) {
+          // Aung must always enter the exact pre-approved Starter tenant.
+          // Ignore URL-selected or other invited workspaces for this account.
+          if (!validStarterLicense) {
+            setAccessDeniedMsg('The existing Starter Shop could not be verified for this Google account. No new store was created. Please contact the App Owner to verify the Starter license email and store ID.');
+            return;
+          }
+          setActiveStoreId(validStarterLicense.id);
+        } else if (invitedStore) {
+          setActiveStoreId(invitedStore.storeId);
+        } else if (validStarterLicense) {
+          setActiveStoreId(validStarterLicense.id);
+        }
+        discoverySucceeded = true;
+      } finally {
+        // Fail closed: never create a UID-keyed workspace when tenant discovery failed.
+        if (active) setWorkspaceDiscoveryReady(discoverySucceeded);
+      }
+    };
+    void discoverWorkspaces().catch((error) => {
+      console.warn('Could not safely discover the tenant workspace:', error);
+      if (active) {
+        setAccessDeniedMsg('Could not verify your existing store assignment. No new workspace was created. Please contact the App Owner.');
       }
     });
     return () => {
@@ -336,7 +382,7 @@ function NexoraWorkspace() {
 
   // Load store + verify membership role before attaching collection listeners
   useEffect(() => {
-    if (!authReady || !uid || !activeStoreId || !ownerSecurityReady || !twoFactorVerified) {
+    if (!authReady || !uid || !activeStoreId || !workspaceDiscoveryReady || !ownerSecurityReady || !twoFactorVerified) {
       setStore(null);
       return;
     }
@@ -405,13 +451,28 @@ function NexoraWorkspace() {
     const bootstrap = async () => {
       try {
         if (activeStoreId === uid) {
-          const loadedStore = await ensureStoreExists(uid, user?.displayName);
-          if (!active) return;
+          // Verify or atomically issue the tenant license before creating any
+          // cloud workspace documents. This prevents a duplicate-email account
+          // from leaving a second Store/Warehouse/Category behind.
+          const requestedStoreName = user?.displayName
+            ? `${user.displayName.trim().slice(0, 100)} Store`
+            : 'NEXORA Store';
           const lic = await ensureTenantTrialLicense({
             storeId: uid,
-            storeName: loadedStore.name,
+            storeName: requestedStoreName,
             ownerEmail: userEmail,
           });
+          if (!active) return;
+          // A null license is allowed only for the Platform Admin's own workspace.
+          // For customers, fail closed: do not create or queue a new workspace
+          // until the trusted backend confirms the email lock/license.
+          if (!lic && !isPlatformAdmin) {
+            setAccessDeniedMsg(
+              'Your tenant license could not be verified or issued. Connect to the internet or contact the App Owner. No new cloud workspace was created.',
+            );
+            return;
+          }
+          const loadedStore = await ensureStoreExists(uid, user?.displayName);
           if (!active) return;
           setStoreLicense(lic);
           syncManager.setSyncAuthorized(
@@ -435,6 +496,57 @@ function NexoraWorkspace() {
           if (loadedStore.lockEnabled && loadedStore.adminPinHash) setIsLocked(true);
           if (!isLicenseBlocked(lic, userEmail)) {
             attachListeners(uid, 'owner');
+          }
+          return;
+        }
+
+        // A pre-approved tenant owner signs in with Google UID, while the
+        // existing store document is keyed by the App Owner's tenant store ID.
+        // Verify ownership against the tenant license before treating this as Owner.
+        const tenantLicense = await fetchTenantLicense(activeStoreId);
+        if (!active) return;
+        const isLicensedTenantOwner =
+          tenantLicense?.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
+          && tenantLicense.plan === 'starter'
+          && tenantLicense.status === 'active'
+          && tenantLicense.monthlyFee > 0
+          && tenantLicense.expiresAtMs > Date.now();
+        if (isLicensedTenantOwner) {
+          const storeDocRef = doc(db, 'stores', activeStoreId);
+          const storeSnap = !syncManager.isEffectivelyOnline()
+            ? await getDocFromCache(storeDocRef)
+            : await getDoc(storeDocRef).catch(() => getDocFromCache(storeDocRef));
+          if (!active) return;
+          if (!storeSnap.exists()) {
+            setAccessDeniedMsg('The approved tenant license exists, but its store workspace is missing. Existing tenant data was not changed.');
+            return;
+          }
+          const loadedStore = {
+            id: storeSnap.id,
+            ...(storeSnap.data() as Omit<StoreSettings, 'id'>),
+          };
+          setStoreLicense(tenantLicense);
+          syncManager.setSyncAuthorized(
+            isTenantSyncAuthorized(tenantLicense, userEmail),
+            'Cloud sync is pending App Owner authorization. Working in local-only mode.',
+          );
+          setAccountRole('owner');
+          setAccountMember(null);
+          setStore(loadedStore);
+          saveWorkspaceCache({
+            uid,
+            email: userEmail,
+            storeId: activeStoreId,
+            store: loadedStore,
+            license: tenantLicense,
+            accountRole: 'owner',
+            accountMember: null,
+            invites,
+          });
+          if (loadedStore.language) setLang(loadedStore.language);
+          if (loadedStore.lockEnabled && loadedStore.adminPinHash) setIsLocked(true);
+          if (!isLicenseBlocked(tenantLicense, userEmail)) {
+            attachListeners(activeStoreId, 'owner');
           }
           return;
         }
@@ -519,7 +631,7 @@ function NexoraWorkspace() {
       active = false;
       for (const u of unsubscribers) u();
     };
-  }, [authReady, uid, userEmail, activeStoreId, user?.displayName, licenseCheckTick, ownerSecurityReady, twoFactorVerified]);
+  }, [authReady, uid, userEmail, activeStoreId, user?.displayName, licenseCheckTick, ownerSecurityReady, twoFactorVerified, workspaceDiscoveryReady]);
 
   // Compute effective operator role & permissions (supports local POS PIN switch)
   const effectiveRole: EffectiveRole = activeOperator
@@ -659,12 +771,14 @@ function NexoraWorkspace() {
           <h2 className="text-base font-semibold text-slate-900">Access Restricted</h2>
           <p className="text-xs text-slate-500">{accessDeniedMsg}</p>
           <div className="flex items-center justify-center gap-2 pt-2">
-            <button
-              onClick={() => setActiveStoreId(user.uid)}
-              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
-            >
-              Open My Store
-            </button>
+            {user.email?.trim().toLowerCase() !== 'aungkhaingtun1@gmail.com' && (
+              <button
+                onClick={() => setActiveStoreId(user.uid)}
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+              >
+                Open My Store
+              </button>
+            )}
             <button
               onClick={() => void logOut()}
               className="px-4 py-2 text-xs font-medium text-slate-600 border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
