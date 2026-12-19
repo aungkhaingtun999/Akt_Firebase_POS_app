@@ -66,11 +66,17 @@ async function main() {
       const snapshot = await query.get();
       if (snapshot.empty) break;
 
-      const lockRefs = snapshot.docs
+      const lockIds = [...new Set(snapshot.docs
         .map((doc) => lockIdFor(normalizeEmail(doc.get("ownerEmail"))))
-        .filter(Boolean)
-        .map((id) => db.collection("tenantLicenseEmailLocks").doc(id));
-      const lockSnapshots = lockRefs.length ? await db.getAll(...lockRefs) : [];
+        .filter(Boolean))];
+      const lockRefs = lockIds.map((id) =>
+        db.collection("tenantLicenseEmailLocks").doc(id),
+      );
+      // Keep each Admin SDK batchGet request comfortably bounded.
+      const lockSnapshots = [];
+      for (let index = 0; index < lockRefs.length; index += 100) {
+        lockSnapshots.push(...await db.getAll(...lockRefs.slice(index, index + 100)));
+      }
       const lockById = new Map(lockSnapshots.map((doc) => [doc.id, doc]));
 
       for (const doc of snapshot.docs) {
