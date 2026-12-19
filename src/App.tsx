@@ -477,6 +477,7 @@ function NexoraWorkspace() {
         if (!active) return;
         const isLicensedTenantOwner =
           tenantLicense?.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
+          && tenantLicense.plan === 'starter'
           && tenantLicense.status === 'active'
           && tenantLicense.monthlyFee > 0;
         if (isLicensedTenantOwner) {
