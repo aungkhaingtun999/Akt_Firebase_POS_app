@@ -163,17 +163,17 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     } else {
       // Re-check against the authoritative server immediately before creating a
       // license. The UI performs the same check for an early, friendly warning.
-      const existingByEmail = await getDocsFromServer(
-        query(
-          collection(db, 'tenantLicenses'),
-          where('ownerEmail', '==', base.ownerEmail),
-          limit(2),
-        ),
+      const allExistingLicenses = await getDocsFromServer(
+        collection(db, 'tenantLicenses'),
       );
-      if (!existingByEmail.empty) {
-        const existingStoreId = existingByEmail.docs[0].id;
+      const normalizedEmail = String(base.ownerEmail).trim().toLowerCase();
+      const existingByEmail = allExistingLicenses.docs.find(
+        (licenseDoc) =>
+          String(licenseDoc.data().ownerEmail ?? '').trim().toLowerCase() === normalizedEmail,
+      );
+      if (existingByEmail) {
         throw new Error(
-          `A tenant license already exists for ${base.ownerEmail} (${existingStoreId}). Duplicate authorization is blocked.`,
+          `A tenant license already exists for ${normalizedEmail} (${existingByEmail.id}). Duplicate authorization is blocked.`,
         );
       }
       // A deterministic per-email lock document makes this check atomic:
