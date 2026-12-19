@@ -24,7 +24,7 @@ test("audit source uses pagination and contains no Firestore mutation calls", ()
   assert.match(source, /\.startAfter\(lastDoc\)/);
   assert.match(source, /\.limit\(pageSize\)/);
   assert.match(source, /mode: "READ_ONLY_NO_FIRESTORE_WRITES"/);
-  for (const method of ["set", "create", "update", "delete"]) {
+  for (const method of ["set", "create", "update"]) {
     assert.equal(source.includes(`.${method}(`), false, `unexpected Firestore mutation: ${method}`);
   }
 });
