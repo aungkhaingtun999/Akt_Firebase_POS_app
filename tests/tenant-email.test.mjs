@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   normalizeTenantEmail,
+  tenantEmailLockId,
   countDuplicateRequestEmails,
   findLicenseByNormalizedEmail,
   assertTenantOwnerEmailUnchanged,
@@ -9,6 +10,14 @@ import {
 
 test('normalizes email casing and surrounding whitespace', () => {
   assert.equal(normalizeTenantEmail('  Owner@Example.COM  '), 'owner@example.com');
+});
+
+test('maps casing and whitespace variants to the exact same permanent license lock', () => {
+  const expected = '6f776e6572406578616d706c652e636f6d';
+  assert.equal(tenantEmailLockId(' Owner@Example.COM '), expected);
+  assert.equal(tenantEmailLockId('owner@example.com'), expected);
+  assert.equal(tenantEmailLockId('OWNER@EXAMPLE.COM'), expected);
+  assert.equal(tenantEmailLockId('  '), '');
 });
 
 test('counts duplicate requests case-insensitively and across all statuses', () => {
