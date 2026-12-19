@@ -191,7 +191,7 @@ service cloud.firestore {
     function isValidTenantLicense(data, storeId) {
       return data.keys().hasAll(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['storeId', 'ownerEmail', 'ownerEmailLockId', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
-        && (!('ownerEmailLockId' in data) || (data.ownerEmailLockId is string && data.ownerEmailLockId.matches('^[a-f0-9]{6,240}
+        && (!('ownerEmailLockId' in data) || (data.ownerEmailLockId is string && data.ownerEmailLockId.size() >= 6 && data.ownerEmailLockId.size() <= 240 && data.ownerEmailLockId.matches('[a-f0-9]+')))
         && data.storeId == storeId
         && isValidId(data.storeId)
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120
@@ -589,7 +589,23 @@ service cloud.firestore {
     match /tenantLicenseEmailLocks/{emailLockId} {
       allow get, list: if isPlatformAdmin();
       allow create: if isPlatformAdmin()
-        && emailLockId.matches('^[a-f0-9]{6,240}
+        && emailLockId.size() >= 6
+        && emailLockId.size() <= 240
+        && emailLockId.matches('[a-f0-9]+')
+        && incoming().keys().hasOnly(['ownerEmail', 'storeId', 'createdAt'])
+        && incoming().ownerEmail is string
+        && incoming().ownerEmail.size() >= 3
+        && incoming().ownerEmail.size() <= 120
+        && incoming().storeId is string
+        && isValidId(incoming().storeId)
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/tenantLicenses/$(incoming().storeId))
+        && getAfter(/databases/$(database)/documents/tenantLicenses/$(incoming().storeId)).data.ownerEmail == incoming().ownerEmail
+        && getAfter(/databases/$(database)/documents/tenantLicenses/$(incoming().storeId)).data.ownerEmailLockId == emailLockId;
+      allow update, delete: if false;
+    }
+
+    
     match /tenantPayments/{paymentId} {
       allow get: if isValidId(paymentId) && isVerified() && (isPlatformAdmin() || existing().storeId == request.auth.uid);
       allow list: if isVerified() && (isPlatformAdmin() || existing().storeId == request.auth.uid);
@@ -1373,7 +1389,13 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
-          isPlatformAdmin()
+          (
+            isPlatformAdmin()
+            && ('ownerEmailLockId' in incoming())
+            && existsAfter(/databases/$(database)/documents/tenantLicenseEmailLocks/$(incoming().ownerEmailLockId))
+            && getAfter(/databases/$(database)/documents/tenantLicenseEmailLocks/$(incoming().ownerEmailLockId)).data.ownerEmail == incoming().ownerEmail
+            && getAfter(/databases/$(database)/documents/tenantLicenseEmailLocks/$(incoming().ownerEmailLockId)).data.storeId == storeId
+          )
           || (
             isStoreOwner(storeId)
             && incoming().plan == 'trial'
