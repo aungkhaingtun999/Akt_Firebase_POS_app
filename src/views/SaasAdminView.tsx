@@ -1321,10 +1321,16 @@ export function SaasAdminView({
                 <input
                   required
                   type="email"
+                  disabled={Boolean(editing)}
                   value={ownerEmail}
                   onChange={(e) => setOwnerEmail(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono disabled:opacity-60"
                 />
+                {editing && (
+                  <p className="text-[11px] text-amber-700 mt-1">
+                    Owner email is locked after authorization. Changing it requires the reviewed recovery process.
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-slate-600 mb-1">Plan</label>
