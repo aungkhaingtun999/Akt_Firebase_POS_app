@@ -10,6 +10,7 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -175,10 +176,38 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
           `A tenant license already exists for ${base.ownerEmail} (${existingStoreId}). Duplicate authorization is blocked.`,
         );
       }
-      await setDoc(ref, {
-        storeId: input.storeId.trim(),
-        ...base,
-        createdAt: serverTimestamp(),
+      // A deterministic per-email lock document makes this check atomic:
+      // concurrent App Owner approvals for the same normalized email cannot
+      // both create a tenant license.
+      const emailKey = Array.from(
+        new TextEncoder().encode(String(base.ownerEmail)),
+        (byte) => byte.toString(16).padStart(2, '0'),
+      ).join('');
+      const emailLockRef = doc(db, 'tenantLicenseEmailLocks', emailKey);
+      await runTransaction(db, async (transaction) => {
+        const [lockSnap, licenseSnap] = await Promise.all([
+          transaction.get(emailLockRef),
+          transaction.get(ref),
+        ]);
+        if (lockSnap.exists()) {
+          const lockedStoreId = String(lockSnap.data().storeId ?? 'unknown');
+          throw new Error(
+            `A tenant authorization already exists for ${base.ownerEmail} (${lockedStoreId}). Duplicate authorization is blocked.`,
+          );
+        }
+        if (licenseSnap.exists()) {
+          throw new Error(`Store ID ${input.storeId.trim()} already has a tenant license.`);
+        }
+        transaction.set(emailLockRef, {
+          ownerEmail: base.ownerEmail,
+          storeId: input.storeId.trim(),
+          createdAt: serverTimestamp(),
+        });
+        transaction.set(ref, {
+          storeId: input.storeId.trim(),
+          ...base,
+          createdAt: serverTimestamp(),
+        });
       });
     }
   } catch (error) {
