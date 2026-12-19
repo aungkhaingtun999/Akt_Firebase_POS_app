@@ -252,6 +252,7 @@ function NexoraWorkspace() {
           && preApprovedLicense.plan === 'starter'
           && preApprovedLicense.status === 'active'
           && preApprovedLicense.monthlyFee > 0
+          && preApprovedLicense.expiresAtMs > Date.now()
         ) {
           setActiveStoreId(preApprovedLicense.id);
         }
@@ -480,7 +481,8 @@ function NexoraWorkspace() {
           tenantLicense?.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
           && tenantLicense.plan === 'starter'
           && tenantLicense.status === 'active'
-          && tenantLicense.monthlyFee > 0;
+          && tenantLicense.monthlyFee > 0
+          && tenantLicense.expiresAtMs > Date.now();
         if (isLicensedTenantOwner) {
           const storeDocRef = doc(db, 'stores', activeStoreId);
           const storeSnap = !syncManager.isEffectivelyOnline()
