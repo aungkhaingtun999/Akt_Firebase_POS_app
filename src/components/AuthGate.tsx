@@ -10,7 +10,7 @@ import {
 import { signInWithGoogle } from '../lib/firebase';
 import { submitSignupRequest } from '../services/saasService';
 
-export function AuthGate() {
+export function AuthGate({ redirectError }: { redirectError?: string | null }) {
   const [mode, setMode] = useState<'login' | 'signup'>('login');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -169,9 +169,9 @@ export function AuthGate() {
                 </p>
               </div>
 
-              {error && (
+              {(error || redirectError) && (
                 <div className="p-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg">
-                  {error}
+                  {error || `Google sign-in callback: ${redirectError}`}
                 </div>
               )}
 
