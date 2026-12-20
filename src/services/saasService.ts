@@ -358,9 +358,9 @@ export async function findPreApprovedLicenseByEmail(
   const email = ownerEmail.trim().toLowerCase();
   if (!email) return null;
   try {
-    // Bounded lookup: existing installations may contain legacy duplicate Trial
-    // rows. Prefer one uniquely matching active paid tenant; never choose between
-    // multiple paid tenants, and only use Trial when exactly one Trial matches.
+    // Resolve legacy duplicate license rows against their actual store workspace.
+    // Never choose a license solely because its plan is paid: that can route an
+    // owner to a stale Store ID whose workspace no longer exists.
     const q = query(
       collection(db, 'tenantLicenses'),
       where('ownerEmail', '==', email),
@@ -373,8 +373,39 @@ export async function findPreApprovedLicenseByEmail(
       (d) => ({ id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) }),
     ).filter((license) =>
       license.ownerEmail?.trim().toLowerCase() === email
-      && license.expiresAtMs > Date.now(),
+      && license.expiresAtMs > Date.now()
+      && (
+        (['starter', 'business', 'enterprise'].includes(license.plan)
+          && license.status === 'active'
+          && license.monthlyFee > 0)
+        || (license.plan === 'trial'
+          && license.status === 'trial'
+          && license.monthlyFee === 0)
+      ),
     );
+
+    if (matches.length === 0) return null;
+
+    // A workspace is the operational tenant identity. Prefer the only valid
+    // license whose stores/{storeId} document exists, irrespective of plan.
+    // If multiple workspaces exist, require App Owner review rather than guess.
+    const workspaceChecks = await Promise.all(matches.map(async (license) => {
+      const workspace = await getDoc(doc(db, 'stores', license.id));
+      return workspace.exists() ? license : null;
+    }));
+    const workspaceMatches = workspaceChecks.filter(
+      (license): license is TenantLicense => license !== null,
+    );
+
+    if (workspaceMatches.length > 1) {
+      throw new Error(
+        'Multiple tenant licenses have existing store workspaces for this owner email; manual App Owner review is required.',
+      );
+    }
+    if (workspaceMatches.length === 1) return workspaceMatches[0];
+
+    // No matching workspace exists. Preserve the previous deterministic
+    // preference only to show the existing fail-closed recovery message.
     const activePaidMatches = matches.filter((license) =>
       ['starter', 'business', 'enterprise'].includes(license.plan)
       && license.status === 'active'
