@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: firebase-hosting-live
@@ -44,24 +45,13 @@ jobs:
           test -s dist/manifest.webmanifest
           test -s dist/sw.js
 
-      - name: Check Firebase deployment credentials
-        id: firebase-auth
-        shell: bash
-        env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-        run: |
-          if [ -n "$FIREBASE_SERVICE_ACCOUNT" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Website build passed, but deployment was skipped because FIREBASE_SERVICE_ACCOUNT is not configured."
-          fi
+      - name: Authenticate to Google Cloud with GitHub OIDC
+        if: github.event_name != 'pull_request'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/8507359179/locations/global/workloadIdentityPools/nexora-github-pool/providers/github-actions
+          service_account: nexora-github-deploy@gen-lang-client-0297552690.iam.gserviceaccount.com
 
       - name: Deploy to Firebase Hosting
-        if: github.event_name != 'pull_request' && steps.firebase-auth.outputs.available == 'true'
-        uses: FirebaseExtended/action-hosting-deploy@v0
-        with:
-          repoToken: ${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          projectId: gen-lang-client-0297552690
-          channelId: live
+        if: github.event_name != 'pull_request'
+        run: npx --yes firebase-tools deploy --only hosting --project gen-lang-client-0297552690 --non-interactive
