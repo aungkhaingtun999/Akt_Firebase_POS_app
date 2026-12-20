@@ -13,6 +13,7 @@ export interface SaasPlanConfig {
   monthlyFeeMmk: number;
   maxProducts: number;
   maxUsers: number;
+  durationDays?: number;
   summary: string;
 }
 
@@ -24,6 +25,7 @@ export const SAAS_PLANS: Record<SubscriptionPlan, SaasPlanConfig> = {
     monthlyFeeMmk: 0,
     maxProducts: 200,
     maxUsers: 3,
+    durationDays: 14,
     summary: 'Full POS & ERP trial for 14 days (up to 200 SKUs, 3 staff).',
   },
   starter: {
@@ -33,6 +35,7 @@ export const SAAS_PLANS: Record<SubscriptionPlan, SaasPlanConfig> = {
     monthlyFeeMmk: 25000,
     maxProducts: 1000,
     maxUsers: 5,
+    durationDays: 30,
     summary: 'Ideal for single minimarts and retail shops.',
   },
   business: {
@@ -42,6 +45,7 @@ export const SAAS_PLANS: Record<SubscriptionPlan, SaasPlanConfig> = {
     monthlyFeeMmk: 55000,
     maxProducts: 10000,
     maxUsers: 20,
+    durationDays: 30,
     summary: 'Multi-branch warehouses, wholesale pricing, and full reports.',
   },
   enterprise: {
@@ -51,16 +55,54 @@ export const SAAS_PLANS: Record<SubscriptionPlan, SaasPlanConfig> = {
     monthlyFeeMmk: 95000,
     maxProducts: 100000,
     maxUsers: 100,
+    durationDays: 30,
     summary: 'High-volume retail chains and distribution centers.',
   },
 };
 
-export const SAAS_PLAN_LIST: SaasPlanConfig[] = [
-  SAAS_PLANS.trial,
-  SAAS_PLANS.starter,
-  SAAS_PLANS.business,
-  SAAS_PLANS.enterprise,
+export const SAAS_PLAN_ORDER: SubscriptionPlan[] = [
+  'trial',
+  'starter',
+  'business',
+  'enterprise',
 ];
+
+export const SAAS_PLAN_LIST: SaasPlanConfig[] = SAAS_PLAN_ORDER.map((id) => SAAS_PLANS[id]);
+
+export function mergeSaasPlans(
+  overrides?: Partial<Record<SubscriptionPlan, Partial<SaasPlanConfig>>> | null,
+): Record<SubscriptionPlan, SaasPlanConfig> {
+  const result = {} as Record<SubscriptionPlan, SaasPlanConfig>;
+  for (const id of SAAS_PLAN_ORDER) {
+    const base = SAAS_PLANS[id];
+    const ov = overrides?.[id];
+    result[id] = ov
+      ? {
+          id,
+          label: typeof ov.label === 'string' && ov.label.trim() ? ov.label.trim().slice(0, 60) : base.label,
+          labelMm: typeof ov.labelMm === 'string' && ov.labelMm.trim() ? ov.labelMm.trim().slice(0, 80) : base.labelMm,
+          monthlyFeeMmk:
+            typeof ov.monthlyFeeMmk === 'number' && Number.isFinite(ov.monthlyFeeMmk) && ov.monthlyFeeMmk >= 0
+              ? Math.round(ov.monthlyFeeMmk)
+              : base.monthlyFeeMmk,
+          maxProducts:
+            typeof ov.maxProducts === 'number' && Number.isFinite(ov.maxProducts) && ov.maxProducts >= 1
+              ? Math.round(ov.maxProducts)
+              : base.maxProducts,
+          maxUsers:
+            typeof ov.maxUsers === 'number' && Number.isFinite(ov.maxUsers) && ov.maxUsers >= 1
+              ? Math.round(ov.maxUsers)
+              : base.maxUsers,
+          durationDays:
+            typeof ov.durationDays === 'number' && Number.isFinite(ov.durationDays) && ov.durationDays >= 1
+              ? Math.round(ov.durationDays)
+              : base.durationDays ?? (id === 'trial' ? 14 : 30),
+          summary: typeof ov.summary === 'string' ? ov.summary.trim().slice(0, 240) : base.summary,
+        }
+      : { ...base };
+  }
+  return result;
+}
 
 export function daysUntilExpiry(expiresAtMs: number): number {
   return Math.ceil((expiresAtMs - Date.now()) / 86400000);

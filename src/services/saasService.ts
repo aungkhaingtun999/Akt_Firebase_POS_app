@@ -23,7 +23,7 @@ import {
   handleFirestoreError,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
-import { SAAS_PLANS, isPlatformAdminEmail } from '../lib/saas';
+import { SAAS_PLANS, SAAS_PLAN_ORDER, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
   SignupRequest,
@@ -152,7 +152,24 @@ export async function ensureTenantTrialLicense(params: {
     if (preApproved) {
       return preApproved;
     }
-    const trialExpiresAtMs = Date.now() + 14 * DAY_MS;
+    // Honor App Owner's customized trial plan limits & duration if present
+    let trialMaxProducts = SAAS_PLANS.trial.maxProducts;
+    let trialMaxUsers = SAAS_PLANS.trial.maxUsers;
+    let trialDays = SAAS_PLANS.trial.durationDays ?? 14;
+    if (syncManager.isEffectivelyOnline()) {
+      try {
+        const planSnap = await withTimeout(getDoc(doc(db, 'saasPlans', 'trial')), 3000);
+        if (planSnap.exists()) {
+          const pd = planSnap.data() as Partial<SaasPlanConfig>;
+          if (typeof pd.maxProducts === 'number' && pd.maxProducts >= 1) trialMaxProducts = Math.round(pd.maxProducts);
+          if (typeof pd.maxUsers === 'number' && pd.maxUsers >= 1) trialMaxUsers = Math.round(pd.maxUsers);
+          if (typeof pd.durationDays === 'number' && pd.durationDays >= 1) trialDays = Math.round(pd.durationDays);
+        }
+      } catch {
+        // Fallback to built-in trial defaults
+      }
+    }
+    const trialExpiresAtMs = Date.now() + trialDays * DAY_MS;
     const payload = {
       storeId,
       ownerEmail: normalizedEmail,
@@ -160,8 +177,8 @@ export async function ensureTenantTrialLicense(params: {
       plan: 'trial' as const,
       status: 'trial' as const,
       monthlyFee: 0,
-      maxProducts: SAAS_PLANS.trial.maxProducts,
-      maxUsers: SAAS_PLANS.trial.maxUsers,
+      maxProducts: trialMaxProducts,
+      maxUsers: trialMaxUsers,
       expiresAtMs: trialExpiresAtMs,
       syncEnabled: false,
       createdAt: serverTimestamp(),
@@ -306,6 +323,7 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
 export interface RenewLicenseInput {
   license: TenantLicense;
   plan: SubscriptionPlan;
+  planConfig?: SaasPlanConfig;
   monthsAdded: number;
   amount: number;
   paymentMethod: TenantPayment['paymentMethod'];
@@ -314,10 +332,10 @@ export interface RenewLicenseInput {
 }
 
 export async function renewTenantLicense(input: RenewLicenseInput): Promise<number> {
-  const { license, plan, monthsAdded, amount, paymentMethod, paymentRef, note } = input;
-  const cfg = SAAS_PLANS[plan];
+  const { license, plan, planConfig, monthsAdded, amount, paymentMethod, paymentRef, note } = input;
+  const cfg = planConfig ?? SAAS_PLANS[plan];
   const baseStart = Math.max(Date.now(), license.expiresAtMs);
-  const newExpiresAtMs = baseStart + Math.max(1, monthsAdded) * 30 * DAY_MS;
+  const newExpiresAtMs = baseStart + Math.max(1, monthsAdded) * (cfg.durationDays ?? 30) * DAY_MS;
 
   try {
     const batch = writeBatch(db);
@@ -645,5 +663,48 @@ export async function deleteSignupRequest(requestId: string): Promise<void> {
     await deleteDoc(doc(db, 'signupRequests', requestId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `signupRequests/${requestId}`);
+  }
+}
+
+export async function saveSaasPlanConfig(plan: SaasPlanConfig): Promise<void> {
+  const ref = doc(db, 'saasPlans', plan.id);
+  const payload = {
+    id: plan.id,
+    label: plan.label.trim().slice(0, 60) || SAAS_PLANS[plan.id].label,
+    labelMm: plan.labelMm.trim().slice(0, 80) || SAAS_PLANS[plan.id].labelMm,
+    monthlyFeeMmk: Math.max(0, Math.min(100000000, Math.round(Number(plan.monthlyFeeMmk) || 0))),
+    maxProducts: Math.max(1, Math.min(1000000, Math.round(Number(plan.maxProducts) || 100))),
+    maxUsers: Math.max(1, Math.min(10000, Math.round(Number(plan.maxUsers) || 1))),
+    durationDays: Math.max(1, Math.min(3650, Math.round(Number(plan.durationDays) || (plan.id === 'trial' ? 14 : 30)))),
+    summary: plan.summary.trim().slice(0, 240),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    await setDoc(ref, payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `saasPlans/${plan.id}`);
+  }
+}
+
+export async function resetSaasPlansToDefault(): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    for (const id of SAAS_PLAN_ORDER) {
+      const p = SAAS_PLANS[id];
+      batch.set(doc(db, 'saasPlans', id), {
+        id: p.id,
+        label: p.label,
+        labelMm: p.labelMm,
+        monthlyFeeMmk: p.monthlyFeeMmk,
+        maxProducts: p.maxProducts,
+        maxUsers: p.maxUsers,
+        durationDays: p.durationDays ?? (id === 'trial' ? 14 : 30),
+        summary: p.summary,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'saasPlans');
   }
 }

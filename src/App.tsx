@@ -89,8 +89,17 @@ import {
   isLicenseBlocked,
   isPlatformAdminEmail,
   isTenantSyncAuthorized,
+  mergeSaasPlans,
+  type SaasPlanConfig,
 } from './lib/saas';
-import { ensureStoreExists, seedSampleData } from './services/erpService';
+import {
+  buildLocalTrialSample,
+  clearLocalTrialSample,
+  ensureStoreExists,
+  loadLocalTrialSample,
+  saveLocalTrialSample,
+  seedSampleData,
+} from './services/erpService';
 import { fetchOwnerSecurity, sortOwnerLogsDesc } from './services/ownerGovernanceService';
 import {
   ensureTenantTrialLicense,
@@ -123,6 +132,7 @@ import type {
   StoreInvite,
   StoreMember,
   StoreSettings,
+  SubscriptionPlan,
   Supplier,
   TenantLicense,
   TenantPayment,
@@ -193,6 +203,10 @@ function NexoraWorkspace() {
   const [twoFaBannerDismissed, setTwoFaBannerDismissed] = useState(false);
   const [expiryBannerDismissed, setExpiryBannerDismissed] = useState(false);
   const [ownerChangeLogs, setOwnerChangeLogs] = useState<OwnerChangeLog[]>([]);
+  const [planConfigs, setPlanConfigs] = useState<Record<SubscriptionPlan, SaasPlanConfig>>(() =>
+    mergeSaasPlans(),
+  );
+  const [localSampleMode, setLocalSampleMode] = useState(false);
 
   useEffect(() => {
     void testConnection();
@@ -219,6 +233,8 @@ function NexoraWorkspace() {
         setTwoFactorVerified(false);
         setEnroll2FAOpen(false);
         setOwnerChangeLogs([]);
+        setPlanConfigs(mergeSaasPlans());
+        setLocalSampleMode(false);
         clearTwoFactorSessionFlags();
         syncManager.setSyncAuthorized(true, null, { skipNetwork: true });
         syncManager.clearCollectionMeta();
@@ -370,6 +386,34 @@ function NexoraWorkspace() {
     );
     return unsub;
   }, [authReady, uid, twoFactorVerified]);
+
+  // Live customizable SaaS pricing plans (readable by signed-in users, editable only by Platform Admin)
+  useEffect(() => {
+    if (!authReady || !uid) {
+      setPlanConfigs(mergeSaasPlans());
+      return;
+    }
+    const unsub = trackFirestoreListener(
+      onSnapshot(
+        query(collection(db, 'saasPlans'), limit(10)),
+        (snap) => {
+          const overrides: Partial<Record<SubscriptionPlan, Partial<SaasPlanConfig>>> = {};
+          for (const d of snap.docs) {
+            const id = d.id as SubscriptionPlan;
+            if (id in SAAS_PLANS) {
+              overrides[id] = d.data() as Partial<SaasPlanConfig>;
+            }
+          }
+          setPlanConfigs(mergeSaasPlans(overrides));
+        },
+        (err) => {
+          if (isSigningOut() || !auth.currentUser) return;
+          console.warn('Could not load saasPlans:', err);
+        },
+      ),
+    );
+    return unsub;
+  }, [authReady, uid]);
 
   // Platform Landlord Admin real-time tenant, request & payment feeds (only after 2FA passes)
   useEffect(() => {
@@ -660,6 +704,31 @@ function NexoraWorkspace() {
     );
   }, [store, isSyncAuthorized]);
 
+  // Hydrate locally saved Trial Sample Store Data when Cloud Sync is locked
+  useEffect(() => {
+    if (!store || isPlatformAdmin) {
+      setLocalSampleMode(false);
+      return;
+    }
+    if (isSyncAuthorized) {
+      setLocalSampleMode(false);
+      return;
+    }
+    const localSample = loadLocalTrialSample(store.id);
+    if (!localSample) {
+      setLocalSampleMode(false);
+      return;
+    }
+    setWarehouses([localSample.warehouse]);
+    setCategories(localSample.categories);
+    setProducts(localSample.products);
+    setFifoLots(localSample.fifoLots);
+    setCustomers(localSample.customers);
+    setSuppliers(localSample.suppliers);
+    setMovements(localSample.movements as InventoryMovement[]);
+    setLocalSampleMode(true);
+  }, [store, isPlatformAdmin, isSyncAuthorized]);
+
   const handleCheckSyncAuthorization = async (): Promise<boolean> => {
     if (!activeStoreId) return false;
     setCheckingSyncAuth(true);
@@ -805,6 +874,7 @@ function NexoraWorkspace() {
     return (
       <SubscriptionLockScreen
         license={storeLicense}
+        planConfigs={planConfigs}
         onRetry={() => setLicenseCheckTick((c) => c + 1)}
         onSignOut={() => void logOut()}
       />
@@ -908,8 +978,36 @@ function NexoraWorkspace() {
 
   const handleSeedSample = async () => {
     if (isOwnerReadOnly) return;
-    await seedSampleData(store.id, store);
-    setStore({ ...store, sampleSeeded: true });
+    if (isSyncAuthorized) {
+      await seedSampleData(store.id, store);
+      clearLocalTrialSample(store.id);
+      setLocalSampleMode(false);
+      setStore({ ...store, sampleSeeded: true });
+      return;
+    }
+    // Trial / local-only mode: populate sample store cleanly on this device with zero cloud permission errors
+    const bundle = buildLocalTrialSample(store.id, store);
+    saveLocalTrialSample(store.id, bundle);
+    setWarehouses([bundle.warehouse]);
+    setCategories(bundle.categories);
+    setProducts(bundle.products);
+    setFifoLots(bundle.fifoLots);
+    setCustomers(bundle.customers);
+    setSuppliers(bundle.suppliers);
+    setMovements(bundle.movements as InventoryMovement[]);
+    setLocalSampleMode(true);
+  };
+
+  const handleClearLocalSample = () => {
+    clearLocalTrialSample(store.id);
+    setWarehouses([]);
+    setCategories([]);
+    setProducts([]);
+    setFifoLots([]);
+    setCustomers([]);
+    setSuppliers([]);
+    setMovements([]);
+    setLocalSampleMode(false);
   };
 
   const activeOperatorLabel = activeOperator
@@ -1000,7 +1098,7 @@ function NexoraWorkspace() {
       <div className="p-3 border-t border-slate-200 space-y-2 shrink-0">
         {storeLicense && (
           <div className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[10px] text-slate-600 flex items-center justify-between">
-            <span>{SAAS_PLANS[storeLicense.plan]?.label}</span>
+            <span>{planConfigs[storeLicense.plan]?.label}</span>
             <span className="font-mono text-teal-700">
               {daysUntilExpiry(storeLicense.expiresAtMs)}d left
             </span>
@@ -1248,9 +1346,12 @@ function NexoraWorkspace() {
               sales={sales}
               fifoLots={fifoLots}
               lang={lang}
+              localSampleMode={localSampleMode}
+              isSyncAuthorized={isSyncAuthorized}
               onNavigate={navigate}
               onSelectSale={(sale) => setReceiptSale(sale)}
               onSeedSample={handleSeedSample}
+              onClearLocalSample={handleClearLocalSample}
             />
           )}
           {route === 'pos' && effectivePermissions.pos && (
@@ -1375,6 +1476,7 @@ function NexoraWorkspace() {
               licenses={allLicenses}
               payments={allPayments}
               signupRequests={signupRequests}
+              planConfigs={planConfigs}
               onRefreshRequests={async () => {
                 const list = await fetchSignupRequestsFromServer();
                 setSignupRequests(list);

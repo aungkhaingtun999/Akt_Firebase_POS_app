@@ -253,6 +253,264 @@ export async function updateStoreSettings(
   }
 }
 
+const LOCAL_TRIAL_SAMPLE_PREFIX = 'akt_ass_trial_sample_v1_';
+
+export interface LocalTrialSampleBundle {
+  warehouse: Warehouse;
+  categories: Category[];
+  products: Product[];
+  fifoLots: FifoLot[];
+  customers: Customer[];
+  suppliers: Supplier[];
+  movements: {
+    id: string;
+    ownerId: string;
+    productId: string;
+    productName: string;
+    warehouseId: string;
+    type: 'opening';
+    qtyChange: number;
+    unitCost: number;
+    refNo: string;
+    note: string;
+  }[];
+  savedAtMs: number;
+}
+
+export function buildLocalTrialSample(
+  storeId: string,
+  storeFallback?: StoreSettings,
+): LocalTrialSampleBundle {
+  const nowMs = Date.now();
+  const whId = 'wh_main';
+  const warehouse: Warehouse = {
+    id: whId,
+    ownerId: storeId,
+    code: 'MAIN',
+    name: 'Main Store Warehouse',
+    location: storeFallback?.address?.slice(0, 160) || 'Yangon HQ',
+    isDefault: true,
+  };
+  const categories: Category[] = [
+    { id: 'cat_tea_coffee', ownerId: storeId, name: 'Tea & Coffee', nameMm: 'လက်ဖက်ရည်နှင့် ကော်ဖီ' },
+    { id: 'cat_grocery', ownerId: storeId, name: 'Rice & Oil', nameMm: 'ဆန်နှင့် ဆီ' },
+    { id: 'cat_beverage', ownerId: storeId, name: 'Beverages', nameMm: 'အဖျော်ယမကာ' },
+    { id: 'cat_hardware', ownerId: storeId, name: 'POS Hardware', nameMm: 'POS စက်ပစ္စည်း' },
+  ];
+  const products: Product[] = [
+    {
+      id: 'prod_shan_tea',
+      ownerId: storeId,
+      sku: 'NX-TEA-01',
+      barcode: '885000100101',
+      name: 'Shan Green Tea 50g',
+      nameMm: 'ရှမ်းလက်ဖက်ခြောက် ၅၀ ဂရမ်',
+      categoryId: 'cat_tea_coffee',
+      unit: 'pack',
+      retailPrice: 4500,
+      wholesalePrice: 3800,
+      lastCost: 2600,
+      stock: 48,
+      minStock: 10,
+      imageUrl: SAMPLE_IMAGES.shanTea,
+      isActive: true,
+    },
+    {
+      id: 'prod_coffee_blend',
+      ownerId: storeId,
+      sku: 'NX-COF-02',
+      barcode: '885000100102',
+      name: 'Eclipse Coffee Beans 250g',
+      nameMm: 'ကော်ဖီစေ့အထူး ၂၅၀ ဂရမ်',
+      categoryId: 'cat_tea_coffee',
+      unit: 'bag',
+      retailPrice: 18500,
+      wholesalePrice: 15500,
+      lastCost: 11200,
+      stock: 28,
+      minStock: 8,
+      imageUrl: SAMPLE_IMAGES.coffee,
+      isActive: true,
+    },
+    {
+      id: 'prod_jasmine_rice',
+      ownerId: storeId,
+      sku: 'NX-RICE-03',
+      barcode: '885000100103',
+      name: 'Premium Jasmine Rice 5kg',
+      nameMm: 'ပေါ်ဆန်းမွှေးဆန် ၅ ကီလို',
+      categoryId: 'cat_grocery',
+      unit: 'sack',
+      retailPrice: 24000,
+      wholesalePrice: 21500,
+      lastCost: 17000,
+      stock: 32,
+      minStock: 10,
+      imageUrl: SAMPLE_IMAGES.rice,
+      isActive: true,
+    },
+    {
+      id: 'prod_sesame_oil',
+      ownerId: storeId,
+      sku: 'NX-OIL-04',
+      barcode: '885000100104',
+      name: 'Cold-Pressed Sesame Oil 500ml',
+      nameMm: 'နှမ်းဆီစစ် ၅၀၀ မီလီ',
+      categoryId: 'cat_grocery',
+      unit: 'bottle',
+      retailPrice: 14500,
+      wholesalePrice: 12800,
+      lastCost: 9500,
+      stock: 22,
+      minStock: 6,
+      imageUrl: SAMPLE_IMAGES.sesameOil,
+      isActive: true,
+    },
+    {
+      id: 'prod_sparkling_water',
+      ownerId: storeId,
+      sku: 'NX-BEV-05',
+      barcode: '885000100105',
+      name: 'Sparkling Mineral Water 750ml',
+      nameMm: 'ဆိုဒါရေသန့် ၇၅၀ မီလီ',
+      categoryId: 'cat_beverage',
+      unit: 'bottle',
+      retailPrice: 3500,
+      wholesalePrice: 2800,
+      lastCost: 1900,
+      stock: 7,
+      minStock: 12,
+      imageUrl: SAMPLE_IMAGES.water,
+      isActive: true,
+    },
+    {
+      id: 'prod_thermal_printer',
+      ownerId: storeId,
+      sku: 'NX-POS-06',
+      barcode: '885000100106',
+      name: '80mm Thermal Receipt Printer',
+      nameMm: '၈၀ မီလီ ဘောက်ချာပရင်တာ',
+      categoryId: 'cat_hardware',
+      unit: 'unit',
+      retailPrice: 135000,
+      wholesalePrice: 120000,
+      lastCost: 92000,
+      stock: 5,
+      minStock: 3,
+      imageUrl: SAMPLE_IMAGES.printer,
+      isActive: true,
+    },
+  ];
+  const fifoLots: FifoLot[] = products.map((p, i) => ({
+    id: `lot_open_${p.id}`,
+    ownerId: storeId,
+    productId: p.id,
+    warehouseId: whId,
+    sourceType: 'opening',
+    sourceRef: 'OPENING-BAL',
+    unitCost: p.lastCost,
+    qtyInitial: p.stock,
+    qtyRemaining: p.stock,
+    receivedAtMs: nowMs - (6 - i) * 86400000,
+  }));
+  const movements = products.map((p) => ({
+    id: `mov_open_${p.id}`,
+    ownerId: storeId,
+    productId: p.id,
+    productName: p.name,
+    warehouseId: whId,
+    type: 'opening' as const,
+    qtyChange: p.stock,
+    unitCost: p.lastCost,
+    refNo: 'OPENING-BAL',
+    note: 'Initial sample inventory batch (local trial demo)',
+  }));
+  const customers: Customer[] = [
+    {
+      id: 'cust_mg_mg',
+      ownerId: storeId,
+      name: 'U Kyaw Min',
+      phone: '09-450011223',
+      address: 'Kamaryut, Yangon',
+      tier: 'vip',
+      balance: 0,
+      totalSpent: 0,
+      points: 0,
+    },
+    {
+      id: 'cust_shwe_mart',
+      ownerId: storeId,
+      name: 'Shwe Yee Minimart',
+      phone: '09-798822334',
+      address: 'Sanchaung, Yangon',
+      tier: 'wholesale',
+      balance: 0,
+      totalSpent: 0,
+      points: 0,
+    },
+  ];
+  const suppliers: Supplier[] = [
+    {
+      id: 'sup_shan_trading',
+      ownerId: storeId,
+      name: 'Shan Highland Trading Co.',
+      contactName: 'Ko Tun Aung',
+      phone: '09-421100998',
+      address: 'Taunggyi, Shan State',
+      balance: 0,
+      totalPurchased: 0,
+    },
+    {
+      id: 'sup_ayeyar_mills',
+      ownerId: storeId,
+      name: 'Ayeyarwady Rice & Oil Mills',
+      contactName: 'Daw Su Su',
+      phone: '09-770055441',
+      address: 'Bayintnaung, Yangon',
+      balance: 0,
+      totalPurchased: 0,
+    },
+  ];
+  return {
+    warehouse,
+    categories,
+    products,
+    fifoLots,
+    customers,
+    suppliers,
+    movements,
+    savedAtMs: nowMs,
+  };
+}
+
+export function loadLocalTrialSample(storeId: string): LocalTrialSampleBundle | null {
+  try {
+    const raw = localStorage.getItem(`${LOCAL_TRIAL_SAMPLE_PREFIX}${storeId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as LocalTrialSampleBundle;
+    if (!parsed || !Array.isArray(parsed.products) || parsed.products.length === 0) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLocalTrialSample(storeId: string, bundle: LocalTrialSampleBundle): void {
+  try {
+    localStorage.setItem(`${LOCAL_TRIAL_SAMPLE_PREFIX}${storeId}`, JSON.stringify(bundle));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function clearLocalTrialSample(storeId: string): void {
+  try {
+    localStorage.removeItem(`${LOCAL_TRIAL_SAMPLE_PREFIX}${storeId}`);
+  } catch {
+    // ignore
+  }
+}
+
 export async function seedSampleData(
   storeId: string,
   storeFallback?: StoreSettings,

@@ -4,25 +4,30 @@ import { formatMoney } from '../lib/format';
 import {
   PLATFORM_ADMIN_EMAIL,
   SAAS_PLANS,
-  SAAS_PLAN_LIST,
+  SAAS_PLAN_ORDER,
   formatDateShort,
   getEffectiveLicenseStatus,
+  type SaasPlanConfig,
 } from '../lib/saas';
-import type { TenantLicense } from '../types/erp';
+import type { SubscriptionPlan, TenantLicense } from '../types/erp';
 
 interface SubscriptionLockScreenProps {
   license: TenantLicense;
+  planConfigs?: Record<SubscriptionPlan, SaasPlanConfig>;
   onRetry: () => void;
   onSignOut: () => void;
 }
 
 export function SubscriptionLockScreen({
   license,
+  planConfigs,
   onRetry,
   onSignOut,
 }: SubscriptionLockScreenProps) {
   const [copied, setCopied] = useState(false);
   const eff = getEffectiveLicenseStatus(license);
+  const activePlans = planConfigs ?? SAAS_PLANS;
+  const activePlanList = SAAS_PLAN_ORDER.map((id) => activePlans[id]);
 
   const handleCopyStoreId = async () => {
     try {
@@ -47,7 +52,7 @@ export function SubscriptionLockScreen({
               : 'Rental Subscription Expired'}
           </h1>
           <p className="text-xs text-slate-500 max-w-md">
-            {license.storeName} ({SAAS_PLANS[license.plan]?.label}) ended on{' '}
+            {license.storeName} ({activePlans[license.plan]?.label}) ended on{' '}
             <span className="font-mono font-medium text-slate-700">
               {formatDateShort(license.expiresAtMs)}
             </span>
@@ -72,7 +77,7 @@ export function SubscriptionLockScreen({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-          {SAAS_PLAN_LIST.filter((p) => p.id !== 'trial').map((p) => (
+          {activePlanList.filter((p) => p.id !== 'trial').map((p) => (
             <div key={p.id} className="p-4 border border-slate-200 rounded-lg space-y-1.5">
               <div className="font-semibold text-slate-900">{p.label}</div>
               <div className="text-sm font-mono font-semibold text-teal-700">

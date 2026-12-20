@@ -48,6 +48,27 @@ service cloud.firestore {
       return /databases/$(database)/documents/tenantLicenses/$(storeId);
     }
 
+    function trialPlanPath() {
+      return /databases/$(database)/documents/saasPlans/trial;
+    }
+
+    function isWithinTrialLimits(data) {
+      return (
+        exists(trialPlanPath())
+        && data.maxProducts <= get(trialPlanPath()).data.maxProducts
+        && data.maxUsers <= get(trialPlanPath()).data.maxUsers
+        && (
+          (!('durationDays' in get(trialPlanPath()).data) && data.expiresAtMs <= request.time.toMillis() + 1296000000)
+          || (('durationDays' in get(trialPlanPath()).data) && data.expiresAtMs <= request.time.toMillis() + (get(trialPlanPath()).data.durationDays + 1) * 86400000)
+        )
+      ) || (
+        !exists(trialPlanPath())
+        && data.maxProducts <= 200
+        && data.maxUsers <= 3
+        && data.expiresAtMs <= request.time.toMillis() + 1296000000
+      );
+    }
+
     function isTenantOperational(storeId) {
       return isPlatformAdmin()
         || !exists(licensePath(storeId))
@@ -210,6 +231,21 @@ service cloud.firestore {
         && optStr(data, 'contactPhone', 40)
         && optStr(data, 'note', 240)
         && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSaasPlan(data, planId) {
+      return data.keys().hasAll(['id', 'label', 'labelMm', 'monthlyFeeMmk', 'maxProducts', 'maxUsers', 'summary', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'label', 'labelMm', 'monthlyFeeMmk', 'maxProducts', 'maxUsers', 'durationDays', 'summary', 'updatedAt'])
+        && data.id == planId
+        && data.id in ['trial', 'starter', 'business', 'enterprise']
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 60
+        && data.labelMm is string && data.labelMm.size() >= 1 && data.labelMm.size() <= 80
+        && data.monthlyFeeMmk is number && data.monthlyFeeMmk >= 0 && data.monthlyFeeMmk <= 100000000
+        && data.maxProducts is number && data.maxProducts >= 1 && data.maxProducts <= 1000000
+        && data.maxUsers is number && data.maxUsers >= 1 && data.maxUsers <= 10000
+        && (!('durationDays' in data) || (data.durationDays is number && data.durationDays >= 1 && data.durationDays <= 3650))
+        && data.summary is string && data.summary.size() <= 240
         && data.updatedAt is timestamp;
     }
 
@@ -558,6 +594,17 @@ service cloud.firestore {
         );
     }
 
+    // Customizable SaaS Pricing Plans (readable by signed-in users, editable ONLY by Platform Admin)
+    match /saasPlans/{planId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isValidId(planId)
+        && planId in ['trial', 'starter', 'business', 'enterprise']
+        && isPlatformAdmin()
+        && isValidSaasPlan(incoming(), planId)
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
     // SaaS Rental Tenant Licenses (Landlord super-admin controls all upgrades/renewals/suspensions)
     match /tenantLicenses/{storeId} {
       allow get: if isValidId(storeId) && (isPlatformAdmin() || isStoreMember(storeId));
@@ -573,10 +620,8 @@ service cloud.firestore {
             && incoming().plan == 'trial'
             && incoming().status == 'trial'
             && incoming().monthlyFee == 0
-            && incoming().maxProducts <= 200
-            && incoming().maxUsers <= 3
             && (!('syncEnabled' in incoming()) || incoming().syncEnabled == false)
-            && incoming().expiresAtMs <= request.time.toMillis() + 1296000000
+            && isWithinTrialLimits(incoming())
           )
         );
       allow update: if isValidTenantLicense(incoming(), storeId)

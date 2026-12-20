@@ -8,7 +8,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertTriangle, ArrowRight, Database, Package, ReceiptText } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Database, Eraser, Package, ReceiptText } from 'lucide-react';
 import { summarizeExpiryAlerts } from '../lib/expiry';
 import {
   PAYMENT_METHOD_LABELS,
@@ -33,9 +33,12 @@ interface DashboardViewProps {
   sales: Sale[];
   fifoLots?: FifoLot[];
   lang: LanguageCode;
+  localSampleMode?: boolean;
+  isSyncAuthorized?: boolean;
   onNavigate: (route: AppRoute) => void;
   onSelectSale: (sale: Sale) => void;
   onSeedSample: () => Promise<void>;
+  onClearLocalSample?: () => void;
 }
 
 export function DashboardView({
@@ -44,9 +47,12 @@ export function DashboardView({
   sales,
   fifoLots = [],
   lang,
+  localSampleMode = false,
+  isSyncAuthorized = true,
   onNavigate,
   onSelectSale,
   onSeedSample,
+  onClearLocalSample,
 }: DashboardViewProps) {
   const readOnly = useReadOnly();
   const [seeding, setSeeding] = useState(false);
@@ -151,7 +157,34 @@ export function DashboardView({
 
   return (
     <div className="space-y-6">
-      {!readOnly && !store.sampleSeeded && products.length === 0 && (
+      {!readOnly && localSampleMode && (
+        <div className="bg-teal-50 border border-teal-200 rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="space-y-0.5 min-w-0">
+            <div className="font-semibold text-teal-900">
+              {lang === 'my'
+                ? 'အစမ်းသုံး Sample Data ဖွင့်ထားပါသည် (Local Demo Mode)'
+                : 'Trial Sample Data Active (Local Demo Mode)'}
+            </div>
+            <p className="text-teal-800/90">
+              {lang === 'my'
+                ? 'Sample ပစ္စည်း ၆ မျိုး၊ FIFO လက်ကျန်၊ ဖောက်သည်နှင့် Supplier များကို ဤစက်ထဲတွင်သာ ထည့်သွင်းထားပါသည်။ တိုက်ရိုက် Cloud POS သိမ်းဆည်းရန် App Owner ထံမှ Cloud Sync ခွင့်ပြုချက် (Allowed) တောင်းခံနိုင်ပါသည်။'
+                : '6 sample products, FIFO stock layers, customers, and suppliers are loaded locally on this device. Ask the App Owner to switch Cloud Sync to Allowed to save live cloud sales.'}
+            </p>
+          </div>
+          {onClearLocalSample && (
+            <button
+              type="button"
+              onClick={onClearLocalSample}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-900 bg-white border border-teal-300 hover:bg-teal-100 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Eraser className="w-3.5 h-3.5" />
+              <span>{lang === 'my' ? 'Sample Data ဖျက်မည်' : 'Clear Sample Data'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {!readOnly && !store.sampleSeeded && !localSampleMode && products.length === 0 && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
@@ -159,7 +192,11 @@ export function DashboardView({
                 Start with sample retail inventory
               </h2>
               <p className="text-sm text-slate-600">
-                Load 6 ready-to-sell products with studio photos, initial FIFO cost layers, categories, sample customers, and suppliers to test checkout immediately.
+                {isSyncAuthorized
+                  ? 'Load 6 ready-to-sell products with studio photos, initial FIFO cost layers, categories, sample customers, and suppliers to test checkout immediately.'
+                  : lang === 'my'
+                    ? 'Trial အကောင့်ဖြင့် ဤစက်ထဲတွင် Sample ပစ္စည်း ၆ မျိုး၊ ဓာတ်ပုံများနှင့် FIFO စာရင်းများကို ချက်ချင်း စမ်းသပ်အသုံးပြုနိုင်ပါသည် (Cloud Sync ခွင့်ပြုချက် မလိုပါ)။'
+                    : 'Load 6 ready-to-sell sample products with studio photos, FIFO cost layers, customers, and suppliers locally on this device to explore immediately (no Cloud Sync approval required).'}
               </p>
             </div>
             <button

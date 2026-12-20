@@ -14,6 +14,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
   UserCheck,
@@ -39,10 +40,11 @@ import {
 } from '../lib/format';
 import {
   SAAS_PLANS,
-  SAAS_PLAN_LIST,
+  SAAS_PLAN_ORDER,
   daysUntilExpiry,
   formatDateShort,
   getEffectiveLicenseStatus,
+  type SaasPlanConfig,
 } from '../lib/saas';
 import {
   DuplicateTenantEmailError,
@@ -50,6 +52,8 @@ import {
   deleteTenantLicense,
   purgeTenantStoreData,
   renewTenantLicense,
+  resetSaasPlansToDefault,
+  saveSaasPlanConfig,
   saveTenantLicense,
   setTenantStatus,
   setTenantSyncEnabled,
@@ -67,6 +71,7 @@ interface SaasAdminViewProps {
   licenses: TenantLicense[];
   payments: TenantPayment[];
   signupRequests?: SignupRequest[];
+  planConfigs?: Record<SubscriptionPlan, SaasPlanConfig>;
   onRefreshRequests?: () => Promise<void>;
   adminEmail?: string | null;
 }
@@ -108,10 +113,13 @@ export function SaasAdminView({
   licenses,
   payments,
   signupRequests = [],
+  planConfigs,
   onRefreshRequests,
   adminEmail,
 }: SaasAdminViewProps) {
   const confirmAction = useCriticalAction();
+  const activePlans = planConfigs ?? SAAS_PLANS;
+  const activePlanList = SAAS_PLAN_ORDER.map((id) => activePlans[id]);
   const [tab, setTab] = useState<'tenants' | 'requests' | 'payments' | 'plans'>('tenants');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | SubscriptionStatus | 'sync_allowed' | 'sync_locked'>('all');
@@ -161,6 +169,18 @@ export function SaasAdminView({
   const [renewRef, setRenewRef] = useState('');
   const [renewNote, setRenewNote] = useState('');
   const [renewing, setRenewing] = useState(false);
+
+  // Plan Customization Modal
+  const [editingPlan, setEditingPlan] = useState<SaasPlanConfig | null>(null);
+  const [planLabel, setPlanLabel] = useState('');
+  const [planLabelMm, setPlanLabelMm] = useState('');
+  const [planFee, setPlanFee] = useState('0');
+  const [planMaxProducts, setPlanMaxProducts] = useState('200');
+  const [planMaxUsers, setPlanMaxUsers] = useState('3');
+  const [planDurationDays, setPlanDurationDays] = useState('14');
+  const [planSummary, setPlanSummary] = useState('');
+  const [savingPlan, setSavingPlan] = useState(false);
+  const [resettingPlans, setResettingPlans] = useState(false);
 
   const metrics = useMemo(() => {
     let activePaid = 0;
@@ -263,10 +283,10 @@ export function SaasAdminView({
     setContactPhone('');
     setPlan('starter');
     setStatus('active');
-    setMonthlyFee(String(SAAS_PLANS.starter.monthlyFeeMmk));
-    setMaxProducts(String(SAAS_PLANS.starter.maxProducts));
-    setMaxUsers(String(SAAS_PLANS.starter.maxUsers));
-    setExpiryDate(msToDateInput(Date.now() + 30 * 86400000));
+    setMonthlyFee(String(activePlans.starter.monthlyFeeMmk));
+    setMaxProducts(String(activePlans.starter.maxProducts));
+    setMaxUsers(String(activePlans.starter.maxUsers));
+    setExpiryDate(msToDateInput(Date.now() + (activePlans.starter.durationDays ?? 30) * 86400000));
     setSyncEnabled(false);
     setNote('');
     setErrorMsg('');
@@ -290,10 +310,10 @@ export function SaasAdminView({
     setContactPhone(req.contactPhone ?? '');
     setPlan(presetPlan);
     setStatus(presetPlan === 'trial' ? 'trial' : 'active');
-    setMonthlyFee(String(SAAS_PLANS[presetPlan].monthlyFeeMmk));
-    setMaxProducts(String(SAAS_PLANS[presetPlan].maxProducts));
-    setMaxUsers(String(SAAS_PLANS[presetPlan].maxUsers));
-    const days = presetPlan === 'trial' ? 14 : 30;
+    setMonthlyFee(String(activePlans[presetPlan].monthlyFeeMmk));
+    setMaxProducts(String(activePlans[presetPlan].maxProducts));
+    setMaxUsers(String(activePlans[presetPlan].maxUsers));
+    const days = activePlans[presetPlan].durationDays ?? (presetPlan === 'trial' ? 14 : 30);
     setExpiryDate(msToDateInput(Date.now() + days * 86400000));
     setSyncEnabled(false);
     setNote('');
@@ -371,7 +391,7 @@ export function SaasAdminView({
     setRenewTarget(lic);
     setRenewPlan(nextPlan);
     setRenewMonths(1);
-    setRenewAmount(String(SAAS_PLANS[nextPlan].monthlyFeeMmk));
+    setRenewAmount(String(activePlans[nextPlan].monthlyFeeMmk));
     setRenewMethod('kbzpay');
     setRenewRef('');
     setRenewNote('');
@@ -380,12 +400,12 @@ export function SaasAdminView({
 
   const handlePlanChange = (next: SubscriptionPlan) => {
     setPlan(next);
-    setMonthlyFee(String(SAAS_PLANS[next].monthlyFeeMmk));
-    setMaxProducts(String(SAAS_PLANS[next].maxProducts));
-    setMaxUsers(String(SAAS_PLANS[next].maxUsers));
+    setMonthlyFee(String(activePlans[next].monthlyFeeMmk));
+    setMaxProducts(String(activePlans[next].maxProducts));
+    setMaxUsers(String(activePlans[next].maxUsers));
     if (!editing) {
       setStatus(next === 'trial' ? 'trial' : 'active');
-      const days = next === 'trial' ? 14 : 30;
+      const days = activePlans[next].durationDays ?? (next === 'trial' ? 14 : 30);
       setExpiryDate(msToDateInput(Date.now() + days * 86400000));
     }
   };
@@ -445,7 +465,7 @@ export function SaasAdminView({
           status: 'approved',
           assignedPlan: plan,
           assignedStoreId: storeId.trim(),
-          note: note.trim() || `Assigned ${SAAS_PLANS[plan].label}`,
+          note: note.trim() || `Assigned ${activePlans[plan].label}`,
         });
       }
       setFormOpen(false);
@@ -455,7 +475,7 @@ export function SaasAdminView({
         editing
           ? `Updated license for ${storeName}.`
           : wasApproving
-            ? `Approved ${storeName} on ${SAAS_PLANS[plan].label} (${storeId.trim()}).`
+            ? `Approved ${storeName} on ${activePlans[plan].label} (${storeId.trim()}).`
             : `Created tenant license for ${storeName}.`,
       );
     } catch (err) {
@@ -491,6 +511,7 @@ export function SaasAdminView({
       const nextExp = await renewTenantLicense({
         license: renewTarget,
         plan: renewPlan,
+        planConfig: activePlans[renewPlan],
         monthsAdded: renewMonths,
         amount: Number(renewAmount) || 0,
         paymentMethod: renewMethod,
@@ -739,6 +760,85 @@ export function SaasAdminView({
     } finally {
       setPurgingStoreId(null);
       setPurgeProgress(null);
+    }
+  };
+
+  const openEditPlanModal = (p: SaasPlanConfig) => {
+    setEditingPlan(p);
+    setPlanLabel(p.label);
+    setPlanLabelMm(p.labelMm);
+    setPlanFee(String(p.monthlyFeeMmk));
+    setPlanMaxProducts(String(p.maxProducts));
+    setPlanMaxUsers(String(p.maxUsers));
+    setPlanDurationDays(String(p.durationDays ?? (p.id === 'trial' ? 14 : 30)));
+    setPlanSummary(p.summary);
+    setErrorMsg('');
+  };
+
+  const handleSavePlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPlan) return;
+    const feeVal = Math.max(0, Math.round(Number(planFee) || 0));
+    const skuVal = Math.max(1, Math.round(Number(planMaxProducts) || 100));
+    const userVal = Math.max(1, Math.round(Number(planMaxUsers) || 1));
+    const daysVal = Math.max(1, Math.min(3650, Math.round(Number(planDurationDays) || (editingPlan.id === 'trial' ? 14 : 30))));
+
+    const check = await confirmAction({
+      severity: 'warning',
+      title: `Update Pricing Plan: ${editingPlan.label}`,
+      description: 'Changes take effect immediately across new tenant sign-ups, approvals, renewals, and subscription lock screens. Existing active tenant licenses keep their current terms until renewed or edited.',
+      target: `${editingPlan.id.toUpperCase()} Plan`,
+      action: 'SAAS_UPDATE_PLAN',
+      entity: 'saasPlan',
+      beforeAfter: `fee=${editingPlan.monthlyFeeMmk}→${feeVal}, SKU=${editingPlan.maxProducts}→${skuVal}, staff=${editingPlan.maxUsers}→${userVal}, days=${editingPlan.durationDays ?? 30}→${daysVal}`,
+      confirmLabel: 'Save Plan Changes',
+    });
+    if (!check.confirmed) return;
+
+    setSavingPlan(true);
+    setErrorMsg('');
+    try {
+      await saveSaasPlanConfig({
+        id: editingPlan.id,
+        label: planLabel,
+        labelMm: planLabelMm,
+        monthlyFeeMmk: feeVal,
+        maxProducts: skuVal,
+        maxUsers: userVal,
+        durationDays: daysVal,
+        summary: planSummary,
+      });
+      setFeedback(`Updated "${planLabel.trim() || editingPlan.label}" pricing plan.`);
+      setEditingPlan(null);
+    } catch {
+      setErrorMsg('Could not save pricing plan. Please check values and try again.');
+    } finally {
+      setSavingPlan(false);
+    }
+  };
+
+  const handleResetPlans = async () => {
+    const check = await confirmAction({
+      severity: 'warning',
+      title: 'Reset All Pricing Plans to Defaults',
+      description: 'Restores Trial (0 Ks, 14d), Starter (25,000 Ks), Business Pro (55,000 Ks), and Enterprise (95,000 Ks) back to their default prices and limits.',
+      target: 'All 4 SaaS Pricing Plans',
+      action: 'SAAS_RESET_PLANS',
+      entity: 'saasPlan',
+      beforeAfter: 'custom plans → default configuration',
+      confirmLabel: 'Reset to Defaults',
+    });
+    if (!check.confirmed) return;
+
+    setResettingPlans(true);
+    setErrorMsg('');
+    try {
+      await resetSaasPlansToDefault();
+      setFeedback('All pricing plans restored to default values.');
+    } catch {
+      setErrorMsg('Could not reset pricing plans.');
+    } finally {
+      setResettingPlans(false);
     }
   };
 
@@ -1073,7 +1173,7 @@ export function SaasAdminView({
                           </div>
                         </td>
                         <td className="px-4 py-3 font-medium text-slate-800">
-                          {SAAS_PLANS[lic.plan]?.label ?? lic.plan}
+                          {activePlans[lic.plan]?.label ?? lic.plan}
                         </td>
                         <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-800">
                           {formatMoney(lic.monthlyFee, 'MMK')}
@@ -1300,7 +1400,7 @@ export function SaasAdminView({
                           }`}
                         >
                           {req.status}
-                          {req.assignedPlan ? ` · ${SAAS_PLANS[req.assignedPlan]?.label ?? req.assignedPlan}` : ''}
+                          {req.assignedPlan ? ` · ${activePlans[req.assignedPlan]?.label ?? req.assignedPlan}` : ''}
                         </span>
                       </td>
                       <td className="px-4 py-3 text-right">
@@ -1426,26 +1526,58 @@ export function SaasAdminView({
       )}
 
       {tab === 'plans' && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {SAAS_PLAN_LIST.map((p) => (
-            <div key={p.id} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-              <div>
-                <div className="text-sm font-semibold text-slate-900">{p.label}</div>
-                <div className="text-xs text-slate-500">{p.labelMm}</div>
-              </div>
-              <div className="text-2xl font-semibold font-mono tabular-nums text-teal-700">
-                {p.monthlyFeeMmk === 0 ? 'Free' : formatMoney(p.monthlyFeeMmk, 'MMK')}
-                {p.monthlyFeeMmk > 0 && (
-                  <span className="text-xs font-sans font-normal text-slate-500"> / mo</span>
-                )}
-              </div>
-              <p className="text-xs text-slate-500">{p.summary}</p>
-              <div className="pt-2 border-t border-slate-100 text-xs space-y-1 font-mono text-slate-700">
-                <div>Max Products: {p.maxProducts.toLocaleString()}</div>
-                <div>Max Staff Users: {p.maxUsers}</div>
-              </div>
+        <div className="space-y-4">
+          <div className="bg-white border border-slate-200 rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="text-slate-600">
+              Customize plan names, monthly rental fees, SKU/staff limits, and cycle duration (days). Changes apply immediately across new trials, approvals, renewals, and lock screens.
             </div>
-          ))}
+            <button
+              type="button"
+              disabled={resettingPlans}
+              onClick={() => void handleResetPlans()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg cursor-pointer shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>{resettingPlans ? 'Resetting...' : 'Reset Defaults'}</span>
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {activePlanList.map((p) => (
+              <div key={p.id} className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-3">
+                <div className="space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-semibold text-slate-900">{p.label}</div>
+                      <div className="text-xs text-slate-500">{p.labelMm}</div>
+                    </div>
+                    <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">
+                      {p.id}
+                    </span>
+                  </div>
+                  <div className="text-2xl font-semibold font-mono tabular-nums text-teal-700">
+                    {p.monthlyFeeMmk === 0 ? 'Free' : formatMoney(p.monthlyFeeMmk, 'MMK')}
+                    {p.monthlyFeeMmk > 0 && (
+                      <span className="text-xs font-sans font-normal text-slate-500"> / mo</span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 min-h-[32px]">{p.summary}</p>
+                  <div className="pt-2 border-t border-slate-100 text-xs space-y-1 font-mono text-slate-700">
+                    <div>Max Products: {p.maxProducts.toLocaleString()}</div>
+                    <div>Max Staff Users: {p.maxUsers}</div>
+                    <div>Duration: {p.durationDays ?? (p.id === 'trial' ? 14 : 30)} days</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openEditPlanModal(p)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg transition-colors cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Edit Plan</span>
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -1568,7 +1700,7 @@ export function SaasAdminView({
                   onChange={(e) => handlePlanChange(e.target.value as SubscriptionPlan)}
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
                 >
-                  {SAAS_PLAN_LIST.map((p) => (
+                  {activePlanList.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.label}
                     </option>
@@ -1722,11 +1854,11 @@ export function SaasAdminView({
                     onChange={(e) => {
                       const next = e.target.value as SubscriptionPlan;
                       setRenewPlan(next);
-                      setRenewAmount(String(SAAS_PLANS[next].monthlyFeeMmk * renewMonths));
+                      setRenewAmount(String(activePlans[next].monthlyFeeMmk * renewMonths));
                     }}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
                   >
-                    {SAAS_PLAN_LIST.filter((p) => p.id !== 'trial').map((p) => (
+                    {activePlanList.filter((p) => p.id !== 'trial').map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.label}
                       </option>
@@ -1740,7 +1872,7 @@ export function SaasAdminView({
                     onChange={(e) => {
                       const m = Number(e.target.value);
                       setRenewMonths(m);
-                      setRenewAmount(String(SAAS_PLANS[renewPlan].monthlyFeeMmk * m));
+                      setRenewAmount(String(activePlans[renewPlan].monthlyFeeMmk * m));
                     }}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
                   >
@@ -1806,6 +1938,127 @@ export function SaasAdminView({
                 className="px-4 py-2 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
               >
                 {renewing ? 'Renewing...' : 'Confirm Renewal'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {/* Edit Pricing Plan Modal */}
+      {editingPlan && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSavePlan}
+            className="w-full max-w-md bg-white border border-slate-200 rounded-xl overflow-hidden text-xs"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Edit Pricing Plan: <span className="uppercase text-teal-700">{editingPlan.id}</span>
+              </h3>
+              <button type="button" onClick={() => setEditingPlan(null)} className="cursor-pointer">
+                <X className="w-4 h-4 text-slate-400" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1">Plan Name (English) *</label>
+                  <input
+                    required
+                    maxLength={60}
+                    value={planLabel}
+                    onChange={(e) => setPlanLabel(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1">Plan Name (Myanmar) *</label>
+                  <input
+                    required
+                    maxLength={80}
+                    value={planLabelMm}
+                    onChange={(e) => setPlanLabelMm(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1">Monthly Fee (MMK)</label>
+                  <input
+                    required
+                    type="number"
+                    min={0}
+                    max={100000000}
+                    value={planFee}
+                    onChange={(e) => setPlanFee(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1">Duration (Days)</label>
+                  <input
+                    required
+                    type="number"
+                    min={1}
+                    max={3650}
+                    value={planDurationDays}
+                    onChange={(e) => setPlanDurationDays(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1">Max Products (SKU)</label>
+                  <input
+                    required
+                    type="number"
+                    min={1}
+                    max={1000000}
+                    value={planMaxProducts}
+                    onChange={(e) => setPlanMaxProducts(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1">Max Staff Users</label>
+                  <input
+                    required
+                    type="number"
+                    min={1}
+                    max={10000}
+                    value={planMaxUsers}
+                    onChange={(e) => setPlanMaxUsers(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Summary Description</label>
+                <textarea
+                  rows={2}
+                  maxLength={240}
+                  value={planSummary}
+                  onChange={(e) => setPlanSummary(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+              {editingPlan.id === 'trial' && (
+                <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+                  New trial sign-ups automatically inherit these Max Products, Max Staff Users, and Duration Days limits.
+                </p>
+              )}
+            </div>
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+              <button type="button" onClick={() => setEditingPlan(null)} className="px-3 py-2 text-slate-600 cursor-pointer">
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingPlan}
+                className="px-4 py-2 font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg cursor-pointer"
+              >
+                {savingPlan ? 'Saving...' : 'Save Plan'}
               </button>
             </div>
           </form>
