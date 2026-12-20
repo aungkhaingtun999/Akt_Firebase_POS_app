@@ -56,6 +56,7 @@ import { SyncStatusControl } from './components/SyncStatusControl';
 import {
   OperationType,
   auth,
+  completeGoogleRedirectSignIn,
   db,
   handleFirestoreError,
   logOut,
@@ -145,6 +146,7 @@ import { UsersView } from './views/UsersView';
 
 function NexoraWorkspace() {
   const [authReady, setAuthReady] = useState(false);
+  const [googleRedirectError, setGoogleRedirectError] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [activeStoreId, setActiveStoreId] = useState<string | null>(null);
   const [workspaceDiscoveryReady, setWorkspaceDiscoveryReady] = useState(false);
@@ -192,6 +194,9 @@ function NexoraWorkspace() {
 
   useEffect(() => {
     void testConnection();
+    void completeGoogleRedirectSignIn().then(({ error }) => {
+      if (error) setGoogleRedirectError(error);
+    });
     const unsub = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
       setAuthReady(true);
@@ -720,7 +725,7 @@ function NexoraWorkspace() {
   }
 
   if (!user) {
-    return <AuthGate />;
+    return <AuthGate redirectError={googleRedirectError} />;
   }
 
   if (!ownerSecurityReady) {

@@ -3,6 +3,7 @@ import { getFunctions, httpsCallable } from 'firebase/functions';
 import {
   GoogleAuthProvider,
   getAuth,
+  getRedirectResult,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -85,6 +86,19 @@ export async function signInWithGoogle() {
   }
 
   return signInWithPopup(auth, googleProvider);
+}
+
+export async function completeGoogleRedirectSignIn() {
+  try {
+    const result = await getRedirectResult(auth);
+    return { user: result?.user ?? null, error: null };
+  } catch (error) {
+    const authError = error as { code?: string; message?: string };
+    const code = authError.code || 'auth/redirect-result-error';
+    const message = authError.message || 'Google redirect sign-in could not be completed.';
+    console.error('Google redirect sign-in result failed:', code, message);
+    return { user: null, error: `${code}: ${message}` };
+  }
 }
 
 export async function logOut() {
