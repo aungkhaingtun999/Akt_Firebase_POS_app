@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   CheckCircle2,
   Download,
   HardDrive,
@@ -35,25 +36,28 @@ type LabelFormat = '50x30' | '40x25' | 'a4';
 
 const FORMAT_SPECS: Record<
   LabelFormat,
-  { label: string; widthPx: number; heightPx: number; gridClass: string }
+  { label: string; widthPx: number; heightPx: number; gridClass: string; printClass: string }
 > = {
   '50x30': {
     label: 'Thermal 50×30 mm',
     widthPx: 600,
     heightPx: 360,
     gridClass: 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3',
+    printClass: 'barcode-sheet-thermal-50',
   },
   '40x25': {
     label: 'Thermal 40×25 mm',
     widthPx: 480,
     heightPx: 300,
     gridClass: 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-4',
+    printClass: 'barcode-sheet-thermal-40',
   },
   a4: {
     label: 'A4 Sheet (3×8 grid)',
     widthPx: 600,
     heightPx: 360,
     gridClass: 'grid-cols-2 sm:grid-cols-3',
+    printClass: 'barcode-sheet-a4',
   },
 };
 
@@ -70,13 +74,61 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [savingLocal, setSavingLocal] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
+  const [fontsTick, setFontsTick] = useState(0);
+  const seenIdsRef = useRef<Set<string>>(new Set());
 
-  const catLookup = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const c of categories) {
-      map.set(c.id, isMy && c.nameMm ? c.nameMm : c.name);
+  // Re-render canvas labels after web fonts (especially Noto Sans Myanmar) finish loading
+  useEffect(() => {
+    let active = true;
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (active) setFontsTick((n) => n + 1);
+      });
     }
-    return map;
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Reset tracked product selection when switching stores
+  useEffect(() => {
+    seenIdsRef.current = new Set();
+    setSelectedIds({});
+    setCategoryFilter('all');
+    setStatusMsg('');
+  }, [store.id]);
+
+  // Reset category filter if the currently selected category no longer exists
+  useEffect(() => {
+    if (categoryFilter === 'all') return;
+    if (!categories.some((c) => c.id === categoryFilter)) {
+      setCategoryFilter('all');
+    }
+  }, [categories, categoryFilter]);
+
+  const resolveCategoryName = useMemo(() => {
+    const byId = new Map<string, Category>();
+    const byName = new Map<string, Category>();
+    for (const c of categories) {
+      if (c.id) byId.set(c.id, c);
+      if (c.name?.trim()) byName.set(c.name.trim().toLowerCase(), c);
+      if (c.nameMm?.trim()) byName.set(c.nameMm.trim().toLowerCase(), c);
+    }
+    return (p: Product): string => {
+      const rawId = String(p.categoryId ?? '').trim();
+      const matched = byId.get(rawId) ?? byName.get(rawId.toLowerCase());
+      if (matched) {
+        const label = isMy
+          ? matched.nameMm?.trim() || matched.name?.trim()
+          : matched.name?.trim() || matched.nameMm?.trim();
+        if (label) return label;
+      }
+      const legacy = p as Product & { category?: string; categoryName?: string };
+      const direct = legacy.categoryName?.trim() || legacy.category?.trim();
+      if (direct) return direct;
+      if (rawId && !rawId.startsWith('cat_') && rawId.length <= 40) return rawId;
+      return isMy ? 'အထွေထွေ' : 'General';
+    };
   }, [categories, isMy]);
 
   const reloadLocalBarcodes = async () => {
@@ -93,12 +145,20 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
     });
   }, [store.id]);
 
-  // Preselect all inventory products initially when products load
+  // Automatically preselect newly loaded products while preserving manual unchecks
   useEffect(() => {
+    const seen = seenIdsRef.current;
+    const newlyAdded: string[] = [];
+    for (const p of products) {
+      if (!seen.has(p.id)) {
+        seen.add(p.id);
+        newlyAdded.push(p.id);
+      }
+    }
+    if (newlyAdded.length === 0) return;
     setSelectedIds((prev) => {
-      if (Object.keys(prev).length > 0) return prev;
-      const next: Record<string, boolean> = {};
-      for (const p of products) next[p.id] = true;
+      const next = { ...prev };
+      for (const id of newlyAdded) next[id] = true;
       return next;
     });
   }, [products]);
@@ -109,45 +169,59 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
       if (categoryFilter !== 'all' && p.categoryId !== categoryFilter) return false;
       if (inStockOnly && p.stock <= 0) return false;
       if (!q) return true;
+      const catName = resolveCategoryName(p).toLowerCase();
       return (
-        p.name.toLowerCase().includes(q) ||
+        String(p.name ?? '').toLowerCase().includes(q) ||
         (p.nameMm?.toLowerCase().includes(q) ?? false) ||
-        p.sku.toLowerCase().includes(q) ||
-        (p.barcode?.toLowerCase().includes(q) ?? false)
+        String(p.sku ?? '').toLowerCase().includes(q) ||
+        (p.barcode?.toLowerCase().includes(q) ?? false) ||
+        catName.includes(q)
       );
     });
-  }, [products, categoryFilter, inStockOnly, search]);
+  }, [products, categoryFilter, inStockOnly, search, resolveCategoryName]);
 
   const selectedProducts = useMemo(
     () => filteredProducts.filter((p) => selectedIds[p.id]),
     [filteredProducts, selectedIds],
   );
 
-  // Generate crisp client-side PNG previews (NO PRICE!)
+  // Generate crisp client-side PNG previews (Name + Category + Barcode + SKU, NO PRICE)
   const spec = FORMAT_SPECS[labelFormat];
-  const generatedMap = useMemo(() => {
+  const { generatedMap, errorMap } = useMemo(() => {
     const out: Record<string, { code: string; dataUrl: string; categoryName: string }> = {};
+    const errs: Record<string, string> = {};
     for (const p of filteredProducts) {
-      const code = resolveProductBarcode(p);
-      const categoryName = catLookup.get(p.categoryId) ?? 'General';
+      const categoryName = resolveCategoryName(p);
+      let code = '';
       try {
+        code = resolveProductBarcode(p);
         const dataUrl = renderBarcodeLabelDataUrl({
           code,
-          productName: p.name,
+          productName: String(p.name ?? '').trim() || 'Unnamed Product',
           productNameMm: p.nameMm,
           categoryName,
-          sku: p.sku,
+          sku: String(p.sku ?? '').trim(),
           includeMyanmarName,
           width: spec.widthPx,
           height: spec.heightPx,
         });
         out[p.id] = { code, dataUrl, categoryName };
-      } catch {
-        // Skip invalid barcode chars safely
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Barcode render failed';
+        errs[p.id] = msg;
+        console.error('Barcode generation failed for product:', p.id, code, err);
       }
     }
-    return out;
-  }, [filteredProducts, catLookup, includeMyanmarName, spec.widthPx, spec.heightPx]);
+    return { generatedMap: out, errorMap: errs };
+    // fontsTick forces canvas redraw once web fonts load
+  }, [
+    filteredProducts,
+    resolveCategoryName,
+    includeMyanmarName,
+    spec.widthPx,
+    spec.heightPx,
+    fontsTick,
+  ]);
 
   // Expanded list of labels for print sheet
   const printableLabels = useMemo(() => {
@@ -256,7 +330,11 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder={isMy ? 'ပစ္စည်းအမည် / SKU ရှာရန်...' : 'Search product, SKU, barcode...'}
+                placeholder={
+                  isMy
+                    ? 'ပစ္စည်းအမည် / အမျိုးအစား / SKU ရှာရန်...'
+                    : 'Search product, category, SKU, barcode...'
+                }
                 className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700"
               />
             </div>
@@ -364,7 +442,9 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
               className="inline-flex items-center gap-1.5 px-3.5 py-2 font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5" />
-              <span>{isMy ? `Barcode ထုတ်မည် (${printableLabels.length})` : `Print Labels (${printableLabels.length})`}</span>
+              <span>
+                {isMy ? `Barcode ထုတ်မည် (${printableLabels.length})` : `Print Labels (${printableLabels.length})`}
+              </span>
             </button>
           </div>
         </div>
@@ -379,19 +459,28 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
 
       {/* Label Grid Preview */}
       {filteredProducts.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-xl py-16 text-center space-y-2">
+        <div className="bg-white border border-slate-200 rounded-xl py-16 text-center space-y-2 px-4">
           <ScanBarcode className="w-8 h-8 text-slate-300 mx-auto" />
           <div className="text-sm font-medium text-slate-900">
             {isMy ? 'Inventory ကုန်ပစ္စည်း မတွေ့ပါ' : 'No inventory products found'}
           </div>
-          <p className="text-xs text-slate-500">
-            {isMy ? 'ရှာဖွေမှုစာသား သို့မဟုတ် အမျိုးအစားစစ်ထုတ်မှုကို ပြောင်းကြည့်ပါ။' : 'Adjust your search or category filter to generate barcode labels.'}
+          <p className="text-xs text-slate-500 max-w-md mx-auto">
+            {products.length === 0
+              ? isMy
+                ? 'Barcode ထုတ်ရန် Overview သို့မဟုတ် Products စာမျက်နှာမှ ကုန်ပစ္စည်းထည့်ပါ သို့မဟုတ် Sample Store Data ကို ဖွင့်ပါ။'
+                : 'Add products or load Sample Store Data from Overview / Products to generate barcode labels.'
+              : isMy
+                ? 'ရှာဖွေမှုစာသား သို့မဟုတ် အမျိုးအစားစစ်ထုတ်မှုကို ပြောင်းကြည့်ပါ။'
+                : 'Adjust your search or category filter to generate barcode labels.'}
           </p>
         </div>
       ) : (
         <div className={`grid gap-4 ${spec.gridClass}`}>
           {filteredProducts.map((p) => {
             const gen = generatedMap[p.id];
+            const renderErr = errorMap[p.id];
+            const categoryLabel = gen?.categoryName ?? resolveCategoryName(p);
+            const fallbackCode = resolveProductBarcode(p);
             const isSelected = Boolean(selectedIds[p.id]);
             const isSavedLocal = Boolean(savedBarcodes[p.id]);
             return (
@@ -401,26 +490,31 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
                   isSelected ? 'border-teal-600' : 'border-slate-200'
                 }`}
               >
-                <div className="px-3 py-2 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/70">
-                  <label className="flex items-center gap-2 min-w-0 cursor-pointer flex-1">
+                <div className="px-3 py-2.5 border-b border-slate-100 flex items-start justify-between gap-2 bg-slate-50/70">
+                  <label className="flex items-start gap-2 min-w-0 cursor-pointer flex-1">
                     <input
                       type="checkbox"
                       checked={isSelected}
                       onChange={(e) =>
                         setSelectedIds((prev) => ({ ...prev, [p.id]: e.target.checked }))
                       }
-                      className="accent-teal-700 shrink-0"
+                      className="accent-teal-700 shrink-0 mt-1"
                     />
-                    <div className="w-6 h-6 rounded bg-slate-200 overflow-hidden shrink-0 flex items-center justify-center">
+                    <div className="w-7 h-7 rounded bg-slate-200 overflow-hidden shrink-0 flex items-center justify-center mt-0.5">
                       <ProductImage
                         product={p}
                         localSrc={localImages[p.id]}
                         iconClassName="w-3.5 h-3.5 text-slate-400"
                       />
                     </div>
-                    <span className="text-xs font-medium text-slate-900 truncate">{p.name}</span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-slate-900 truncate">{p.name}</div>
+                      <div className="text-[11px] font-medium text-teal-700 truncate">
+                        {categoryLabel}
+                      </div>
+                    </div>
                   </label>
-                  <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                  <span className="text-[10px] font-mono text-slate-500 shrink-0 mt-0.5">
                     Qty {p.stock}
                   </span>
                 </div>
@@ -429,19 +523,42 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
                   {gen ? (
                     <img
                       src={gen.dataUrl}
-                      alt={`Barcode for ${p.name}`}
-                      className="w-full h-auto rounded border border-slate-100"
+                      alt={`Barcode for ${p.name} (${categoryLabel})`}
+                      className="w-full h-auto rounded border border-slate-100 block"
                     />
                   ) : (
-                    <div className="text-xs text-slate-400 py-8">Unable to render barcode</div>
+                    <div className="text-center py-6 px-3 space-y-1.5">
+                      <AlertCircle className="w-5 h-5 text-red-500 mx-auto" />
+                      <div className="text-xs font-medium text-red-700">
+                        {isMy ? 'Barcode ပုံထုတ်မရပါ' : 'Unable to render barcode'}
+                      </div>
+                      <div className="text-[11px] text-slate-500 font-mono break-all">
+                        {renderErr || fallbackCode}
+                      </div>
+                    </div>
                   )}
                 </div>
 
-                <div className="px-3 py-2 border-t border-slate-100 flex items-center justify-between text-[11px] bg-slate-50/40">
-                  <span className={isSavedLocal ? 'text-teal-700 font-medium' : 'text-slate-400'}>
-                    {isSavedLocal ? (isMy ? 'Local သိမ်းပြီး' : 'Saved locally') : (isMy ? 'Preview သာ' : 'Live preview')}
-                  </span>
-                  <div className="inline-flex items-center gap-1">
+                <div className="px-3 py-2 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px] bg-slate-50/40">
+                  <div className="min-w-0 flex items-center gap-2">
+                    <span className="font-mono text-slate-700 truncate">
+                      {gen?.code ?? fallbackCode}
+                    </span>
+                    <span
+                      className={`shrink-0 text-[10px] ${
+                        isSavedLocal ? 'text-teal-700 font-medium' : 'text-slate-400'
+                      }`}
+                    >
+                      {isSavedLocal
+                        ? isMy
+                          ? '· Local သိမ်းပြီး'
+                          : '· Saved'
+                        : isMy
+                          ? '· Preview'
+                          : '· Live'}
+                    </span>
+                  </div>
+                  <div className="inline-flex items-center gap-1 shrink-0">
                     {isSavedLocal && (
                       <button
                         type="button"
@@ -454,9 +571,10 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
                     )}
                     <button
                       type="button"
+                      disabled={!gen}
                       onClick={() => handleDownloadSingle(p)}
                       title="Download PNG (no price)"
-                      className="inline-flex items-center gap-1 px-2 py-1 text-slate-700 hover:bg-slate-200/70 rounded cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2 py-1 text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 rounded cursor-pointer"
                     >
                       <Download className="w-3 h-3" />
                       <span>PNG</span>
@@ -470,12 +588,7 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
       )}
 
       {/* Print-Only Barcode Sheet (strictly Name + Category + Barcode, NO PRICE) */}
-      <div
-        id="nexora-print-barcodes"
-        className={`hidden ${
-          labelFormat === 'a4' ? 'barcode-sheet-a4' : 'barcode-sheet-thermal'
-        }`}
-      >
+      <div id="nexora-print-barcodes" className={`hidden ${spec.printClass}`}>
         {printableLabels.map((lbl) => (
           <div key={lbl.key} className="barcode-print-item">
             <img src={lbl.dataUrl} alt={lbl.name} />

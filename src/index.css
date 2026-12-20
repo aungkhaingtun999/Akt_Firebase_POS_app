@@ -58,14 +58,24 @@
     background: #ffffff;
     padding: 4mm;
     gap: 3mm;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
   }
   #nexora-print-barcodes.barcode-sheet-a4 {
     grid-template-columns: repeat(3, 1fr);
   }
-  #nexora-print-barcodes.barcode-sheet-thermal {
+  #nexora-print-barcodes.barcode-sheet-thermal,
+  #nexora-print-barcodes.barcode-sheet-thermal-50 {
     grid-template-columns: 1fr;
-    width: 52mm;
+    width: 50mm;
     padding: 1mm;
+    gap: 2mm;
+  }
+  #nexora-print-barcodes.barcode-sheet-thermal-40 {
+    grid-template-columns: 1fr;
+    width: 40mm;
+    padding: 1mm;
+    gap: 2mm;
   }
   .barcode-print-item {
     break-inside: avoid;
