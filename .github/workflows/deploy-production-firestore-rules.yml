@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: production-firestore-rules-deploy
@@ -30,26 +31,26 @@ jobs:
         run: |
           node -e "const c=require('./firebase.json'); const x=c.firestore; if(!Array.isArray(x) || x.length!==1 || x[0].database!=='ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa' || x[0].rules!=='firestore.rules') process.exit(1); console.log('Target database configuration verified.')"
 
-      - name: Verify Firebase credentials
+      - name: Verify Workload Identity Federation settings
         env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-        run: |
-          test -n "$FIREBASE_SERVICE_ACCOUNT" || { echo "Missing FIREBASE_SERVICE_ACCOUNT secret"; exit 1; }
-          node -e "JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)"
-
-      - name: Authenticate Firebase CLI
-        env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          WIF_PROVIDER: ${{ vars.WIF_PROVIDER }}
+          WIF_SERVICE_ACCOUNT: ${{ vars.WIF_SERVICE_ACCOUNT }}
         shell: bash
         run: |
-          umask 077
-          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/firebase-service-account.json"
-          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-service-account.json" >> "$GITHUB_ENV"
+          test -n "$WIF_PROVIDER" || { echo "Missing repository variable WIF_PROVIDER"; exit 1; }
+          test -n "$WIF_SERVICE_ACCOUNT" || { echo "Missing repository variable WIF_SERVICE_ACCOUNT"; exit 1; }
+          case "$WIF_PROVIDER" in projects/8507359179/locations/global/workloadIdentityPools/nexora-github-pool/providers/github-actions) ;;
+            *) echo "WIF_PROVIDER does not match the approved provider"; exit 1 ;;
+          esac
+          test "$WIF_SERVICE_ACCOUNT" = "nexora-github-deploy@gen-lang-client-0297552690.iam.gserviceaccount.com" || { echo "Unexpected deployment service account"; exit 1; }
+
+      - name: Authenticate to Google Cloud using keyless Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+          project_id: gen-lang-client-0297552690
 
       - name: Deploy ONLY Firestore Rules to the named Production database
         run: |
           npx --yes firebase-tools deploy --only firestore:rules --project gen-lang-client-0297552690 --config firebase.json --non-interactive
-
-      - name: Remove temporary credentials
-        if: always()
-        run: rm -f "$RUNNER_TEMP/firebase-service-account.json"
