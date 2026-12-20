@@ -82,24 +82,23 @@ function makeAuditPayload(
  * are never overwritten. Requires an online transaction and a verified
  * tenant license before the caller invokes it.
  */
+/**
+ * Safely restores only a missing root workspace document for an already
+ * approved tenant. Does not initialize or overwrite any child/business data.
+ * Requires an online transaction and a verified tenant license before use.
+ */
 export async function ensureApprovedTenantWorkspace(
   storeId: string,
   storeName: string,
 ): Promise<StoreSettings> {
   const storeDocument = doc(db, 'stores', storeId);
-  const warehouseDocument = doc(db, 'stores', storeId, 'warehouses', 'wh_main');
-  const categoryDocument = doc(db, 'stores', storeId, 'categories', 'cat_general');
   const safeName = (storeName || 'NEXORA Store').trim().slice(0, 120) || 'NEXORA Store';
 
   try {
     await runTransaction(db, async (transaction) => {
-      const [storeSnap, warehouseSnap, categorySnap] = await Promise.all([
-        transaction.get(storeDocument),
-        transaction.get(warehouseDocument),
-        transaction.get(categoryDocument),
-      ]);
-      const now = serverTimestamp();
+      const storeSnap = await transaction.get(storeDocument);
       if (!storeSnap.exists()) {
+        const now = serverTimestamp();
         transaction.set(storeDocument, {
           ownerId: storeId,
           name: safeName,
@@ -113,26 +112,6 @@ export async function ensureApprovedTenantWorkspace(
           language: 'en',
           paymentAccounts: {},
           sampleSeeded: false,
-          createdAt: now,
-          updatedAt: now,
-        });
-      }
-      if (!warehouseSnap.exists()) {
-        transaction.set(warehouseDocument, {
-          ownerId: storeId,
-          code: 'MAIN',
-          name: 'Main Store Warehouse',
-          location: '',
-          isDefault: true,
-          createdAt: now,
-          updatedAt: now,
-        });
-      }
-      if (!categorySnap.exists()) {
-        transaction.set(categoryDocument, {
-          ownerId: storeId,
-          name: 'General',
-          nameMm: 'အထွေထွေ',
           createdAt: now,
           updatedAt: now,
         });
