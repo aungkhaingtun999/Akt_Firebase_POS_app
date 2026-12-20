@@ -184,7 +184,7 @@ export function DashboardView({
         </div>
       )}
 
-      {!readOnly && !store.sampleSeeded && !localSampleMode && products.length === 0 && (
+      {!readOnly && !localSampleMode && products.length === 0 && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">

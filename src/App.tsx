@@ -976,16 +976,7 @@ function NexoraWorkspace() {
     setMobileMenuOpen(false);
   };
 
-  const handleSeedSample = async () => {
-    if (isOwnerReadOnly) return;
-    if (isSyncAuthorized) {
-      await seedSampleData(store.id, store);
-      clearLocalTrialSample(store.id);
-      setLocalSampleMode(false);
-      setStore({ ...store, sampleSeeded: true });
-      return;
-    }
-    // Trial / local-only mode: populate sample store cleanly on this device with zero cloud permission errors
+  const applyLocalTrialSample = () => {
     const bundle = buildLocalTrialSample(store.id, store);
     saveLocalTrialSample(store.id, bundle);
     setWarehouses([bundle.warehouse]);
@@ -996,6 +987,31 @@ function NexoraWorkspace() {
     setSuppliers(bundle.suppliers);
     setMovements(bundle.movements as InventoryMovement[]);
     setLocalSampleMode(true);
+  };
+
+  const handleSeedSample = async () => {
+    if (isOwnerReadOnly) return;
+    if (isSyncAuthorized) {
+      try {
+        await seedSampleData(store.id, store);
+        clearLocalTrialSample(store.id);
+        setLocalSampleMode(false);
+        setStore({ ...store, sampleSeeded: true });
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        const isPermErr = msg.includes('permission') || msg.includes('insufficient');
+        const isTrial = !storeLicense || storeLicense.plan === 'trial' || storeLicense.status === 'trial';
+        if (isPermErr && isTrial) {
+          applyLocalTrialSample();
+          void handleCheckSyncAuthorization();
+          return;
+        }
+        throw err;
+      }
+    }
+    // Trial / local-only mode: populate sample store cleanly on this device with zero cloud permission errors
+    applyLocalTrialSample();
   };
 
   const handleClearLocalSample = () => {
@@ -1391,6 +1407,7 @@ function NexoraWorkspace() {
                   : undefined
               }
               onOpenBarcodes={() => navigate('barcodes')}
+              onSeedSample={handleSeedSample}
             />
           )}
           {route === 'inventory' && effectivePermissions.inventory && (

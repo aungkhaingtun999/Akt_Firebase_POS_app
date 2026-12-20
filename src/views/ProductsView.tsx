@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  Database,
   Download,
   FolderPlus,
   HardDrive,
@@ -42,6 +43,7 @@ interface ProductsViewProps {
   lang: LanguageCode;
   onOpenBatchImport?: () => void;
   onOpenBarcodes?: () => void;
+  onSeedSample?: () => Promise<void>;
 }
 
 export function ProductsView({
@@ -52,10 +54,13 @@ export function ProductsView({
   lang,
   onOpenBatchImport,
   onOpenBarcodes,
+  onSeedSample,
 }: ProductsViewProps) {
   const confirmAction = useCriticalAction();
   const readOnly = useReadOnly();
   const { images: localImages, saveImage, removeImage } = useLocalProductImages(store.id);
+  const [seedingSample, setSeedingSample] = useState(false);
+  const [seedSampleErr, setSeedSampleErr] = useState<string | null>(null);
   const [imageError, setImageError] = useState('');
   const [pendingImageFile, setPendingImageFile] = useState<File | null>(null);
   const [pendingPreviewUrl, setPendingPreviewUrl] = useState<string | null>(null);
@@ -395,10 +400,47 @@ export function ProductsView({
 
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         {filtered.length === 0 ? (
-          <div className="py-16 text-center space-y-2">
+          <div className="py-16 px-4 text-center space-y-3">
             <ImagePlus className="w-8 h-8 text-slate-300 mx-auto" />
             <div className="text-sm font-medium text-slate-900">No products found</div>
-            <p className="text-xs text-slate-500">Create your first SKU or load sample data from Overview.</p>
+            <p className="text-xs text-slate-500">
+              {products.length === 0
+                ? 'Create your first SKU or load 6 ready-to-sell sample products to explore.'
+                : 'No products match the current search or category filter.'}
+            </p>
+            {!readOnly && products.length === 0 && onSeedSample && (
+              <div className="flex flex-col items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={seedingSample}
+                  onClick={async () => {
+                    setSeedingSample(true);
+                    setSeedSampleErr(null);
+                    try {
+                      await onSeedSample();
+                    } catch (err) {
+                      let msg = err instanceof Error ? err.message : 'Could not load sample data.';
+                      try {
+                        const parsed = JSON.parse(msg);
+                        if (parsed?.error) msg = String(parsed.error);
+                      } catch {
+                        // keep raw
+                      }
+                      setSeedSampleErr(msg);
+                    } finally {
+                      setSeedingSample(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg cursor-pointer"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  <span>{seedingSample ? 'Loading...' : t(lang, 'dash.loadSample')}</span>
+                </button>
+                {seedSampleErr && (
+                  <p className="text-xs text-red-600 max-w-md">{seedSampleErr}</p>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto">

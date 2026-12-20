@@ -791,44 +791,50 @@ export async function seedSampleData(
       }
     }
 
-    if (sSnap?.exists()) {
-      batch.update(sRef, {
-        sampleSeeded: true,
-        updatedAt: serverTimestamp(),
-      });
-      writeCount += 1;
-    } else if (sSnap && !sSnap.exists()) {
-      batch.set(sRef, {
-        ownerId: storeId,
-        name: (storeFallback?.name?.trim() || 'Akt_A_SS Store').slice(0, 120),
-        nameMm: (storeFallback?.nameMm?.trim() || 'Akt_A_SS အရောင်းဆိုင်').slice(0, 160),
-        phone: (storeFallback?.phone?.trim() || '').slice(0, 40),
-        address: (storeFallback?.address?.trim() || 'Yangon, Myanmar').slice(0, 240),
-        currency: storeFallback?.currency || 'MMK',
-        taxRate: typeof storeFallback?.taxRate === 'number' ? storeFallback.taxRate : 5,
-        lowStockThreshold:
-          typeof storeFallback?.lowStockThreshold === 'number'
-            ? storeFallback.lowStockThreshold
-            : 10,
-        receiptFooter: (storeFallback?.receiptFooter?.trim() || 'Thank you for shopping with us!').slice(0, 240),
-        language: storeFallback?.language || 'en',
-        paymentAccounts: storeFallback?.paymentAccounts || {
-          kbzpay: { accountName: 'Akt_A_SS Store', accountNo: '09-000-000-000' },
-          wavepay: { accountName: 'Akt_A_SS Store', accountNo: '09-000-000-000' },
-        },
-        sampleSeeded: true,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      writeCount += 1;
-    }
-
     if (writeCount > 0) {
       batch.set(
         doc(subCol(storeId, 'auditLogs')),
         makeAuditPayload(storeId, 'SEED', 'store', 'Loaded sample catalog, FIFO cost lots, customers, and suppliers.'),
       );
       await commitOfflineSafe(batch.commit(), 'Seed sample store data');
+    }
+
+    // Mark sampleSeeded separately so a legacy root document quirk never rejects the entire sample batch
+    try {
+      if (sSnap?.exists()) {
+        await commitOfflineSafe(
+          updateDoc(sRef, { sampleSeeded: true, updatedAt: serverTimestamp() }),
+          'Mark sample data seeded',
+        );
+      } else if (sSnap && !sSnap.exists()) {
+        await commitOfflineSafe(
+          setDoc(sRef, {
+            ownerId: storeId,
+            name: (storeFallback?.name?.trim() || 'Akt_A_SS Store').slice(0, 120),
+            nameMm: (storeFallback?.nameMm?.trim() || 'Akt_A_SS အရောင်းဆိုင်').slice(0, 160),
+            phone: (storeFallback?.phone?.trim() || '').slice(0, 40),
+            address: (storeFallback?.address?.trim() || 'Yangon, Myanmar').slice(0, 240),
+            currency: storeFallback?.currency || 'MMK',
+            taxRate: typeof storeFallback?.taxRate === 'number' ? storeFallback.taxRate : 5,
+            lowStockThreshold:
+              typeof storeFallback?.lowStockThreshold === 'number'
+                ? storeFallback.lowStockThreshold
+                : 10,
+            receiptFooter: (storeFallback?.receiptFooter?.trim() || 'Thank you for shopping with us!').slice(0, 240),
+            language: storeFallback?.language || 'en',
+            paymentAccounts: storeFallback?.paymentAccounts || {
+              kbzpay: { accountName: 'Akt_A_SS Store', accountNo: '09-000-000-000' },
+              wavepay: { accountName: 'Akt_A_SS Store', accountNo: '09-000-000-000' },
+            },
+            sampleSeeded: true,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          'Create store doc with sample flag',
+        );
+      }
+    } catch (flagErr) {
+      console.warn('Sample data loaded, could not update sampleSeeded flag:', flagErr);
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
