@@ -194,33 +194,69 @@ function NexoraWorkspace() {
 
   useEffect(() => {
     void testConnection();
+    let authSettled = false;
+    const authInitTimer = window.setTimeout(() => {
+      if (authSettled) return;
+      console.error('Firebase Auth initialization timed out before the first auth state event.');
+      setGoogleRedirectError((previous) =>
+        previous ?? 'auth/initialization-timeout: Firebase Authentication did not finish initializing. Check network access, browser storage, and the Firebase auth domain, then retry.',
+      );
+      // Do not leave the entire app permanently stuck on the loading screen.
+      // No user is assumed or created; the login screen remains gated by auth state.
+      setAuthReady(true);
+    }, 15000);
+
     void completeGoogleRedirectSignIn().then(({ error }) => {
       if (error) setGoogleRedirectError(error);
+    }).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('Unexpected Google redirect completion failure:', error);
+      setGoogleRedirectError(`auth/redirect-result-unexpected: ${message}`);
     });
-    const unsub = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-      setAuthReady(true);
-      if (currentUser) {
-        setActiveStoreId(currentUser.uid);
-        setActiveOperator(null);
-      } else {
-        setActiveStoreId(null);
-        setStore(null);
-        setInvites([]);
-        setAccountMember(null);
-        setActiveOperator(null);
-        setAccessDeniedMsg(null);
-        setOwnerSecurity(null);
-        setOwnerSecurityReady(false);
-        setTwoFactorVerified(false);
-        setEnroll2FAOpen(false);
-        setOwnerChangeLogs([]);
-        syncManager.setSyncAuthorized(true);
-        syncManager.clearCollectionMeta();
-        clearWorkspaceCache();
-      }
-    });
-    return unsub;
+
+    const unsub = onAuthStateChanged(
+      auth,
+      (currentUser) => {
+        authSettled = true;
+        window.clearTimeout(authInitTimer);
+        setUser(currentUser);
+        setAuthReady(true);
+        if (currentUser) {
+          setActiveStoreId(currentUser.uid);
+          setActiveOperator(null);
+        } else {
+          setActiveStoreId(null);
+          setStore(null);
+          setInvites([]);
+          setAccountMember(null);
+          setActiveOperator(null);
+          setAccessDeniedMsg(null);
+          setOwnerSecurity(null);
+          setOwnerSecurityReady(false);
+          setTwoFactorVerified(false);
+          setEnroll2FAOpen(false);
+          setOwnerChangeLogs([]);
+          syncManager.setSyncAuthorized(true);
+          syncManager.clearCollectionMeta();
+          clearWorkspaceCache();
+        }
+      },
+      (error) => {
+        authSettled = true;
+        window.clearTimeout(authInitTimer);
+        const authError = error as { code?: string; message?: string };
+        const detail = `${authError.code || 'auth/state-listener-error'}: ${authError.message || 'Firebase Authentication state listener failed.'}`;
+        console.error('Firebase Auth state listener failed:', detail, error);
+        setGoogleRedirectError(detail);
+        setUser(null);
+        setAuthReady(true);
+      },
+    );
+
+    return () => {
+      window.clearTimeout(authInitTimer);
+      unsub();
+    };
   }, []);
 
   // Discover invited stores when signed in
