@@ -87,7 +87,7 @@ import {
   isPlatformAdminEmail,
   isTenantSyncAuthorized,
 } from './lib/saas';
-import { ensureStoreExists, seedSampleData } from './services/erpService';
+import { ensureApprovedTenantWorkspace, ensureStoreExists, seedSampleData } from './services/erpService';
 import { fetchOwnerSecurity, sortOwnerLogsDesc } from './services/ownerGovernanceService';
 import {
   ensureTenantTrialLicense,
@@ -519,14 +519,19 @@ function NexoraWorkspace() {
             ? await getDocFromCache(storeDocRef)
             : await getDoc(storeDocRef).catch(() => getDocFromCache(storeDocRef));
           if (!active) return;
-          if (!storeSnap.exists()) {
-            setAccessDeniedMsg('The approved tenant license exists, but its store workspace is missing. Existing tenant data was not changed.');
-            return;
-          }
-          const loadedStore = {
-            id: storeSnap.id,
-            ...(storeSnap.data() as Omit<StoreSettings, 'id'>),
-          };
+          // The App Owner has already approved this tenant license. If the
+          // root workspace is missing, restore only missing foundation docs
+          // in a transaction; never overwrite existing store or business data.
+          const loadedStore = storeSnap.exists()
+            ? {
+                id: storeSnap.id,
+                ...(storeSnap.data() as Omit<StoreSettings, 'id'>),
+              }
+            : await ensureApprovedTenantWorkspace(
+                activeStoreId,
+                tenantLicense.storeName,
+              );
+          if (!active) return;
           setStoreLicense(tenantLicense);
           syncManager.setSyncAuthorized(
             isTenantSyncAuthorized(tenantLicense, userEmail),

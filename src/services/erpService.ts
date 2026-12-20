@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocFromCache,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -73,6 +74,56 @@ function makeAuditPayload(
   if (entityRef) base.entityRef = entityRef.slice(0, 80);
   if (auth.currentUser?.email) base.actorEmail = auth.currentUser.email.slice(0, 120);
   return base;
+}
+
+/**
+ * Safely restores only missing workspace foundation documents for an already
+ * approved tenant. Existing store, warehouse, category and all business data
+ * are never overwritten. Requires an online transaction and a verified
+ * tenant license before the caller invokes it.
+ */
+/**
+ * Safely restores only a missing root workspace document for an already
+ * approved tenant. Does not initialize or overwrite any child/business data.
+ * Requires an online transaction and a verified tenant license before use.
+ */
+export async function ensureApprovedTenantWorkspace(
+  storeId: string,
+  storeName: string,
+): Promise<StoreSettings> {
+  const storeDocument = doc(db, 'stores', storeId);
+  const safeName = (storeName || 'NEXORA Store').trim().slice(0, 120) || 'NEXORA Store';
+
+  try {
+    await runTransaction(db, async (transaction) => {
+      const storeSnap = await transaction.get(storeDocument);
+      if (!storeSnap.exists()) {
+        const now = serverTimestamp();
+        transaction.set(storeDocument, {
+          ownerId: storeId,
+          name: safeName,
+          nameMm: 'နက်ဇိုရာ အရောင်းဆိုင်',
+          phone: '',
+          address: '',
+          currency: 'MMK',
+          taxRate: 5,
+          lowStockThreshold: 10,
+          receiptFooter: 'Thank you for shopping with us!',
+          language: 'en',
+          paymentAccounts: {},
+          sampleSeeded: false,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    });
+
+    const snap = await getDoc(storeDocument);
+    if (!snap.exists()) throw new Error('Approved tenant workspace could not be initialized.');
+    return { id: snap.id, ...(snap.data() as Omit<StoreSettings, 'id'>) };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}`);
+  }
 }
 
 export async function ensureStoreExists(
