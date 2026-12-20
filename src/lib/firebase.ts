@@ -4,6 +4,7 @@ import {
   GoogleAuthProvider,
   getAuth,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
 } from 'firebase/auth';
 import {
@@ -72,6 +73,17 @@ const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export async function signInWithGoogle() {
+  // Mobile browsers and in-app browsers often close or block Firebase popups.
+  // Use the full-page redirect flow there; keep the existing popup flow on desktop.
+  const isMobileBrowser =
+    typeof navigator !== 'undefined' &&
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
+  if (isMobileBrowser) {
+    await signInWithRedirect(auth, googleProvider);
+    return;
+  }
+
   return signInWithPopup(auth, googleProvider);
 }
 
