@@ -56,11 +56,13 @@ import { SyncStatusControl } from './components/SyncStatusControl';
 import {
   OperationType,
   auth,
-  completeGoogleRedirectSignIn,
+  clearTwoFactorSessionFlags,
   db,
   handleFirestoreError,
+  isSigningOut,
   logOut,
   testConnection,
+  trackFirestoreListener,
 } from './lib/firebase';
 import {
   clearWorkspaceCache,
@@ -88,7 +90,7 @@ import {
   isPlatformAdminEmail,
   isTenantSyncAuthorized,
 } from './lib/saas';
-import { ensureApprovedTenantWorkspace, ensureStoreExists, seedSampleData } from './services/erpService';
+import { ensureStoreExists, seedSampleData } from './services/erpService';
 import { fetchOwnerSecurity, sortOwnerLogsDesc } from './services/ownerGovernanceService';
 import {
   ensureTenantTrialLicense,
@@ -97,7 +99,7 @@ import {
   fetchTenantLicenseFromServer,
   findPreApprovedLicenseByEmail,
 } from './services/saasService';
-import { fetchMyMemberRecord, fetchMyStoreInvitesStrict } from './services/userControlService';
+import { fetchMyMemberRecord, fetchMyStoreInvites } from './services/userControlService';
 import type {
   AppRoute,
   AuditLog,
@@ -146,10 +148,10 @@ import { UsersView } from './views/UsersView';
 
 function NexoraWorkspace() {
   const [authReady, setAuthReady] = useState(false);
-  const [googleRedirectError, setGoogleRedirectError] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
+  const [ownStoreId, setOwnStoreId] = useState<string | null>(null);
+  const [ownStoreReady, setOwnStoreReady] = useState(false);
   const [activeStoreId, setActiveStoreId] = useState<string | null>(null);
-  const [workspaceDiscoveryReady, setWorkspaceDiscoveryReady] = useState(false);
   const [invites, setInvites] = useState<StoreInvite[]>([]);
   const [store, setStore] = useState<StoreSettings | null>(null);
   const [accessDeniedMsg, setAccessDeniedMsg] = useState<string | null>(null);
@@ -194,69 +196,36 @@ function NexoraWorkspace() {
 
   useEffect(() => {
     void testConnection();
-    let authSettled = false;
-    const authInitTimer = window.setTimeout(() => {
-      if (authSettled) return;
-      console.error('Firebase Auth initialization timed out before the first auth state event.');
-      setGoogleRedirectError((previous) =>
-        previous ?? 'auth/initialization-timeout: Firebase Authentication did not finish initializing. Check network access, browser storage, and the Firebase auth domain, then retry.',
-      );
-      // Do not leave the entire app permanently stuck on the loading screen.
-      // No user is assumed or created; the login screen remains gated by auth state.
+    const unsub = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
       setAuthReady(true);
-    }, 15000);
-
-    void completeGoogleRedirectSignIn().then(({ error }) => {
-      if (error) setGoogleRedirectError(error);
-    }).catch((error) => {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error('Unexpected Google redirect completion failure:', error);
-      setGoogleRedirectError(`auth/redirect-result-unexpected: ${message}`);
+      if (currentUser) {
+        setOwnStoreReady(false);
+        setActiveOperator(null);
+        // Reset sync gate before verifying the newly signed-in user's license
+        syncManager.setSyncAuthorized(true);
+      } else {
+        setOwnStoreId(null);
+        setOwnStoreReady(false);
+        setActiveStoreId(null);
+        setStore(null);
+        setStoreLicense(null);
+        setInvites([]);
+        setAccountMember(null);
+        setActiveOperator(null);
+        setAccessDeniedMsg(null);
+        setOwnerSecurity(null);
+        setOwnerSecurityReady(false);
+        setTwoFactorVerified(false);
+        setEnroll2FAOpen(false);
+        setOwnerChangeLogs([]);
+        clearTwoFactorSessionFlags();
+        syncManager.setSyncAuthorized(true, null, { skipNetwork: true });
+        syncManager.clearCollectionMeta();
+        clearWorkspaceCache();
+      }
     });
-
-    const unsub = onAuthStateChanged(
-      auth,
-      (currentUser) => {
-        authSettled = true;
-        window.clearTimeout(authInitTimer);
-        setUser(currentUser);
-        setAuthReady(true);
-        if (currentUser) {
-          setActiveStoreId(currentUser.uid);
-          setActiveOperator(null);
-        } else {
-          setActiveStoreId(null);
-          setStore(null);
-          setInvites([]);
-          setAccountMember(null);
-          setActiveOperator(null);
-          setAccessDeniedMsg(null);
-          setOwnerSecurity(null);
-          setOwnerSecurityReady(false);
-          setTwoFactorVerified(false);
-          setEnroll2FAOpen(false);
-          setOwnerChangeLogs([]);
-          syncManager.setSyncAuthorized(true);
-          syncManager.clearCollectionMeta();
-          clearWorkspaceCache();
-        }
-      },
-      (error) => {
-        authSettled = true;
-        window.clearTimeout(authInitTimer);
-        const authError = error as { code?: string; message?: string };
-        const detail = `${authError.code || 'auth/state-listener-error'}: ${authError.message || 'Firebase Authentication state listener failed.'}`;
-        console.error('Firebase Auth state listener failed:', detail, error);
-        setGoogleRedirectError(detail);
-        setUser(null);
-        setAuthReady(true);
-      },
-    );
-
-    return () => {
-      window.clearTimeout(authInitTimer);
-      unsub();
-    };
+    return unsub;
   }, []);
 
   // Discover invited stores when signed in
@@ -267,56 +236,56 @@ function NexoraWorkspace() {
   const isSyncAuthorized = isTenantSyncAuthorized(storeLicense, userEmail);
   const [checkingSyncAuth, setCheckingSyncAuth] = useState(false);
 
+  // Resolve the signed-in owner's store ID (supports pre-approved auto-generated store IDs)
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    let active = true;
+    const resolveOwnStore = async () => {
+      try {
+        if (isPlatformAdmin) {
+          if (!active) return;
+          setOwnStoreId(uid);
+          setActiveStoreId((prev) => prev || uid);
+          setOwnStoreReady(true);
+          return;
+        }
+        const preApproved = userEmail
+          ? await findPreApprovedLicenseByEmail(userEmail)
+          : null;
+        if (!active) return;
+        const resolvedId = preApproved?.storeId || uid;
+        if (preApproved) {
+          setStoreLicense(preApproved);
+        }
+        setOwnStoreId(resolvedId);
+        const urlStore = new URLSearchParams(window.location.search).get('store');
+        setActiveStoreId((prev) => {
+          if (urlStore && prev === urlStore) return prev;
+          return resolvedId;
+        });
+        setOwnStoreReady(true);
+      } catch {
+        if (!active) return;
+        setOwnStoreId(uid);
+        setActiveStoreId((prev) => prev || uid);
+        setOwnStoreReady(true);
+      }
+    };
+    void resolveOwnStore();
+    return () => {
+      active = false;
+    };
+  }, [authReady, uid, userEmail, isPlatformAdmin, licenseCheckTick]);
+
   useEffect(() => {
     if (!authReady || !uid || !userEmail) return;
     let active = true;
-    setWorkspaceDiscoveryReady(false);
-    const discoverWorkspaces = async () => {
-      let discoverySucceeded = false;
-      try {
-        const [list, preApprovedLicense] = await Promise.all([
-          fetchMyStoreInvitesStrict(userEmail),
-          findPreApprovedLicenseByEmail(userEmail),
-        ]);
-        if (!active) return;
-        setInvites(list);
-
-        const urlStore = new URLSearchParams(window.location.search).get('store');
-        const invitedStore = urlStore
-          ? list.find((inv) => inv.storeId === urlStore && inv.status === 'active')
-          : undefined;
-        const validTenantLicense =
-          preApprovedLicense
-          && preApprovedLicense.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
-          && (
-            (['starter', 'business', 'enterprise'].includes(preApprovedLicense.plan)
-              && preApprovedLicense.status === 'active'
-              && preApprovedLicense.monthlyFee > 0)
-            || (preApprovedLicense.plan === 'trial'
-              && preApprovedLicense.status === 'trial'
-              && preApprovedLicense.monthlyFee === 0)
-          )
-          && preApprovedLicense.expiresAtMs > Date.now()
-            ? preApprovedLicense
-            : null;
-
-        // A verified, uniquely matched pre-approved tenant takes precedence
-        // over a URL-selected invitation. No email-specific account exceptions.
-        if (validTenantLicense) {
-          setActiveStoreId(validTenantLicense.id);
-        } else if (invitedStore) {
-          setActiveStoreId(invitedStore.storeId);
-        }
-        discoverySucceeded = true;
-      } finally {
-        // Fail closed: never create a UID-keyed workspace when tenant discovery failed.
-        if (active) setWorkspaceDiscoveryReady(discoverySucceeded);
-      }
-    };
-    void discoverWorkspaces().catch((error) => {
-      console.warn('Could not safely discover the tenant workspace:', error);
-      if (active) {
-        setAccessDeniedMsg('Could not verify your existing store assignment. No new workspace was created. Please contact the App Owner.');
+    fetchMyStoreInvites(userEmail).then((list) => {
+      if (!active) return;
+      setInvites(list);
+      const urlStore = new URLSearchParams(window.location.search).get('store');
+      if (urlStore && list.some((inv) => inv.storeId === urlStore && inv.status === 'active')) {
+        setActiveStoreId(urlStore);
       }
     });
     return () => {
@@ -334,18 +303,41 @@ function NexoraWorkspace() {
     }
     let active = true;
     setOwnerSecurityReady(false);
-    fetchOwnerSecurity(uid).then((cfg) => {
+    const guardTimer = setTimeout(() => {
       if (!active) return;
-      setOwnerSecurity(cfg);
       setOwnerSecurityReady(true);
-      if (!cfg?.totpEnabled) {
-        setTwoFactorVerified(true);
-      } else {
-        setTwoFactorVerified(false);
+      setTwoFactorVerified(true);
+    }, 5500);
+    const sessionKey = `akt_ass_2fa_ok_${uid}`;
+    const hasSessionVerified = () => {
+      try {
+        return sessionStorage.getItem(sessionKey) === '1';
+      } catch {
+        return false;
       }
-    });
+    };
+    fetchOwnerSecurity(uid)
+      .then((cfg) => {
+        if (!active) return;
+        clearTimeout(guardTimer);
+        setOwnerSecurity(cfg);
+        setOwnerSecurityReady(true);
+        if (!cfg?.totpEnabled || hasSessionVerified()) {
+          setTwoFactorVerified(true);
+        } else {
+          setTwoFactorVerified(false);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        clearTimeout(guardTimer);
+        setOwnerSecurity(null);
+        setOwnerSecurityReady(true);
+        setTwoFactorVerified(true);
+      });
     return () => {
       active = false;
+      clearTimeout(guardTimer);
     };
   }, [authReady, uid]);
 
@@ -360,18 +352,21 @@ function NexoraWorkspace() {
       where('ownerUid', '==', uid),
       limit(150),
     );
-    const unsub = onSnapshot(
-      q,
-      { includeMetadataChanges: true },
-      (snap) => {
-        const list = snap.docs.map(
-          (d) => ({ id: d.id, ...(d.data() as Omit<OwnerChangeLog, 'id'>) }),
-        );
-        setOwnerChangeLogs(sortOwnerLogsDesc(list));
-      },
-      (err) => {
-        console.warn('Could not load ownerChangeLogs:', err);
-      },
+    const unsub = trackFirestoreListener(
+      onSnapshot(
+        q,
+        { includeMetadataChanges: true },
+        (snap) => {
+          const list = snap.docs.map(
+            (d) => ({ id: d.id, ...(d.data() as Omit<OwnerChangeLog, 'id'>) }),
+          );
+          setOwnerChangeLogs(sortOwnerLogsDesc(list));
+        },
+        (err) => {
+          if (isSigningOut() || !auth.currentUser) return;
+          console.warn('Could not load ownerChangeLogs:', err);
+        },
+      ),
     );
     return unsub;
   }, [authReady, uid, twoFactorVerified]);
@@ -384,32 +379,47 @@ function NexoraWorkspace() {
       setSignupRequests([]);
       return;
     }
-    const uLic = onSnapshot(
-      query(collection(db, 'tenantLicenses'), limit(300)),
-      (snap) => {
-        setAllLicenses(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) })),
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'tenantLicenses'),
+    const uLic = trackFirestoreListener(
+      onSnapshot(
+        query(collection(db, 'tenantLicenses'), limit(300)),
+        (snap) => {
+          setAllLicenses(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) })),
+          );
+        },
+        (err) => {
+          if (isSigningOut() || !auth.currentUser) return;
+          handleFirestoreError(err, OperationType.LIST, 'tenantLicenses');
+        },
+      ),
     );
-    const uPay = onSnapshot(
-      query(collection(db, 'tenantPayments'), orderBy('createdAt', 'desc'), limit(200)),
-      (snap) => {
-        setAllPayments(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TenantPayment, 'id'>) })),
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'tenantPayments'),
+    const uPay = trackFirestoreListener(
+      onSnapshot(
+        query(collection(db, 'tenantPayments'), orderBy('createdAt', 'desc'), limit(200)),
+        (snap) => {
+          setAllPayments(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TenantPayment, 'id'>) })),
+          );
+        },
+        (err) => {
+          if (isSigningOut() || !auth.currentUser) return;
+          handleFirestoreError(err, OperationType.LIST, 'tenantPayments');
+        },
+      ),
     );
-    const uReq = onSnapshot(
-      query(collection(db, 'signupRequests'), orderBy('createdAt', 'desc'), limit(200)),
-      (snap) => {
-        setSignupRequests(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SignupRequest, 'id'>) })),
-        );
-      },
-      (err) => console.warn('Could not load signupRequests:', err),
+    const uReq = trackFirestoreListener(
+      onSnapshot(
+        query(collection(db, 'signupRequests'), orderBy('createdAt', 'desc'), limit(200)),
+        (snap) => {
+          setSignupRequests(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SignupRequest, 'id'>) })),
+          );
+        },
+        (err) => {
+          if (isSigningOut() || !auth.currentUser) return;
+          console.warn('Could not load signupRequests:', err);
+        },
+      ),
     );
     return () => {
       uLic();
@@ -420,7 +430,7 @@ function NexoraWorkspace() {
 
   // Load store + verify membership role before attaching collection listeners
   useEffect(() => {
-    if (!authReady || !uid || !activeStoreId || !workspaceDiscoveryReady || !ownerSecurityReady || !twoFactorVerified) {
+    if (!authReady || !uid || !ownStoreReady || !activeStoreId || !ownerSecurityReady || !twoFactorVerified) {
       setStore(null);
       return;
     }
@@ -446,20 +456,23 @@ function NexoraWorkspace() {
         const q = orderField
           ? query(baseRef, orderBy(orderField, 'desc'), limit(maxDocs))
           : query(baseRef, limit(maxDocs));
-        const u = onSnapshot(
-          q,
-          { includeMetadataChanges: true },
-          (snap) => {
-            syncManager.reportCollectionMeta(
-              `${storeId}/${subName}`,
-              snap.metadata.hasPendingWrites,
-              snap.metadata.fromCache,
-            );
-            setter(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<T, 'id'>) }) as T));
-          },
-          (error) => {
-            handleFirestoreError(error, OperationType.LIST, path);
-          },
+        const u = trackFirestoreListener(
+          onSnapshot(
+            q,
+            { includeMetadataChanges: true },
+            (snap) => {
+              syncManager.reportCollectionMeta(
+                `${storeId}/${subName}`,
+                snap.metadata.hasPendingWrites,
+                snap.metadata.fromCache,
+              );
+              setter(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<T, 'id'>) }) as T));
+            },
+            (error) => {
+              if (isSigningOut() || !auth.currentUser) return;
+              handleFirestoreError(error, OperationType.LIST, path);
+            },
+          ),
         );
         unsubscribers.push(u);
       };
@@ -488,96 +501,29 @@ function NexoraWorkspace() {
 
     const bootstrap = async () => {
       try {
-        if (activeStoreId === uid) {
-          // Verify or atomically issue the tenant license before creating any
-          // cloud workspace documents. This prevents a duplicate-email account
-          // from leaving a second Store/Warehouse/Category behind.
-          const requestedStoreName = user?.displayName
-            ? `${user.displayName.trim().slice(0, 100)} Store`
-            : 'NEXORA Store';
-          const lic = await ensureTenantTrialLicense({
-            storeId: uid,
-            storeName: requestedStoreName,
-            ownerEmail: userEmail,
-          });
+        const myStoreId = ownStoreId || uid;
+        if (activeStoreId === myStoreId) {
+          // Check license first so ensureStoreExists knows whether subcollection writes are authorized
+          const lic = isPlatformAdmin
+            ? null
+            : (await findPreApprovedLicenseByEmail(userEmail)) ??
+              (await ensureTenantTrialLicense({
+                storeId: activeStoreId,
+                storeName: user?.displayName ? `${user.displayName} Store` : 'Akt_A_SS Store',
+                ownerEmail: userEmail,
+              }));
           if (!active) return;
-          // A null license is allowed only for the Platform Admin's own workspace.
-          // For customers, fail closed: do not create or queue a new workspace
-          // until the trusted backend confirms the email lock/license.
-          if (!lic && !isPlatformAdmin) {
-            setAccessDeniedMsg(
-              'Your tenant license could not be verified or issued. Connect to the internet or contact the App Owner. No new cloud workspace was created.',
-            );
-            return;
-          }
-          const loadedStore = await ensureStoreExists(uid, user?.displayName);
-          if (!active) return;
+          const syncAuth = isTenantSyncAuthorized(lic, userEmail);
           setStoreLicense(lic);
           syncManager.setSyncAuthorized(
-            isTenantSyncAuthorized(lic, userEmail),
+            syncAuth,
             'Cloud sync is pending App Owner authorization. Working in local-only mode.',
           );
-          setAccountRole('owner');
-          setAccountMember(null);
-          setStore(loadedStore);
-          saveWorkspaceCache({
-            uid,
-            email: userEmail,
-            storeId: uid,
-            store: loadedStore,
-            license: lic,
-            accountRole: 'owner',
-            accountMember: null,
-            invites,
+          const loadedStore = await ensureStoreExists(activeStoreId, user?.displayName, {
+            syncAuthorized: syncAuth,
+            preferredStoreName: lic?.storeName,
           });
-          if (loadedStore.language) setLang(loadedStore.language);
-          if (loadedStore.lockEnabled && loadedStore.adminPinHash) setIsLocked(true);
-          if (!isLicenseBlocked(lic, userEmail)) {
-            attachListeners(uid, 'owner');
-          }
-          return;
-        }
-
-        // A pre-approved tenant owner signs in with Google UID, while the
-        // existing store document is keyed by the App Owner's tenant store ID.
-        // Verify ownership against the tenant license before treating this as Owner.
-        const tenantLicense = await fetchTenantLicense(activeStoreId);
-        if (!active) return;
-        const isLicensedTenantOwner =
-          tenantLicense?.ownerEmail?.trim().toLowerCase() === userEmail.trim().toLowerCase()
-          && (
-            (['starter', 'business', 'enterprise'].includes(tenantLicense.plan)
-              && tenantLicense.status === 'active'
-              && tenantLicense.monthlyFee > 0)
-            || (tenantLicense.plan === 'trial'
-              && tenantLicense.status === 'trial'
-              && tenantLicense.monthlyFee === 0)
-          )
-          && tenantLicense.expiresAtMs > Date.now();
-        if (isLicensedTenantOwner) {
-          const storeDocRef = doc(db, 'stores', activeStoreId);
-          const storeSnap = !syncManager.isEffectivelyOnline()
-            ? await getDocFromCache(storeDocRef)
-            : await getDoc(storeDocRef).catch(() => getDocFromCache(storeDocRef));
           if (!active) return;
-          // The App Owner has already approved this tenant license. If the
-          // root workspace is missing, restore only missing foundation docs
-          // in a transaction; never overwrite existing store or business data.
-          const loadedStore = storeSnap.exists()
-            ? {
-                id: storeSnap.id,
-                ...(storeSnap.data() as Omit<StoreSettings, 'id'>),
-              }
-            : await ensureApprovedTenantWorkspace(
-                activeStoreId,
-                tenantLicense.storeName,
-              );
-          if (!active) return;
-          setStoreLicense(tenantLicense);
-          syncManager.setSyncAuthorized(
-            isTenantSyncAuthorized(tenantLicense, userEmail),
-            'Cloud sync is pending App Owner authorization. Working in local-only mode.',
-          );
           setAccountRole('owner');
           setAccountMember(null);
           setStore(loadedStore);
@@ -586,14 +532,14 @@ function NexoraWorkspace() {
             email: userEmail,
             storeId: activeStoreId,
             store: loadedStore,
-            license: tenantLicense,
+            license: lic,
             accountRole: 'owner',
             accountMember: null,
             invites,
           });
           if (loadedStore.language) setLang(loadedStore.language);
           if (loadedStore.lockEnabled && loadedStore.adminPinHash) setIsLocked(true);
-          if (!isLicenseBlocked(tenantLicense, userEmail)) {
+          if (!isLicenseBlocked(lic, userEmail) && (syncAuth || isPlatformAdmin)) {
             attachListeners(activeStoreId, 'owner');
           }
           return;
@@ -679,7 +625,7 @@ function NexoraWorkspace() {
       active = false;
       for (const u of unsubscribers) u();
     };
-  }, [authReady, uid, userEmail, activeStoreId, user?.displayName, licenseCheckTick, ownerSecurityReady, twoFactorVerified, workspaceDiscoveryReady]);
+  }, [authReady, uid, userEmail, ownStoreId, ownStoreReady, activeStoreId, user?.displayName, isPlatformAdmin, licenseCheckTick, ownerSecurityReady, twoFactorVerified]);
 
   // Compute effective operator role & permissions (supports local POS PIN switch)
   const effectiveRole: EffectiveRole = activeOperator
@@ -755,13 +701,13 @@ function NexoraWorkspace() {
   if (!authReady) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
-        <div className="text-sm text-slate-500">Loading NEXORA...</div>
+        <div className="text-sm text-slate-500">Loading Akt_A_SS...</div>
       </div>
     );
   }
 
   if (!user) {
-    return <AuthGate redirectError={googleRedirectError} />;
+    return <AuthGate />;
   }
 
   if (!ownerSecurityReady) {
@@ -783,6 +729,11 @@ function NexoraWorkspace() {
         lang={lang}
         onVerified={(updated) => {
           if (updated) setOwnerSecurity(updated);
+          try {
+            sessionStorage.setItem(`akt_ass_2fa_ok_${uid}`, '1');
+          } catch {
+            // ignore
+          }
           setTwoFactorVerified(true);
         }}
         onSignOut={() => void logOut()}
@@ -800,6 +751,11 @@ function NexoraWorkspace() {
         lang={lang}
         onVerified={(updated) => {
           if (updated) setOwnerSecurity(updated);
+          try {
+            sessionStorage.setItem(`akt_ass_2fa_ok_${uid}`, '1');
+          } catch {
+            // ignore
+          }
           setTwoFactorVerified(true);
           setEnroll2FAOpen(false);
         }}
@@ -819,14 +775,12 @@ function NexoraWorkspace() {
           <h2 className="text-base font-semibold text-slate-900">Access Restricted</h2>
           <p className="text-xs text-slate-500">{accessDeniedMsg}</p>
           <div className="flex items-center justify-center gap-2 pt-2">
-            {user.email?.trim().toLowerCase() !== 'aungkhaingtun1@gmail.com' && (
-              <button
-                onClick={() => setActiveStoreId(user.uid)}
-                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
-              >
-                Open My Store
-              </button>
-            )}
+            <button
+              onClick={() => setActiveStoreId(ownStoreId || user.uid)}
+              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+            >
+              Open My Store
+            </button>
             <button
               onClick={() => void logOut()}
               className="px-4 py-2 text-xs font-medium text-slate-600 border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
@@ -954,7 +908,7 @@ function NexoraWorkspace() {
 
   const handleSeedSample = async () => {
     if (isOwnerReadOnly) return;
-    await seedSampleData(store.id);
+    await seedSampleData(store.id, store);
     setStore({ ...store, sampleSeeded: true });
   };
 
@@ -966,7 +920,7 @@ function NexoraWorkspace() {
     <div className="h-full flex flex-col bg-white border-r border-slate-200 w-[240px]">
       <div className="h-14 px-5 flex items-center justify-between border-b border-slate-200 shrink-0">
         <span className="text-lg font-bold tracking-tight text-slate-900 font-[var(--font-display)] whitespace-nowrap">
-          NEXORA
+          Akt_A_SS
         </span>
         <button
           onClick={() => setMobileMenuOpen(false)}
@@ -983,11 +937,11 @@ function NexoraWorkspace() {
             Store Workspace
           </label>
           <select
-            value={activeStoreId ?? uid}
+            value={activeStoreId ?? ownStoreId ?? uid}
             onChange={(e) => setActiveStoreId(e.target.value)}
             className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
           >
-            <option value={uid}>My Store (Owner)</option>
+            <option value={ownStoreId ?? uid}>My Store (Owner)</option>
             {invites.map((inv) => (
               <option key={inv.id} value={inv.storeId}>
                 {inv.storeName} ({ROLE_LABELS[inv.role]}

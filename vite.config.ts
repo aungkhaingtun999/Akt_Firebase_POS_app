@@ -15,8 +15,8 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'icon.png', 'apple-touch-icon.png'],
         manifest: {
           id: '/',
-          name: 'NEXORA ERP & POS',
-          short_name: 'NEXORA',
+          name: 'Akt_A_SS ERP & POS',
+          short_name: 'Akt_A_SS',
           description:
             'Multi-device retail ERP and point-of-sale platform with FIFO COGS inventory tracking, purchase orders, payment QR receipts, and bilingual English/Myanmar support.',
           theme_color: '#0F766E',

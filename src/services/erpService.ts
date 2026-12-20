@@ -4,7 +4,6 @@ import {
   doc,
   getDoc,
   getDocFromCache,
-  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -41,12 +40,12 @@ import type {
 } from '../types/erp';
 
 const SAMPLE_IMAGES = {
-  shanTea: '/src/assets/images/product_shan_tea_1797663014121.jpg',
-  coffee: '/src/assets/images/product_coffee_blend_1797663013745.jpg',
-  rice: '/src/assets/images/product_jasmine_rice_1797663012803.jpg',
-  sesameOil: '/src/assets/images/product_sesame_oil_1797663014665.jpg',
-  printer: '/src/assets/images/product_thermal_printer_1797663014037.jpg',
-  water: '/src/assets/images/product_bottled_water_1797663014606.jpg',
+  shanTea: '/images/sample/product_shan_tea_1797663014121.jpg',
+  coffee: '/images/sample/product_coffee_blend_1797663013745.jpg',
+  rice: '/images/sample/product_jasmine_rice_1797663012803.jpg',
+  sesameOil: '/images/sample/product_sesame_oil_1797663014665.jpg',
+  printer: '/images/sample/product_thermal_printer_1797663014037.jpg',
+  water: '/images/sample/product_bottled_water_1797663014606.jpg',
 };
 
 function storeRef(storeId: string) {
@@ -76,101 +75,87 @@ function makeAuditPayload(
   return base;
 }
 
-/**
- * Safely restores only missing workspace foundation documents for an already
- * approved tenant. Existing store, warehouse, category and all business data
- * are never overwritten. Requires an online transaction and a verified
- * tenant license before the caller invokes it.
- */
-/**
- * Safely restores only a missing root workspace document for an already
- * approved tenant. Does not initialize or overwrite any child/business data.
- * Requires an online transaction and a verified tenant license before use.
- */
-export async function ensureApprovedTenantWorkspace(
-  storeId: string,
-  storeName: string,
-): Promise<StoreSettings> {
-  const storeDocument = doc(db, 'stores', storeId);
-  const safeName = (storeName || 'NEXORA Store').trim().slice(0, 120) || 'NEXORA Store';
-
-  try {
-    await runTransaction(db, async (transaction) => {
-      const storeSnap = await transaction.get(storeDocument);
-      if (!storeSnap.exists()) {
-        const now = serverTimestamp();
-        transaction.set(storeDocument, {
-          ownerId: storeId,
-          name: safeName,
-          nameMm: 'နက်ဇိုရာ အရောင်းဆိုင်',
-          phone: '',
-          address: '',
-          currency: 'MMK',
-          taxRate: 5,
-          lowStockThreshold: 10,
-          receiptFooter: 'Thank you for shopping with us!',
-          language: 'en',
-          paymentAccounts: {},
-          sampleSeeded: false,
-          createdAt: now,
-          updatedAt: now,
-        });
-      }
-    });
-
-    const snap = await getDoc(storeDocument);
-    if (!snap.exists()) throw new Error('Approved tenant workspace could not be initialized.');
-    return { id: snap.id, ...(snap.data() as Omit<StoreSettings, 'id'>) };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}`);
-  }
+function readWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Store read timed out after ${ms}ms`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 export async function ensureStoreExists(
   storeId: string,
   displayName?: string | null,
+  options?: { syncAuthorized?: boolean; preferredStoreName?: string | null },
 ): Promise<StoreSettings> {
   const ref = storeRef(storeId);
+  const syncAuthorized = options?.syncAuthorized ?? true;
+  const preferredName = options?.preferredStoreName?.trim();
+  const defaultName = preferredName || (displayName ? `${displayName} Store` : 'Akt_A_SS Store');
+
+  const fallbackStore: StoreSettings = {
+    id: storeId,
+    ownerId: storeId,
+    name: defaultName.slice(0, 120),
+    nameMm: 'Akt_A_SS အရောင်းဆိုင်',
+    phone: '',
+    address: 'Yangon, Myanmar',
+    currency: 'MMK',
+    taxRate: 5,
+    lowStockThreshold: 10,
+    receiptFooter: 'Thank you for shopping with us!',
+    language: 'en',
+    paymentAccounts: {
+      kbzpay: { accountName: defaultName.slice(0, 60), accountNo: '09-000-000-000' },
+      wavepay: { accountName: defaultName.slice(0, 60), accountNo: '09-000-000-000' },
+    },
+    sampleSeeded: false,
+  };
+
   try {
-    let snap;
+    let snap = null;
     if (!syncManager.isEffectivelyOnline()) {
-      snap = await getDocFromCache(ref);
+      try {
+        snap = await readWithTimeout(getDocFromCache(ref), 2500);
+      } catch {
+        snap = null;
+      }
     } else {
       try {
-        snap = await getDoc(ref);
-      } catch (err) {
+        snap = await readWithTimeout(getDoc(ref), 6000);
+      } catch {
         try {
-          snap = await getDocFromCache(ref);
+          snap = await readWithTimeout(getDocFromCache(ref), 2500);
         } catch {
-          throw err;
+          snap = null;
         }
       }
     }
-    if (snap.exists()) {
+
+    if (snap && snap.exists()) {
       return { id: snap.id, ...(snap.data() as Omit<StoreSettings, 'id'>) };
     }
-    const defaultName = displayName ? `${displayName} Store` : 'NEXORA Store';
+
+    // Platform admin inspects in read-only mode
     if (isPlatformAdminEmail(auth.currentUser?.email)) {
       return {
-        id: storeId,
-        ownerId: storeId,
-        name: defaultName.slice(0, 120),
-        nameMm: 'နက်ဇိုရာ အရောင်းဆိုင်',
-        phone: '',
-        address: 'Yangon, Myanmar',
-        currency: 'MMK',
-        taxRate: 5,
-        lowStockThreshold: 10,
-        receiptFooter: 'Thank you for shopping with us!',
-        language: 'en',
+        ...fallbackStore,
         paymentAccounts: {},
-        sampleSeeded: false,
       };
     }
+
     const payload = {
       ownerId: storeId,
       name: defaultName.slice(0, 120),
-      nameMm: 'နက်ဇိုရာ အရောင်းဆိုင်',
+      nameMm: 'Akt_A_SS အရောင်းဆိုင်',
       phone: '',
       address: 'Yangon, Myanmar',
       currency: 'MMK' as const,
@@ -178,52 +163,53 @@ export async function ensureStoreExists(
       lowStockThreshold: 10,
       receiptFooter: 'Thank you for shopping with us!',
       language: 'en' as const,
-      paymentAccounts: {
-        kbzpay: { accountName: defaultName.slice(0, 60), accountNo: '09-000-000-000' },
-        wavepay: { accountName: defaultName.slice(0, 60), accountNo: '09-000-000-000' },
-      },
+      paymentAccounts: fallbackStore.paymentAccounts,
       sampleSeeded: false,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
-    const batch = writeBatch(db);
-    batch.set(ref, payload);
-    const defaultWhRef = doc(subCol(storeId, 'warehouses'), 'wh_main');
-    batch.set(defaultWhRef, {
-      ownerId: storeId,
-      code: 'MAIN',
-      name: 'Main Store Warehouse',
-      location: 'Yangon HQ',
-      isDefault: true,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    const defaultCatRef = doc(subCol(storeId, 'categories'), 'cat_general');
-    batch.set(defaultCatRef, {
-      ownerId: storeId,
-      name: 'General',
-      nameMm: 'အထွေထွေ',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await commitOfflineSafe(batch.commit(), 'Initialize store workspace');
-    return {
-      id: storeId,
-      ownerId: storeId,
-      name: payload.name,
-      nameMm: payload.nameMm,
-      phone: payload.phone,
-      address: payload.address,
-      currency: payload.currency,
-      taxRate: payload.taxRate,
-      lowStockThreshold: payload.lowStockThreshold,
-      receiptFooter: payload.receiptFooter,
-      language: payload.language,
-      paymentAccounts: payload.paymentAccounts,
-      sampleSeeded: false,
-    };
+
+    // Only write default warehouse & category in the batch when cloud sync is authorized;
+    // Firestore rules require isTenantSyncAuthorized(storeId) on subcollections.
+    if (syncAuthorized && syncManager.isEffectivelyOnline()) {
+      try {
+        const batch = writeBatch(db);
+        batch.set(ref, payload);
+        const defaultWhRef = doc(subCol(storeId, 'warehouses'), 'wh_main');
+        batch.set(defaultWhRef, {
+          ownerId: storeId,
+          code: 'MAIN',
+          name: 'Main Store Warehouse',
+          location: 'Yangon HQ',
+          isDefault: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        const defaultCatRef = doc(subCol(storeId, 'categories'), 'cat_general');
+        batch.set(defaultCatRef, {
+          ownerId: storeId,
+          name: 'General',
+          nameMm: 'အထွေထွေ',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        await commitOfflineSafe(batch.commit(), 'Initialize store workspace');
+      } catch (initErr) {
+        console.warn('Could not initialize full store batch; continuing with workspace defaults:', initErr);
+      }
+    } else if (syncManager.isEffectivelyOnline()) {
+      // Creating only the root store doc is allowed for store owners even while sync is pending approval.
+      try {
+        await readWithTimeout(setDoc(ref, payload), 5000);
+      } catch (rootErr) {
+        console.warn('Store root doc pending sync authorization; continuing in local-only mode:', rootErr);
+      }
+    }
+
+    return fallbackStore;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}`);
+    console.warn('ensureStoreExists fallback engaged:', error);
+    return fallbackStore;
   }
 }
 
@@ -267,11 +253,45 @@ export async function updateStoreSettings(
   }
 }
 
-export async function seedSampleData(storeId: string): Promise<void> {
+export async function seedSampleData(
+  storeId: string,
+  storeFallback?: StoreSettings,
+): Promise<void> {
   const path = `stores/${storeId}`;
   try {
     const nowMs = Date.now();
+    const sRef = storeRef(storeId);
+    const whRef = doc(subCol(storeId, 'warehouses'), 'wh_main');
+
+    const [sSnap, wSnap, catCheck, prodCheck, custCheck, supCheck, lotCheck, movCheck] =
+      await Promise.all([
+        readWithTimeout(getDoc(sRef), 5000).catch(() => null),
+        readWithTimeout(getDoc(whRef), 5000).catch(() => null),
+        readWithTimeout(getDoc(doc(subCol(storeId, 'categories'), 'cat_tea_coffee')), 4000).catch(() => null),
+        readWithTimeout(getDoc(doc(subCol(storeId, 'products'), 'prod_shan_tea')), 4000).catch(() => null),
+        readWithTimeout(getDoc(doc(subCol(storeId, 'customers'), 'cust_mg_mg')), 4000).catch(() => null),
+        readWithTimeout(getDoc(doc(subCol(storeId, 'suppliers'), 'sup_shan_trading')), 4000).catch(() => null),
+        readWithTimeout(getDoc(doc(subCol(storeId, 'fifoLots'), 'lot_open_prod_shan_tea')), 4000).catch(() => null),
+        readWithTimeout(getDoc(doc(subCol(storeId, 'inventoryMovements'), 'mov_open_prod_shan_tea')), 4000).catch(() => null),
+      ]);
+
+    // Check individual existence; only skip when a snapshot explicitly confirms exists()
     const batch = writeBatch(db);
+    const whId = 'wh_main';
+    let writeCount = 0;
+
+    if (!wSnap?.exists()) {
+      batch.set(whRef, {
+        ownerId: storeId,
+        code: 'MAIN',
+        name: 'Main Store Warehouse',
+        location: storeFallback?.address?.slice(0, 160) || 'Yangon HQ',
+        isDefault: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      writeCount += 1;
+    }
 
     const categories = [
       { id: 'cat_tea_coffee', name: 'Tea & Coffee', nameMm: 'လက်ဖက်ရည်နှင့် ကော်ဖီ' },
@@ -279,17 +299,18 @@ export async function seedSampleData(storeId: string): Promise<void> {
       { id: 'cat_beverage', name: 'Beverages', nameMm: 'အဖျော်ယမကာ' },
       { id: 'cat_hardware', name: 'POS Hardware', nameMm: 'POS စက်ပစ္စည်း' },
     ];
-    for (const c of categories) {
-      batch.set(doc(subCol(storeId, 'categories'), c.id), {
-        ownerId: storeId,
-        name: c.name,
-        nameMm: c.nameMm,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    if (!catCheck?.exists()) {
+      for (const c of categories) {
+        batch.set(doc(subCol(storeId, 'categories'), c.id), {
+          ownerId: storeId,
+          name: c.name,
+          nameMm: c.nameMm,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        writeCount += 1;
+      }
     }
-
-    const whId = 'wh_main';
 
     const sampleProducts = [
       {
@@ -384,52 +405,65 @@ export async function seedSampleData(storeId: string): Promise<void> {
       },
     ];
 
+    const productsMissing = !prodCheck?.exists();
+    const lotsMissing = !lotCheck?.exists();
+    const movsMissing = !movCheck?.exists();
+
     for (let i = 0; i < sampleProducts.length; i++) {
       const p = sampleProducts[i];
-      batch.set(doc(subCol(storeId, 'products'), p.id), {
-        ownerId: storeId,
-        sku: p.sku,
-        barcode: p.barcode,
-        name: p.name,
-        nameMm: p.nameMm,
-        categoryId: p.categoryId,
-        unit: p.unit,
-        retailPrice: p.retailPrice,
-        wholesalePrice: p.wholesalePrice,
-        lastCost: p.lastCost,
-        stock: p.stock,
-        minStock: p.minStock,
-        imageUrl: p.imageUrl,
-        isActive: true,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      // Initial FIFO opening cost lot
-      batch.set(doc(subCol(storeId, 'fifoLots'), `lot_open_${p.id}`), {
-        ownerId: storeId,
-        productId: p.id,
-        warehouseId: whId,
-        sourceType: 'opening',
-        sourceRef: 'OPENING-BAL',
-        unitCost: p.lastCost,
-        qtyInitial: p.stock,
-        qtyRemaining: p.stock,
-        receivedAtMs: nowMs - (6 - i) * 86400000,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(subCol(storeId, 'inventoryMovements'), `mov_open_${p.id}`), {
-        ownerId: storeId,
-        productId: p.id,
-        productName: p.name,
-        warehouseId: whId,
-        type: 'opening',
-        qtyChange: p.stock,
-        unitCost: p.lastCost,
-        refNo: 'OPENING-BAL',
-        note: 'Initial sample inventory batch',
-        createdAt: serverTimestamp(),
-      });
+      if (productsMissing) {
+        batch.set(doc(subCol(storeId, 'products'), p.id), {
+          ownerId: storeId,
+          sku: p.sku,
+          barcode: p.barcode,
+          name: p.name,
+          nameMm: p.nameMm,
+          categoryId: p.categoryId,
+          unit: p.unit,
+          retailPrice: p.retailPrice,
+          wholesalePrice: p.wholesalePrice,
+          lastCost: p.lastCost,
+          stock: p.stock,
+          minStock: p.minStock,
+          imageUrl: p.imageUrl,
+          isActive: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        writeCount += 1;
+      }
+      // Initial FIFO opening cost lot (use deterministic ID only when missing)
+      if (lotsMissing) {
+        batch.set(doc(subCol(storeId, 'fifoLots'), `lot_open_${p.id}`), {
+          ownerId: storeId,
+          productId: p.id,
+          warehouseId: whId,
+          sourceType: 'opening',
+          sourceRef: 'OPENING-BAL',
+          unitCost: p.lastCost,
+          qtyInitial: p.stock,
+          qtyRemaining: p.stock,
+          receivedAtMs: nowMs - (6 - i) * 86400000,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        writeCount += 1;
+      }
+      if (movsMissing) {
+        batch.set(doc(subCol(storeId, 'inventoryMovements'), `mov_open_${p.id}`), {
+          ownerId: storeId,
+          productId: p.id,
+          productName: p.name,
+          warehouseId: whId,
+          type: 'opening',
+          qtyChange: p.stock,
+          unitCost: p.lastCost,
+          refNo: 'OPENING-BAL',
+          note: 'Initial sample inventory batch',
+          createdAt: serverTimestamp(),
+        });
+        writeCount += 1;
+      }
     }
 
     const sampleCustomers = [
@@ -448,19 +482,22 @@ export async function seedSampleData(storeId: string): Promise<void> {
         tier: 'wholesale' as CustomerTier,
       },
     ];
-    for (const c of sampleCustomers) {
-      batch.set(doc(subCol(storeId, 'customers'), c.id), {
-        ownerId: storeId,
-        name: c.name,
-        phone: c.phone,
-        address: c.address,
-        tier: c.tier,
-        balance: 0,
-        totalSpent: 0,
-        points: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    if (!custCheck?.exists()) {
+      for (const c of sampleCustomers) {
+        batch.set(doc(subCol(storeId, 'customers'), c.id), {
+          ownerId: storeId,
+          name: c.name,
+          phone: c.phone,
+          address: c.address,
+          tier: c.tier,
+          balance: 0,
+          totalSpent: 0,
+          points: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        writeCount += 1;
+      }
     }
 
     const sampleSuppliers = [
@@ -479,30 +516,62 @@ export async function seedSampleData(storeId: string): Promise<void> {
         address: 'Bayintnaung, Yangon',
       },
     ];
-    for (const s of sampleSuppliers) {
-      batch.set(doc(subCol(storeId, 'suppliers'), s.id), {
+    if (!supCheck?.exists()) {
+      for (const s of sampleSuppliers) {
+        batch.set(doc(subCol(storeId, 'suppliers'), s.id), {
+          ownerId: storeId,
+          name: s.name,
+          contactName: s.contactName,
+          phone: s.phone,
+          address: s.address,
+          balance: 0,
+          totalPurchased: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        writeCount += 1;
+      }
+    }
+
+    if (sSnap?.exists()) {
+      batch.update(sRef, {
+        sampleSeeded: true,
+        updatedAt: serverTimestamp(),
+      });
+      writeCount += 1;
+    } else if (sSnap && !sSnap.exists()) {
+      batch.set(sRef, {
         ownerId: storeId,
-        name: s.name,
-        contactName: s.contactName,
-        phone: s.phone,
-        address: s.address,
-        balance: 0,
-        totalPurchased: 0,
+        name: (storeFallback?.name?.trim() || 'Akt_A_SS Store').slice(0, 120),
+        nameMm: (storeFallback?.nameMm?.trim() || 'Akt_A_SS အရောင်းဆိုင်').slice(0, 160),
+        phone: (storeFallback?.phone?.trim() || '').slice(0, 40),
+        address: (storeFallback?.address?.trim() || 'Yangon, Myanmar').slice(0, 240),
+        currency: storeFallback?.currency || 'MMK',
+        taxRate: typeof storeFallback?.taxRate === 'number' ? storeFallback.taxRate : 5,
+        lowStockThreshold:
+          typeof storeFallback?.lowStockThreshold === 'number'
+            ? storeFallback.lowStockThreshold
+            : 10,
+        receiptFooter: (storeFallback?.receiptFooter?.trim() || 'Thank you for shopping with us!').slice(0, 240),
+        language: storeFallback?.language || 'en',
+        paymentAccounts: storeFallback?.paymentAccounts || {
+          kbzpay: { accountName: 'Akt_A_SS Store', accountNo: '09-000-000-000' },
+          wavepay: { accountName: 'Akt_A_SS Store', accountNo: '09-000-000-000' },
+        },
+        sampleSeeded: true,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      writeCount += 1;
     }
 
-    batch.update(storeRef(storeId), {
-      sampleSeeded: true,
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(
-      doc(subCol(storeId, 'auditLogs')),
-      makeAuditPayload(storeId, 'SEED', 'store', 'Loaded sample catalog, FIFO cost lots, customers, and suppliers.'),
-    );
-
-    await commitOfflineSafe(batch.commit(), 'Seed sample store data');
+    if (writeCount > 0) {
+      batch.set(
+        doc(subCol(storeId, 'auditLogs')),
+        makeAuditPayload(storeId, 'SEED', 'store', 'Loaded sample catalog, FIFO cost lots, customers, and suppliers.'),
+      );
+      await commitOfflineSafe(batch.commit(), 'Seed sample store data');
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }

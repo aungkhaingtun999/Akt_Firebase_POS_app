@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   CheckCircle2,
   Layers,
@@ -8,12 +9,13 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { signInWithGoogle } from '../lib/firebase';
-import { submitSignupRequest } from '../services/saasService';
+import { DuplicateSignupRequestError, submitSignupRequest } from '../services/saasService';
 
 export function AuthGate({ redirectError }: { redirectError?: string | null }) {
   const [mode, setMode] = useState<'login' | 'signup'>('login');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
 
   // Sign-up request form state
   const [storeName, setStoreName] = useState('');
@@ -27,6 +29,7 @@ export function AuthGate({ redirectError }: { redirectError?: string | null }) {
 
   const handleLogin = async () => {
     setError(null);
+    setWarning(null);
     setLoading(true);
     try {
       await signInWithGoogle();
@@ -40,6 +43,7 @@ export function AuthGate({ redirectError }: { redirectError?: string | null }) {
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setWarning(null);
     const trimmedStore = storeName.trim();
     const trimmedEmail = ownerEmail.trim().toLowerCase();
     const trimmedPhone = contactPhone.trim();
@@ -65,11 +69,15 @@ export function AuthGate({ redirectError }: { redirectError?: string | null }) {
       setOwnerEmail('');
       setContactPhone('');
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Could not submit sign-up request. Please try again.',
-      );
+      if (err instanceof DuplicateSignupRequestError) {
+        setWarning(err.message);
+      } else {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Could not submit sign-up request. Please try again.',
+        );
+      }
     } finally {
       setSubmitting(false);
     }
@@ -80,7 +88,7 @@ export function AuthGate({ redirectError }: { redirectError?: string | null }) {
       <div className="flex-1 bg-[#0F172A] text-white p-8 lg:p-16 flex flex-col justify-between">
         <div>
           <span className="text-xl font-bold tracking-tight font-[var(--font-display)]">
-            NEXORA
+            Akt_A_SS
           </span>
         </div>
 
@@ -119,7 +127,7 @@ export function AuthGate({ redirectError }: { redirectError?: string | null }) {
         </div>
 
         <div className="text-xs text-slate-400">
-          NEXORA Retail Operations Suite
+          Akt_A_SS Retail Operations Suite
         </div>
       </div>
 
@@ -132,6 +140,7 @@ export function AuthGate({ redirectError }: { redirectError?: string | null }) {
               onClick={() => {
                 setMode('login');
                 setError(null);
+                setWarning(null);
               }}
               className={`py-2 rounded-md transition-colors cursor-pointer ${
                 mode === 'login'
@@ -146,6 +155,7 @@ export function AuthGate({ redirectError }: { redirectError?: string | null }) {
               onClick={() => {
                 setMode('signup');
                 setError(null);
+                setWarning(null);
                 setSubmittedInfo(null);
               }}
               className={`py-2 rounded-md transition-colors cursor-pointer ${
@@ -165,7 +175,7 @@ export function AuthGate({ redirectError }: { redirectError?: string | null }) {
                   Sign in to your store
                 </h2>
                 <p className="text-sm text-slate-600">
-                  Use your Google account to open your NEXORA workspace across desktop, tablet, and phone.
+                  Use your Google account to open your Akt_A_SS workspace across desktop, tablet, and phone.
                 </p>
               </div>
 
@@ -258,6 +268,16 @@ export function AuthGate({ redirectError }: { redirectError?: string | null }) {
                   Submit your store details below. The App Owner will review your request and assign a Trial, Starter, or paid plan.
                 </p>
               </div>
+
+              {warning && (
+                <div className="p-3 text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded-lg flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5 leading-relaxed">
+                    <div className="font-semibold">Warning: Duplicate Sign-Up Request</div>
+                    <div>{warning}</div>
+                  </div>
+                </div>
+              )}
 
               {error && (
                 <div className="p-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg">

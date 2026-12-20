@@ -1,5 +1,5 @@
-appId: com.nexora.erp.pos
-productName: NEXORA ERP & POS
+appId: com.aktass.erp.pos
+productName: Akt_A_SS ERP & POS
 directories:
   output: release
 files:
@@ -21,7 +21,7 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: NEXORA ERP & POS
-  artifactName: NEXORA-ERP-POS-Setup-${version}.exe
+  shortcutName: Akt_A_SS ERP & POS
+  artifactName: Akt_A_SS-ERP-POS-Setup-${version}.exe
 portable:
-  artifactName: NEXORA-ERP-POS-Portable-${version}.exe
+  artifactName: Akt_A_SS-ERP-POS-Portable-${version}.exe

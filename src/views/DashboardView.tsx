@@ -50,6 +50,7 @@ export function DashboardView({
 }: DashboardViewProps) {
   const readOnly = useReadOnly();
   const [seeding, setSeeding] = useState(false);
+  const [seedError, setSeedError] = useState<string | null>(null);
 
   const metrics = useMemo(() => {
     const today = todayIsoDate();
@@ -131,8 +132,18 @@ export function DashboardView({
 
   const handleSeed = async () => {
     setSeeding(true);
+    setSeedError(null);
     try {
       await onSeedSample();
+    } catch (err) {
+      let msg = err instanceof Error ? err.message : 'Failed to load sample store data.';
+      try {
+        const parsed = JSON.parse(msg);
+        if (parsed?.error) msg = String(parsed.error);
+      } catch {
+        // keep raw message
+      }
+      setSeedError(msg);
     } finally {
       setSeeding(false);
     }
@@ -141,23 +152,45 @@ export function DashboardView({
   return (
     <div className="space-y-6">
       {!readOnly && !store.sampleSeeded && products.length === 0 && (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="text-base font-semibold text-slate-900">
-              Start with sample retail inventory
-            </h2>
-            <p className="text-sm text-slate-600">
-              Load 6 ready-to-sell products with studio photos, initial FIFO cost layers, categories, sample customers, and suppliers to test checkout immediately.
-            </p>
+        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-slate-900">
+                Start with sample retail inventory
+              </h2>
+              <p className="text-sm text-slate-600">
+                Load 6 ready-to-sell products with studio photos, initial FIFO cost layers, categories, sample customers, and suppliers to test checkout immediately.
+              </p>
+            </div>
+            <button
+              onClick={handleSeed}
+              disabled={seeding}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Database className="w-4 h-4" />
+              <span>{seeding ? 'Loading...' : t(lang, 'dash.loadSample')}</span>
+            </button>
           </div>
-          <button
-            onClick={handleSeed}
-            disabled={seeding}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Database className="w-4 h-4" />
-            <span>{seeding ? 'Loading...' : t(lang, 'dash.loadSample')}</span>
-          </button>
+          {seedError && (
+            <div className="p-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg flex flex-wrap items-center justify-between gap-2">
+              <span className="break-words">
+                {seedError.includes('INTERNAL ASSERTION FAILED') || seedError.includes('(ID: b815)') || seedError.includes('(ID: ca9)')
+                  ? lang === 'my'
+                    ? 'Database cache ပြန်လည်စတင်ရန် လိုအပ်ပါသည်။ ကျေးဇူးပြု၍ Reload လုပ်ပြီး ပြန်နှိပ်ပေးပါ။'
+                    : 'Your database session needs a quick refresh. Please reload the page and try again.'
+                  : `Could not load sample data: ${seedError}`}
+              </span>
+              {(seedError.includes('INTERNAL ASSERTION FAILED') || seedError.includes('(ID: b815)') || seedError.includes('(ID: ca9)')) && (
+                <button
+                  type="button"
+                  onClick={() => window.location.replace(window.location.pathname)}
+                  className="px-2.5 py-1 text-[11px] font-medium bg-red-700 hover:bg-red-800 text-white rounded cursor-pointer shrink-0"
+                >
+                  Reload App
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 

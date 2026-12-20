@@ -98,6 +98,8 @@ class SyncManager {
     disable: () => Promise<void>;
     waitForSync: () => Promise<void>;
   } | null = null;
+  private networkEnabled = true;
+  private networkChain: Promise<void> = Promise.resolve();
   private opCounter = 0;
 
   constructor() {
@@ -116,18 +118,44 @@ class SyncManager {
     }
   }
 
+  private queueNetworkToggle(enable: boolean): Promise<void> {
+    if (!this.networkController) return Promise.resolve();
+    if (this.networkEnabled === enable) return Promise.resolve();
+    this.networkEnabled = enable;
+    const ctrl = this.networkController;
+    this.networkChain = this.networkChain
+      .catch(() => {})
+      .then(async () => {
+        try {
+          if (enable) {
+            await ctrl.enable();
+          } else {
+            await ctrl.disable();
+          }
+        } catch {
+          // ignore network toggle errors
+        }
+      });
+    return this.networkChain;
+  }
+
   registerNetworkController(ctrl: {
     enable: () => Promise<void>;
     disable: () => Promise<void>;
     waitForSync: () => Promise<void>;
   }) {
     this.networkController = ctrl;
+    this.networkEnabled = true;
     if (this.manualOffline || !this.syncAuthorized) {
-      void ctrl.disable().catch(() => {});
+      void this.queueNetworkToggle(false);
     }
   }
 
-  setSyncAuthorized(authorized: boolean, reason?: string | null) {
+  setSyncAuthorized(
+    authorized: boolean,
+    reason?: string | null,
+    opts?: { skipNetwork?: boolean },
+  ) {
     const nextReason = authorized ? null : (reason ?? 'Cloud sync is not authorized for this tenant.');
     const changed = this.syncAuthorized !== authorized || this.syncAuthReason !== nextReason;
     this.syncAuthorized = authorized;
@@ -138,11 +166,11 @@ class SyncManager {
       }
       this.emit();
     }
-    if (!this.networkController) return;
+    if (opts?.skipNetwork || !this.networkController) return;
     if (!authorized) {
-      void this.networkController.disable().catch(() => {});
+      void this.queueNetworkToggle(false);
     } else if (!this.manualOffline && this.browserOnline) {
-      void this.networkController.enable().catch(() => {});
+      void this.queueNetworkToggle(true);
     }
   }
 
@@ -150,13 +178,13 @@ class SyncManager {
     if (!this.networkController) return fn();
     const shouldStayDisabled = this.manualOffline || !this.syncAuthorized;
     if (shouldStayDisabled) {
-      await this.networkController.enable();
+      await this.queueNetworkToggle(true);
     }
     try {
       return await fn();
     } finally {
       if (this.manualOffline || !this.syncAuthorized) {
-        await this.networkController.disable().catch(() => {});
+        await this.queueNetworkToggle(false);
       }
     }
   }
@@ -308,9 +336,9 @@ class SyncManager {
     if (!this.networkController) return;
     try {
       if (offline) {
-        await this.networkController.disable();
+        await this.queueNetworkToggle(false);
       } else {
-        await this.networkController.enable();
+        await this.queueNetworkToggle(true);
         await this.triggerManualSync({ silent: true });
       }
     } catch (err) {
@@ -350,7 +378,7 @@ class SyncManager {
     this.emit();
 
     try {
-      await this.networkController.enable();
+      await this.queueNetworkToggle(true);
       await Promise.race([
         this.networkController.waitForSync(),
         new Promise<void>((_, reject) =>

@@ -304,7 +304,7 @@ export function ExpensesView({ store, expenses }: ExpensesViewProps) {
           <button
             onClick={() =>
               exportToCsv(
-                `nexora_expenses_${todayIsoDate()}.csv`,
+                `akt_a_ss_expenses_${todayIsoDate()}.csv`,
                 ['Date', 'Category', 'Title', 'Method', 'Amount', 'Note'],
                 filtered.map((e) => [
                   e.expenseDate,

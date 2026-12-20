@@ -18,18 +18,21 @@ import {
   type LocalMediaBackupBundle,
 } from '../lib/localMediaStore';
 import {
+  STORE_BACKUP_COLLECTIONS,
+  STORE_COLLECTION_LABELS,
   buildTenantBackupFilename,
   downloadJsonBackup,
+  exportSingleTenantBackup,
+  restoreFullTenantBackup,
   sanitizeBackupFilename,
-  serializeForBackup,
+  type BackupProgress,
+  type StoreBackupCollectionName,
 } from '../services/backupService';
 import {
   batchImportCustomers,
   batchImportProducts,
   batchImportSuppliers,
-  restoreMasterBackup,
   type ProductImportRow,
-  type StoreBackupPayload,
 } from '../services/erpAdvancedService';
 import type {
   AuditLog,
@@ -72,17 +75,24 @@ interface ImportExportViewProps {
 }
 
 type ImportTarget = 'products' | 'customers' | 'suppliers';
-type BackupKey = keyof StoreBackupPayload['data'];
+type BackupKey = StoreBackupCollectionName;
 
-const RESTORABLE_KEYS: { key: BackupKey; label: string }[] = [
-  { key: 'categories', label: 'Categories' },
-  { key: 'warehouses', label: 'Warehouses' },
-  { key: 'products', label: 'Products' },
-  { key: 'customers', label: 'Customers' },
-  { key: 'suppliers', label: 'Suppliers' },
-  { key: 'pricingRules', label: 'Pricing Rules' },
-  { key: 'expenses', label: 'Expenses' },
-];
+interface LoadedTenantBackup {
+  schemaVersion?: number;
+  exportedAt: string;
+  storeName: string;
+  storeId?: string;
+  source?: string;
+  storeProfile?: Record<string, unknown> | null;
+  localMedia?: LocalMediaBackupBundle | null;
+  storeInvites?: Record<string, unknown>[];
+  payments?: Record<string, unknown>[];
+  data: Partial<Record<StoreBackupCollectionName, Record<string, unknown>[]>>;
+}
+
+const RESTORABLE_KEYS: { key: BackupKey; label: string }[] = STORE_BACKUP_COLLECTIONS.map(
+  (key) => ({ key, label: STORE_COLLECTION_LABELS[key] }),
+);
 
 type ProductMapField =
   | 'sku'
@@ -188,18 +198,20 @@ export function ImportExportView({
   const [importError, setImportError] = useState('');
 
   // Backup state
-  const [backupFile, setBackupFile] = useState<StoreBackupPayload | null>(null);
+  const [backupFile, setBackupFile] = useState<LoadedTenantBackup | null>(null);
   const [backupError, setBackupError] = useState('');
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [includeLocalMedia, setIncludeLocalMedia] = useState(true);
+  const [backupProgress, setBackupProgress] = useState<BackupProgress | null>(null);
+  const [backupExportMsg, setBackupExportMsg] = useState('');
   const [selectedBackupKeys, setSelectedBackupKeys] = useState<BackupKey[]>([
-    'categories',
-    'warehouses',
-    'products',
-    'customers',
-    'suppliers',
-    'pricingRules',
-    'expenses',
+    ...STORE_BACKUP_COLLECTIONS,
   ]);
+  const [preserveIds, setPreserveIds] = useState(true);
+  const [restoreStoreProfile, setRestoreStoreProfile] = useState(true);
+  const [restoreBundledMedia, setRestoreBundledMedia] = useState(true);
   const [restoring, setRestoring] = useState(false);
+  const [restoreProgress, setRestoreProgress] = useState<BackupProgress | null>(null);
   const [restoreResult, setRestoreResult] = useState('');
   const [mediaMsg, setMediaMsg] = useState('');
   const [mediaErr, setMediaErr] = useState('');
@@ -258,13 +270,13 @@ export function ImportExportView({
     );
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, importTarget);
-    XLSX.writeFile(wb, `nexora_${importTarget}_template.xlsx`);
+    XLSX.writeFile(wb, `akt_a_ss_${importTarget}_template.xlsx`);
   };
 
   const handleDownloadCsvTemplate = () => {
     if (importTarget === 'products') {
       exportToCsv(
-        'nexora_products_template.csv',
+        'akt_a_ss_products_template.csv',
         [
           'sku',
           'barcode',
@@ -310,14 +322,14 @@ export function ImportExportView({
     }
     if (importTarget === 'customers') {
       exportToCsv(
-        'nexora_customers_template.csv',
+        'akt_a_ss_customers_template.csv',
         ['name', 'phone', 'address', 'tier'],
         [['Ko Min Thu', '09450012345', 'Kamayut, Yangon', 'wholesale']],
       );
       return;
     }
     exportToCsv(
-      'nexora_suppliers_template.csv',
+      'akt_a_ss_suppliers_template.csv',
       ['name', 'contactName', 'phone', 'address'],
       [['Shwe Myanmar Trading', 'U Kyaw Zin', '09770098765', 'Bayintnaung, Yangon']],
     );
@@ -348,7 +360,7 @@ export function ImportExportView({
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'products');
-    XLSX.writeFile(wb, `nexora_products_${todayIsoDate()}.xlsx`);
+    XLSX.writeFile(wb, `akt_a_ss_products_${todayIsoDate()}.xlsx`);
   };
 
   const handleSpreadsheetUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -576,51 +588,62 @@ export function ImportExportView({
     }
   };
 
-  const handleExportMasterBackup = () => {
-    const payload = {
-      schemaVersion: 3,
-      backupType: 'tenant',
-      exportedAt: new Date().toISOString(),
-      storeId: store.id,
-      storeName: store.name,
-      storeCurrency: store.currency,
-      storeProfile: serializeForBackup(store),
-      counts: {
-        categories: categories.length,
-        warehouses: warehouses.length,
-        products: products.length,
-        fifoLots: fifoLots.length,
-        customers: customers.length,
-        suppliers: suppliers.length,
-        sales: sales.length,
-        purchases: purchases.length,
-        refunds: refunds.length,
-        inventoryMovements: movements.length,
-        auditLogs: auditLogs.length,
-        pricingRules: pricingRules.length,
-        expenses: expenses.length,
-        shifts: shifts.length,
-        members: members.length,
-      },
-      data: {
-        categories: serializeForBackup(categories),
-        warehouses: serializeForBackup(warehouses),
-        products: serializeForBackup(products),
-        fifoLots: serializeForBackup(fifoLots),
-        customers: serializeForBackup(customers),
-        suppliers: serializeForBackup(suppliers),
-        sales: serializeForBackup(sales),
-        purchases: serializeForBackup(purchases),
-        refunds: serializeForBackup(refunds),
-        inventoryMovements: serializeForBackup(movements),
-        auditLogs: serializeForBackup(auditLogs),
-        pricingRules: serializeForBackup(pricingRules),
-        expenses: serializeForBackup(expenses),
-        shifts: serializeForBackup(shifts),
-        members: serializeForBackup(members),
-      },
-    };
-    downloadJsonBackup(buildTenantBackupFilename(store.name), payload);
+  const handleExportMasterBackup = async () => {
+    setExportingBackup(true);
+    setBackupError('');
+    setBackupExportMsg('');
+    setBackupProgress({ current: 0, total: 18, label: 'Starting full cloud backup...', percent: 2 });
+    try {
+      const snapshot = await exportSingleTenantBackup(store.id, {
+        storeName: store.name,
+        plan: license?.plan,
+        status: license?.status,
+        isPlatformAdmin: readOnly,
+        actorUid: store.id,
+        includeLocalMedia,
+        fallbackData: {
+          categories: categories as unknown as Record<string, unknown>[],
+          warehouses: warehouses as unknown as Record<string, unknown>[],
+          products: products as unknown as Record<string, unknown>[],
+          fifoLots: fifoLots as unknown as Record<string, unknown>[],
+          customers: customers as unknown as Record<string, unknown>[],
+          suppliers: suppliers as unknown as Record<string, unknown>[],
+          sales: sales as unknown as Record<string, unknown>[],
+          purchases: purchases as unknown as Record<string, unknown>[],
+          refunds: refunds as unknown as Record<string, unknown>[],
+          inventoryMovements: movements as unknown as Record<string, unknown>[],
+          auditLogs: auditLogs as unknown as Record<string, unknown>[],
+          pricingRules: pricingRules as unknown as Record<string, unknown>[],
+          expenses: expenses as unknown as Record<string, unknown>[],
+          shifts: shifts as unknown as Record<string, unknown>[],
+          members: members as unknown as Record<string, unknown>[],
+        },
+        onProgress: setBackupProgress,
+      });
+      downloadJsonBackup(buildTenantBackupFilename(store.name), snapshot);
+      const mediaNote =
+        includeLocalMedia && snapshot.localMedia
+          ? ` + ${snapshot.localMedia.images.length} photo(s) & ${snapshot.localMedia.barcodes.length} barcode(s)`
+          : '';
+      const sourceLabel =
+        snapshot.source === 'server'
+          ? 'full cloud server read (no record limits)'
+          : snapshot.source === 'mixed'
+            ? 'cloud + local cache fallback'
+            : 'local offline snapshot';
+      setBackupExportMsg(
+        `Complete backup downloaded: ${snapshot.totalRecords.toLocaleString()} records across 15 collections${mediaNote} (${sourceLabel}).${
+          snapshot.warning ? ` Warnings: ${snapshot.warning}` : ''
+        }`,
+      );
+    } catch (err) {
+      setBackupError(
+        `Could not create full backup: ${err instanceof Error ? err.message : 'Please check connection and retry.'}`,
+      );
+    } finally {
+      setExportingBackup(false);
+      setBackupProgress(null);
+    }
   };
 
   const handleExportLocalMedia = async () => {
@@ -630,7 +653,7 @@ export function ImportExportView({
     try {
       const bundle = await exportLocalMediaBundle(store.id);
       downloadJsonBackup(
-        `nexora_local_media_${sanitizeBackupFilename(store.name)}_${todayIsoDate()}.json`,
+        `akt_a_ss_local_media_${sanitizeBackupFilename(store.name)}_${todayIsoDate()}.json`,
         bundle,
       );
       setMediaMsg(
@@ -673,13 +696,28 @@ export function ImportExportView({
     setBackupError('');
     setRestoreResult('');
     try {
-      const json = JSON.parse(await file.text()) as StoreBackupPayload;
+      const json = JSON.parse(await file.text()) as LoadedTenantBackup & { backupType?: string };
       if (!json || typeof json !== 'object' || !json.data) {
         setBackupError('Invalid backup JSON structure.');
         setBackupFile(null);
         return;
       }
+      if (json.backupType === 'platform_all_tenants') {
+        setBackupError(
+          'This is a platform-wide App Owner backup file. Please ask the App Owner to extract your single-store backup file first.',
+        );
+        setBackupFile(null);
+        return;
+      }
       setBackupFile(json);
+      const nonEmptyKeys = STORE_BACKUP_COLLECTIONS.filter(
+        (k) => Array.isArray(json.data[k]) && json.data[k]!.length > 0,
+      );
+      setSelectedBackupKeys(nonEmptyKeys);
+      setRestoreStoreProfile(Boolean(json.storeProfile));
+      setRestoreBundledMedia(
+        Boolean(json.localMedia && json.localMedia.backupType === 'nexora_local_media'),
+      );
     } catch {
       setBackupError('Could not parse JSON backup file.');
       setBackupFile(null);
@@ -688,32 +726,61 @@ export function ImportExportView({
   };
 
   const handleRestoreBackup = async () => {
-    if (readOnly || !backupFile || selectedBackupKeys.length === 0) return;
+    if (readOnly || !backupFile) return;
+    const hasProfile = restoreStoreProfile && Boolean(backupFile.storeProfile);
+    const hasMedia = restoreBundledMedia && Boolean(backupFile.localMedia);
+    if (selectedBackupKeys.length === 0 && !hasProfile && !hasMedia) return;
+
     const check = await confirmAction({
       severity: 'critical',
-      title: 'Restore Master Backup Snapshot',
-      description: `Restoring will insert records from "${backupFile.storeName}" (${backupFile.exportedAt}) across: ${selectedBackupKeys.join(', ')}.`,
+      title: 'Restore Full Store Backup',
+      description: `Restoring from "${backupFile.storeName}" (${backupFile.exportedAt}) across ${selectedBackupKeys.length} collection(s)${
+        hasProfile ? ' + store settings' : ''
+      }${hasMedia ? ' + local photos/barcodes' : ''}. Existing record IDs are safely skipped when "Preserve Original IDs" is enabled.`,
       target: `${store.name} (${selectedBackupKeys.length} collections)`,
-      action: 'RESTORE_MASTER_BACKUP',
+      action: 'RESTORE_FULL_BACKUP',
       entity: 'store',
       storeId: store.id,
-      beforeAfter: `collections=[${selectedBackupKeys.join(', ')}]`,
+      beforeAfter: `preserveIds=${preserveIds}, collections=[${selectedBackupKeys.join(', ')}]`,
       requireKeyword: 'RESTORE',
-      confirmLabel: 'Restore Backup',
+      confirmLabel: 'Start Full Restore',
     });
     if (!check.confirmed) return;
 
     setRestoring(true);
     setRestoreResult('');
     setBackupError('');
+    setRestoreProgress({ current: 0, total: selectedBackupKeys.length + 1, label: 'Preparing restore...', percent: 2 });
     try {
-      const count = await restoreMasterBackup(store.id, backupFile, selectedBackupKeys);
-      setRestoreResult(`Successfully restored ${count} records into your store workspace.`);
-      setBackupFile(null);
+      const res = await restoreFullTenantBackup(store.id, backupFile, {
+        selectedCollections: selectedBackupKeys,
+        restoreStoreProfile: hasProfile,
+        restoreLocalMedia: hasMedia,
+        preserveIds,
+        onProgress: setRestoreProgress,
+      });
+      const extraParts: string[] = [];
+      if (res.storeProfileRestored) extraParts.push('store settings restored');
+      if (res.imagesRestored > 0 || res.barcodesRestored > 0) {
+        extraParts.push(`${res.imagesRestored} photo(s) & ${res.barcodesRestored} barcode(s) restored`);
+      }
+      if (res.totalSkipped > 0) {
+        extraParts.push(`${res.totalSkipped.toLocaleString()} existing record(s) safely skipped`);
+      }
+      const summary = `Restored ${res.totalRestored.toLocaleString()} record(s)${
+        extraParts.length > 0 ? ` · ${extraParts.join(' · ')}` : ''
+      }.`;
+      setRestoreResult(summary);
+      if (res.errors.length > 0) {
+        setBackupError(`Some items could not be restored: ${res.errors.slice(0, 3).join('; ')}`);
+      } else {
+        setBackupFile(null);
+      }
     } catch {
       setBackupError('Restore failed. Please check permissions and retry.');
     } finally {
       setRestoring(false);
+      setRestoreProgress(null);
     }
   };
 
@@ -1053,9 +1120,9 @@ export function ImportExportView({
         <div className="px-6 py-4 border-b border-slate-200 flex items-center gap-2.5">
           <DatabaseBackup className="w-4 h-4 text-teal-700" />
           <div>
-            <h2 className="text-sm font-semibold text-slate-900">Full Store Backup & Restore</h2>
+            <h2 className="text-sm font-semibold text-slate-900">Complete Store Backup & Restore</h2>
             <p className="text-xs text-slate-500">
-              Export a complete JSON snapshot of your ERP data, or restore master collections from a saved backup.
+              Downloads every record directly from the cloud (no row limits) across all 15 collections, store settings, license, payment history, and optional local photos/barcodes — and restores any or all of them cleanly.
             </p>
           </div>
         </div>
@@ -1063,39 +1130,64 @@ export function ImportExportView({
         <div className="p-6 space-y-5 text-xs">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
-              <div className="font-semibold text-slate-900">Create Snapshot Backup</div>
-              <div className="grid grid-cols-2 gap-1.5 text-[11px] text-slate-600 font-mono tabular-nums">
-                <span>Products: {products.length}</span>
-                <span>Sales: {sales.length}</span>
-                <span>Purchases: {purchases.length}</span>
-                <span>FIFO Lots: {fifoLots.length}</span>
-                <span>Customers: {customers.length}</span>
-                <span>Suppliers: {suppliers.length}</span>
-                <span>Expenses: {expenses.length}</span>
-                <span>Pricing Rules: {pricingRules.length}</span>
-                <span>Shifts: {shifts.length}</span>
-                <span>Staff: {members.length}</span>
-              </div>
+              <div className="font-semibold text-slate-900">Download Complete Backup</div>
+              <p className="text-[11px] text-slate-500">
+                Reads straight from Firestore server so older sales, purchases, FIFO lots, movements, and audit logs are never cut off.
+              </p>
+              <label className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeLocalMedia}
+                  onChange={(e) => setIncludeLocalMedia(e.target.checked)}
+                  className="accent-teal-700"
+                />
+                <span>Include device-only product photos & barcode labels in this file</span>
+              </label>
               <button
-                onClick={handleExportMasterBackup}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                onClick={() => void handleExportMasterBackup()}
+                disabled={exportingBackup}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Download My Store Backup (.json)</span>
+                <span>{exportingBackup ? 'Creating Full Backup...' : 'Download Complete Store Backup (.json)'}</span>
               </button>
+              {backupProgress && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-slate-600">
+                    <span>{backupProgress.label}</span>
+                    <span className="font-mono">{backupProgress.percent}%</span>
+                  </div>
+                  <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-teal-700 transition-all duration-200"
+                      style={{ width: `${backupProgress.percent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+              {backupExportMsg && (
+                <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg text-[11px]">
+                  {backupExportMsg}
+                </div>
+              )}
             </div>
 
             <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
               <div className="font-semibold text-slate-900">Restore from Backup File</div>
               {readOnly ? (
                 <p className="text-[11px] text-slate-500">
-                  Backup restore is disabled in App Owner Read-Only mode. Full JSON backup download remains available.
+                  Backup restore is disabled in App Owner Read-Only mode. Complete JSON backup download remains available.
                 </p>
               ) : (
                 <>
                   <p className="text-[11px] text-slate-500">
-                    Restores selected master collections as fresh records without overwriting historical sales or audit logs.
+                    Supports full 15-collection restore (including sales, purchases, refunds, FIFO lots, stock movements, shifts, staff, audit logs, store settings, and bundled local photos/barcodes).
                   </p>
+                  {license && license.syncEnabled !== true && (
+                    <div className="p-2 bg-amber-50 border border-amber-200 text-amber-800 rounded-lg text-[11px]">
+                      Cloud Sync is currently locked for this account. Ask the App Owner to enable Cloud Sync before restoring cloud database records (local photos & barcodes can still be restored anytime).
+                    </div>
+                  )}
                   <label className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer">
                     <Upload className="w-3.5 h-3.5" />
                     <span>Select Backup JSON File</span>
@@ -1169,24 +1261,50 @@ export function ImportExportView({
           )}
 
           {backupFile && (
-            <div className="border border-slate-200 rounded-xl p-4 space-y-3">
+            <div className="border border-slate-200 rounded-xl p-4 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="font-semibold text-slate-900">
-                    Snapshot: {backupFile.storeName || 'NEXORA Store'}
+                    Snapshot: {backupFile.storeName || 'Akt_A_SS Store'}
                   </div>
                   <div className="text-[11px] text-slate-500">
                     Exported {backupFile.exportedAt}
+                    {backupFile.schemaVersion ? ` · v${backupFile.schemaVersion}` : ''}
+                    {backupFile.source ? ` · source: ${backupFile.source}` : ''}
                   </div>
                 </div>
-                <button
-                  onClick={() => setBackupFile(null)}
-                  className="text-slate-400 hover:text-slate-700 cursor-pointer"
-                >
-                  Cancel
-                </button>
+                <div className="flex items-center gap-3 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedBackupKeys(
+                        STORE_BACKUP_COLLECTIONS.filter(
+                          (k) => Array.isArray(backupFile.data[k]) && backupFile.data[k]!.length > 0,
+                        ),
+                      )
+                    }
+                    className="text-teal-700 hover:underline cursor-pointer"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedBackupKeys([])}
+                    className="text-slate-500 hover:underline cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBackupFile(null)}
+                    className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
                 {RESTORABLE_KEYS.map(({ key, label }) => {
                   const count = Array.isArray(backupFile.data[key])
                     ? backupFile.data[key]!.length
@@ -1196,30 +1314,87 @@ export function ImportExportView({
                       key={key}
                       className="flex items-center justify-between p-2.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer"
                     >
-                      <span className="inline-flex items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1.5 min-w-0">
                         <input
                           type="checkbox"
                           checked={selectedBackupKeys.includes(key)}
                           onChange={() => toggleBackupKey(key)}
                           disabled={count === 0}
-                          className="accent-teal-700"
+                          className="accent-teal-700 shrink-0"
                         />
-                        <span className={count === 0 ? 'text-slate-400' : 'text-slate-800'}>
+                        <span className={`truncate ${count === 0 ? 'text-slate-400' : 'text-slate-800'}`}>
                           {label}
                         </span>
                       </span>
-                      <span className="font-mono text-slate-500">{count}</span>
+                      <span className="font-mono text-slate-500 ml-1 shrink-0">{count}</span>
                     </label>
                   );
                 })}
               </div>
+
+              <div className="flex flex-wrap items-center gap-4 pt-2 border-t border-slate-100 text-[11px] text-slate-700">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={preserveIds}
+                    onChange={(e) => setPreserveIds(e.target.checked)}
+                    className="accent-teal-700"
+                  />
+                  <span>Preserve original IDs & skip existing (Recommended)</span>
+                </label>
+                {backupFile.storeProfile && (
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={restoreStoreProfile}
+                      onChange={(e) => setRestoreStoreProfile(e.target.checked)}
+                      className="accent-teal-700"
+                    />
+                    <span>Restore store settings & profile</span>
+                  </label>
+                )}
+                {backupFile.localMedia && backupFile.localMedia.backupType === 'nexora_local_media' && (
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={restoreBundledMedia}
+                      onChange={(e) => setRestoreBundledMedia(e.target.checked)}
+                      className="accent-teal-700"
+                    />
+                    <span>
+                      Restore bundled photos ({backupFile.localMedia.images?.length ?? 0}) & barcodes ({backupFile.localMedia.barcodes?.length ?? 0})
+                    </span>
+                  </label>
+                )}
+              </div>
+
+              {restoreProgress && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-slate-600">
+                    <span>{restoreProgress.label}</span>
+                    <span className="font-mono">{restoreProgress.percent}%</span>
+                  </div>
+                  <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-slate-900 transition-all duration-200"
+                      style={{ width: `${restoreProgress.percent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
               <div className="flex justify-end">
                 <button
                   onClick={() => void handleRestoreBackup()}
-                  disabled={restoring || selectedBackupKeys.length === 0}
-                  className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+                  disabled={
+                    restoring ||
+                    (selectedBackupKeys.length === 0 &&
+                      !(restoreStoreProfile && backupFile.storeProfile) &&
+                      !(restoreBundledMedia && backupFile.localMedia))
+                  }
+                  className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg cursor-pointer"
                 >
-                  {restoring ? 'Restoring...' : 'Restore Selected Collections'}
+                  {restoring ? 'Restoring...' : 'Restore Selected Data'}
                 </button>
               </div>
             </div>

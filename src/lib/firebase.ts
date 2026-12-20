@@ -9,16 +9,14 @@ import {
   signOut,
 } from 'firebase/auth';
 import {
-  CACHE_SIZE_UNLIMITED,
   disableNetwork,
   doc,
   enableNetwork,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  memoryLocalCache,
   onSnapshotsInSync,
-  persistentLocalCache,
-  persistentMultipleTabManager,
   waitForPendingWrites,
   type Firestore,
 } from 'firebase/firestore';
@@ -27,28 +25,46 @@ import { syncManager } from './syncManager';
 
 const app = initializeApp(firebaseConfig);
 
-function initPersistentDb(): Firestore {
+function clearLegacyFirestoreIndexedDbOnce(): void {
+  if (typeof window === 'undefined' || typeof indexedDB === 'undefined') return;
   try {
-    const persistentDb = initializeFirestore(
+    const flag = 'akt_ass_firestore_idb_cleared_v1';
+    if (localStorage.getItem(flag) === '1') return;
+    localStorage.setItem(flag, '1');
+    if (typeof indexedDB.databases === 'function') {
+      void indexedDB
+        .databases()
+        .then((dbs) => {
+          for (const info of dbs) {
+            if (info.name && info.name.startsWith('firestore/')) {
+              indexedDB.deleteDatabase(info.name);
+            }
+          }
+        })
+        .catch(() => {});
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function initDb(): Firestore {
+  clearLegacyFirestoreIndexedDbOnce();
+  // Use memoryLocalCache to eliminate Firestore 13.5.0 IndexedDB watch-target
+  // internal assertion failures (ID: ca9 / b815) seen across logout, 2FA, and batch writes.
+  syncManager.setPersistenceReady(false);
+  try {
+    return initializeFirestore(
       app,
-      {
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-          cacheSizeBytes: CACHE_SIZE_UNLIMITED,
-        }),
-      },
+      { localCache: memoryLocalCache() },
       firebaseConfig.firestoreDatabaseId,
     );
-    syncManager.setPersistenceReady(true);
-    return persistentDb;
-  } catch (err) {
-    console.warn('Firestore persistent cache unavailable, falling back to memory cache:', err);
-    syncManager.setPersistenceReady(false);
+  } catch {
     return getFirestore(app, firebaseConfig.firestoreDatabaseId);
   }
 }
 
-export const db = initPersistentDb();
+export const db = initDb();
 export const auth = getAuth(app);
 export const functions = getFunctions(app, 'us-central1');
 
@@ -66,7 +82,52 @@ syncManager.registerNetworkController({
   waitForSync: () => waitForPendingWrites(db),
 });
 
+const activeFirestoreUnsubs = new Set<() => void>();
+let signingOutInProgress = false;
+let firestoreAssertionTripped = false;
+
+export function isFirestoreInternalAssertion(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    msg.includes('INTERNAL ASSERTION FAILED') ||
+    msg.includes('(ID: b815)') ||
+    msg.includes('(ID: ca9)')
+  );
+}
+
+export function isSigningOut(): boolean {
+  return signingOutInProgress;
+}
+
+export function trackFirestoreListener(unsub: () => void): () => void {
+  let called = false;
+  const safeUnsub = () => {
+    if (called) return;
+    called = true;
+    activeFirestoreUnsubs.delete(safeUnsub);
+    try {
+      unsub();
+    } catch (err) {
+      if (isFirestoreInternalAssertion(err)) {
+        firestoreAssertionTripped = true;
+      }
+      console.warn('Suppressed Firestore listener unsubscribe error:', err);
+    }
+  };
+  activeFirestoreUnsubs.add(safeUnsub);
+  return safeUnsub;
+}
+
+export function drainFirestoreListeners(): void {
+  const list = Array.from(activeFirestoreUnsubs);
+  activeFirestoreUnsubs.clear();
+  for (const unsub of list) {
+    unsub();
+  }
+}
+
 onSnapshotsInSync(db, () => {
+  if (signingOutInProgress || !auth.currentUser) return;
   syncManager.recordSnapshotsInSync();
 });
 
@@ -101,8 +162,42 @@ export async function completeGoogleRedirectSignIn() {
   }
 }
 
+export function clearTwoFactorSessionFlags(): void {
+  try {
+    for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith('akt_ass_2fa_ok_')) {
+        sessionStorage.removeItem(k);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export async function logOut() {
-  return signOut(auth);
+  if (signingOutInProgress) return;
+  signingOutInProgress = true;
+  clearTwoFactorSessionFlags();
+  try {
+    // Unsubscribe all active Firestore onSnapshot listeners BEFORE revoking the auth token
+    // so Firestore 13.5.0 does not hit internal assertion ca9/b815 on mid-stream credential loss.
+    drainFirestoreListeners();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await signOut(auth);
+  } catch (err) {
+    if (isFirestoreInternalAssertion(err)) {
+      firestoreAssertionTripped = true;
+    }
+    throw err;
+  } finally {
+    signingOutInProgress = false;
+    // Once a Firestore SDK instance trips an internal assertion, it cannot be safely reused;
+    // reload cleanly so the user lands directly on a fresh Sign-In screen.
+    if (firestoreAssertionTripped && typeof window !== 'undefined') {
+      window.location.replace(window.location.pathname);
+    }
+  }
 }
 
 /**

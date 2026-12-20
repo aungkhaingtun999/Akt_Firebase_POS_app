@@ -26,7 +26,7 @@ export function ReceiptModal({ sale, store, onClose }: ReceiptModalProps) {
         payAccount?.accountName,
         payAccount?.accountNo,
       )
-    : `NEXORA_INV:${sale.invoiceNo}|TOTAL:${sale.total}|DATE:${sale.saleDate}`;
+    : `AKT_A_SS_INV:${sale.invoiceNo}|TOTAL:${sale.total}|DATE:${sale.saleDate}`;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">

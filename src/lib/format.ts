@@ -83,7 +83,7 @@ export function buildPaymentQrPayload(
   accountNo?: string,
 ): string {
   return [
-    `NEXORA_PAY:${method.toUpperCase()}`,
+    `AKT_A_SS_PAY:${method.toUpperCase()}`,
     `MERCHANT:${shopName}`,
     `ACC_NAME:${accountName || shopName}`,
     `ACC_NO:${accountNo || 'UNSET'}`,

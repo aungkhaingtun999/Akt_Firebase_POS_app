@@ -48,7 +48,7 @@ export function PWAInstallButton() {
               </div>
               <p className="text-xs text-slate-600 leading-relaxed">
                 Tap the <strong>Share</strong> button in Safari, then choose{' '}
-                <strong>Add to Home Screen</strong> to launch NEXORA as a standalone app.
+                <strong>Add to Home Screen</strong> to launch Akt_A_SS as a standalone app.
               </p>
               <button
                 onClick={() => setShowIOSGuide(false)}

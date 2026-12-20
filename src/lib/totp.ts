@@ -53,7 +53,7 @@ export function buildOtpAuthUri(params: {
   accountEmail: string;
   issuer?: string;
 }): string {
-  const issuer = params.issuer ?? 'NEXORA ERP';
+  const issuer = params.issuer ?? 'Akt_A_SS ERP';
   const label = encodeURIComponent(`${issuer}:${params.accountEmail}`);
   const encIssuer = encodeURIComponent(issuer);
   return `otpauth://totp/${label}?secret=${params.secret}&issuer=${encIssuer}&algorithm=SHA1&digits=6&period=30`;
@@ -106,7 +106,7 @@ export async function verifyTotpCode(
   secretBase32: string,
   token: string,
   periodSec = 30,
-  windowSteps = 1,
+  windowSteps = 2,
 ): Promise<boolean> {
   const clean = token.replace(/\s+/g, '');
   if (!/^\d{6}$/.test(clean) || !secretBase32) return false;

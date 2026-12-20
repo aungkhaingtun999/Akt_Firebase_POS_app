@@ -68,28 +68,24 @@ service cloud.firestore {
         );
     }
 
-    function isLicensedTenantOwner(storeId) {
-      return hasAuthEmail()
-        && exists(licensePath(storeId))
-        && get(licensePath(storeId)).data.ownerEmail == authEmailLower()
+    function canPlatformAdminPurgeStore(storeId) {
+      return isPlatformAdmin()
         && (
-          (
-            get(licensePath(storeId)).data.plan in ['starter', 'business', 'enterprise']
-            && get(licensePath(storeId)).data.status == 'active'
-            && get(licensePath(storeId)).data.monthlyFee > 0
-          )
-          || (
-            get(licensePath(storeId)).data.plan == 'trial'
-            && get(licensePath(storeId)).data.status == 'trial'
-            && get(licensePath(storeId)).data.monthlyFee == 0
-          )
-        )
-        && get(licensePath(storeId)).data.expiresAtMs > request.time.toMillis();
+          !exists(licensePath(storeId))
+          || get(licensePath(storeId)).data.plan == 'trial'
+          || get(licensePath(storeId)).data.status == 'trial'
+        );
     }
 
     function isStoreOwner(storeId) {
-      return isVerified()
-        && (request.auth.uid == storeId || isLicensedTenantOwner(storeId));
+      return isVerified() && (
+        request.auth.uid == storeId
+        || (
+          hasAuthEmail()
+          && exists(licensePath(storeId))
+          && get(licensePath(storeId)).data.ownerEmail == authEmailLower()
+        )
+      );
     }
 
     function memberPath(storeId) {
@@ -199,9 +195,7 @@ service cloud.firestore {
 
     function isValidTenantLicense(data, storeId) {
       return data.keys().hasAll(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['storeId', 'ownerEmail', 'ownerEmailNormalized', 'ownerEmailLockId', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
-        && (!('ownerEmailNormalized' in data) || (data.ownerEmailNormalized is string && data.ownerEmailNormalized == data.ownerEmail.lower()))
-        && (!('ownerEmailLockId' in data) || (data.ownerEmailLockId is string && data.ownerEmailLockId.size() >= 6 && data.ownerEmailLockId.size() <= 240 && data.ownerEmailLockId.matches('[a-f0-9]+')))
+        && data.keys().hasOnly(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
         && data.storeId == storeId
         && isValidId(data.storeId)
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120
@@ -246,6 +240,16 @@ service cloud.firestore {
         && (!('assignedPlan' in data) || data.assignedPlan in ['trial', 'starter', 'business', 'enterprise'])
         && (!('assignedStoreId' in data) || isValidId(data.assignedStoreId))
         && optStr(data, 'note', 240)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTenantEmail(data) {
+      return data.keys().hasAll(['storeId', 'ownerEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'ownerEmail', 'createdAt', 'updatedAt'])
+        && isValidId(data.storeId)
+        && data.ownerEmail is string && data.ownerEmail.size() >= 5 && data.ownerEmail.size() <= 120
+        && data.ownerEmail.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -520,9 +524,9 @@ service cloud.firestore {
     match /storeInvites/{inviteId} {
       allow get: if isValidId(inviteId)
         && hasAuthEmail()
-        && (existing().ownerId == request.auth.uid || existing().email == authEmailLower());
+        && (existing().ownerId == request.auth.uid || existing().email == authEmailLower() || isPlatformAdmin());
       allow list: if hasAuthEmail()
-        && (existing().ownerId == request.auth.uid || existing().email == authEmailLower());
+        && (existing().ownerId == request.auth.uid || existing().email == authEmailLower() || isPlatformAdmin());
       allow create: if isValidId(inviteId)
         && isValidStoreInvite(incoming())
         && isStoreOwnerOrAdmin(incoming().storeId)
@@ -544,70 +548,80 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'role', 'status', 'updatedAt']);
       allow delete: if isValidId(inviteId)
-        && isStoreOwnerOrAdmin(existing().storeId)
-        && isTenantSyncAuthorized(existing().storeId)
-        && (existing().role != 'admin' || isStoreWriter(existing().storeId));
+        && (
+          (
+            isStoreOwnerOrAdmin(existing().storeId)
+            && isTenantSyncAuthorized(existing().storeId)
+            && (existing().role != 'admin' || isStoreWriter(existing().storeId))
+          )
+          || canPlatformAdminPurgeStore(existing().storeId)
+        );
     }
 
     // SaaS Rental Tenant Licenses (Landlord super-admin controls all upgrades/renewals/suspensions)
     match /tenantLicenses/{storeId} {
-      allow get: if isValidId(storeId)
-        && (
-          isPlatformAdmin()
-          || (hasAuthEmail() && existing().ownerEmail == authEmailLower())
-          || isStoreMember(storeId)
-        );
+      allow get: if isValidId(storeId) && (isPlatformAdmin() || isStoreMember(storeId));
       allow list: if isPlatformAdmin() || (hasAuthEmail() && existing().ownerEmail == authEmailLower());
       allow create: if isValidId(storeId)
         && isValidTenantLicense(incoming(), storeId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
-          (
-            isPlatformAdmin()
-            && ('ownerEmailLockId' in incoming())
-            && existsAfter(/databases/$(database)/documents/tenantLicenseEmailLocks/$(incoming().ownerEmailLockId))
-            && getAfter(/databases/$(database)/documents/tenantLicenseEmailLocks/$(incoming().ownerEmailLockId)).data.ownerEmail == incoming().ownerEmail
-            && getAfter(/databases/$(database)/documents/tenantLicenseEmailLocks/$(incoming().ownerEmailLockId)).data.storeId == storeId
+          isPlatformAdmin()
+          || (
+            isStoreOwner(storeId)
+            && incoming().plan == 'trial'
+            && incoming().status == 'trial'
+            && incoming().monthlyFee == 0
+            && incoming().maxProducts <= 200
+            && incoming().maxUsers <= 3
+            && (!('syncEnabled' in incoming()) || incoming().syncEnabled == false)
+            && incoming().expiresAtMs <= request.time.toMillis() + 1296000000
           )
-
         );
       allow update: if isValidTenantLicense(incoming(), storeId)
         && isValidId(storeId)
         && isPlatformAdmin()
         && incoming().storeId == existing().storeId
-        && incoming().ownerEmail == existing().ownerEmail
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
       allow delete: if isValidId(storeId) && isPlatformAdmin();
     }
 
-    // Atomic one-license-per-normalized-email lock. Created in the same
-    // Firestore transaction as its tenant license; never mutable or deletable.
-    match /tenantLicenseEmailLocks/{emailLockId} {
-      allow get, list: if isPlatformAdmin();
-      allow create: if isPlatformAdmin()
-        && emailLockId.size() >= 6
-        && emailLockId.size() <= 240
-        && emailLockId.matches('[a-f0-9]+')
-        && incoming().keys().hasOnly(['ownerEmail', 'storeId', 'createdAt'])
-        && incoming().ownerEmail is string
-        && incoming().ownerEmail.size() >= 3
-        && incoming().ownerEmail.size() <= 120
-        && incoming().storeId is string
-        && isValidId(incoming().storeId)
+    // Unique Email -> Tenant Store lock index (guarantees max 1 tenant per email)
+    match /tenantEmails/{emailKey} {
+      allow get: if isValidId(emailKey) && (isPlatformAdmin() || (hasAuthEmail() && emailKey == authEmailKey()));
+      allow list: if isPlatformAdmin();
+      allow create: if isValidId(emailKey)
+        && isValidTenantEmail(incoming())
         && incoming().createdAt == request.time
-        && existsAfter(/databases/$(database)/documents/tenantLicenses/$(incoming().storeId))
-        && getAfter(/databases/$(database)/documents/tenantLicenses/$(incoming().storeId)).data.ownerEmail == incoming().ownerEmail
-        && getAfter(/databases/$(database)/documents/tenantLicenses/$(incoming().storeId)).data.ownerEmailLockId == emailLockId;
-      allow update, delete: if false;
+        && incoming().updatedAt == request.time
+        && (
+          isPlatformAdmin()
+          || (
+            hasAuthEmail()
+            && emailKey == authEmailKey()
+            && incoming().ownerEmail == authEmailLower()
+            && incoming().storeId == request.auth.uid
+          )
+        );
+      allow update: if false;
+      allow delete: if isValidId(emailKey) && isPlatformAdmin();
     }
 
     // Immutable SaaS Rental Payment Ledger
     match /tenantPayments/{paymentId} {
-      allow get: if isValidId(paymentId) && isVerified() && (isPlatformAdmin() || existing().storeId == request.auth.uid);
-      allow list: if isVerified() && (isPlatformAdmin() || existing().storeId == request.auth.uid);
+      allow get: if isValidId(paymentId) && isVerified() && (
+        isPlatformAdmin()
+        || existing().storeId == request.auth.uid
+        || (hasAuthEmail() && existing().ownerEmail == authEmailLower())
+      );
+      allow list: if isVerified() && (
+        isPlatformAdmin()
+        || existing().storeId == request.auth.uid
+        || (hasAuthEmail() && existing().ownerEmail == authEmailLower())
+      );
       allow create: if isValidId(paymentId)
         && isValidTenantPayment(incoming())
         && isPlatformAdmin()
@@ -690,7 +704,7 @@ service cloud.firestore {
           || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['lockEnabled', 'updatedAt']))
           || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sampleSeeded', 'updatedAt']))
         );
-      allow delete: if false;
+      allow delete: if isValidId(storeId) && canPlatformAdminPurgeStore(storeId);
 
       // Store Members / RBAC Staff Control
       match /members/{memberId} {
@@ -717,9 +731,14 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'role', 'status', 'permissions', 'maxDiscountPct', 'assignedWarehouseId', 'pinHash', 'pinSalt', 'note', 'updatedAt']);
         allow delete: if isValidId(memberId)
-          && isStoreOwnerOrAdmin(storeId)
-          && isTenantSyncAuthorized(storeId)
-          && (existing().role != 'admin' || isStoreWriter(storeId));
+          && (
+            (
+              isStoreOwnerOrAdmin(storeId)
+              && isTenantSyncAuthorized(storeId)
+              && (existing().role != 'admin' || isStoreWriter(storeId))
+            )
+            || canPlatformAdminPurgeStore(storeId)
+          );
       }
 
       // Categories
@@ -740,7 +759,8 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameMm', 'updatedAt']);
-        allow delete: if isValidId(categoryId) && isManagerUp(storeId) && isTenantSyncAuthorized(storeId);
+        allow delete: if isValidId(categoryId)
+          && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
       }
 
       // Warehouses
@@ -761,7 +781,8 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'location', 'isDefault', 'updatedAt']);
-        allow delete: if isValidId(warehouseId) && isStoreOwnerOrAdmin(storeId) && isTenantSyncAuthorized(storeId);
+        allow delete: if isValidId(warehouseId)
+          && ((isStoreOwnerOrAdmin(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
       }
 
       // Products
@@ -786,7 +807,8 @@ service cloud.firestore {
             || (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'updatedAt']))
             || ((canManageStock(storeId) || canSell(storeId)) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt']))
           );
-        allow delete: if isValidId(productId) && isManagerUp(storeId) && isTenantSyncAuthorized(storeId);
+        allow delete: if isValidId(productId)
+          && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
       }
 
       // FIFO Cost Lots
@@ -809,7 +831,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['qtyRemaining', 'updatedAt']);
-        allow delete: if false;
+        allow delete: if isValidId(lotId) && canPlatformAdminPurgeStore(storeId);
       }
 
       // Customers (PII strictly isolated to store members)
@@ -834,7 +856,8 @@ service cloud.firestore {
             || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalSpent', 'points', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'updatedAt'])
           );
-        allow delete: if isValidId(customerId) && isManagerUp(storeId) && isTenantSyncAuthorized(storeId);
+        allow delete: if isValidId(customerId)
+          && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
       }
 
       // Suppliers (PII strictly isolated to store members)
@@ -859,7 +882,8 @@ service cloud.firestore {
             || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalPurchased', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'updatedAt'])
           );
-        allow delete: if isValidId(supplierId) && isManagerUp(storeId) && isTenantSyncAuthorized(storeId);
+        allow delete: if isValidId(supplierId)
+          && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
       }
 
       // Sales invoices (terminal state locked once refunded)
@@ -886,7 +910,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'updatedAt']);
-        allow delete: if false;
+        allow delete: if isValidId(saleId) && canPlatformAdminPurgeStore(storeId);
       }
 
       // Purchase orders
@@ -913,7 +937,7 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount', 'paymentStatus', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           );
-        allow delete: if false;
+        allow delete: if isValidId(purchaseId) && canPlatformAdminPurgeStore(storeId);
       }
 
       // Refunds (immutable)
@@ -925,7 +949,8 @@ service cloud.firestore {
           && canSell(storeId)
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time;
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isValidId(refundId) && canPlatformAdminPurgeStore(storeId);
       }
 
       // Inventory Movements (immutable)
@@ -937,7 +962,8 @@ service cloud.firestore {
           && (canManageStock(storeId) || canSell(storeId))
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time;
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isValidId(movementId) && canPlatformAdminPurgeStore(storeId);
       }
 
       // Audit Logs (immutable; readable by managers/admins/owner)
@@ -950,7 +976,8 @@ service cloud.firestore {
           && !isPlatformAdmin()
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time;
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isValidId(logId) && canPlatformAdminPurgeStore(storeId);
       }
 
       // Pricing Engine Rules
@@ -971,7 +998,8 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'ruleType', 'scope', 'targetId', 'customerTier', 'minQty', 'discountType', 'discountValue', 'startDate', 'endDate', 'priority', 'isActive', 'updatedAt']);
-        allow delete: if isValidId(ruleId) && isManagerUp(storeId) && isTenantSyncAuthorized(storeId);
+        allow delete: if isValidId(ruleId)
+          && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
       }
 
       // Operating Expenses
@@ -992,7 +1020,8 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'amount', 'expenseDate', 'paymentMethod', 'note', 'updatedAt']);
-        allow delete: if isValidId(expenseId) && isManagerUp(storeId) && isTenantSyncAuthorized(storeId);
+        allow delete: if isValidId(expenseId)
+          && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
       }
 
       // Cash Register Shifts
@@ -1019,7 +1048,7 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['cashSalesTotal', 'expectedCash', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cashSalesTotal', 'expectedCash', 'actualCash', 'variance', 'closedAtMs', 'note', 'updatedAt'])
           );
-        allow delete: if false;
+        allow delete: if isValidId(shiftId) && canPlatformAdminPurgeStore(storeId);
       }
     }
   }

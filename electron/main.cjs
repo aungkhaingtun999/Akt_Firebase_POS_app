@@ -80,7 +80,7 @@ async function createWindow() {
     height: 860,
     minWidth: 960,
     minHeight: 640,
-    title: 'NEXORA ERP & POS',
+    title: 'Akt_A_SS ERP & POS',
     autoHideMenuBar: true,
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {

@@ -267,7 +267,7 @@ export function ReportsView({
     const rangeTag = `${dateBounds.from}_${dateBounds.to}`;
     if (tab === 'pnl') {
       exportToCsv(
-        `nexora_pnl_${rangeTag}.csv`,
+        `akt_a_ss_pnl_${rangeTag}.csv`,
         ['Metric', 'Amount'],
         [
           ['Gross Sales', pnl.grossSales],
@@ -286,7 +286,7 @@ export function ReportsView({
     }
     if (tab === 'daily') {
       exportToCsv(
-        `nexora_daily_${rangeTag}.csv`,
+        `akt_a_ss_daily_${rangeTag}.csv`,
         ['Date', 'Invoices', 'Net Revenue', 'FIFO COGS', 'Expenses', 'Net Profit'],
         dailySeries.map((d) => [d.date, d.invoices, d.revenue, d.cogs, d.expenses, d.netProfit]),
       );
@@ -294,7 +294,7 @@ export function ReportsView({
     }
     if (tab === 'products') {
       exportToCsv(
-        `nexora_product_performance_${rangeTag}.csv`,
+        `akt_a_ss_product_performance_${rangeTag}.csv`,
         ['SKU', 'Product', 'Qty Sold', 'Revenue', 'FIFO COGS', 'Gross Profit', 'Margin %'],
         productPerf.map((p) => [
           p.sku,
@@ -310,14 +310,14 @@ export function ReportsView({
     }
     if (tab === 'payments') {
       exportToCsv(
-        `nexora_payments_${rangeTag}.csv`,
+        `akt_a_ss_payments_${rangeTag}.csv`,
         ['Payment Method', 'Invoices', 'Total'],
         paymentBreakdown.map((p) => [p.label, p.count, p.total]),
       );
       return;
     }
     exportToCsv(
-      `nexora_inventory_valuation_${todayIsoDate()}.csv`,
+      `akt_a_ss_inventory_valuation_${todayIsoDate()}.csv`,
       ['SKU', 'Product', 'On Hand (FIFO)', 'Avg Unit Cost', 'Inventory Value'],
       inventoryMetrics.valuationRows.map((r) => [r.sku, r.name, r.units, Math.round(r.avgCost), Math.round(r.value)]),
     );

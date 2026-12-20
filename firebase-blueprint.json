@@ -354,6 +354,18 @@
       },
       "required": ["storeId", "ownerEmail", "storeName", "plan", "status", "monthlyFee", "maxProducts", "maxUsers", "expiresAtMs", "createdAt", "updatedAt"]
     },
+    "TenantEmail": {
+      "title": "TenantEmail",
+      "description": "Deterministic email-keyed index guaranteeing one tenant license per Google email address.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerEmail": { "type": "string", "minLength": 5, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "ownerEmail", "createdAt", "updatedAt"]
+    },
     "TenantPayment": {
       "title": "TenantPayment",
       "description": "Immutable rental subscription payment and renewal receipt recorded by the platform admin.",
@@ -445,6 +457,7 @@
     "/stores/{storeId}/members/{memberId}": { "schema": { "$ref": "#/entities/StoreMember" }, "description": "Store team members, RBAC roles, permissions, and operator PINs (PII isolated to owner/admins/self)." },
     "/storeInvites/{inviteId}": { "schema": { "$ref": "#/entities/StoreInvite" }, "description": "Scoped store access pointers queried strictly by own verified email or store ownerId." },
     "/tenantLicenses/{storeId}": { "schema": { "$ref": "#/entities/TenantLicense" }, "description": "SaaS rental license & subscription status per store." },
+    "/tenantEmails/{emailKey}": { "schema": { "$ref": "#/entities/TenantEmail" }, "description": "Unique email-to-store lock index preventing duplicate tenants per email." },
     "/tenantPayments/{paymentId}": { "schema": { "$ref": "#/entities/TenantPayment" }, "description": "Immutable rental renewal payment ledger." },
     "/signupRequests/{requestId}": { "schema": { "$ref": "#/entities/SignupRequest" }, "description": "Public store sign-up requests (write-only create, admin-only read/update/delete)." },
     "/ownerSecurity/{ownerUid}": { "schema": { "$ref": "#/entities/OwnerSecurity" }, "description": "Private owner-only TOTP 2FA configuration and recovery code hashes." },

@@ -140,8 +140,16 @@ export function OwnerTwoFactorGate({
         return;
       }
 
-      await resetTwoFactorFailures(ownerUid);
+      if ((securityConfig.failedAttempts ?? 0) > 0 || (securityConfig.lockUntilMs ?? 0) > 0 || failedAttempts > 0 || lockUntilMs > 0) {
+        void resetTwoFactorFailures(ownerUid);
+      }
       onVerified({ ...securityConfig, failedAttempts: 0, lockUntilMs: 0 });
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `Verification failed: ${err.message}`
+          : 'Could not verify code right now. Please try again or use a recovery code.',
+      );
     } finally {
       setBusy(false);
     }
@@ -248,7 +256,7 @@ export function OwnerTwoFactorGate({
                   <p className="text-slate-500 mt-0.5 leading-relaxed">
                     {isMy
                       ? 'ဖုန်းရှိ Google Authenticator သို့မဟုတ် Authy app ဖြင့် QR code ကို scan ဖတ်ပါ။'
-                      : 'Add NEXORA ERP in your authenticator app. All keys remain encrypted/private to your owner UID.'}
+                      : 'Add Akt_A_SS ERP in your authenticator app. All keys remain encrypted/private to your owner UID.'}
                   </p>
                 </div>
 

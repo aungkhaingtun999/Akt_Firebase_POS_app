@@ -9,6 +9,8 @@ import {
   Copy,
   DatabaseBackup,
   Download,
+  Eraser,
+  FileSearch,
   Pencil,
   Plus,
   RefreshCw,
@@ -18,13 +20,14 @@ import {
   X,
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
-import { countDuplicateRequestEmails, normalizeTenantEmail } from '../lib/tenantEmail.js';
 import {
   buildAllTenantsBackupFilename,
   buildTenantBackupFilename,
   downloadJsonBackup,
   exportAllTenantsBackup,
   exportSingleTenantBackup,
+  isAllTenantsBackup,
+  type AllTenantsBackupSnapshot,
   type BackupProgress,
 } from '../services/backupService';
 import {
@@ -42,8 +45,10 @@ import {
   getEffectiveLicenseStatus,
 } from '../lib/saas';
 import {
+  DuplicateTenantEmailError,
   deleteSignupRequest,
   deleteTenantLicense,
+  purgeTenantStoreData,
   renewTenantLicense,
   saveTenantLicense,
   setTenantStatus,
@@ -119,6 +124,10 @@ export function SaasAdminView({
   const [backingUpAll, setBackingUpAll] = useState(false);
   const [backingUpStoreId, setBackingUpStoreId] = useState<string | null>(null);
   const [backupProgress, setBackupProgress] = useState<BackupProgress | null>(null);
+  const [purgingStoreId, setPurgingStoreId] = useState<string | null>(null);
+  const [purgeProgress, setPurgeProgress] = useState<BackupProgress | null>(null);
+  const [inspectedMaster, setInspectedMaster] = useState<AllTenantsBackupSnapshot | null>(null);
+  const [inspectFilter, setInspectFilter] = useState('');
   const [lastBackupSummary, setLastBackupSummary] = useState<{
     at: string;
     label: string;
@@ -181,6 +190,37 @@ export function SaasAdminView({
     return { total: licenses.length, activePaid, trial, expiringSoon, blocked, syncAllowed, pendingRequests, mrr, collectedTotal };
   }, [licenses, payments, signupRequests]);
 
+  const duplicateRequestEmails = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of signupRequests) {
+      const key = r.ownerEmail.trim().toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [email, count] of counts.entries()) {
+      if (count > 1) dups.add(email);
+    }
+    return dups;
+  }, [signupRequests]);
+
+  const existingLicenseByEmail = useMemo(() => {
+    const map = new Map<string, TenantLicense>();
+    for (const lic of licenses) {
+      const key = lic.ownerEmail.trim().toLowerCase();
+      if (key && !map.has(key)) map.set(key, lic);
+    }
+    return map;
+  }, [licenses]);
+
+  const conflictingTenant = useMemo(() => {
+    const key = ownerEmail.trim().toLowerCase();
+    if (!key) return null;
+    const found = existingLicenseByEmail.get(key);
+    if (!found) return null;
+    if (editing && found.storeId === editing.storeId) return null;
+    return found;
+  }, [ownerEmail, existingLicenseByEmail, editing]);
+
   const filteredRequests = useMemo(() => {
     const q = search.trim().toLowerCase();
     return signupRequests.filter((r) => {
@@ -193,16 +233,6 @@ export function SaasAdminView({
       );
     });
   }, [signupRequests, requestFilter, search]);
-
-  const duplicateRequestEmails = useMemo(
-    () => countDuplicateRequestEmails(signupRequests),
-    [signupRequests],
-  );
-
-  const duplicateRequestEmailCount = useMemo(
-    () => [...duplicateRequestEmails.values()].filter((count) => count > 1).length,
-    [duplicateRequestEmails],
-  );
 
   const filteredLicenses = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -244,25 +274,13 @@ export function SaasAdminView({
   };
 
   const openApproveRequestModal = (req: SignupRequest, presetPlan: SubscriptionPlan = 'trial') => {
-    const normalizedEmail = normalizeTenantEmail(req.ownerEmail);
-    const existingLicense = licenses.find(
-      (license) => normalizeTenantEmail(license.ownerEmail) === normalizedEmail,
-    );
-    const alreadyApprovedRequest = signupRequests.find(
-      (request) =>
-        request.id !== req.id &&
-        normalizeTenantEmail(request.ownerEmail) === normalizedEmail &&
-        request.status === 'approved',
-    );
-    if (existingLicense || alreadyApprovedRequest) {
+    const existing = existingLicenseByEmail.get(req.ownerEmail.trim().toLowerCase());
+    if (existing) {
       setErrorMsg(
-        existingLicense
-          ? `Cannot approve: ${normalizedEmail} already has a tenant license (${existingLicense.storeId}).`
-          : `Cannot approve: ${normalizedEmail} already has an approved sign-up request.`,
+        `Duplicate tenant blocked: ${req.ownerEmail} already belongs to "${existing.storeName}" (${existing.storeId}).`,
       );
       return;
     }
-    setErrorMsg('');
     setEditing(null);
     setApprovingRequest(req);
     setStoreId(generateStoreId());
@@ -375,32 +393,13 @@ export function SaasAdminView({
   const handleSaveLicense = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!storeId.trim() || !ownerEmail.trim() || !storeName.trim()) return;
-
-    const normalizedEmail = normalizeTenantEmail(ownerEmail);
-    if (!editing) {
-      const existingLicense = licenses.find(
-        (license) =>
-          license.storeId !== storeId.trim() &&
-          normalizeTenantEmail(license.ownerEmail) === normalizedEmail,
+    const normalizedEmail = ownerEmail.trim().toLowerCase();
+    if (conflictingTenant) {
+      setErrorMsg(
+        `Duplicate tenant blocked: ${normalizedEmail} is already registered under "${conflictingTenant.storeName}" (${conflictingTenant.storeId}). One email cannot have two tenants.`,
       );
-      const alreadyApprovedRequest = approvingRequest
-        ? signupRequests.find(
-            (request) =>
-              request.id !== approvingRequest.id &&
-              normalizeTenantEmail(request.ownerEmail) === normalizedEmail &&
-              request.status === 'approved',
-          )
-        : undefined;
-      if (existingLicense || alreadyApprovedRequest) {
-        setErrorMsg(
-          existingLicense
-            ? `Blocked: ${normalizedEmail} already has a tenant license (${existingLicense.storeId}). One Gmail can only have one tenant authorization.`
-            : `Blocked: ${normalizedEmail} already has an approved sign-up request.`,
-        );
-        return;
-      }
+      return;
     }
-
     const expMs = new Date(`${expiryDate}T23:59:59`).getTime();
     const safeExpMs = Number.isFinite(expMs) ? expMs : Date.now() + 30 * 86400000;
 
@@ -426,8 +425,9 @@ export function SaasAdminView({
     try {
       await saveTenantLicense({
         isEdit: Boolean(editing),
+        previousOwnerEmail: editing?.ownerEmail,
         storeId,
-        ownerEmail,
+        ownerEmail: normalizedEmail,
         storeName,
         plan,
         status,
@@ -458,12 +458,12 @@ export function SaasAdminView({
             ? `Approved ${storeName} on ${SAAS_PLANS[plan].label} (${storeId.trim()}).`
             : `Created tenant license for ${storeName}.`,
       );
-    } catch (error) {
-      setErrorMsg(
-        error instanceof Error
-          ? error.message
-          : 'Failed to save tenant license. Verify Store ID format (alphanumeric/underscore/dash).',
-      );
+    } catch (err) {
+      if (err instanceof DuplicateTenantEmailError) {
+        setErrorMsg(err.message);
+      } else {
+        setErrorMsg('Failed to save tenant license. Verify Store ID format (alphanumeric/underscore/dash).');
+      }
     } finally {
       setSaving(false);
     }
@@ -581,7 +581,7 @@ export function SaasAdminView({
     });
     if (!check.confirmed) return;
     try {
-      await deleteTenantLicense(lic.storeId);
+      await deleteTenantLicense(lic.storeId, lic.ownerEmail);
       setFeedback(`Removed license record for ${lic.storeName}.`);
     } catch {
       setErrorMsg('Could not remove license record.');
@@ -605,21 +605,21 @@ export function SaasAdminView({
     }
     const check = await confirmAction({
       severity: 'warning',
-      title: `Backup All Tenants (${licenses.length} Stores)`,
-      description: 'Downloads a single master JSON backup containing all tenant licenses, rental payments, owner change logs, and every tenant store’s full ERP data (credential hashes excluded).',
-      target: `All ${licenses.length} Tenant Stores`,
+      title: `Backup All Tenants (${licenses.length}+ Stores)`,
+      description: 'Downloads a complete master JSON backup directly from Firestore (no record limits) containing all tenant licenses, rental payments, sign-up requests, email locks, staff invites, owner audit logs, and every tenant store’s profile + all 15 ERP collections (credential hashes excluded).',
+      target: `All Tenant Stores & Platform Records`,
       action: 'SAAS_BACKUP_ALL_TENANTS',
       entity: 'platformBackup',
       beforeAfter: `tenants=${licenses.length}, payments=${payments.length}`,
-      confirmLabel: 'Start Full Backup',
-      commentPlaceholder: 'e.g. Weekly platform-wide backup snapshot',
+      confirmLabel: 'Start Complete Backup',
+      commentPlaceholder: 'e.g. Full weekly platform-wide backup snapshot',
     });
     if (!check.confirmed) return;
 
     setBackingUpAll(true);
     setErrorMsg('');
     setFeedback('');
-    setBackupProgress({ current: 0, total: licenses.length, label: 'Starting backup...', percent: 2 });
+    setBackupProgress({ current: 0, total: licenses.length + 2, label: 'Starting complete platform backup...', percent: 2 });
     try {
       const snapshot = await exportAllTenantsBackup({
         licenses,
@@ -628,21 +628,46 @@ export function SaasAdminView({
         onProgress: setBackupProgress,
       });
       downloadJsonBackup(buildAllTenantsBackupFilename(), snapshot);
+      const s = snapshot.summary;
       setLastBackupSummary({
         at: new Date().toLocaleTimeString(),
-        label: `${snapshot.summary.tenantCount} tenants · ${snapshot.summary.totalRecords.toLocaleString()} records · ${snapshot.summary.totalPayments} payments`,
-        warnings: snapshot.summary.warningsCount,
+        label: `${s.tenantCount} tenants · ${s.totalRecords.toLocaleString()} records · ${s.totalPayments} payments · ${s.totalSignupRequests ?? 0} sign-ups · ${s.totalTenantEmails ?? 0} locks · ${s.totalStoreInvites ?? 0} invites · ${s.totalChangeLogs} logs`,
+        warnings: s.warningsCount,
       });
       setFeedback(
-        snapshot.summary.warningsCount > 0
-          ? `Master backup downloaded (${snapshot.summary.tenantCount} tenants, ${snapshot.summary.totalRecords.toLocaleString()} records) with ${snapshot.summary.warningsCount} warning(s) noted inside file.`
-          : `Master backup downloaded: ${snapshot.summary.tenantCount} tenants, ${snapshot.summary.totalRecords.toLocaleString()} records, ${snapshot.summary.totalPayments} payments.`,
+        s.warningsCount > 0
+          ? `Complete master backup downloaded (${s.tenantCount} tenants, ${s.totalRecords.toLocaleString()} records) with ${s.warningsCount} warning(s) noted inside file.`
+          : `Complete master backup downloaded: ${s.tenantCount} tenants, ${s.totalRecords.toLocaleString()} ERP records, ${s.totalPayments} payments, ${s.totalSignupRequests ?? 0} sign-ups, ${s.totalTenantEmails ?? 0} email locks, ${s.totalStoreInvites ?? 0} invites, and ${s.totalChangeLogs} audit logs.`,
       );
     } catch {
       setErrorMsg('Platform-wide backup failed. Please verify connection and try again.');
     } finally {
       setBackingUpAll(false);
       setBackupProgress(null);
+    }
+  };
+
+  const handleInspectMasterFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorMsg('');
+    try {
+      const parsed = JSON.parse(await file.text()) as unknown;
+      if (!isAllTenantsBackup(parsed)) {
+        setErrorMsg('Selected file is not a valid ALL_TENANTS platform master backup (.json).');
+        setInspectedMaster(null);
+        return;
+      }
+      setInspectedMaster(parsed);
+      setInspectFilter('');
+      setFeedback(
+        `Loaded master backup (${parsed.summary?.tenantCount ?? parsed.tenants.length} tenants). You can extract any individual store backup below.`,
+      );
+    } catch {
+      setErrorMsg('Could not parse backup JSON file.');
+      setInspectedMaster(null);
+    } finally {
+      e.target.value = '';
     }
   };
 
@@ -656,15 +681,64 @@ export function SaasAdminView({
         ownerEmail: lic.ownerEmail,
         plan: lic.plan,
         status: lic.status,
+        isPlatformAdmin: true,
       });
       downloadJsonBackup(buildTenantBackupFilename(lic.storeName), snapshot);
       setFeedback(
-        `Downloaded backup for ${lic.storeName} (${snapshot.totalRecords.toLocaleString()} records across all 15 collections).`,
+        `Downloaded complete backup for ${lic.storeName} (${snapshot.totalRecords.toLocaleString()} records across all 15 collections${
+          snapshot.payments?.length ? `, ${snapshot.payments.length} payment(s)` : ''
+        }${snapshot.storeInvites?.length ? `, ${snapshot.storeInvites.length} invite(s)` : ''}).`,
       );
     } catch {
       setErrorMsg(`Could not back up ${lic.storeName}.`);
     } finally {
       setBackingUpStoreId(null);
+    }
+  };
+
+  const handlePurgeTrialData = async (lic: TenantLicense) => {
+    if (lic.plan !== 'trial' && lic.status !== 'trial') {
+      setErrorMsg('Cloud data purge is only allowed for Trial tenant stores.');
+      return;
+    }
+    const check = await confirmAction({
+      severity: 'critical',
+      title: `Delete Trial Cloud Data: ${lic.storeName}`,
+      description:
+        'Permanently deletes all cloud database records for this trial store across all 15 collections (products, sales, purchases, FIFO lots, customers, suppliers, inventory movements, audit logs, expenses, shifts, staff) and resets the store. Their trial license stays intact unless removed separately. Click the Backup (Download) button first if you want a saved copy.',
+      target: `${lic.storeName} (${lic.ownerEmail})`,
+      action: 'SAAS_PURGE_TRIAL_DATA',
+      entity: 'tenantStoreData',
+      storeId: lic.storeId,
+      beforeAfter: `plan=${lic.plan}, status=${lic.status} → CLOUD DATA CLEARED`,
+      requireKeyword: 'DELETE',
+      confirmLabel: 'Delete Trial Cloud Data',
+      commentPlaceholder: 'e.g. Cleaning up expired trial test data after backup',
+    });
+    if (!check.confirmed) return;
+
+    setPurgingStoreId(lic.storeId);
+    setErrorMsg('');
+    setFeedback('');
+    setPurgeProgress({ current: 0, total: 17, label: `Preparing cleanup for ${lic.storeName}...`, percent: 2 });
+    try {
+      const result = await purgeTenantStoreData(lic.storeId, setPurgeProgress);
+      if (result.errors.length > 0) {
+        setErrorMsg(
+          `Cleared ${result.deletedDocs.toLocaleString()} record(s) for ${lic.storeName}, with ${result.errors.length} issue(s): ${result.errors[0]}`,
+        );
+      } else if (result.deletedDocs === 0) {
+        setFeedback(`No cloud records found for ${lic.storeName}. Store database is already empty.`);
+      } else {
+        setFeedback(
+          `Deleted ${result.deletedDocs.toLocaleString()} cloud record(s) across ${result.collectionsCleared} collection(s)${result.storeDocDeleted ? ' and removed the root store document' : ''} for ${lic.storeName}.`,
+        );
+      }
+    } catch {
+      setErrorMsg(`Could not delete cloud data for ${lic.storeName}. Please verify permissions and retry.`);
+    } finally {
+      setPurgingStoreId(null);
+      setPurgeProgress(null);
     }
   };
 
@@ -755,12 +829,22 @@ export function SaasAdminView({
         <div className="flex flex-wrap items-center gap-2 pb-2">
           <button
             onClick={() => void handleBackupAllTenants()}
-            disabled={backingUpAll || licenses.length === 0}
+            disabled={backingUpAll}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg cursor-pointer"
           >
             <DatabaseBackup className="w-3.5 h-3.5" />
             <span>{backingUpAll ? 'Backing Up...' : 'Backup All Tenants'}</span>
           </button>
+          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 bg-white hover:bg-slate-50 rounded-lg cursor-pointer">
+            <FileSearch className="w-3.5 h-3.5 text-slate-600" />
+            <span>Extract from Backup</span>
+            <input
+              type="file"
+              accept=".json,application/json"
+              onChange={(e) => void handleInspectMasterFile(e)}
+              className="hidden"
+            />
+          </label>
           <button
             onClick={() => void handleCopySignupLink()}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 bg-white hover:bg-slate-50 rounded-lg cursor-pointer"
@@ -793,6 +877,21 @@ export function SaasAdminView({
         </div>
       )}
 
+      {purgeProgress && (
+        <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-rose-900">{purgeProgress.label}</span>
+            <span className="font-mono text-rose-700">{purgeProgress.percent}%</span>
+          </div>
+          <div className="w-full h-2 bg-rose-100 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-rose-600 transition-all duration-200"
+              style={{ width: `${purgeProgress.percent}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {lastBackupSummary && !backupProgress && (
         <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
           <span>
@@ -801,6 +900,101 @@ export function SaasAdminView({
           {lastBackupSummary.warnings > 0 && (
             <span className="text-amber-700 font-medium">{lastBackupSummary.warnings} warning(s)</span>
           )}
+        </div>
+      )}
+
+      {inspectedMaster && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden text-xs">
+          <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-semibold text-slate-900">
+                Master Backup Inspector (v{inspectedMaster.schemaVersion}) — {inspectedMaster.tenants.length} Tenant(s)
+              </div>
+              <div className="text-[11px] text-slate-500">
+                Exported {inspectedMaster.exportedAt} by {inspectedMaster.exportedBy} ·{' '}
+                {inspectedMaster.summary?.totalRecords?.toLocaleString() ?? 0} ERP records ·{' '}
+                {inspectedMaster.platform?.tenantPayments?.length ?? 0} payments ·{' '}
+                {inspectedMaster.platform?.signupRequests?.length ?? 0} sign-ups ·{' '}
+                {inspectedMaster.platform?.tenantEmails?.length ?? 0} email locks ·{' '}
+                {inspectedMaster.platform?.storeInvites?.length ?? 0} invites
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                value={inspectFilter}
+                onChange={(e) => setInspectFilter(e.target.value)}
+                placeholder="Filter tenant..."
+                className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => setInspectedMaster(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                title="Close inspector"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+          <div className="overflow-x-auto max-h-72 overflow-y-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 sticky top-0">
+                <tr>
+                  <th className="text-left px-4 py-2 font-medium">Store</th>
+                  <th className="text-left px-4 py-2 font-medium">Plan / Status</th>
+                  <th className="text-right px-4 py-2 font-medium">Products</th>
+                  <th className="text-right px-4 py-2 font-medium">Sales</th>
+                  <th className="text-right px-4 py-2 font-medium">Total Records</th>
+                  <th className="text-right px-4 py-2 font-medium">Extract</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {inspectedMaster.tenants
+                  .filter((t) => {
+                    const q = inspectFilter.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      t.storeName.toLowerCase().includes(q) ||
+                      (t.ownerEmail ?? '').toLowerCase().includes(q) ||
+                      t.storeId.toLowerCase().includes(q)
+                    );
+                  })
+                  .map((t) => (
+                    <tr key={t.storeId} className="hover:bg-slate-50">
+                      <td className="px-4 py-2">
+                        <div className="font-medium text-slate-900">{t.storeName}</div>
+                        <div className="text-[11px] font-mono text-slate-500">{t.ownerEmail || t.storeId}</div>
+                      </td>
+                      <td className="px-4 py-2 capitalize text-slate-600">
+                        {t.plan || '-'} / {t.status || '-'}
+                      </td>
+                      <td className="px-4 py-2 text-right font-mono tabular-nums text-slate-700">
+                        {t.counts?.products ?? t.data?.products?.length ?? 0}
+                      </td>
+                      <td className="px-4 py-2 text-right font-mono tabular-nums text-slate-700">
+                        {t.counts?.sales ?? t.data?.sales?.length ?? 0}
+                      </td>
+                      <td className="px-4 py-2 text-right font-mono tabular-nums font-medium text-slate-900">
+                        {(t.totalRecords ?? 0).toLocaleString()}
+                      </td>
+                      <td className="px-4 py-2 text-right">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            downloadJsonBackup(buildTenantBackupFilename(t.storeName), t);
+                            setFeedback(`Extracted standalone backup for ${t.storeName}.`);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded cursor-pointer"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>Tenant JSON</span>
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -833,6 +1027,11 @@ export function SaasAdminView({
               <option value="sync_allowed">Sync Allowed</option>
               <option value="sync_locked">Sync Locked</option>
             </select>
+            {metrics.trial > 0 && (
+              <span className="ml-auto text-[11px] text-slate-500">
+                Trial stores ({metrics.trial}): use <span className="font-semibold text-rose-700">Clear Data</span> in Actions to wipe cloud records.
+              </span>
+            )}
           </div>
 
           <div className="overflow-x-auto">
@@ -845,8 +1044,10 @@ export function SaasAdminView({
                   <th className="text-right px-4 py-2.5 font-medium">Limits (SKU / Staff)</th>
                   <th className="text-left px-4 py-2.5 font-medium">Expiry Date</th>
                   <th className="text-left px-4 py-2.5 font-medium">Status</th>
-                  <th className="text-left px-4 py-2.5 font-medium">Cloud Sync</th>
-                  <th className="text-right px-4 py-2.5 font-medium">Actions</th>
+                  <th className="text-left px-3 py-2.5 font-medium">Cloud Sync</th>
+                  <th className="text-right px-3 py-2.5 font-medium sticky right-0 z-10 bg-slate-50 border-l border-slate-200 whitespace-nowrap">
+                    Actions
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -861,8 +1062,9 @@ export function SaasAdminView({
                     const eff = getEffectiveLicenseStatus(lic);
                     const days = daysUntilExpiry(lic.expiresAtMs);
                     const isSyncOn = lic.syncEnabled === true;
+                    const isTrialTenant = lic.plan === 'trial' || lic.status === 'trial';
                     return (
-                      <tr key={lic.storeId} className="hover:bg-slate-50">
+                      <tr key={lic.storeId} className="group hover:bg-slate-50">
                         <td className="px-4 py-3">
                           <div className="font-medium text-slate-900">{lic.storeName}</div>
                           <div className="text-[11px] text-slate-500 font-mono">{lic.ownerEmail}</div>
@@ -925,16 +1127,27 @@ export function SaasAdminView({
                             <span>{isSyncOn ? 'Allowed' : 'Locked'}</span>
                           </button>
                         </td>
-                        <td className="px-4 py-3 text-right">
+                        <td className="px-3 py-3 text-right sticky right-0 z-10 bg-white group-hover:bg-slate-50 border-l border-slate-200 whitespace-nowrap">
                           <div className="inline-flex items-center gap-1">
                             <button
                               onClick={() => void handleBackupSingleTenant(lic)}
-                              disabled={backingUpStoreId === lic.storeId || backingUpAll}
+                              disabled={backingUpStoreId === lic.storeId || backingUpAll || purgingStoreId === lic.storeId}
                               title="Download this tenant's full backup (.json)"
                               className="p-1.5 text-slate-600 hover:text-teal-700 hover:bg-slate-100 disabled:opacity-40 rounded cursor-pointer"
                             >
                               <Download className="w-3.5 h-3.5" />
                             </button>
+                            {isTrialTenant && (
+                              <button
+                                onClick={() => void handlePurgeTrialData(lic)}
+                                disabled={purgingStoreId !== null || backingUpStoreId === lic.storeId || backingUpAll}
+                                title="Delete all cloud database data for this trial store"
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-700 bg-rose-50 border border-rose-200 hover:bg-rose-100 disabled:opacity-40 rounded cursor-pointer whitespace-nowrap"
+                              >
+                                <Eraser className="w-3 h-3 shrink-0" />
+                                <span>{purgingStoreId === lic.storeId ? 'Clearing...' : 'Clear Data'}</span>
+                              </button>
+                            )}
                             <button
                               onClick={() => openRenewModal(lic)}
                               title="Renew / Extend Subscription"
@@ -1018,13 +1231,6 @@ export function SaasAdminView({
             )}
           </div>
 
-          {duplicateRequestEmailCount > 0 && (
-            <div className="mx-4 mt-4 p-3 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 flex items-start gap-2.5">
-              <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
-              <div className="text-xs"><div className="font-semibold">Duplicate Gmail requests detected</div><p className="mt-1">{duplicateRequestEmailCount} email address(es) have submitted more than one sign-up request. Review the full request history before assigning a plan. Requests and existing tenant data have not been changed.</p></div>
-            </div>
-          )}
-
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
@@ -1046,11 +1252,11 @@ export function SaasAdminView({
                   </tr>
                 ) : (
                   filteredRequests.map((req) => {
-                    const normalizedEmail = normalizeTenantEmail(req.ownerEmail);
-                    const duplicateCount = duplicateRequestEmails.get(normalizedEmail) ?? 0;
-                    const isDuplicateEmail = duplicateCount > 1;
+                    const emailKey = req.ownerEmail.trim().toLowerCase();
+                    const isDupRequest = duplicateRequestEmails.has(emailKey);
+                    const existingLic = existingLicenseByEmail.get(emailKey);
                     return (
-                    <tr key={req.id} className={isDuplicateEmail ? 'bg-amber-50/60 hover:bg-amber-50' : 'hover:bg-slate-50'}>
+                    <tr key={req.id} className={isDupRequest ? 'bg-amber-50/40 hover:bg-amber-50/70' : 'hover:bg-slate-50'}>
                       <td className="px-4 py-3 text-slate-500 tabular-nums whitespace-nowrap">
                         {formatTimestamp(req.createdAt)}
                       </td>
@@ -1062,7 +1268,24 @@ export function SaasAdminView({
                           </div>
                         )}
                       </td>
-                      <td className="px-4 py-3 font-mono text-slate-700"><div>{req.ownerEmail}</div>{isDuplicateEmail && <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800"><AlertTriangle className="w-3 h-3" />Duplicate Gmail · {duplicateCount} requests</div>}</td>
+                      <td className="px-4 py-3">
+                        <div className="font-mono text-slate-700">{req.ownerEmail}</div>
+                        {(isDupRequest || (existingLic && req.status !== 'approved')) && (
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {isDupRequest && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-900 border border-amber-300 rounded">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                Duplicate Email
+                              </span>
+                            )}
+                            {existingLic && req.status !== 'approved' && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium bg-red-50 text-red-700 border border-red-200 rounded">
+                                Tenant Exists ({existingLic.storeName})
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </td>
                       <td className="px-4 py-3 font-mono text-slate-600">
                         {req.contactPhone || '—'}
                       </td>
@@ -1086,8 +1309,10 @@ export function SaasAdminView({
                             <>
                               <button
                                 type="button"
+                                disabled={Boolean(existingLic)}
+                                title={existingLic ? 'Email already has a tenant store' : 'Assign subscription plan'}
                                 onClick={() => openApproveRequestModal(req, 'trial')}
-                                className="px-2.5 py-1 text-[11px] font-medium text-white bg-teal-700 hover:bg-teal-800 rounded cursor-pointer whitespace-nowrap"
+                                className="px-2.5 py-1 text-[11px] font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 disabled:cursor-not-allowed rounded cursor-pointer whitespace-nowrap"
                               >
                                 Assign Plan
                               </button>
@@ -1113,7 +1338,7 @@ export function SaasAdminView({
                         </div>
                       </td>
                     </tr>
-                  )})
+                  );})
                 )}
               </tbody>
             </table>
@@ -1133,7 +1358,7 @@ export function SaasAdminView({
             <button
               onClick={() =>
                 exportToCsv(
-                  `nexora_rental_payments_${todayIsoDate()}.csv`,
+                  `akt_a_ss_rental_payments_${todayIsoDate()}.csv`,
                   ['Date', 'Store', 'Owner Email', 'Plan', 'Months', 'Amount', 'Method', 'Ref'],
                   payments.map((p) => [
                     formatTimestamp(p.createdAt),
@@ -1321,14 +1546,18 @@ export function SaasAdminView({
                 <input
                   required
                   type="email"
-                  disabled={Boolean(editing)}
                   value={ownerEmail}
                   onChange={(e) => setOwnerEmail(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono disabled:opacity-60"
+                  className={`w-full px-3 py-2 bg-slate-50 border rounded-lg font-mono ${
+                    conflictingTenant ? 'border-red-400 bg-red-50/40' : 'border-slate-200'
+                  }`}
                 />
-                {editing && (
-                  <p className="text-[11px] text-amber-700 mt-1">
-                    Owner email is locked after authorization. Changing it requires the reviewed recovery process.
+                {conflictingTenant && (
+                  <p className="text-[11px] text-red-700 mt-1 flex items-start gap-1 leading-snug">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      Already used by <strong>{conflictingTenant.storeName}</strong> ({conflictingTenant.storeId}). Duplicate tenants per email are blocked.
+                    </span>
                   </p>
                 )}
               </div>
@@ -1452,8 +1681,8 @@ export function SaasAdminView({
               </button>
               <button
                 type="submit"
-                disabled={saving}
-                className="px-4 py-2 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                disabled={saving || Boolean(conflictingTenant)}
+                className="px-4 py-2 font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 disabled:cursor-not-allowed rounded-lg cursor-pointer"
               >
                 {saving
                   ? 'Saving...'

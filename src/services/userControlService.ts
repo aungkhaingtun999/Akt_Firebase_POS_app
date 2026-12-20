@@ -94,7 +94,7 @@ export async function saveStoreMember(storeId: string, input: SaveMemberInput): 
 
       batch.update(mRef, upd);
       batch.update(iRef, {
-        storeName: input.storeName.trim().slice(0, 120) || 'NEXORA Store',
+        storeName: input.storeName.trim().slice(0, 120) || 'Akt_A_SS Store',
         role: input.role,
         status: input.status,
         updatedAt: serverTimestamp(),
@@ -132,7 +132,7 @@ export async function saveStoreMember(storeId: string, input: SaveMemberInput): 
       batch.set(iRef, {
         ownerId: storeId,
         storeId,
-        storeName: input.storeName.trim().slice(0, 120) || 'NEXORA Store',
+        storeName: input.storeName.trim().slice(0, 120) || 'Akt_A_SS Store',
         email: cleanEmail,
         memberId,
         role: input.role,
@@ -173,7 +173,7 @@ export async function updateMemberStatus(
       updatedAt: serverTimestamp(),
     });
     batch.update(inviteDocRef(storeId, member.id), {
-      storeName: storeName.trim().slice(0, 120) || 'NEXORA Store',
+      storeName: storeName.trim().slice(0, 120) || 'Akt_A_SS Store',
       role: member.role,
       status: nextStatus,
       updatedAt: serverTimestamp(),

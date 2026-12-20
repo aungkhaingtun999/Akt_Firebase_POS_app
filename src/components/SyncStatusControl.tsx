@@ -184,7 +184,7 @@ export function SyncStatusControl({ lang = 'en', onSyncComplete, onCheckAuthoriz
                   <span>{isMy ? 'စက်တွင်းသိမ်းဆည်းမှု' : 'Local Cache'}</span>
                 </div>
                 <div className="font-medium text-slate-900 mt-1">
-                  {state.persistenceReady ? 'IndexedDB Ready' : 'Memory Only'}
+                  {state.persistenceReady ? 'IndexedDB Ready' : 'Cloud + Local'}
                 </div>
               </div>
               <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
@@ -215,8 +215,27 @@ export function SyncStatusControl({ lang = 'en', onSyncComplete, onCheckAuthoriz
             )}
 
             {state.lastError && state.syncAuthorized && (
-              <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-lg text-[11px] leading-relaxed">
-                {state.lastError}
+              <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-lg text-[11px] leading-relaxed space-y-2">
+                <div className="break-words">
+                  {state.lastError.includes('INTERNAL ASSERTION FAILED') ||
+                  state.lastError.includes('(ID: b815)') ||
+                  state.lastError.includes('(ID: ca9)')
+                    ? isMy
+                      ? 'Database session ပြန်လည်စတင်ရန် လိုအပ်ပါသည်။ Reload နှိပ်ပြီး ပြန်စမ်းပေးပါ။'
+                      : 'Database session needs a quick refresh. Please reload the page.'
+                    : state.lastError}
+                </div>
+                {(state.lastError.includes('INTERNAL ASSERTION FAILED') ||
+                  state.lastError.includes('(ID: b815)') ||
+                  state.lastError.includes('(ID: ca9)')) && (
+                  <button
+                    type="button"
+                    onClick={() => window.location.replace(window.location.pathname)}
+                    className="px-2.5 py-1 text-[11px] font-medium bg-red-700 hover:bg-red-800 text-white rounded cursor-pointer"
+                  >
+                    {isMy ? 'Reload ပြန်လုပ်မည်' : 'Reload App'}
+                  </button>
+                )}
               </div>
             )}
 

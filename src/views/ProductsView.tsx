@@ -326,7 +326,7 @@ export function ProductsView({
           <button
             onClick={() =>
               exportToCsv(
-                'nexora-products.csv',
+                'akt_a_ss-products.csv',
                 [
                   'SKU',
                   'Barcode',

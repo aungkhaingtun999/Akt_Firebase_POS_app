@@ -22,19 +22,35 @@ function securityDocRef(ownerUid: string) {
   return doc(db, 'ownerSecurity', ownerUid);
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Operation timed out after ${ms}ms`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function fetchOwnerSecurity(ownerUid: string): Promise<OwnerSecurityConfig | null> {
   if (!ownerUid) return null;
   const ref = securityDocRef(ownerUid);
   try {
     let snap;
     if (!syncManager.isEffectivelyOnline()) {
-      snap = await getDocFromCache(ref);
+      snap = await withTimeout(getDocFromCache(ref), 3000);
     } else {
       try {
-        snap = await getDoc(ref);
+        snap = await withTimeout(getDoc(ref), 5000);
       } catch (err) {
         try {
-          snap = await getDocFromCache(ref);
+          snap = await withTimeout(getDocFromCache(ref), 2500);
         } catch {
           throw err;
         }
@@ -43,7 +59,7 @@ export async function fetchOwnerSecurity(ownerUid: string): Promise<OwnerSecurit
     if (!snap.exists()) return null;
     return { id: snap.id, ...(snap.data() as Omit<OwnerSecurityConfig, 'id'>) };
   } catch (err) {
-    // Missing document in cache when offline or permission-denied returns null cleanly
+    // Missing document in cache when offline, timeout, or permission-denied returns null cleanly
     console.warn('Could not fetch owner 2FA security config:', err);
     return null;
   }

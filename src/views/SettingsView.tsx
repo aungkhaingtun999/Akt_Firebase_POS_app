@@ -129,7 +129,7 @@ export function SettingsView({
     setSavedMsg('');
     try {
       const updates = {
-        name: name.trim() || 'NEXORA Store',
+        name: name.trim() || 'Akt_A_SS Store',
         nameMm: nameMm.trim(),
         phone: phone.trim(),
         address: address.trim(),

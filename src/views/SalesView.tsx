@@ -146,7 +146,7 @@ export function SalesView({
         <button
           onClick={() =>
             exportToCsv(
-              'nexora-sales.csv',
+              'akt_a_ss-sales.csv',
               ['Invoice', 'Date', 'Customer', 'Payment', 'Subtotal', 'Discount', 'Tax', 'Total', 'COGS', 'Gross Profit', 'Refunded', 'Status'],
               filtered.map((s) => [
                 s.invoiceNo,
