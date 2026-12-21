@@ -1,13 +1,21 @@
-import { useState } from 'react';
-import { Plus, Trash2, X } from 'lucide-react';
-import { formatMoney } from '../lib/format';
+import { useMemo, useState } from 'react';
+import { AlertTriangle, Plus, Trash2, X } from 'lucide-react';
+import { formatMoney, todayIsoDate } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
 import { receivePurchase } from '../services/erpService';
+import {
+  SUPPLIER_PAYMENT_METHOD_LABELS,
+  addDaysToIsoDate,
+  daysOverdue,
+} from '../services/supplierApService';
 import type {
+  CashFundingSource,
   Product,
   Purchase,
+  Shift,
   StoreSettings,
   Supplier,
+  SupplierPaymentMethod,
   Warehouse,
 } from '../types/erp';
 
@@ -17,7 +25,17 @@ interface PurchasesViewProps {
   suppliers: Supplier[];
   warehouses: Warehouse[];
   products: Product[];
+  shifts?: Shift[];
 }
+
+const RECEIVE_METHODS: SupplierPaymentMethod[] = [
+  'cash',
+  'bank',
+  'kbzpay',
+  'wavepay',
+  'ayapay',
+  'cbpay',
+];
 
 export function PurchasesView({
   store,
@@ -25,6 +43,7 @@ export function PurchasesView({
   suppliers,
   warehouses,
   products,
+  shifts = [],
 }: PurchasesViewProps) {
   const readOnly = useReadOnly();
   const [showModal, setShowModal] = useState(false);
@@ -36,11 +55,31 @@ export function PurchasesView({
     { productId: string; qty: number; unitCost: number; batchNo?: string; expiryDate?: string }[]
   >([]);
   const [paidInput, setPaidInput] = useState('');
+  const [supplierInvoiceNo, setSupplierInvoiceNo] = useState('');
+  const [dueDate, setDueDate] = useState('');
+  const [paidMethod, setPaidMethod] = useState<SupplierPaymentMethod>('cash');
+  const [fundingSource, setFundingSource] = useState<CashFundingSource>('SAFE');
   const [note, setNote] = useState('');
+  const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  const activeShift = useMemo(
+    () => shifts.find((s) => s.status === 'open') ?? null,
+    [shifts],
+  );
+
+  const applySupplierDefaults = (sup: Supplier | undefined) => {
+    const terms = sup?.paymentTermsDays ?? 0;
+    setDueDate(terms > 0 ? addDaysToIsoDate(todayIsoDate(), terms) : '');
+    const pref = sup?.preferredPaymentMethod;
+    if (pref && pref !== 'credit_note') setPaidMethod(pref);
+    else setPaidMethod('cash');
+  };
+
   const openModal = () => {
-    setSupplierId(suppliers[0]?.id ?? '');
+    const activeSuppliers = suppliers.filter((s) => s.isActive !== false);
+    const defaultSup = activeSuppliers[0] ?? suppliers[0];
+    setSupplierId(defaultSup?.id ?? '');
     setWarehouseId(warehouses.find((w) => w.isDefault)?.id ?? warehouses[0]?.id ?? 'wh_main');
     const first = products[0];
     setLines(
@@ -49,18 +88,31 @@ export function PurchasesView({
         : [],
     );
     setPaidInput('');
+    setSupplierInvoiceNo('');
+    applySupplierDefaults(defaultSup);
+    setFundingSource(activeShift ? 'DRAWER' : 'SAFE');
     setNote('');
+    setError(null);
     setShowModal(true);
   };
 
   const total = lines.reduce((acc, l) => acc + l.qty * l.unitCost, 0);
+  const resolvedPaid = paidInput.trim() === '' ? total : Math.max(0, Math.min(total, Number(paidInput) || 0));
+  const needsDrawerShift =
+    resolvedPaid > 0 && paidMethod === 'cash' && fundingSource === 'DRAWER' && !activeShift;
 
   const handleReceive = async (e: React.FormEvent) => {
     e.preventDefault();
     if (readOnly) return;
+    setError(null);
     const supplier = suppliers.find((s) => s.id === supplierId);
     const warehouse = warehouses.find((w) => w.id === warehouseId);
     if (!supplier || !warehouse || lines.length === 0) return;
+
+    if (needsDrawerShift) {
+      setError('No open cash register shift found. Open a shift first or choose Safe / Petty Cash.');
+      return;
+    }
 
     const validItems = lines
       .map((l) => {
@@ -95,10 +147,17 @@ export function PurchasesView({
         supplier,
         warehouse,
         items: validItems,
-        paidAmount: paidInput.trim() === '' ? total : Math.max(0, Number(paidInput) || 0),
+        paidAmount: resolvedPaid,
+        supplierInvoiceNo: supplierInvoiceNo.trim() || undefined,
+        dueDate: dueDate || undefined,
+        paidMethod,
+        fundingSource: paidMethod === 'cash' ? fundingSource : 'BANK',
+        activeShift,
         note,
       });
       setShowModal(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to receive purchase order.');
     } finally {
       setSaving(false);
     }
@@ -108,9 +167,9 @@ export function PurchasesView({
     <div className="space-y-4">
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-slate-900">Purchase Orders</h2>
+          <h2 className="text-sm font-semibold text-slate-900">Purchase Orders & GRN</h2>
           <p className="text-xs text-slate-500">
-            Receiving stock creates a new {store.stockMethod ?? 'FIFO'} cost layer with optional batch & expiry dates.
+            Receiving stock creates a GRN, AP entry, and {store.stockMethod ?? 'FIFO'} cost layer with optional due dates and drawer payout tracking.
           </p>
         </div>
         {!readOnly && (
@@ -136,9 +195,10 @@ export function PurchasesView({
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
-                <th className="text-left px-4 py-2.5">PO Number</th>
+                <th className="text-left px-4 py-2.5">PO / GRN</th>
                 <th className="text-left px-4 py-2.5">Date</th>
-                <th className="text-left px-4 py-2.5">Supplier</th>
+                <th className="text-left px-4 py-2.5">Supplier / Invoice #</th>
+                <th className="text-left px-4 py-2.5">Due Date</th>
                 <th className="text-right px-4 py-2.5">Items</th>
                 <th className="text-left px-4 py-2.5">Payment</th>
                 <th className="text-right px-4 py-2.5">Total</th>
@@ -148,44 +208,74 @@ export function PurchasesView({
             <tbody className="divide-y divide-slate-100">
               {purchases.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-14 text-center text-xs text-slate-500">
+                  <td colSpan={8} className="py-14 text-center text-xs text-slate-500">
                     No purchase orders recorded yet.
                   </td>
                 </tr>
               ) : (
-                purchases.map((po) => (
-                  <tr key={po.id} className="hover:bg-slate-50/70">
-                    <td className="px-4 py-3 font-mono text-xs font-medium text-slate-900">
-                      {po.poNumber}
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-600 tabular-nums">
-                      {po.purchaseDate}
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-700">{po.supplierName || '—'}</td>
-                    <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-600">
-                      {po.items.reduce((acc, i) => acc + i.qty, 0)}
-                    </td>
-                    <td className="px-4 py-3 text-xs capitalize font-medium">
-                      <span
-                        className={
-                          po.paymentStatus === 'paid'
-                            ? 'text-emerald-700'
-                            : po.paymentStatus === 'partial'
-                              ? 'text-amber-700'
-                              : 'text-red-700'
-                        }
-                      >
-                        {po.paymentStatus}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-xs tabular-nums font-medium text-slate-900">
-                      {formatMoney(po.total, store.currency)}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-600">
-                      {formatMoney(po.paidAmount, store.currency)}
-                    </td>
-                  </tr>
-                ))
+                purchases.map((po) => {
+                  const unpaid = Math.max(0, po.total - po.paidAmount);
+                  const overdue = unpaid > 0 && po.status !== 'cancelled' ? daysOverdue(po.dueDate) : 0;
+                  return (
+                    <tr key={po.id} className="hover:bg-slate-50/70">
+                      <td className="px-4 py-3 font-mono text-xs font-medium text-slate-900">
+                        <div>{po.poNumber}</div>
+                        {po.grnNumber && (
+                          <div className="text-[10px] font-normal text-slate-500">{po.grnNumber}</div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                        {po.purchaseDate}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-700">
+                        <div>{po.supplierName || '—'}</div>
+                        {po.supplierInvoiceNo && (
+                          <div className="text-[10px] font-mono text-slate-500">
+                            Inv: {po.supplierInvoiceNo}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-xs tabular-nums whitespace-nowrap">
+                        {po.dueDate ? (
+                          <div className="flex items-center gap-1.5">
+                            <span className={overdue > 0 ? 'text-red-700 font-medium' : 'text-slate-600'}>
+                              {po.dueDate}
+                            </span>
+                            {overdue > 0 && (
+                              <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-red-50 text-red-700 border border-red-200 rounded">
+                                {overdue}d overdue
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-600">
+                        {po.items.reduce((acc, i) => acc + i.qty, 0)}
+                      </td>
+                      <td className="px-4 py-3 text-xs capitalize font-medium">
+                        <span
+                          className={
+                            po.paymentStatus === 'paid'
+                              ? 'text-emerald-700'
+                              : po.paymentStatus === 'partial'
+                                ? 'text-amber-700'
+                                : 'text-red-700'
+                          }
+                        >
+                          {po.paymentStatus}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums font-medium text-slate-900">
+                        {formatMoney(po.total, store.currency)}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-600">
+                        {formatMoney(po.paidAmount, store.currency)}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -196,10 +286,10 @@ export function PurchasesView({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form
             onSubmit={handleReceive}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl max-h-[92vh] flex flex-col overflow-hidden"
           >
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-slate-900">Receive Purchase Order</h3>
+              <h3 className="text-sm font-semibold text-slate-900">Receive Purchase Order / GRN</h3>
               <button
                 type="button"
                 onClick={() => setShowModal(false)}
@@ -209,18 +299,23 @@ export function PurchasesView({
               </button>
             </div>
             <div className="p-5 overflow-y-auto space-y-4 text-xs">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-slate-600 mb-1">Supplier *</label>
                   <select
                     required
                     value={supplierId}
-                    onChange={(e) => setSupplierId(e.target.value)}
+                    onChange={(e) => {
+                      setSupplierId(e.target.value);
+                      applySupplierDefaults(suppliers.find((s) => s.id === e.target.value));
+                    }}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
                   >
                     {suppliers.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name}
+                        {s.isActive === false ? ' (Inactive)' : ''}
+                        {(s.paymentTermsDays ?? 0) > 0 ? ` · Net ${s.paymentTermsDays}` : ' · COD'}
                       </option>
                     ))}
                   </select>
@@ -239,6 +334,24 @@ export function PurchasesView({
                       </option>
                     ))}
                   </select>
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1">Supplier Invoice No</label>
+                  <input
+                    value={supplierInvoiceNo}
+                    onChange={(e) => setSupplierInvoiceNo(e.target.value)}
+                    placeholder="e.g. INV-2026-041"
+                    className="w-full px-3 py-2 font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1">Payment Due Date</label>
+                  <input
+                    type="date"
+                    value={dueDate}
+                    onChange={(e) => setDueDate(e.target.value)}
+                    className="w-full px-3 py-2 font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                  />
                 </div>
               </div>
 
@@ -358,10 +471,10 @@ export function PurchasesView({
                 ))}
               </div>
 
-              <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-200">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
                 <div>
                   <label className="block text-slate-600 mb-1">
-                    Paid Amount (leave blank for full)
+                    Paid Now (blank = full, 0 = credit)
                   </label>
                   <input
                     type="number"
@@ -378,16 +491,70 @@ export function PurchasesView({
                   <input
                     value={note}
                     onChange={(e) => setNote(e.target.value)}
-                    placeholder="Supplier invoice ref..."
+                    placeholder="Delivery or credit note..."
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
                   />
                 </div>
+                {resolvedPaid > 0 && (
+                  <>
+                    <div>
+                      <label className="block text-slate-600 mb-1">Payment Method</label>
+                      <select
+                        value={paidMethod}
+                        onChange={(e) => setPaidMethod(e.target.value as SupplierPaymentMethod)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                      >
+                        {RECEIVE_METHODS.map((m) => (
+                          <option key={m} value={m}>
+                            {SUPPLIER_PAYMENT_METHOD_LABELS[m]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {paidMethod === 'cash' && (
+                      <div>
+                        <label className="block text-slate-600 mb-1">Cash Funding Source</label>
+                        <select
+                          value={fundingSource}
+                          onChange={(e) => setFundingSource(e.target.value as CashFundingSource)}
+                          className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                        >
+                          <option value="DRAWER">POS Cash Drawer (auto Pay Out)</option>
+                          <option value="SAFE">Back-Office Safe / Petty Cash</option>
+                        </select>
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
 
-              <div className="flex justify-between items-center text-sm font-semibold">
+              {needsDrawerShift && (
+                <div className="flex items-start gap-2 p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-[11px] text-amber-800">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    No open register shift is active. Open a shift in Cash Shifts first or switch Cash Funding Source to <strong>Back-Office Safe / Petty Cash</strong>.
+                  </span>
+                </div>
+              )}
+
+              {error && (
+                <div className="p-2.5 text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-lg">
+                  {error}
+                </div>
+              )}
+
+              <div className="flex justify-between items-center text-sm font-semibold pt-1">
                 <span>PO Total</span>
                 <span className="font-mono">{formatMoney(total, store.currency)}</span>
               </div>
+              {resolvedPaid < total && (
+                <div className="flex justify-between items-center text-xs text-amber-800">
+                  <span>Added to Accounts Payable</span>
+                  <span className="font-mono font-semibold">
+                    {formatMoney(total - resolvedPaid, store.currency)}
+                  </span>
+                </div>
+              )}
             </div>
             <div className="px-5 py-3.5 border-t border-slate-200 flex justify-end gap-2">
               <button
@@ -399,8 +566,8 @@ export function PurchasesView({
               </button>
               <button
                 type="submit"
-                disabled={saving || lines.length === 0}
-                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                disabled={saving || lines.length === 0 || needsDrawerShift}
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
               >
                 {saving ? 'Receiving...' : `Receive into ${store.stockMethod ?? 'FIFO'} Stock`}
               </button>

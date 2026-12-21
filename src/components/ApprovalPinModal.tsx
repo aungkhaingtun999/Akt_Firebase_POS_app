@@ -55,6 +55,7 @@ const ACTION_LABELS: Record<ApprovalActionType, string> = {
   DISCOUNT: 'Discount Override',
   STOCK_ADJUSTMENT: 'Stock Adjustment',
   PRICE_OVERRIDE: 'Price Override',
+  SUPPLIER_PAYMENT: 'Supplier Payment',
 };
 
 export function ApprovalPinModal({

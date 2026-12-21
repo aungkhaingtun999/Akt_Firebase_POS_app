@@ -406,14 +406,18 @@ service cloud.firestore {
 
     function isValidSupplier(data, storeId) {
       return data.keys().hasAll(['ownerId', 'name', 'balance', 'totalPurchased', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'name', 'contactName', 'phone', 'address', 'balance', 'totalPurchased', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'contactName', 'phone', 'address', 'balance', 'creditBalance', 'totalPurchased', 'paymentTermsDays', 'preferredPaymentMethod', 'isActive', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && optStr(data, 'contactName', 100)
         && optStr(data, 'phone', 40)
         && optStr(data, 'address', 240)
         && data.balance is number && data.balance >= 0 && data.balance <= 10000000000
+        && (!('creditBalance' in data) || (data.creditBalance is number && data.creditBalance >= 0 && data.creditBalance <= 10000000000))
         && data.totalPurchased is number && data.totalPurchased >= 0 && data.totalPurchased <= 100000000000
+        && (!('paymentTermsDays' in data) || (data.paymentTermsDays is number && data.paymentTermsDays >= 0 && data.paymentTermsDays <= 365))
+        && (!('preferredPaymentMethod' in data) || data.preferredPaymentMethod in ['cash', 'bank', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'credit_note'])
+        && (!('isActive' in data) || data.isActive is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -459,15 +463,20 @@ service cloud.firestore {
 
     function isValidPurchase(data, storeId) {
       return data.keys().hasAll(['ownerId', 'poNumber', 'supplierId', 'warehouseId', 'items', 'total', 'paidAmount', 'paymentStatus', 'status', 'purchaseDate', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'poNumber', 'supplierId', 'supplierName', 'warehouseId', 'items', 'total', 'paidAmount', 'paymentStatus', 'status', 'note', 'purchaseDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'poNumber', 'grnNumber', 'supplierInvoiceNo', 'dueDate', 'supplierId', 'supplierName', 'warehouseId', 'items', 'total', 'paidAmount', 'paidMethod', 'fundingSource', 'paymentStatus', 'status', 'note', 'purchaseDate', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.poNumber is string && data.poNumber.size() >= 1 && data.poNumber.size() <= 48
+        && optStr(data, 'grnNumber', 48)
+        && optStr(data, 'supplierInvoiceNo', 64)
+        && optStr(data, 'dueDate', 10)
         && isValidId(data.supplierId)
         && optStr(data, 'supplierName', 120)
         && isValidId(data.warehouseId)
         && data.items is list && data.items.size() > 0 && data.items.size() <= 50 && data.items[0] is map
         && data.total is number && data.total >= 0 && data.total <= 10000000000
         && data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= data.total
+        && (!('paidMethod' in data) || data.paidMethod in ['cash', 'bank', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'credit_note'])
+        && (!('fundingSource' in data) || data.fundingSource in ['DRAWER', 'SAFE', 'BANK'])
         && data.paymentStatus in ['paid', 'partial', 'credit']
         && data.status in ['received', 'cancelled']
         && optStr(data, 'note', 240)
@@ -552,12 +561,16 @@ service cloud.firestore {
 
     function isValidShift(data, storeId) {
       return data.keys().hasAll(['ownerId', 'status', 'openingCash', 'cashSalesTotal', 'expectedCash', 'openedAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'status', 'cashierEmail', 'openingCash', 'cashSalesTotal', 'expectedCash', 'actualCash', 'variance', 'openedAtMs', 'closedAtMs', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'status', 'cashierEmail', 'openingCash', 'cashSalesTotal', 'payInTotal', 'payOutSupplierCash', 'payOutExpensesCash', 'payOutOtherCash', 'expectedCash', 'actualCash', 'variance', 'openedAtMs', 'closedAtMs', 'note', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.status in ['open', 'closed']
         && optStr(data, 'cashierEmail', 120)
         && data.openingCash is number && data.openingCash >= 0 && data.openingCash <= 10000000000
         && data.cashSalesTotal is number && data.cashSalesTotal >= 0 && data.cashSalesTotal <= 10000000000
+        && (!('payInTotal' in data) || (data.payInTotal is number && data.payInTotal >= 0 && data.payInTotal <= 10000000000))
+        && (!('payOutSupplierCash' in data) || (data.payOutSupplierCash is number && data.payOutSupplierCash >= 0 && data.payOutSupplierCash <= 10000000000))
+        && (!('payOutExpensesCash' in data) || (data.payOutExpensesCash is number && data.payOutExpensesCash >= 0 && data.payOutExpensesCash <= 10000000000))
+        && (!('payOutOtherCash' in data) || (data.payOutOtherCash is number && data.payOutOtherCash >= 0 && data.payOutOtherCash <= 10000000000))
         && data.expectedCash is number && data.expectedCash >= 0 && data.expectedCash <= 10000000000
         && optNum(data, 'actualCash')
         && optNum(data, 'variance')
@@ -568,14 +581,60 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSupplierPayment(data, storeId) {
+      return data.keys().hasAll(['ownerId', 'paymentNo', 'supplierId', 'supplierName', 'paymentDate', 'totalAmount', 'cashFromDrawer', 'parts', 'allocations', 'status', 'idempotencyKey', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'paymentNo', 'supplierId', 'supplierName', 'paymentDate', 'totalAmount', 'cashFromDrawer', 'creditNoteUsed', 'creditAdded', 'parts', 'allocations', 'shiftId', 'status', 'voidReason', 'voidedAtMs', 'voidedBy', 'approvalRequestId', 'idempotencyKey', 'note', 'createdByEmail', 'createdByName', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && data.ownerId == storeId
+        && data.paymentNo is string && data.paymentNo.size() >= 1 && data.paymentNo.size() <= 48
+        && isValidId(data.supplierId)
+        && data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 120
+        && data.paymentDate is string && data.paymentDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.totalAmount is number && data.totalAmount > 0 && data.totalAmount <= 10000000000
+        && data.cashFromDrawer is number && data.cashFromDrawer >= 0 && data.cashFromDrawer <= data.totalAmount
+        && (!('creditNoteUsed' in data) || (data.creditNoteUsed is number && data.creditNoteUsed >= 0 && data.creditNoteUsed <= data.totalAmount))
+        && (!('creditAdded' in data) || (data.creditAdded is number && data.creditAdded >= 0 && data.creditAdded <= data.totalAmount))
+        && data.parts is list && data.parts.size() >= 1 && data.parts.size() <= 6 && data.parts[0] is map
+        && data.allocations is list && data.allocations.size() <= 50
+        && (!('shiftId' in data) || isValidId(data.shiftId))
+        && data.status in ['posted', 'voided']
+        && optStr(data, 'voidReason', 300)
+        && optNum(data, 'voidedAtMs')
+        && optStr(data, 'voidedBy', 120)
+        && (!('approvalRequestId' in data) || isValidId(data.approvalRequestId))
+        && data.idempotencyKey is string && data.idempotencyKey.size() >= 8 && data.idempotencyKey.size() <= 128
+        && data.idempotencyKey.matches('^[a-zA-Z0-9_:\\-]+$')
+        && optStr(data, 'note', 240)
+        && optStr(data, 'createdByEmail', 120)
+        && optStr(data, 'createdByName', 120)
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCashDrawerTx(data, storeId) {
+      return data.keys().hasAll(['ownerId', 'shiftId', 'type', 'direction', 'amount', 'note', 'createdAtMs', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'shiftId', 'type', 'direction', 'amount', 'refNo', 'supplierPaymentId', 'note', 'actorEmail', 'createdAtMs', 'createdAt'])
+        && data.ownerId == storeId
+        && isValidId(data.shiftId)
+        && data.type in ['PAY_IN', 'PAY_OUT_SUPPLIER', 'PAY_OUT_EXPENSE', 'PAY_OUT_OTHER', 'REVERSAL_IN']
+        && data.direction in ['in', 'out']
+        && data.amount is number && data.amount > 0 && data.amount <= 10000000000
+        && optStr(data, 'refNo', 80)
+        && (!('supplierPaymentId' in data) || isValidId(data.supplierPaymentId))
+        && data.note is string && data.note.size() >= 1 && data.note.size() <= 240
+        && optStr(data, 'actorEmail', 120)
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.createdAt is timestamp;
+    }
+
     function isValidApprovalRequest(data, storeId) {
       return data.keys().hasAll(['ownerId', 'tenantId', 'branchId', 'actionType', 'entityType', 'entityId', 'summary', 'payloadJson', 'reason', 'status', 'approvalMode', 'makerUserId', 'makerName', 'makerRole', 'idempotencyKey', 'createdAtMs', 'expiresAtMs', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['ownerId', 'tenantId', 'branchId', 'actionType', 'entityType', 'entityId', 'entityRef', 'summary', 'payloadJson', 'reason', 'status', 'approvalMode', 'makerUserId', 'makerEmail', 'makerName', 'makerRole', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'idempotencyKey', 'createdAtMs', 'decidedAtMs', 'executedAtMs', 'expiresAtMs', 'executionError', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.tenantId == storeId
         && isValidId(data.branchId)
-        && data.actionType in ['VOID', 'DISCOUNT', 'STOCK_ADJUSTMENT', 'PRICE_OVERRIDE']
-        && data.entityType in ['sale', 'cart', 'inventory', 'product']
+        && data.actionType in ['VOID', 'DISCOUNT', 'STOCK_ADJUSTMENT', 'PRICE_OVERRIDE', 'SUPPLIER_PAYMENT']
+        && data.entityType in ['sale', 'cart', 'inventory', 'product', 'supplier_payment']
         && isValidId(data.entityId)
         && optStr(data, 'entityRef', 80)
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
@@ -970,8 +1029,10 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'contactName', 'phone', 'address', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'contactName', 'phone', 'address', 'paymentTermsDays', 'preferredPaymentMethod', 'isActive', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'creditBalance', 'totalPurchased', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalPurchased', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'creditBalance', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'updatedAt'])
           );
         allow delete: if isValidId(supplierId)
@@ -1140,9 +1201,59 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             incoming().diff(existing()).affectedKeys().hasOnly(['cashSalesTotal', 'expectedCash', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['payInTotal', 'payOutSupplierCash', 'payOutExpensesCash', 'payOutOtherCash', 'expectedCash', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['payInTotal', 'expectedCash', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['payOutSupplierCash', 'expectedCash', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['payOutExpensesCash', 'expectedCash', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['payOutOtherCash', 'expectedCash', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cashSalesTotal', 'payInTotal', 'payOutSupplierCash', 'payOutExpensesCash', 'payOutOtherCash', 'expectedCash', 'actualCash', 'variance', 'closedAtMs', 'note', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cashSalesTotal', 'expectedCash', 'actualCash', 'variance', 'closedAtMs', 'note', 'updatedAt'])
           );
         allow delete: if isValidId(shiftId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Supplier Payments (AP ledger with non-destructive void/reversal)
+      match /supplierPayments/{paymentId} {
+        allow get: if isValidId(paymentId) && isStoreMember(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(paymentId)
+          && isValidSupplierPayment(incoming(), storeId)
+          && (isManagerUp(storeId) || canManageStock(storeId) || (canSell(storeId) && ('approvalRequestId' in incoming())))
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && incoming().status == 'posted'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(paymentId)
+          && isValidSupplierPayment(incoming(), storeId)
+          && isManagerUp(storeId)
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && existing().status == 'posted'
+          && incoming().status == 'voided'
+          && incoming().ownerId == existing().ownerId
+          && incoming().paymentNo == existing().paymentNo
+          && incoming().supplierId == existing().supplierId
+          && incoming().totalAmount == existing().totalAmount
+          && incoming().idempotencyKey == existing().idempotencyKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'voidReason', 'voidedAtMs', 'voidedBy', 'updatedAt']);
+        allow delete: if isValidId(paymentId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Cash Drawer Transactions (immutable Pay In / Pay Out ledger per shift)
+      match /cashDrawerTransactions/{txId} {
+        allow get: if isValidId(txId) && isStoreMember(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(txId)
+          && isValidCashDrawerTx(incoming(), storeId)
+          && (canSell(storeId) || canManageStock(storeId))
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(txId) && canPlatformAdminPurgeStore(storeId);
       }
 
       // Maker-Checker Approval Requests (strict Separation of Duties + terminal-state immutability)

@@ -19,6 +19,7 @@ export const DEFAULT_APPROVAL_POLICY: ApprovalPolicy = {
   discountAutoApprovePct: 5,
   stockAdjustQtyThreshold: 10,
   stockAdjustValueThreshold: 50000,
+  supplierPaymentApprovalThreshold: 200000,
   voidAlwaysRequiresApproval: true,
   belowCostAlwaysRequiresApproval: true,
   wholesaleOverrideRequiresApproval: true,
@@ -50,6 +51,12 @@ export function resolveApprovalPolicy(
       0,
       1000000000,
       DEFAULT_APPROVAL_POLICY.stockAdjustValueThreshold,
+    ),
+    supplierPaymentApprovalThreshold: clampNum(
+      storePolicy?.supplierPaymentApprovalThreshold,
+      0,
+      10000000000,
+      DEFAULT_APPROVAL_POLICY.supplierPaymentApprovalThreshold ?? 200000,
     ),
     voidAlwaysRequiresApproval:
       storePolicy?.voidAlwaysRequiresApproval ?? DEFAULT_APPROVAL_POLICY.voidAlwaysRequiresApproval,
@@ -86,6 +93,9 @@ export function resolveApprovalPolicy(
         : {}),
       ...(typeof ov.stockAdjustValueThreshold === 'number'
         ? { stockAdjustValueThreshold: clampNum(ov.stockAdjustValueThreshold, 0, 1000000000, base.stockAdjustValueThreshold) }
+        : {}),
+      ...(typeof ov.supplierPaymentApprovalThreshold === 'number'
+        ? { supplierPaymentApprovalThreshold: clampNum(ov.supplierPaymentApprovalThreshold, 0, 10000000000, base.supplierPaymentApprovalThreshold ?? 200000) }
         : {}),
       ...(typeof ov.voidAlwaysRequiresApproval === 'boolean'
         ? { voidAlwaysRequiresApproval: ov.voidAlwaysRequiresApproval }
@@ -227,6 +237,34 @@ export function evaluateStockAdjustmentApproval(
     actionType: 'STOCK_ADJUSTMENT',
     reasons,
     severity: params.direction === 'out' || isRiskCategory ? 'critical' : 'warning',
+  };
+}
+
+export function evaluateSupplierPaymentApproval(
+  policy: ApprovalThresholdConfig,
+  totalAmount: number,
+  cashFromDrawer: number,
+): PolicyEvaluationResult {
+  if (!policy.enabled) {
+    return {
+      requiresApproval: false,
+      actionType: 'SUPPLIER_PAYMENT',
+      reasons: [],
+      severity: 'warning',
+    };
+  }
+  const threshold = policy.supplierPaymentApprovalThreshold ?? 200000;
+  const reasons: string[] = [];
+  if (totalAmount > threshold) {
+    reasons.push(
+      `Supplier payment (${Math.round(totalAmount).toLocaleString()}) exceeds approval threshold (${threshold.toLocaleString()}).`,
+    );
+  }
+  return {
+    requiresApproval: reasons.length > 0,
+    actionType: 'SUPPLIER_PAYMENT',
+    reasons,
+    severity: cashFromDrawer > threshold || totalAmount > threshold * 2 ? 'critical' : 'warning',
   };
 }
 
@@ -403,11 +441,45 @@ export interface PriceOverridePayloadSnapshot {
   cartSignature: string;
 }
 
+export interface SupplierPaymentPayloadSnapshot {
+  kind: 'SUPPLIER_PAYMENT';
+  supplierId: string;
+  supplierName: string;
+  paymentDate: string;
+  totalAmount: number;
+  cashFromDrawer: number;
+  shiftId?: string;
+  parts: {
+    method: string;
+    amount: number;
+    fundingSource: 'DRAWER' | 'SAFE' | 'BANK';
+    ref?: string;
+  }[];
+  allocations: {
+    purchaseId: string;
+    poNumber: string;
+    amount: number;
+  }[];
+  note?: string;
+  expectedBalance: number;
+  expectedCreditBalance: number;
+  original: {
+    balance: number;
+    creditBalance: number;
+  };
+  requested: {
+    totalAmount: number;
+    cashFromDrawer: number;
+    nextBalance: number;
+  };
+}
+
 export type ApprovalPayloadSnapshot =
   | VoidPayloadSnapshot
   | StockAdjustPayloadSnapshot
   | DiscountPayloadSnapshot
-  | PriceOverridePayloadSnapshot;
+  | PriceOverridePayloadSnapshot
+  | SupplierPaymentPayloadSnapshot;
 
 export function buildVoidPayloadSnapshot(sale: Sale, restock: boolean): VoidPayloadSnapshot {
   return {
@@ -582,6 +654,41 @@ export function buildApprovalDiffRows(
         highlight: 'warning',
       },
     ];
+  }
+
+  if (payload.kind === 'SUPPLIER_PAYMENT') {
+    const methodSummary = payload.parts
+      .map((p) => `${p.method.replace('_', ' ').toUpperCase()} (${p.fundingSource}): ${formatMoney(p.amount, currency)}`)
+      .join(' + ');
+    const rows: DiffRow[] = [
+      {
+        label: 'Supplier Payable',
+        before: formatMoney(payload.original.balance, currency),
+        after: formatMoney(payload.requested.nextBalance, currency),
+        highlight: 'warning',
+      },
+      {
+        label: 'Payment Total',
+        before: formatMoney(0, currency),
+        after: formatMoney(payload.requested.totalAmount, currency),
+        highlight: payload.requested.cashFromDrawer > 0 ? 'danger' : 'warning',
+      },
+      {
+        label: 'POS Drawer Pay Out',
+        before: formatMoney(0, currency),
+        after: payload.requested.cashFromDrawer > 0
+          ? `-${formatMoney(payload.requested.cashFromDrawer, currency)}`
+          : 'None (Bank/Safe)',
+        highlight: payload.requested.cashFromDrawer > 0 ? 'danger' : 'neutral',
+      },
+      {
+        label: 'Tenders',
+        before: `${payload.allocations.length} PO(s) allocated`,
+        after: methodSummary,
+        highlight: 'neutral',
+      },
+    ];
+    return rows;
   }
 
   // PRICE_OVERRIDE

@@ -31,12 +31,14 @@ export const STORE_BACKUP_COLLECTIONS = [
   'suppliers',
   'sales',
   'purchases',
+  'supplierPayments',
   'refunds',
   'inventoryMovements',
   'auditLogs',
   'pricingRules',
   'expenses',
   'shifts',
+  'cashDrawerTransactions',
   'members',
 ] as const;
 
@@ -58,6 +60,8 @@ export const RESTORE_COLLECTION_ORDER: readonly StoreBackupCollectionName[] = [
   'refunds',
   'inventoryMovements',
   'shifts',
+  'supplierPayments',
+  'cashDrawerTransactions',
   'auditLogs',
 ];
 
@@ -70,12 +74,14 @@ export const STORE_COLLECTION_LABELS: Record<StoreBackupCollectionName, string> 
   suppliers: 'Suppliers',
   sales: 'Sales Invoices',
   purchases: 'Purchases',
+  supplierPayments: 'Supplier Payments',
   refunds: 'Refunds',
   inventoryMovements: 'Stock Movements',
   auditLogs: 'Audit Logs',
   pricingRules: 'Pricing Rules',
   expenses: 'Expenses',
   shifts: 'Cash Shifts',
+  cashDrawerTransactions: 'Cash Drawer Logs',
   members: 'Staff Members',
 };
 
@@ -681,7 +687,9 @@ const ALLOWED_KEYS_MAP: Record<StoreBackupCollectionName, readonly string[]> = {
   ],
   suppliers: [
     'ownerId', 'name', 'contactName', 'phone', 'address',
-    'balance', 'totalPurchased', 'createdAt', 'updatedAt',
+    'balance', 'creditBalance', 'totalPurchased',
+    'paymentTermsDays', 'preferredPaymentMethod', 'isActive',
+    'createdAt', 'updatedAt',
   ],
   sales: [
     'ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName',
@@ -691,9 +699,18 @@ const ALLOWED_KEYS_MAP: Record<StoreBackupCollectionName, readonly string[]> = {
     'saleDate', 'createdAt', 'updatedAt',
   ],
   purchases: [
-    'ownerId', 'poNumber', 'supplierId', 'supplierName', 'warehouseId',
+    'ownerId', 'poNumber', 'grnNumber', 'supplierInvoiceNo', 'dueDate',
+    'paidMethod', 'fundingSource', 'supplierId', 'supplierName', 'warehouseId',
     'items', 'total', 'paidAmount', 'paymentStatus', 'status', 'note',
     'purchaseDate', 'createdAt', 'updatedAt',
+  ],
+  supplierPayments: [
+    'ownerId', 'paymentNo', 'supplierId', 'supplierName', 'paymentDate',
+    'totalAmount', 'cashFromDrawer', 'creditNoteUsed', 'creditAdded',
+    'parts', 'allocations', 'shiftId', 'status', 'approvalRequestId',
+    'idempotencyKey', 'note', 'createdByEmail', 'createdByName',
+    'voidReason', 'voidedAtMs', 'voidedBy', 'createdAtMs',
+    'createdAt', 'updatedAt',
   ],
   refunds: [
     'ownerId', 'saleId', 'invoiceNo', 'items', 'refundAmount',
@@ -717,8 +734,13 @@ const ALLOWED_KEYS_MAP: Record<StoreBackupCollectionName, readonly string[]> = {
   ],
   shifts: [
     'ownerId', 'status', 'cashierEmail', 'openingCash', 'cashSalesTotal',
+    'payInTotal', 'payOutSupplierCash', 'payOutExpensesCash', 'payOutOtherCash',
     'expectedCash', 'actualCash', 'variance', 'openedAtMs', 'closedAtMs',
     'note', 'createdAt', 'updatedAt',
+  ],
+  cashDrawerTransactions: [
+    'ownerId', 'shiftId', 'type', 'direction', 'amount', 'refNo',
+    'supplierPaymentId', 'note', 'actorEmail', 'createdAtMs', 'createdAt',
   ],
   members: [
     'ownerId', 'email', 'displayName', 'phone', 'role', 'status',
@@ -731,6 +753,7 @@ const NO_UPDATED_AT = new Set<StoreBackupCollectionName>([
   'refunds',
   'inventoryMovements',
   'auditLogs',
+  'cashDrawerTransactions',
 ]);
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;

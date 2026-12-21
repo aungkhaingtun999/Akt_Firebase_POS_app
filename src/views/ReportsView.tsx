@@ -48,7 +48,12 @@ import type {
   Shift,
   StoreSettings,
   Supplier,
+  SupplierPayment,
 } from '../types/erp';
+import {
+  SUPPLIER_PAYMENT_METHOD_LABELS,
+  daysOverdue,
+} from '../services/supplierApService';
 
 interface ReportsViewProps {
   store: StoreSettings;
@@ -60,6 +65,7 @@ interface ReportsViewProps {
   categories?: Category[];
   customers?: Customer[];
   suppliers?: Supplier[];
+  supplierPayments?: SupplierPayment[];
   shifts?: Shift[];
   refunds?: Refund[];
 }
@@ -130,6 +136,7 @@ export function ReportsView({
   categories = [],
   customers = [],
   suppliers = [],
+  supplierPayments = [],
   shifts = [],
   refunds = [],
 }: ReportsViewProps) {
@@ -490,6 +497,71 @@ export function ReportsView({
     };
   }, [customers, suppliers]);
 
+  const apAging = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        supplierId: string;
+        supplierName: string;
+        current: number;
+        d1_30: number;
+        d31_60: number;
+        d61_90: number;
+        d90p: number;
+        total: number;
+      }
+    >();
+    let totalOpen = 0;
+    for (const po of purchases) {
+      if (po.status === 'cancelled') continue;
+      const unpaid = Math.max(0, Math.round(po.total - po.paidAmount));
+      if (unpaid <= 0) continue;
+      totalOpen += unpaid;
+      const key = po.supplierId || 'unknown';
+      const entry = map.get(key) ?? {
+        supplierId: key,
+        supplierName: po.supplierName || 'Unknown Supplier',
+        current: 0,
+        d1_30: 0,
+        d31_60: 0,
+        d61_90: 0,
+        d90p: 0,
+        total: 0,
+      };
+      const overdue = daysOverdue(po.dueDate);
+      if (overdue <= 0) entry.current += unpaid;
+      else if (overdue <= 30) entry.d1_30 += unpaid;
+      else if (overdue <= 60) entry.d31_60 += unpaid;
+      else if (overdue <= 90) entry.d61_90 += unpaid;
+      else entry.d90p += unpaid;
+      entry.total += unpaid;
+      map.set(key, entry);
+    }
+    return {
+      rows: Array.from(map.values()).sort((a, b) => b.total - a.total),
+      totalOpen,
+    };
+  }, [purchases]);
+
+  const supplierOutflows = useMemo(() => {
+    const rows = supplierPayments
+      .filter((p) => p.paymentDate >= dateBounds.from && p.paymentDate <= dateBounds.to)
+      .sort((a, b) => b.paymentDate.localeCompare(a.paymentDate) || b.createdAtMs - a.createdAtMs);
+    let drawerTotal = 0;
+    let safeTotal = 0;
+    let bankTotal = 0;
+    for (const p of rows) {
+      if (p.status !== 'posted') continue;
+      for (const pt of p.parts) {
+        if (pt.method === 'credit_note') continue;
+        if (pt.method === 'cash' && pt.fundingSource === 'DRAWER') drawerTotal += pt.amount;
+        else if (pt.method === 'cash') safeTotal += pt.amount;
+        else bankTotal += pt.amount;
+      }
+    }
+    return { rows, drawerTotal, safeTotal, bankTotal };
+  }, [supplierPayments, dateBounds]);
+
   const expirySummary = useMemo(
     () => summarizeExpiryAlerts(fifoLots, products, store.expiryAlertDays ?? 30),
     [fifoLots, products, store.expiryAlertDays],
@@ -722,6 +794,41 @@ export function ReportsView({
         alignRightCols: [3, 4],
       },
       {
+        key: 'ap_aging',
+        label: 'AP Aging (Current / 30 / 60 / 90+)',
+        sheetName: 'AP Aging',
+        headers: ['Supplier', 'Current (Not Due)', '1–30 Days', '31–60 Days', '61–90 Days', '90+ Days', 'Total Open POs'],
+        rows: apAging.rows.map((r) => [
+          r.supplierName,
+          r.current,
+          r.d1_30,
+          r.d31_60,
+          r.d61_90,
+          r.d90p,
+          r.total,
+        ]),
+        alignRightCols: [1, 2, 3, 4, 5, 6],
+      },
+      {
+        key: 'supplier_outflows',
+        label: 'Supplier Payment Outflows',
+        sheetName: 'Supplier Outflows',
+        headers: ['Date', 'Payment #', 'Supplier', 'Methods & Source', 'Drawer Out', 'Total', 'Status', 'By'],
+        rows: supplierOutflows.rows.map((p) => [
+          p.paymentDate,
+          p.paymentNo,
+          p.supplierName,
+          p.parts
+            .map((pt) => `${SUPPLIER_PAYMENT_METHOD_LABELS[pt.method]}${pt.method === 'cash' ? `/${pt.fundingSource}` : ''}: ${pt.amount}`)
+            .join(' + '),
+          p.cashFromDrawer,
+          p.totalAmount,
+          p.status.toUpperCase(),
+          p.createdByName || p.createdByEmail || '—',
+        ]),
+        alignRightCols: [4, 5],
+      },
+      {
         key: 'inventory',
         label: 'FIFO Inventory Valuation',
         sheetName: 'Inventory Value',
@@ -802,6 +909,8 @@ export function ReportsView({
     expirySummary,
     shiftRows,
     store.lowStockThreshold,
+    apAging,
+    supplierOutflows,
   ]);
 
   const currentTabKeys = useMemo((): ReportSectionKey[] => {
@@ -812,7 +921,7 @@ export function ReportsView({
     if (tab === 'payments') return ['payments', 'retail_wholesale'];
     if (tab === 'expenses') return ['expenses'];
     if (tab === 'purchases') return ['purchases'];
-    if (tab === 'parties') return ['customers', 'suppliers'];
+    if (tab === 'parties') return ['customers', 'suppliers', 'ap_aging', 'supplier_outflows'];
     if (tab === 'inventory') return ['inventory', 'reorder', 'expiry'];
     return ['shifts'];
   }, [tab]);
@@ -1776,6 +1885,139 @@ export function ReportsView({
                   </tbody>
                 </table>
               </div>
+            </div>
+
+            {/* AP Aging Table */}
+            <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+              <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">Accounts Payable Aging</h3>
+                  <p className="text-[11px] text-slate-500">
+                    Open purchase invoices grouped by days past due date.
+                  </p>
+                </div>
+                <div className="text-xs font-mono text-slate-700">
+                  Total Open POs:{' '}
+                  <strong className="text-red-700">
+                    {formatMoney(apAging.totalOpen, store.currency)}
+                  </strong>
+                </div>
+              </div>
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="text-left px-4 py-2.5 font-medium">Supplier</th>
+                    <th className="text-right px-4 py-2.5 font-medium">Current</th>
+                    <th className="text-right px-4 py-2.5 font-medium">1–30 Days</th>
+                    <th className="text-right px-4 py-2.5 font-medium">31–60 Days</th>
+                    <th className="text-right px-4 py-2.5 font-medium">61–90 Days</th>
+                    <th className="text-right px-4 py-2.5 font-medium">90+ Days</th>
+                    <th className="text-right px-4 py-2.5 font-medium">Total</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {apAging.rows.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-slate-400">
+                        No unpaid supplier invoices.
+                      </td>
+                    </tr>
+                  ) : (
+                    apAging.rows.map((r) => (
+                      <tr key={r.supplierId}>
+                        <td className="px-4 py-2.5 font-medium text-slate-900">{r.supplierName}</td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-700">
+                          {formatMoney(r.current, store.currency)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-amber-700">
+                          {formatMoney(r.d1_30, store.currency)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-orange-700">
+                          {formatMoney(r.d31_60, store.currency)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-red-600">
+                          {formatMoney(r.d61_90, store.currency)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-red-700">
+                          {formatMoney(r.d90p, store.currency)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-slate-900">
+                          {formatMoney(r.total, store.currency)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Supplier Payment Outflows */}
+            <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+              <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Supplier Payment Outflows ({dateBounds.label})
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Posted outflows separated by POS Cash Drawer vs Safe vs Bank / Wallet.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono">
+                  <span className="text-amber-800">
+                    Drawer: <strong>{formatMoney(supplierOutflows.drawerTotal, store.currency)}</strong>
+                  </span>
+                  <span className="text-slate-700">
+                    Safe: <strong>{formatMoney(supplierOutflows.safeTotal, store.currency)}</strong>
+                  </span>
+                  <span className="text-teal-800">
+                    Bank/Wallet: <strong>{formatMoney(supplierOutflows.bankTotal, store.currency)}</strong>
+                  </span>
+                </div>
+              </div>
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="text-left px-4 py-2.5 font-medium">Date</th>
+                    <th className="text-left px-4 py-2.5 font-medium">Payment #</th>
+                    <th className="text-left px-4 py-2.5 font-medium">Supplier</th>
+                    <th className="text-left px-4 py-2.5 font-medium">Tenders & Source</th>
+                    <th className="text-right px-4 py-2.5 font-medium">Drawer Out</th>
+                    <th className="text-right px-4 py-2.5 font-medium">Total</th>
+                    <th className="text-left px-4 py-2.5 font-medium">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {supplierOutflows.rows.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-slate-400">
+                        No supplier payments recorded in this date range.
+                      </td>
+                    </tr>
+                  ) : (
+                    supplierOutflows.rows.map((p) => (
+                      <tr key={p.id} className={p.status === 'voided' ? 'text-slate-400 line-through' : ''}>
+                        <td className="px-4 py-2.5 tabular-nums whitespace-nowrap">{p.paymentDate}</td>
+                        <td className="px-4 py-2.5 font-mono">{p.paymentNo}</td>
+                        <td className="px-4 py-2.5 font-medium text-slate-900">{p.supplierName}</td>
+                        <td className="px-4 py-2.5 text-[11px]">
+                          {p.parts
+                            .map((pt) => `${SUPPLIER_PAYMENT_METHOD_LABELS[pt.method]}${pt.method === 'cash' ? ` (${pt.fundingSource})` : ''} ${formatMoney(pt.amount, store.currency)}`)
+                            .join(' + ')}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-amber-800">
+                          {p.cashFromDrawer > 0 ? formatMoney(p.cashFromDrawer, store.currency) : '—'}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold">
+                          {formatMoney(p.totalAmount, store.currency)}
+                        </td>
+                        <td className="px-4 py-2.5 uppercase text-[10px] font-semibold">
+                          {p.status}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
             </div>
           </div>
         )}

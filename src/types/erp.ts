@@ -140,6 +140,82 @@ export interface Customer {
   updatedAt?: unknown;
 }
 
+export type SupplierPaymentMethod =
+  | 'cash'
+  | 'bank'
+  | 'kbzpay'
+  | 'wavepay'
+  | 'ayapay'
+  | 'cbpay'
+  | 'credit_note';
+
+export type CashFundingSource = 'DRAWER' | 'SAFE' | 'BANK';
+
+export type SupplierPaymentStatus = 'posted' | 'voided';
+
+export interface SupplierPaymentPart {
+  method: SupplierPaymentMethod;
+  amount: number;
+  fundingSource: CashFundingSource;
+  ref?: string;
+}
+
+export interface SupplierPaymentAllocation {
+  purchaseId: string;
+  poNumber: string;
+  amount: number;
+}
+
+export interface SupplierPayment {
+  id: string;
+  ownerId: string;
+  paymentNo: string;
+  supplierId: string;
+  supplierName: string;
+  paymentDate: string;
+  totalAmount: number;
+  cashFromDrawer: number;
+  creditNoteUsed?: number;
+  creditAdded?: number;
+  parts: SupplierPaymentPart[];
+  allocations: SupplierPaymentAllocation[];
+  shiftId?: string;
+  status: SupplierPaymentStatus;
+  voidReason?: string;
+  voidedAtMs?: number;
+  voidedBy?: string;
+  approvalRequestId?: string;
+  idempotencyKey: string;
+  note?: string;
+  createdByEmail?: string;
+  createdByName?: string;
+  createdAtMs: number;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+  updatedAt?: unknown;
+}
+
+export type CashDrawerTxType =
+  | 'PAY_IN'
+  | 'PAY_OUT_SUPPLIER'
+  | 'PAY_OUT_EXPENSE'
+  | 'PAY_OUT_OTHER'
+  | 'REVERSAL_IN';
+
+export interface CashDrawerTransaction {
+  id: string;
+  ownerId: string;
+  shiftId: string;
+  type: CashDrawerTxType;
+  direction: 'in' | 'out';
+  amount: number;
+  refNo?: string;
+  supplierPaymentId?: string;
+  note: string;
+  actorEmail?: string;
+  createdAtMs: number;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+}
+
 export interface Supplier {
   id: string;
   ownerId: string;
@@ -148,7 +224,11 @@ export interface Supplier {
   phone?: string;
   address?: string;
   balance: number;
+  creditBalance?: number;
   totalPurchased: number;
+  paymentTermsDays?: number;
+  preferredPaymentMethod?: SupplierPaymentMethod;
+  isActive?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -211,12 +291,17 @@ export interface Purchase {
   id: string;
   ownerId: string;
   poNumber: string;
+  grnNumber?: string;
+  supplierInvoiceNo?: string;
+  dueDate?: string;
   supplierId: string;
   supplierName?: string;
   warehouseId: string;
   items: PurchaseItem[];
   total: number;
   paidAmount: number;
+  paidMethod?: SupplierPaymentMethod;
+  fundingSource?: CashFundingSource;
   paymentStatus: PurchasePaymentStatus;
   status: PurchaseStatus;
   note?: string;
@@ -322,6 +407,10 @@ export interface Shift {
   cashierEmail?: string;
   openingCash: number;
   cashSalesTotal: number;
+  payInTotal?: number;
+  payOutSupplierCash?: number;
+  payOutExpensesCash?: number;
+  payOutOtherCash?: number;
   expectedCash: number;
   actualCash?: number;
   variance?: number;
@@ -468,7 +557,8 @@ export type ApprovalActionType =
   | 'VOID'
   | 'DISCOUNT'
   | 'STOCK_ADJUSTMENT'
-  | 'PRICE_OVERRIDE';
+  | 'PRICE_OVERRIDE'
+  | 'SUPPLIER_PAYMENT';
 
 export type ApprovalStatus =
   | 'PENDING'
@@ -479,7 +569,7 @@ export type ApprovalStatus =
 
 export type ApprovalMode = 'queue' | 'pin';
 
-export type ApprovalEntityType = 'sale' | 'cart' | 'inventory' | 'product';
+export type ApprovalEntityType = 'sale' | 'cart' | 'inventory' | 'product' | 'supplier_payment';
 
 export type StockAdjustmentCategory =
   | 'damage'
@@ -494,6 +584,7 @@ export interface ApprovalThresholdConfig {
   discountAutoApprovePct: number;
   stockAdjustQtyThreshold: number;
   stockAdjustValueThreshold: number;
+  supplierPaymentApprovalThreshold?: number;
   voidAlwaysRequiresApproval: boolean;
   belowCostAlwaysRequiresApproval: boolean;
   wholesaleOverrideRequiresApproval: boolean;

@@ -40,6 +40,7 @@ import type {
   Product,
   Sale,
   StoreSettings,
+  Supplier,
   Warehouse,
 } from '../types/erp';
 
@@ -48,6 +49,7 @@ interface ApprovalsViewProps {
   warehouses: Warehouse[];
   sales: Sale[];
   products: Product[];
+  suppliers?: Supplier[];
   fifoLots: FifoLot[];
   requests: ApprovalRequest[];
   currentActor: ApprovalActor;
@@ -62,6 +64,7 @@ const ACTION_BADGE: Record<ApprovalActionType, { label: string; cls: string }> =
   DISCOUNT: { label: 'Discount', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
   STOCK_ADJUSTMENT: { label: 'Stock Adj', cls: 'bg-orange-50 text-orange-800 border-orange-200' },
   PRICE_OVERRIDE: { label: 'Price Override', cls: 'bg-purple-50 text-purple-800 border-purple-200' },
+  SUPPLIER_PAYMENT: { label: 'Supplier Pay', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
 };
 
 const STATUS_BADGE: Record<ApprovalStatus, string> = {
@@ -76,6 +79,7 @@ function getStaleReason(
   req: ApprovalRequest,
   sales: Sale[],
   products: Product[],
+  suppliers: Supplier[],
 ): string | null {
   if (req.status !== 'PENDING') return null;
   const payload = parseApprovalPayload(req.payloadJson);
@@ -104,6 +108,14 @@ function getStaleReason(
     }
   }
 
+  if (payload.kind === 'SUPPLIER_PAYMENT') {
+    const sup = suppliers.find((s) => s.id === payload.supplierId);
+    if (!sup) return `Supplier ${payload.supplierName} no longer exists.`;
+    if (sup.balance !== payload.expectedBalance) {
+      return `Supplier payable changed since submission (${payload.expectedBalance} → ${sup.balance}). Cancel and resubmit.`;
+    }
+  }
+
   return null;
 }
 
@@ -121,6 +133,7 @@ export function ApprovalsView({
   warehouses,
   sales,
   products,
+  suppliers = [],
   fifoLots,
   requests,
   currentActor,
@@ -412,6 +425,7 @@ export function ApprovalsView({
             <option value="DISCOUNT">Discount</option>
             <option value="STOCK_ADJUSTMENT">Stock Adjustment</option>
             <option value="PRICE_OVERRIDE">Price Override</option>
+            <option value="SUPPLIER_PAYMENT">Supplier Payment</option>
           </select>
         )}
       </div>
@@ -448,7 +462,7 @@ export function ApprovalsView({
               const badge = ACTION_BADGE[req.actionType];
               const diffs = buildApprovalDiffRows(req, store.currency);
               const expiry = formatExpiryCountdown(req.expiresAtMs);
-              const staleReason = getStaleReason(req, sales, products);
+              const staleReason = getStaleReason(req, sales, products, suppliers);
               const isSelf = isSelfApproval(req.makerUserId, currentActor.userId);
               const canCancel =
                 req.status === 'PENDING' &&
@@ -803,6 +817,27 @@ export function ApprovalsView({
                   }
                   className="w-full px-3 py-2 font-mono bg-slate-50 border border-slate-200 rounded-lg"
                 />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">
+                  Supplier Payment Threshold ({store.currency})
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  disabled={!isOwnerOrAdmin || readOnly}
+                  value={activeConfig.supplierPaymentApprovalThreshold ?? 200000}
+                  onChange={(e) =>
+                    updatePolicyField(
+                      'supplierPaymentApprovalThreshold',
+                      Math.max(0, Number(e.target.value) || 0),
+                    )
+                  }
+                  className="w-full px-3 py-2 font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                />
+                <span className="text-[10px] text-slate-400">
+                  0 = every supplier payment requires approval
+                </span>
               </div>
               <div>
                 <label className="block text-slate-600 mb-1">

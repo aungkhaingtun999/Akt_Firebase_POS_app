@@ -12,6 +12,8 @@ export type ReportSectionKey =
   | 'purchases'
   | 'customers'
   | 'suppliers'
+  | 'ap_aging'
+  | 'supplier_outflows'
   | 'inventory'
   | 'reorder'
   | 'expiry'

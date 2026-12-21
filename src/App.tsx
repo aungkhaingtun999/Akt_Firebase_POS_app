@@ -116,6 +116,7 @@ import type {
   ApprovalActor,
   ApprovalRequest,
   AuditLog,
+  CashDrawerTransaction,
   Category,
   Customer,
   EffectiveRole,
@@ -138,6 +139,7 @@ import type {
   StoreSettings,
   SubscriptionPlan,
   Supplier,
+  SupplierPayment,
   TenantLicense,
   TenantPayment,
   Warehouse,
@@ -195,6 +197,8 @@ function NexoraWorkspace() {
   const [pricingRules, setPricingRules] = useState<PricingRule[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [shifts, setShifts] = useState<Shift[]>([]);
+  const [supplierPayments, setSupplierPayments] = useState<SupplierPayment[]>([]);
+  const [cashDrawerTransactions, setCashDrawerTransactions] = useState<CashDrawerTransaction[]>([]);
   const [approvalRequests, setApprovalRequests] = useState<ApprovalRequest[]>([]);
   const [members, setMembers] = useState<StoreMember[]>([]);
   const [storeLicense, setStoreLicense] = useState<TenantLicense | null>(null);
@@ -492,6 +496,8 @@ function NexoraWorkspace() {
     setActiveOperator(null);
     setMembers([]);
     setApprovalRequests([]);
+    setSupplierPayments([]);
+    setCashDrawerTransactions([]);
     setExpenses([]);
     setAuditLogs([]);
 
@@ -540,6 +546,8 @@ function NexoraWorkspace() {
       listen<InventoryMovement>('inventoryMovements', setMovements, 200, 'createdAt');
       listen<PricingRule>('pricingRules', setPricingRules, 150);
       listen<Shift>('shifts', setShifts, 100);
+      listen<SupplierPayment>('supplierPayments', setSupplierPayments, 200, 'createdAt');
+      listen<CashDrawerTransaction>('cashDrawerTransactions', setCashDrawerTransactions, 250, 'createdAt');
       listen<ApprovalRequest>('approvalRequests', setApprovalRequests, 200, 'createdAt');
 
       if (isManagerUpRole(role) || isPlatformAdmin) {
@@ -1447,6 +1455,7 @@ function NexoraWorkspace() {
               warehouses={warehouses}
               sales={sales}
               products={products}
+              suppliers={suppliers}
               fifoLots={fifoLots}
               requests={approvalRequests}
               currentActor={currentMakerActor}
@@ -1509,19 +1518,36 @@ function NexoraWorkspace() {
               suppliers={suppliers}
               warehouses={warehouses}
               products={products}
+              shifts={shifts}
             />
           )}
           {route === 'expenses' && effectivePermissions.expenses && (
             <ExpensesView store={store} expenses={expenses} />
           )}
           {route === 'shifts' && effectivePermissions.shifts && (
-            <ShiftsView store={store} shifts={shifts} sales={sales} />
+            <ShiftsView
+              store={store}
+              shifts={shifts}
+              sales={sales}
+              cashDrawerTransactions={cashDrawerTransactions}
+              supplierPayments={supplierPayments}
+            />
           )}
           {route === 'customers' && effectivePermissions.customers && (
             <CustomersView store={store} customers={customers} />
           )}
           {route === 'suppliers' && effectivePermissions.suppliers && (
-            <SuppliersView store={store} suppliers={suppliers} />
+            <SuppliersView
+              store={store}
+              suppliers={suppliers}
+              purchases={purchases}
+              supplierPayments={supplierPayments}
+              shifts={shifts}
+              members={members}
+              maker={currentMakerActor}
+              currentRole={effectiveRole}
+              onOpenApprovals={() => navigate('approvals')}
+            />
           )}
           {route === 'reports' && effectivePermissions.reports && (
             <ReportsView
@@ -1534,6 +1560,7 @@ function NexoraWorkspace() {
               categories={categories}
               customers={customers}
               suppliers={suppliers}
+              supplierPayments={supplierPayments}
               shifts={shifts}
               refunds={refunds}
             />

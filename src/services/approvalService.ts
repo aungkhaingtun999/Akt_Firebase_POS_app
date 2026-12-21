@@ -26,6 +26,7 @@ import {
 } from '../lib/approvalPolicy';
 import { sortLotsByMethod } from '../lib/expiry';
 import { normalizeDateInput } from '../lib/expiry';
+import { executeSupplierPaymentInTx } from './supplierApService';
 import type {
   ApprovalActionType,
   ApprovalActor,
@@ -398,6 +399,26 @@ export async function approveAndExecuteRequest(params: {
           noteClean,
           nowMs,
         );
+      } else if (parsed.kind === 'SUPPLIER_PAYMENT') {
+        await executeSupplierPaymentInTx(tx, {
+          storeId: store.id,
+          supplierId: parsed.supplierId,
+          paymentDate: parsed.paymentDate,
+          parts: parsed.parts as import('../types/erp').SupplierPaymentPart[],
+          allocations: parsed.allocations,
+          shiftId: parsed.shiftId,
+          note: parsed.note || noteClean || request.reason,
+          actor: {
+            userId: freshReq.makerUserId,
+            email: freshReq.makerEmail || '',
+            name: freshReq.makerName,
+            role: freshReq.makerRole,
+          },
+          approvalRequestId: request.id,
+          idempotencyKey: freshReq.idempotencyKey,
+          expectedBalance: parsed.expectedBalance,
+          expectedCreditBalance: parsed.expectedCreditBalance,
+        });
       }
       // Note: DISCOUNT & PRICE_OVERRIDE targeting a POS cart are marked APPROVED
       // so the cashier can immediately resume and complete the sale with approvalRequestId attached.
@@ -414,7 +435,11 @@ export async function approveAndExecuteRequest(params: {
       };
       if (checker.email?.trim()) updatePayload.checkerEmail = checker.email.trim().slice(0, 120);
       if (noteClean) updatePayload.checkerNote = noteClean;
-      if (parsed.kind === 'VOID' || parsed.kind === 'STOCK_ADJUSTMENT') {
+      if (
+        parsed.kind === 'VOID' ||
+        parsed.kind === 'STOCK_ADJUSTMENT' ||
+        parsed.kind === 'SUPPLIER_PAYMENT'
+      ) {
         updatePayload.executedAtMs = nowMs;
       }
 

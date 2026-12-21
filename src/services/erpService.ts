@@ -37,6 +37,9 @@ import type {
   StockMethod,
   StoreSettings,
   Supplier,
+  SupplierPaymentMethod,
+  CashFundingSource,
+  Shift,
   Warehouse,
 } from '../types/erp';
 
@@ -1133,26 +1136,46 @@ export async function removeCustomer(storeId: string, id: string) {
 // Suppliers CRUD
 export async function saveSupplier(
   storeId: string,
-  input: { id?: string; name: string; contactName?: string; phone?: string; address?: string },
+  input: {
+    id?: string;
+    name: string;
+    contactName?: string;
+    phone?: string;
+    address?: string;
+    paymentTermsDays?: number;
+    preferredPaymentMethod?: SupplierPaymentMethod;
+    isActive?: boolean;
+  },
 ) {
   const col = subCol(storeId, 'suppliers');
   const ref = input.id ? doc(col, input.id) : doc(col);
   try {
+    const terms =
+      typeof input.paymentTermsDays === 'number' && Number.isFinite(input.paymentTermsDays)
+        ? Math.max(0, Math.min(365, Math.round(input.paymentTermsDays)))
+        : 0;
     if (input.id) {
       const payload: Record<string, unknown> = {
         name: input.name.trim().slice(0, 120),
+        paymentTermsDays: terms,
+        isActive: input.isActive !== false,
         updatedAt: serverTimestamp(),
       };
       if (input.contactName !== undefined) payload.contactName = input.contactName.trim().slice(0, 100);
       if (input.phone !== undefined) payload.phone = input.phone.trim().slice(0, 40);
       if (input.address !== undefined) payload.address = input.address.trim().slice(0, 240);
+      if (input.preferredPaymentMethod) payload.preferredPaymentMethod = input.preferredPaymentMethod;
       await commitOfflineSafe(updateDoc(ref, payload), `Update supplier: ${input.name}`);
     } else {
       const payload: Record<string, unknown> = {
         ownerId: storeId,
         name: input.name.trim().slice(0, 120),
         balance: 0,
+        creditBalance: 0,
         totalPurchased: 0,
+        paymentTermsDays: terms,
+        preferredPaymentMethod: input.preferredPaymentMethod || 'cash',
+        isActive: input.isActive !== false,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -1521,15 +1544,34 @@ export interface ReceivePurchaseParams {
     expiryDate?: string;
   }[];
   paidAmount: number;
+  supplierInvoiceNo?: string;
+  dueDate?: string;
+  paidMethod?: SupplierPaymentMethod;
+  fundingSource?: CashFundingSource;
+  activeShift?: Shift | null;
   note?: string;
 }
 
 export async function receivePurchase(params: ReceivePurchaseParams) {
-  const { storeId, supplier, warehouse, items, paidAmount, note } = params;
+  const {
+    storeId,
+    supplier,
+    warehouse,
+    items,
+    paidAmount,
+    supplierInvoiceNo,
+    dueDate,
+    paidMethod = 'cash',
+    fundingSource = 'SAFE',
+    activeShift,
+    note,
+  } = params;
   const poNumber = generateDocCode('PO');
+  const grnNumber = generateDocCode('GRN');
   const poRef = doc(subCol(storeId, 'purchases'));
   const batch = writeBatch(db);
   const nowMs = Date.now();
+  const purchaseDate = todayIsoDate();
 
   let total = 0;
   const poItems: PurchaseItem[] = [];
@@ -1592,12 +1634,28 @@ export async function receivePurchase(params: ReceivePurchaseParams) {
   }
 
   const safePaid = Math.max(0, Math.min(total, Math.round(paidAmount)));
+  const resolvedSource: CashFundingSource =
+    paidMethod === 'cash' ? (fundingSource === 'DRAWER' ? 'DRAWER' : 'SAFE') : 'BANK';
+  if (safePaid > 0 && paidMethod === 'cash' && resolvedSource === 'DRAWER' && (!activeShift || activeShift.status !== 'open')) {
+    throw new Error('No open cash register shift found. Open a shift first or choose Safe / Petty Cash.');
+  }
   const paymentStatus: PurchasePaymentStatus =
     safePaid >= total ? 'paid' : safePaid > 0 ? 'partial' : 'credit';
+
+  // Compute due date if omitted and supplier has payment terms
+  let resolvedDueDate = normalizeDateInput(dueDate);
+  if (!resolvedDueDate && (supplier.paymentTermsDays || 0) > 0) {
+    const base = new Date(`${purchaseDate}T00:00:00`);
+    base.setDate(base.getDate() + (supplier.paymentTermsDays || 0));
+    resolvedDueDate = `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, '0')}-${String(
+      base.getDate(),
+    ).padStart(2, '0')}`;
+  }
 
   const poPayload: Record<string, unknown> = {
     ownerId: storeId,
     poNumber,
+    grnNumber,
     supplierId: supplier.id,
     supplierName: supplier.name.slice(0, 120),
     warehouseId: warehouse.id,
@@ -1606,10 +1664,16 @@ export async function receivePurchase(params: ReceivePurchaseParams) {
     paidAmount: safePaid,
     paymentStatus,
     status: 'received',
-    purchaseDate: todayIsoDate(),
+    purchaseDate,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
+  if (supplierInvoiceNo?.trim()) poPayload.supplierInvoiceNo = supplierInvoiceNo.trim().slice(0, 64);
+  if (resolvedDueDate) poPayload.dueDate = resolvedDueDate;
+  if (safePaid > 0) {
+    poPayload.paidMethod = paidMethod;
+    poPayload.fundingSource = resolvedSource;
+  }
   if (note?.trim()) poPayload.note = note.trim().slice(0, 240);
 
   batch.set(poRef, poPayload);
@@ -1621,9 +1685,77 @@ export async function receivePurchase(params: ReceivePurchaseParams) {
     updatedAt: serverTimestamp(),
   });
 
+  // Record initial payment in AP ledger & auto-create Drawer Pay Out if paid from POS cash drawer
+  if (safePaid > 0) {
+    const paymentNo = generateDocCode('SUPPAY');
+    const payRef = doc(subCol(storeId, 'supplierPayments'));
+    const cashFromDrawer = paidMethod === 'cash' && resolvedSource === 'DRAWER' ? safePaid : 0;
+    const payDoc: Record<string, unknown> = {
+      ownerId: storeId,
+      paymentNo,
+      supplierId: supplier.id,
+      supplierName: supplier.name.slice(0, 120),
+      paymentDate: purchaseDate,
+      totalAmount: safePaid,
+      cashFromDrawer,
+      creditNoteUsed: 0,
+      creditAdded: 0,
+      parts: [{ method: paidMethod, amount: safePaid, fundingSource: resolvedSource }],
+      allocations: [{ purchaseId: poRef.id, poNumber, amount: safePaid }],
+      status: 'posted',
+      idempotencyKey: `SUPPAY_PO_${poNumber}_${nowMs}`.slice(0, 120),
+      note: `Initial payment on ${poNumber} (${grnNumber})`.slice(0, 240),
+      createdAtMs: nowMs,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (cashFromDrawer > 0 && activeShift) payDoc.shiftId = activeShift.id;
+    if (auth.currentUser?.email) payDoc.createdByEmail = auth.currentUser.email.slice(0, 120);
+    batch.set(payRef, payDoc);
+
+    if (cashFromDrawer > 0 && activeShift) {
+      const nextPayOut = Math.round((Number(activeShift.payOutSupplierCash) || 0) + cashFromDrawer);
+      const nextExpected = Math.max(
+        0,
+        Math.round(
+          activeShift.openingCash +
+            activeShift.cashSalesTotal +
+            (Number(activeShift.payInTotal) || 0) -
+            nextPayOut -
+            (Number(activeShift.payOutExpensesCash) || 0) -
+            (Number(activeShift.payOutOtherCash) || 0),
+        ),
+      );
+      batch.update(doc(subCol(storeId, 'shifts'), activeShift.id), {
+        payOutSupplierCash: nextPayOut,
+        expectedCash: nextExpected,
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(subCol(storeId, 'cashDrawerTransactions')), {
+        ownerId: storeId,
+        shiftId: activeShift.id,
+        type: 'PAY_OUT_SUPPLIER',
+        direction: 'out',
+        amount: cashFromDrawer,
+        refNo: paymentNo,
+        supplierPaymentId: payRef.id,
+        note: `COD Purchase ${poNumber} — ${supplier.name.slice(0, 80)}`.slice(0, 240),
+        actorEmail: (auth.currentUser?.email || '').slice(0, 120),
+        createdAtMs: nowMs,
+        createdAt: serverTimestamp(),
+      });
+    }
+  }
+
   batch.set(
     doc(subCol(storeId, 'auditLogs')),
-    makeAuditPayload(storeId, 'PURCHASE', 'purchase', `Received ${poNumber} from ${supplier.name} · Total ${total}`, poNumber),
+    makeAuditPayload(
+      storeId,
+      'PURCHASE',
+      'purchase',
+      `Received ${poNumber} (${grnNumber}) from ${supplier.name} · Total ${total}, Paid ${safePaid}${unpaid > 0 ? ` (AP +${unpaid})` : ''}`,
+      poNumber,
+    ),
   );
 
   try {

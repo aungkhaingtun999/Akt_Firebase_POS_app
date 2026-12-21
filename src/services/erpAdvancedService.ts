@@ -195,6 +195,10 @@ export async function openShift(storeId: string, openingCash: number) {
       cashierEmail: (auth.currentUser?.email ?? '').slice(0, 120),
       openingCash: safeOpen,
       cashSalesTotal: 0,
+      payInTotal: 0,
+      payOutSupplierCash: 0,
+      payOutExpensesCash: 0,
+      payOutOtherCash: 0,
       expectedCash: safeOpen,
       openedAtMs: Date.now(),
       createdAt: serverTimestamp(),
@@ -216,8 +220,37 @@ export async function closeShift(
   liveCashSales: number,
   actualCash: number,
   note: string,
+  drawerTotals?: {
+    payInTotal: number;
+    payOutSupplierCash: number;
+    payOutExpensesCash: number;
+    payOutOtherCash: number;
+  },
 ) {
-  const expected = Math.max(0, Math.round(shift.openingCash + liveCashSales));
+  const payInTotal = Math.max(0, Math.round(drawerTotals?.payInTotal ?? shift.payInTotal ?? 0));
+  const payOutSupplierCash = Math.max(
+    0,
+    Math.round(drawerTotals?.payOutSupplierCash ?? shift.payOutSupplierCash ?? 0),
+  );
+  const payOutExpensesCash = Math.max(
+    0,
+    Math.round(drawerTotals?.payOutExpensesCash ?? shift.payOutExpensesCash ?? 0),
+  );
+  const payOutOtherCash = Math.max(
+    0,
+    Math.round(drawerTotals?.payOutOtherCash ?? shift.payOutOtherCash ?? 0),
+  );
+  const expected = Math.max(
+    0,
+    Math.round(
+      shift.openingCash +
+        liveCashSales +
+        payInTotal -
+        payOutSupplierCash -
+        payOutExpensesCash -
+        payOutOtherCash,
+    ),
+  );
   const actual = Math.max(0, Math.round(actualCash));
   const variance = actual - expected;
   try {
@@ -225,6 +258,10 @@ export async function closeShift(
     batch.update(doc(subCol(storeId, 'shifts'), shift.id), {
       status: 'closed',
       cashSalesTotal: Math.max(0, Math.round(liveCashSales)),
+      payInTotal,
+      payOutSupplierCash,
+      payOutExpensesCash,
+      payOutOtherCash,
       expectedCash: expected,
       actualCash: actual,
       variance,
@@ -238,7 +275,7 @@ export async function closeShift(
         storeId,
         'CLOSE_SHIFT',
         'shift',
-        `Closed shift · Expected ${expected}, Counted ${actual}, Variance ${variance}`,
+        `Closed shift · Expected ${expected}, Counted ${actual}, Variance ${variance} (SupPayOut ${payOutSupplierCash})`,
       ),
     );
     await commitOfflineSafe(batch.commit(), `Close shift (${actual})`);
