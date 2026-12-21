@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Camera,
   Clock,
   Minus,
   Monitor,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { ApprovalPinModal } from '../components/ApprovalPinModal';
+import { CameraBarcodeScannerModal } from '../components/CameraBarcodeScannerModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { CustomerDisplayPairModal } from '../components/CustomerDisplayPairModal';
 import { ProductImage } from '../components/ProductImage';
@@ -164,6 +166,7 @@ export function PosView({
   const [showQrPreview, setShowQrPreview] = useState(false);
   const [terminalId, setTerminalId] = useState<string>(() => getSavedTerminalId());
   const [cfdPairOpen, setCfdPairOpen] = useState(false);
+  const [cameraOpen, setCameraOpen] = useState(false);
   const completedHoldUntilRef = useRef<number>(0);
   const idleResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [manualModeOverride, setManualModeOverride] = useState(false);
@@ -1135,29 +1138,40 @@ export function PosView({
 
         <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
           <div className="flex flex-col sm:flex-row gap-3">
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                ref={searchRef}
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && search.trim()) {
-                    const exact = products.find(
-                      (p) =>
-                        p.barcode?.toLowerCase() === search.trim().toLowerCase() ||
-                        p.sku.toLowerCase() === search.trim().toLowerCase(),
-                    );
-                    if (exact) {
-                      addToCart(exact);
-                      setSearch('');
+            <div className="flex items-center gap-2 flex-1">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  ref={searchRef}
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && search.trim()) {
+                      const exact = products.find(
+                        (p) =>
+                          p.barcode?.toLowerCase() === search.trim().toLowerCase() ||
+                          p.sku.toLowerCase() === search.trim().toLowerCase(),
+                      );
+                      if (exact) {
+                        addToCart(exact);
+                        setSearch('');
+                      }
                     }
-                  }
-                }}
-                placeholder="Search name, SKU, or barcode (press /)..."
-                className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/20 focus:border-teal-700"
-              />
+                  }}
+                  placeholder="Search name, SKU, or barcode (press /)..."
+                  className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/20 focus:border-teal-700"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => setCameraOpen(true)}
+                title={lang === 'my' ? 'Camera ဖြင့် Barcode ဖတ်မည်' : 'Scan barcode with camera'}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Camera className="w-4 h-4" />
+                <span className="hidden sm:inline">{lang === 'my' ? 'Camera' : 'Scan'}</span>
+              </button>
             </div>
 
             <div
@@ -2127,6 +2141,50 @@ export function PosView({
             setTerminalId(clean);
           }}
           onClose={() => setCfdPairOpen(false)}
+        />
+      )}
+      {cameraOpen && (
+        <CameraBarcodeScannerModal
+          mode="continuous"
+          lang={lang}
+          title={lang === 'my' ? 'POS Camera Barcode Scanner' : 'POS Camera Scanner'}
+          onScan={(code) => {
+            const normalized = code.trim().toLowerCase();
+            const match = products.find(
+              (p) =>
+                p.isActive &&
+                (p.barcode?.toLowerCase() === normalized || p.sku.toLowerCase() === normalized),
+            );
+            if (!match) {
+              return {
+                code,
+                message: lang === 'my' ? 'ပစ္စည်း မတွေ့ပါ' : 'Product not found',
+                status: 'warn',
+              };
+            }
+            if (match.stock <= 0) {
+              return {
+                code,
+                message: `${match.name} (${lang === 'my' ? 'လက်ကျန်ကုန်' : 'Out of stock'})`,
+                status: 'warn',
+              };
+            }
+            const inCart = cart.find((l) => l.product.id === match.id);
+            if (inCart && inCart.qty >= match.stock) {
+              return {
+                code,
+                message: `${match.name} (Max ${match.stock})`,
+                status: 'warn',
+              };
+            }
+            addToCart(match);
+            return {
+              code,
+              message: `${lang === 'my' ? 'ထည့်ပြီး' : 'Added'}: ${match.name}`,
+              status: 'ok',
+            };
+          }}
+          onClose={() => setCameraOpen(false)}
         />
       )}
     </div>

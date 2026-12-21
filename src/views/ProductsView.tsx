@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  Camera,
   Database,
   Download,
   FolderPlus,
@@ -13,6 +14,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { CameraBarcodeScannerModal } from '../components/CameraBarcodeScannerModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { ProductImage } from '../components/ProductImage';
 import { getDaysUntilExpiry, getExpiryStatus } from '../lib/expiry';
@@ -73,6 +75,7 @@ export function ProductsView({
   const [catName, setCatName] = useState('');
   const [catNameMm, setCatNameMm] = useState('');
   const [customUnitMode, setCustomUnitMode] = useState(false);
+  const [cameraTarget, setCameraTarget] = useState<'search' | 'form' | null>(null);
 
   const [form, setForm] = useState({
     sku: '',
@@ -285,15 +288,25 @@ export function ProductsView({
       )}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex flex-col sm:flex-row gap-2.5 flex-1">
-          <div className="relative flex-1 max-w-md">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search SKU, barcode, or name..."
-              className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700"
-            />
+          <div className="flex items-center gap-2 flex-1 max-w-md">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search SKU, barcode, or name..."
+                className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setCameraTarget('search')}
+              title={lang === 'my' ? 'Camera ဖြင့် ရှာမည်' : 'Scan barcode to search'}
+              className="inline-flex items-center justify-center p-2 text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg shrink-0 cursor-pointer"
+            >
+              <Camera className="w-4 h-4" />
+            </button>
           </div>
           <select
             value={categoryFilter}
@@ -640,11 +653,21 @@ export function ProductsView({
               </div>
               <div className="col-span-2 sm:col-span-1">
                 <label className="block text-slate-600 mb-1">Barcode</label>
-                <input
-                  value={form.barcode}
-                  onChange={(e) => setForm({ ...form, barcode: e.target.value })}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
-                />
+                <div className="flex items-center gap-1.5">
+                  <input
+                    value={form.barcode}
+                    onChange={(e) => setForm({ ...form, barcode: e.target.value })}
+                    className="flex-1 min-w-0 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setCameraTarget('form')}
+                    title={lang === 'my' ? 'Camera ဖြင့် Barcode ဖတ်ထည့်မည်' : 'Scan barcode with camera'}
+                    className="p-2 text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg shrink-0 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
               <div className="col-span-2">
                 <label className="block text-slate-600 mb-1">Product Name (English) *</label>
@@ -990,6 +1013,30 @@ export function ProductsView({
             </div>
           </div>
         </div>
+      )}
+      {cameraTarget && (
+        <CameraBarcodeScannerModal
+          mode="single"
+          lang={lang}
+          title={
+            cameraTarget === 'form'
+              ? lang === 'my'
+                ? 'Barcode ထည့်သွင်းရန် Scan ဖတ်ပါ'
+                : 'Scan Product Barcode'
+              : lang === 'my'
+                ? 'ပစ္စည်းရှာရန် Camera Scan'
+                : 'Scan to Search Product'
+          }
+          onScan={(code) => {
+            if (cameraTarget === 'form') {
+              setForm((prev) => ({ ...prev, barcode: code }));
+            } else {
+              setSearch(code);
+            }
+            return { code, message: code, status: 'ok' };
+          }}
+          onClose={() => setCameraTarget(null)}
+        />
       )}
     </div>
   );

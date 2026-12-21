@@ -3,12 +3,14 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Camera,
   Clock,
   ScanBarcode,
   SlidersHorizontal,
   X,
 } from 'lucide-react';
 import { ApprovalPinModal } from '../components/ApprovalPinModal';
+import { CameraBarcodeScannerModal } from '../components/CameraBarcodeScannerModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import {
   buildApprovalDiffRows,
@@ -87,6 +89,7 @@ export function InventoryView({
   const [expiryDate, setExpiryDate] = useState('');
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
+  const [scanOpen, setScanOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [adjustApprovalTarget, setAdjustApprovalTarget] = useState<{
     product: Product;
@@ -560,21 +563,31 @@ export function InventoryView({
             <div className="p-5 space-y-3 text-xs">
               <div>
                 <label className="block text-slate-600 mb-1">Product</label>
-                <select
-                  value={productId}
-                  onChange={(e) => {
-                    setProductId(e.target.value);
-                    const p = products.find((item) => item.id === e.target.value);
-                    if (p) setUnitCost(p.lastCost);
-                  }}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
-                >
-                  {products.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} (Stock: {p.stock})
-                    </option>
-                  ))}
-                </select>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={productId}
+                    onChange={(e) => {
+                      setProductId(e.target.value);
+                      const p = products.find((item) => item.id === e.target.value);
+                      if (p) setUnitCost(p.lastCost);
+                    }}
+                    className="flex-1 min-w-0 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                  >
+                    {products.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} (Stock: {p.stock})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setScanOpen(true)}
+                    title="Scan product barcode with camera"
+                    className="p-2 text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg shrink-0 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -769,6 +782,26 @@ export function InventoryView({
             );
           }}
           onClose={() => setAdjustApprovalTarget(null)}
+        />
+      )}
+      {scanOpen && (
+        <CameraBarcodeScannerModal
+          mode="single"
+          title="Scan Product for Stock Adjustment"
+          onScan={(code) => {
+            const norm = code.trim().toLowerCase();
+            const match = products.find(
+              (p) => p.barcode?.toLowerCase() === norm || p.sku.toLowerCase() === norm,
+            );
+            if (!match) {
+              setToast(`No product found for barcode/SKU: ${code}`);
+              return { code, message: 'Product not found', status: 'warn' };
+            }
+            setProductId(match.id);
+            setUnitCost(match.lastCost);
+            return { code, message: `Selected: ${match.name}`, status: 'ok' };
+          }}
+          onClose={() => setScanOpen(false)}
         />
       )}
     </div>
