@@ -207,6 +207,8 @@ export function canAccessRoute(
       return perms.suppliers;
     case 'reports':
       return perms.reports;
+    case 'approvals':
+      return perms.pos || perms.sales || perms.refund || perms.inventory || isManagerUpRole(role);
     case 'import_backup':
       return perms.importBackup;
     case 'users':

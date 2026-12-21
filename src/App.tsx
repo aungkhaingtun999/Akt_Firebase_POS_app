@@ -33,6 +33,7 @@ import {
   ReceiptText,
   ScanBarcode,
   Settings,
+  ShieldCheck,
   ShieldOff,
   ShoppingBag,
   ShoppingCart,
@@ -70,6 +71,7 @@ import {
   saveWorkspaceCache,
   syncManager,
 } from './lib/syncManager';
+import { buildMakerActorId } from './lib/approvalPolicy';
 import { summarizeExpiryAlerts } from './lib/expiry';
 import { t } from './lib/i18n';
 import { ReadOnlyProvider } from './lib/readOnly';
@@ -111,6 +113,8 @@ import {
 import { fetchMyMemberRecord, fetchMyStoreInvites } from './services/userControlService';
 import type {
   AppRoute,
+  ApprovalActor,
+  ApprovalRequest,
   AuditLog,
   Category,
   Customer,
@@ -138,6 +142,7 @@ import type {
   TenantPayment,
   Warehouse,
 } from './types/erp';
+import { ApprovalsView } from './views/ApprovalsView';
 import { AuditView } from './views/AuditView';
 import { BarcodesView } from './views/BarcodesView';
 import { DashboardView } from './views/DashboardView';
@@ -190,6 +195,7 @@ function NexoraWorkspace() {
   const [pricingRules, setPricingRules] = useState<PricingRule[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [shifts, setShifts] = useState<Shift[]>([]);
+  const [approvalRequests, setApprovalRequests] = useState<ApprovalRequest[]>([]);
   const [members, setMembers] = useState<StoreMember[]>([]);
   const [storeLicense, setStoreLicense] = useState<TenantLicense | null>(null);
   const [licenseCheckTick, setLicenseCheckTick] = useState(0);
@@ -485,6 +491,7 @@ function NexoraWorkspace() {
     setAccessDeniedMsg(null);
     setActiveOperator(null);
     setMembers([]);
+    setApprovalRequests([]);
     setExpenses([]);
     setAuditLogs([]);
 
@@ -533,6 +540,7 @@ function NexoraWorkspace() {
       listen<InventoryMovement>('inventoryMovements', setMovements, 200, 'createdAt');
       listen<PricingRule>('pricingRules', setPricingRules, 150);
       listen<Shift>('shifts', setShifts, 100);
+      listen<ApprovalRequest>('approvalRequests', setApprovalRequests, 200, 'createdAt');
 
       if (isManagerUpRole(role) || isPlatformAdmin) {
         listen<Expense>('expenses', setExpenses, 200);
@@ -757,6 +765,29 @@ function NexoraWorkspace() {
     [fifoLots, products, store?.expiryAlertDays],
   );
   const totalExpiryAlertCount = expiryAlerts.expiredCount + expiryAlerts.expiringSoonCount;
+  const pendingApprovalCount = useMemo(
+    () => approvalRequests.filter((r) => r.status === 'PENDING').length,
+    [approvalRequests],
+  );
+
+  const currentMakerActor: ApprovalActor = useMemo(() => {
+    const userId = buildMakerActorId({
+      firebaseUid: uid,
+      activeOperator,
+      accountMember,
+    });
+    const name = activeOperator
+      ? activeOperator.displayName
+      : accountMember
+        ? accountMember.displayName
+        : user?.displayName || userEmail || 'Store Owner';
+    const email = activeOperator
+      ? activeOperator.email
+      : accountMember
+        ? accountMember.email
+        : userEmail;
+    return { userId, email, name, role: effectiveRole };
+  }, [uid, activeOperator, accountMember, user?.displayName, userEmail, effectiveRole]);
 
   // Keep user on a permitted route when operator/role switches
   useEffect(() => {
@@ -898,6 +929,7 @@ function NexoraWorkspace() {
       items: [
         { id: 'pos', label: t(lang, 'nav.pos'), icon: ShoppingCart },
         { id: 'sales', label: t(lang, 'nav.sales'), icon: ReceiptText },
+        { id: 'approvals', label: t(lang, 'nav.approvals'), icon: ShieldCheck },
       ],
     },
     {
@@ -962,6 +994,7 @@ function NexoraWorkspace() {
     customers: t(lang, 'nav.customers'),
     suppliers: t(lang, 'nav.suppliers'),
     reports: t(lang, 'nav.reports'),
+    approvals: t(lang, 'nav.approvals'),
     import_backup: t(lang, 'nav.importBackup'),
     users: t(lang, 'nav.users'),
     saas_admin: t(lang, 'nav.saasAdmin'),
@@ -1096,6 +1129,11 @@ function NexoraWorkspace() {
                       }`}
                     >
                       {totalExpiryAlertCount}
+                    </span>
+                  )}
+                  {item.id === 'approvals' && pendingApprovalCount > 0 && (
+                    <span className="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded shrink-0 bg-amber-100 text-amber-800">
+                      {pendingApprovalCount}
                     </span>
                   )}
                   {item.id === 'saas_admin' &&
@@ -1382,6 +1420,10 @@ function NexoraWorkspace() {
               lang={lang}
               maxDiscountPct={effectiveMaxDiscountPct}
               defaultWarehouseId={effectiveWarehouseId}
+              approvalRequests={approvalRequests}
+              members={members}
+              maker={currentMakerActor}
+              onOpenApprovals={() => navigate('approvals')}
               onSaleCompleted={(sale) => setReceiptSale(sale)}
             />
           )}
@@ -1391,7 +1433,26 @@ function NexoraWorkspace() {
               sales={sales}
               refunds={refunds}
               products={products}
+              approvalRequests={approvalRequests}
+              members={members}
+              maker={currentMakerActor}
+              onOpenApprovals={() => navigate('approvals')}
               onViewReceipt={(sale) => setReceiptSale(sale)}
+            />
+          )}
+          {route === 'approvals' && (
+            <ApprovalsView
+              store={store}
+              warehouses={warehouses}
+              sales={sales}
+              products={products}
+              fifoLots={fifoLots}
+              requests={approvalRequests}
+              currentActor={currentMakerActor}
+              currentRole={effectiveRole}
+              isOwnerOrAdmin={isOwnerOrAdminRole(effectiveRole)}
+              onOpenPosWithCart={() => navigate('pos')}
+              onPolicySaved={(approvalPolicy) => setStore({ ...store, approvalPolicy })}
             />
           )}
           {route === 'products' && effectivePermissions.products && (
@@ -1417,6 +1478,10 @@ function NexoraWorkspace() {
               warehouses={warehouses}
               fifoLots={fifoLots}
               movements={movements}
+              approvalRequests={approvalRequests}
+              members={members}
+              maker={currentMakerActor}
+              onOpenApprovals={() => navigate('approvals')}
               onOpenBarcodes={() => navigate('barcodes')}
             />
           )}

@@ -67,6 +67,7 @@ export function DashboardView({
     let todayCount = 0;
 
     for (const s of sales) {
+      if (s.status === 'voided') continue;
       const netTotal = Math.max(0, s.total - s.refundedAmount);
       totalRevenue += netTotal;
       totalCogs += s.totalCogs;
@@ -90,6 +91,7 @@ export function DashboardView({
       dailyMap.set(iso, { date: iso.slice(5), revenue: 0, cogs: 0 });
     }
     for (const s of sales) {
+      if (s.status === 'voided') continue;
       const entry = dailyMap.get(s.saleDate);
       if (entry) {
         entry.revenue += Math.max(0, s.total - s.refundedAmount);
@@ -100,7 +102,7 @@ export function DashboardView({
     // Top products
     const prodAgg = new Map<string, { name: string; qty: number; revenue: number }>();
     for (const s of sales) {
-      if (s.status === 'refunded') continue;
+      if (s.status === 'refunded' || s.status === 'voided') continue;
       for (const item of s.items) {
         const cur = prodAgg.get(item.productId) || { name: item.name, qty: 0, revenue: 0 };
         cur.qty += item.qty;
@@ -512,14 +514,18 @@ export function DashboardView({
                             ? 'text-emerald-700'
                             : sale.status === 'partial_refund'
                               ? 'text-amber-700'
-                              : 'text-red-700'
+                              : sale.status === 'voided'
+                                ? 'text-slate-500'
+                                : 'text-red-700'
                         }
                       >
                         {sale.status === 'completed'
                           ? 'Completed'
                           : sale.status === 'partial_refund'
                             ? 'Partial Refund'
-                            : 'Refunded'}
+                            : sale.status === 'voided'
+                              ? 'Voided'
+                              : 'Refunded'}
                       </span>
                     </td>
                     <td className="px-5 py-3 text-right font-mono text-xs tabular-nums font-medium text-slate-900">

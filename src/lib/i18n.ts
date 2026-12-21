@@ -14,6 +14,7 @@ type TranslationKey =
   | 'nav.customers'
   | 'nav.suppliers'
   | 'nav.reports'
+  | 'nav.approvals'
   | 'nav.importBackup'
   | 'nav.users'
   | 'nav.saasAdmin'
@@ -78,6 +79,7 @@ const dict: Record<LanguageCode, Record<TranslationKey, string>> = {
     'nav.customers': 'Customers',
     'nav.suppliers': 'Suppliers',
     'nav.reports': 'Reports',
+    'nav.approvals': 'Approvals',
     'nav.importBackup': 'Import & Backup',
     'nav.users': 'Users & Access',
     'nav.saasAdmin': 'Rental Tenants',
@@ -141,6 +143,7 @@ const dict: Record<LanguageCode, Record<TranslationKey, string>> = {
     'nav.customers': 'ဖောက်သည်များ',
     'nav.suppliers': 'ပေးသွင်းသူများ',
     'nav.reports': 'အစီရင်ခံစာများ',
+    'nav.approvals': 'အတည်ပြုချက်များ',
     'nav.importBackup': 'Import & Backup',
     'nav.users': 'အသုံးပြုသူ ထိန်းချုပ်မှု',
     'nav.saasAdmin': 'အငှားလိုင်စင် စီမံခန့်ခွဲမှု',

@@ -1,0 +1,607 @@
+import { formatMoney } from './format';
+import { isManagerUpRole } from './rbac';
+import type {
+  ApprovalActionType,
+  ApprovalPolicy,
+  ApprovalRequest,
+  ApprovalThresholdConfig,
+  CurrencyCode,
+  EffectiveRole,
+  PricingTier,
+  Product,
+  Sale,
+  StockAdjustmentCategory,
+  StoreMember,
+} from '../types/erp';
+
+export const DEFAULT_APPROVAL_POLICY: ApprovalPolicy = {
+  enabled: true,
+  discountAutoApprovePct: 5,
+  stockAdjustQtyThreshold: 10,
+  stockAdjustValueThreshold: 50000,
+  voidAlwaysRequiresApproval: true,
+  belowCostAlwaysRequiresApproval: true,
+  wholesaleOverrideRequiresApproval: true,
+  wholesaleMoqMinQty: 5,
+  requestTtlHours: 24,
+  branchOverrides: {},
+};
+
+export function resolveApprovalPolicy(
+  storePolicy?: Partial<ApprovalPolicy> | null,
+  branchId?: string,
+): ApprovalThresholdConfig {
+  const base: ApprovalThresholdConfig = {
+    enabled: storePolicy?.enabled ?? DEFAULT_APPROVAL_POLICY.enabled,
+    discountAutoApprovePct: clampNum(
+      storePolicy?.discountAutoApprovePct,
+      0,
+      100,
+      DEFAULT_APPROVAL_POLICY.discountAutoApprovePct,
+    ),
+    stockAdjustQtyThreshold: clampNum(
+      storePolicy?.stockAdjustQtyThreshold,
+      0,
+      100000,
+      DEFAULT_APPROVAL_POLICY.stockAdjustQtyThreshold,
+    ),
+    stockAdjustValueThreshold: clampNum(
+      storePolicy?.stockAdjustValueThreshold,
+      0,
+      1000000000,
+      DEFAULT_APPROVAL_POLICY.stockAdjustValueThreshold,
+    ),
+    voidAlwaysRequiresApproval:
+      storePolicy?.voidAlwaysRequiresApproval ?? DEFAULT_APPROVAL_POLICY.voidAlwaysRequiresApproval,
+    belowCostAlwaysRequiresApproval:
+      storePolicy?.belowCostAlwaysRequiresApproval ??
+      DEFAULT_APPROVAL_POLICY.belowCostAlwaysRequiresApproval,
+    wholesaleOverrideRequiresApproval:
+      storePolicy?.wholesaleOverrideRequiresApproval ??
+      DEFAULT_APPROVAL_POLICY.wholesaleOverrideRequiresApproval,
+    wholesaleMoqMinQty: clampNum(
+      storePolicy?.wholesaleMoqMinQty,
+      1,
+      10000,
+      DEFAULT_APPROVAL_POLICY.wholesaleMoqMinQty,
+    ),
+    requestTtlHours: clampNum(
+      storePolicy?.requestTtlHours,
+      1,
+      168,
+      DEFAULT_APPROVAL_POLICY.requestTtlHours,
+    ),
+  };
+
+  if (branchId && storePolicy?.branchOverrides?.[branchId]) {
+    const ov = storePolicy.branchOverrides[branchId];
+    return {
+      ...base,
+      ...(typeof ov.enabled === 'boolean' ? { enabled: ov.enabled } : {}),
+      ...(typeof ov.discountAutoApprovePct === 'number'
+        ? { discountAutoApprovePct: clampNum(ov.discountAutoApprovePct, 0, 100, base.discountAutoApprovePct) }
+        : {}),
+      ...(typeof ov.stockAdjustQtyThreshold === 'number'
+        ? { stockAdjustQtyThreshold: clampNum(ov.stockAdjustQtyThreshold, 0, 100000, base.stockAdjustQtyThreshold) }
+        : {}),
+      ...(typeof ov.stockAdjustValueThreshold === 'number'
+        ? { stockAdjustValueThreshold: clampNum(ov.stockAdjustValueThreshold, 0, 1000000000, base.stockAdjustValueThreshold) }
+        : {}),
+      ...(typeof ov.voidAlwaysRequiresApproval === 'boolean'
+        ? { voidAlwaysRequiresApproval: ov.voidAlwaysRequiresApproval }
+        : {}),
+      ...(typeof ov.belowCostAlwaysRequiresApproval === 'boolean'
+        ? { belowCostAlwaysRequiresApproval: ov.belowCostAlwaysRequiresApproval }
+        : {}),
+      ...(typeof ov.wholesaleOverrideRequiresApproval === 'boolean'
+        ? { wholesaleOverrideRequiresApproval: ov.wholesaleOverrideRequiresApproval }
+        : {}),
+      ...(typeof ov.wholesaleMoqMinQty === 'number'
+        ? { wholesaleMoqMinQty: clampNum(ov.wholesaleMoqMinQty, 1, 10000, base.wholesaleMoqMinQty) }
+        : {}),
+      ...(typeof ov.requestTtlHours === 'number'
+        ? { requestTtlHours: clampNum(ov.requestTtlHours, 1, 168, base.requestTtlHours) }
+        : {}),
+    };
+  }
+  return base;
+}
+
+function clampNum(val: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+export function canActAsCheckerRole(role: EffectiveRole): boolean {
+  return isManagerUpRole(role);
+}
+
+export function isSelfApproval(makerUserId: string, checkerUserId: string): boolean {
+  return (
+    Boolean(makerUserId) &&
+    Boolean(checkerUserId) &&
+    makerUserId.trim().toLowerCase() === checkerUserId.trim().toLowerCase()
+  );
+}
+
+export function generateApprovalIdempotencyKey(
+  actionType: ApprovalActionType,
+  entityId: string,
+): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+      : Math.random().toString(36).slice(2, 14);
+  const safeEntity = entityId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 20) || 'item';
+  return `${actionType}_${safeEntity}_${Date.now()}_${rand}`.slice(0, 120);
+}
+
+export function buildMakerActorId(params: {
+  firebaseUid: string;
+  activeOperator: StoreMember | null;
+  accountMember: StoreMember | null;
+}): string {
+  if (params.activeOperator) return `op_${params.activeOperator.id}`;
+  if (params.accountMember) return `op_${params.accountMember.id}`;
+  return params.firebaseUid;
+}
+
+export interface PolicyEvaluationResult {
+  requiresApproval: boolean;
+  actionType: ApprovalActionType;
+  reasons: string[];
+  severity: 'warning' | 'critical';
+}
+
+export interface PriceOverrideLineEval {
+  productId: string;
+  sku: string;
+  name: string;
+  qty: number;
+  standardPrice: number;
+  requestedPrice: number;
+  unitCost: number;
+  isBelowCost: boolean;
+  isWholesaleOverride: boolean;
+  isManualOverride: boolean;
+}
+
+export function evaluateVoidApproval(
+  policy: ApprovalThresholdConfig,
+  sale: Sale,
+): PolicyEvaluationResult {
+  if (!policy.enabled || !policy.voidAlwaysRequiresApproval) {
+    return { requiresApproval: false, actionType: 'VOID', reasons: [], severity: 'warning' };
+  }
+  return {
+    requiresApproval: true,
+    actionType: 'VOID',
+    reasons: [`Receipt void for ${sale.invoiceNo} always requires Maker-Checker approval.`],
+    severity: 'critical',
+  };
+}
+
+export function evaluateStockAdjustmentApproval(
+  policy: ApprovalThresholdConfig,
+  params: {
+    direction: 'in' | 'out';
+    qty: number;
+    unitCost: number;
+    category: StockAdjustmentCategory;
+  },
+): PolicyEvaluationResult {
+  if (!policy.enabled) {
+    return {
+      requiresApproval: false,
+      actionType: 'STOCK_ADJUSTMENT',
+      reasons: [],
+      severity: 'warning',
+    };
+  }
+  const reasons: string[] = [];
+  const totalValue = Math.round(Math.max(0, params.qty) * Math.max(0, params.unitCost));
+  const isRiskCategory =
+    params.category === 'write_off' ||
+    params.category === 'damage' ||
+    params.category === 'shrinkage';
+
+  if (params.qty > policy.stockAdjustQtyThreshold) {
+    reasons.push(
+      `Quantity (${params.qty}) exceeds threshold (${policy.stockAdjustQtyThreshold} units).`,
+    );
+  }
+  if (totalValue > policy.stockAdjustValueThreshold) {
+    reasons.push(
+      `Adjustment value (${totalValue.toLocaleString()}) exceeds threshold (${policy.stockAdjustValueThreshold.toLocaleString()}).`,
+    );
+  }
+  if (params.direction === 'out' && isRiskCategory && params.qty >= 1 && reasons.length === 0) {
+    if (policy.stockAdjustQtyThreshold === 0 || policy.stockAdjustValueThreshold === 0) {
+      reasons.push(`Write-off / ${params.category.replace('_', ' ')} requires approval.`);
+    }
+  }
+
+  return {
+    requiresApproval: reasons.length > 0,
+    actionType: 'STOCK_ADJUSTMENT',
+    reasons,
+    severity: params.direction === 'out' || isRiskCategory ? 'critical' : 'warning',
+  };
+}
+
+export function evaluateCartApproval(
+  policy: ApprovalThresholdConfig,
+  params: {
+    grossBeforeDiscount: number;
+    totalDiscountAmount: number;
+    pricingTier: PricingTier;
+    customerTier?: 'retail' | 'wholesale' | 'vip';
+    priceOverrides: PriceOverrideLineEval[];
+    makerMaxDiscountPct?: number;
+  },
+): PolicyEvaluationResult {
+  if (!policy.enabled) {
+    return { requiresApproval: false, actionType: 'DISCOUNT', reasons: [], severity: 'warning' };
+  }
+
+  const reasons: string[] = [];
+  const hasBelowCost = params.priceOverrides.some((l) => l.isBelowCost);
+  const hasWholesaleMismatch = params.priceOverrides.some((l) => l.isWholesaleOverride);
+  const hasManualOverride = params.priceOverrides.some((l) => l.isManualOverride);
+
+  if (hasBelowCost && policy.belowCostAlwaysRequiresApproval) {
+    reasons.push('Below-cost unit price override always requires manager approval.');
+  }
+  if (hasWholesaleMismatch && policy.wholesaleOverrideRequiresApproval) {
+    reasons.push(
+      `Wholesale price applied to non-wholesale customer below MOQ (${policy.wholesaleMoqMinQty}).`,
+    );
+  }
+  if (hasManualOverride && !hasBelowCost) {
+    reasons.push('Manual unit price override requires manager approval.');
+  }
+
+  const effectiveDiscountPct =
+    params.grossBeforeDiscount > 0
+      ? Math.round((params.totalDiscountAmount / params.grossBeforeDiscount) * 10000) / 100
+      : 0;
+  const effectiveCap = Math.min(
+    policy.discountAutoApprovePct,
+    typeof params.makerMaxDiscountPct === 'number' ? params.makerMaxDiscountPct : 100,
+  );
+  if (params.totalDiscountAmount > 0 && effectiveDiscountPct > effectiveCap) {
+    reasons.push(
+      `Total manual discount (${effectiveDiscountPct.toFixed(1)}%) exceeds auto-approve threshold (${effectiveCap}%).`,
+    );
+  }
+
+  const actionType: ApprovalActionType =
+    hasBelowCost || hasWholesaleMismatch || hasManualOverride ? 'PRICE_OVERRIDE' : 'DISCOUNT';
+
+  return {
+    requiresApproval: reasons.length > 0,
+    actionType,
+    reasons,
+    severity: hasBelowCost ? 'critical' : 'warning',
+  };
+}
+
+// Structured payload snapshots for all 4 high-risk actions
+export interface VoidPayloadSnapshot {
+  kind: 'VOID';
+  saleId: string;
+  invoiceNo: string;
+  warehouseId: string;
+  customerId?: string;
+  customerName?: string;
+  paymentMethod: string;
+  restock: boolean;
+  original: {
+    status: Sale['status'];
+    total: number;
+    subtotal: number;
+    discountAmount: number;
+    refundedAmount: number;
+    itemsCount: number;
+  };
+  requested: {
+    status: 'voided';
+    refundedAmount: number;
+    restock: boolean;
+  };
+  expectedStatus: Sale['status'];
+  expectedRefundedAmount: number;
+  expectedTotal: number;
+}
+
+export interface StockAdjustPayloadSnapshot {
+  kind: 'STOCK_ADJUSTMENT';
+  productId: string;
+  sku: string;
+  productName: string;
+  warehouseId: string;
+  unit: string;
+  category: StockAdjustmentCategory;
+  direction: 'in' | 'out';
+  qty: number;
+  unitCost: number;
+  batchNo?: string;
+  mfgDate?: string;
+  expiryDate?: string;
+  original: {
+    stock: number;
+    unitCost: number;
+  };
+  requested: {
+    stock: number;
+    qtyChange: number;
+    totalValue: number;
+    category: StockAdjustmentCategory;
+  };
+  expectedStock: number;
+}
+
+export interface DiscountPayloadSnapshot {
+  kind: 'DISCOUNT';
+  cartId: string;
+  customerName: string;
+  pricingTier: PricingTier;
+  grossSubtotal: number;
+  original: {
+    discountAmount: number;
+    discountPct: number;
+    total: number;
+  };
+  requested: {
+    discountAmount: number;
+    discountPct: number;
+    total: number;
+  };
+  lines: {
+    productId: string;
+    sku: string;
+    name: string;
+    qty: number;
+    unitPrice: number;
+    discount: number;
+  }[];
+  cartSignature: string;
+}
+
+export interface PriceOverridePayloadSnapshot {
+  kind: 'PRICE_OVERRIDE';
+  cartId: string;
+  customerName: string;
+  pricingTier: PricingTier;
+  original: {
+    subtotal: number;
+    total: number;
+    overrides: {
+      productId: string;
+      sku: string;
+      name: string;
+      qty: number;
+      standardPrice: number;
+      unitCost: number;
+    }[];
+  };
+  requested: {
+    subtotal: number;
+    total: number;
+    discountAmount: number;
+    overrides: {
+      productId: string;
+      sku: string;
+      name: string;
+      qty: number;
+      requestedPrice: number;
+      isBelowCost: boolean;
+      isWholesaleOverride: boolean;
+    }[];
+  };
+  cartSignature: string;
+}
+
+export type ApprovalPayloadSnapshot =
+  | VoidPayloadSnapshot
+  | StockAdjustPayloadSnapshot
+  | DiscountPayloadSnapshot
+  | PriceOverridePayloadSnapshot;
+
+export function buildVoidPayloadSnapshot(sale: Sale, restock: boolean): VoidPayloadSnapshot {
+  return {
+    kind: 'VOID',
+    saleId: sale.id,
+    invoiceNo: sale.invoiceNo,
+    warehouseId: sale.warehouseId,
+    customerId: sale.customerId,
+    customerName: sale.customerName,
+    paymentMethod: sale.paymentMethod,
+    restock,
+    original: {
+      status: sale.status,
+      total: sale.total,
+      subtotal: sale.subtotal,
+      discountAmount: sale.discountAmount,
+      refundedAmount: sale.refundedAmount,
+      itemsCount: sale.items.length,
+    },
+    requested: {
+      status: 'voided',
+      refundedAmount: sale.total,
+      restock,
+    },
+    expectedStatus: sale.status,
+    expectedRefundedAmount: sale.refundedAmount,
+    expectedTotal: sale.total,
+  };
+}
+
+export function buildStockAdjustPayloadSnapshot(params: {
+  product: Product;
+  warehouseId: string;
+  direction: 'in' | 'out';
+  qty: number;
+  unitCost: number;
+  category: StockAdjustmentCategory;
+  batchNo?: string;
+  mfgDate?: string;
+  expiryDate?: string;
+}): StockAdjustPayloadSnapshot {
+  const safeQty = Math.max(1, Math.floor(params.qty));
+  const nextStock =
+    params.direction === 'in'
+      ? params.product.stock + safeQty
+      : Math.max(0, params.product.stock - safeQty);
+  return {
+    kind: 'STOCK_ADJUSTMENT',
+    productId: params.product.id,
+    sku: params.product.sku,
+    productName: params.product.name,
+    warehouseId: params.warehouseId,
+    unit: params.product.unit,
+    category: params.category,
+    direction: params.direction,
+    qty: safeQty,
+    unitCost: Math.max(0, Number(params.unitCost) || 0),
+    ...(params.batchNo?.trim() ? { batchNo: params.batchNo.trim().slice(0, 64) } : {}),
+    ...(params.mfgDate?.trim() ? { mfgDate: params.mfgDate.trim().slice(0, 16) } : {}),
+    ...(params.expiryDate?.trim() ? { expiryDate: params.expiryDate.trim().slice(0, 16) } : {}),
+    original: {
+      stock: params.product.stock,
+      unitCost: params.product.lastCost,
+    },
+    requested: {
+      stock: nextStock,
+      qtyChange: params.direction === 'in' ? safeQty : -safeQty,
+      totalValue: Math.round(safeQty * Math.max(0, Number(params.unitCost) || 0)),
+      category: params.category,
+    },
+    expectedStock: params.product.stock,
+  };
+}
+
+export function parseApprovalPayload(payloadJson: string): ApprovalPayloadSnapshot | null {
+  try {
+    const parsed = JSON.parse(payloadJson) as ApprovalPayloadSnapshot;
+    if (!parsed || typeof parsed !== 'object' || !('kind' in parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export interface DiffRow {
+  label: string;
+  before: string;
+  after: string;
+  highlight?: 'danger' | 'warning' | 'neutral';
+}
+
+export function buildApprovalDiffRows(
+  req: ApprovalRequest,
+  currency: CurrencyCode,
+): DiffRow[] {
+  const payload = parseApprovalPayload(req.payloadJson);
+  if (!payload) return [];
+
+  if (payload.kind === 'VOID') {
+    return [
+      {
+        label: 'Invoice Status',
+        before: payload.original.status,
+        after: 'voided',
+        highlight: 'danger',
+      },
+      {
+        label: 'Net Invoice Value',
+        before: formatMoney(payload.original.total, currency),
+        after: formatMoney(0, currency),
+        highlight: 'danger',
+      },
+      {
+        label: 'Refunded Amount',
+        before: formatMoney(payload.original.refundedAmount, currency),
+        after: formatMoney(payload.requested.refundedAmount, currency),
+        highlight: 'warning',
+      },
+      {
+        label: 'Restock Inventory',
+        before: `${payload.original.itemsCount} line(s) sold`,
+        after: payload.restock ? 'Yes (return to FIFO/FEFO)' : 'No (write-off)',
+        highlight: 'neutral',
+      },
+    ];
+  }
+
+  if (payload.kind === 'STOCK_ADJUSTMENT') {
+    const delta = payload.requested.qtyChange > 0
+      ? `+${payload.requested.qtyChange}`
+      : `${payload.requested.qtyChange}`;
+    return [
+      {
+        label: 'Stock Quantity',
+        before: `${payload.original.stock} ${payload.unit}`,
+        after: `${payload.requested.stock} ${payload.unit} (${delta})`,
+        highlight: payload.direction === 'out' ? 'danger' : 'warning',
+      },
+      {
+        label: 'Adjustment Reason',
+        before: 'Manual request',
+        after: payload.category.replace('_', ' ').toUpperCase(),
+        highlight: 'neutral',
+      },
+      {
+        label: 'Layer Unit Cost',
+        before: formatMoney(payload.original.unitCost, currency),
+        after: formatMoney(payload.unitCost, currency),
+        highlight: 'neutral',
+      },
+      {
+        label: 'Total Value Impact',
+        before: formatMoney(0, currency),
+        after: `${payload.direction === 'out' ? '-' : '+'}${formatMoney(payload.requested.totalValue, currency)}`,
+        highlight: payload.direction === 'out' ? 'danger' : 'warning',
+      },
+    ];
+  }
+
+  if (payload.kind === 'DISCOUNT') {
+    return [
+      {
+        label: 'Discount Amount',
+        before: `${formatMoney(payload.original.discountAmount, currency)} (${payload.original.discountPct.toFixed(1)}%)`,
+        after: `${formatMoney(payload.requested.discountAmount, currency)} (${payload.requested.discountPct.toFixed(1)}%)`,
+        highlight: 'warning',
+      },
+      {
+        label: 'Order Total',
+        before: formatMoney(payload.original.total, currency),
+        after: formatMoney(payload.requested.total, currency),
+        highlight: 'warning',
+      },
+    ];
+  }
+
+  // PRICE_OVERRIDE
+  const rows: DiffRow[] = payload.requested.overrides.map((ov) => {
+    const orig = payload.original.overrides.find((o) => o.productId === ov.productId);
+    const flags: string[] = [];
+    if (ov.isBelowCost) flags.push('BELOW COST');
+    if (ov.isWholesaleOverride) flags.push('WS OVERRIDE');
+    return {
+      label: `${ov.name} (×${ov.qty})`,
+      before: formatMoney(orig?.standardPrice ?? ov.requestedPrice, currency),
+      after: `${formatMoney(ov.requestedPrice, currency)}${flags.length ? ` · ${flags.join(' / ')}` : ''}`,
+      highlight: ov.isBelowCost ? 'danger' : 'warning',
+    };
+  });
+  rows.push({
+    label: 'Order Total',
+    before: formatMoney(payload.original.total, currency),
+    after: formatMoney(payload.requested.total, currency),
+    highlight: 'warning',
+  });
+  return rows;
+}

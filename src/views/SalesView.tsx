@@ -1,6 +1,13 @@
 import { useMemo, useState } from 'react';
-import { Download, Printer, RotateCcw, Search, X } from 'lucide-react';
+import { Ban, Clock, Download, Printer, RotateCcw, Search, X } from 'lucide-react';
+import { ApprovalPinModal } from '../components/ApprovalPinModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import {
+  buildApprovalDiffRows,
+  buildVoidPayloadSnapshot,
+  evaluateVoidApproval,
+  resolveApprovalPolicy,
+} from '../lib/approvalPolicy';
 import {
   PAYMENT_METHOD_LABELS,
   exportToCsv,
@@ -8,14 +15,28 @@ import {
   formatTimestamp,
 } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
+import { executeInlinePinVoid } from '../services/approvalService';
 import { processRefund } from '../services/erpService';
-import type { Product, Refund, RefundItem, Sale, StoreSettings } from '../types/erp';
+import type {
+  ApprovalActor,
+  ApprovalRequest,
+  Product,
+  Refund,
+  RefundItem,
+  Sale,
+  StoreMember,
+  StoreSettings,
+} from '../types/erp';
 
 interface SalesViewProps {
   store: StoreSettings;
   sales: Sale[];
   refunds: Refund[];
   products: Product[];
+  approvalRequests?: ApprovalRequest[];
+  members?: StoreMember[];
+  maker?: ApprovalActor;
+  onOpenApprovals?: () => void;
   onViewReceipt: (sale: Sale) => void;
 }
 
@@ -24,30 +45,58 @@ export function SalesView({
   sales,
   refunds,
   products,
+  approvalRequests = [],
+  members = [],
+  maker,
+  onOpenApprovals,
   onViewReceipt,
 }: SalesViewProps) {
   const confirmAction = useCriticalAction();
   const readOnly = useReadOnly();
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'completed' | 'partial_refund' | 'refunded'>('all');
+  const [statusFilter, setStatusFilter] = useState<
+    'all' | 'completed' | 'partial_refund' | 'refunded' | 'voided'
+  >('all');
+  const [saleTypeFilter, setSaleTypeFilter] = useState<'all' | 'retail' | 'wholesale'>('all');
   const [refundTarget, setRefundTarget] = useState<Sale | null>(null);
   const [refundQty, setRefundQty] = useState<Record<string, number>>({});
   const [restock, setRestock] = useState(true);
   const [reason, setReason] = useState('');
   const [processing, setProcessing] = useState(false);
 
+  const [voidDraft, setVoidDraft] = useState<{ sale: Sale; restock: boolean; reason: string } | null>(null);
+  const [voidApprovalTarget, setVoidApprovalTarget] = useState<{
+    sale: Sale;
+    restock: boolean;
+    reason: string;
+    payloadJson: string;
+    reasons: string[];
+  } | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const pendingVoidSaleIds = useMemo(() => {
+    const s = new Set<string>();
+    for (const r of approvalRequests) {
+      if (r.status === 'PENDING' && r.actionType === 'VOID') s.add(r.entityId);
+    }
+    return s;
+  }, [approvalRequests]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return sales.filter((s) => {
       if (statusFilter !== 'all' && s.status !== statusFilter) return false;
+      const mode = s.saleType || s.pricingTier;
+      if (saleTypeFilter !== 'all' && mode !== saleTypeFilter) return false;
       if (!q) return true;
       return (
         s.invoiceNo.toLowerCase().includes(q) ||
         (s.customerName?.toLowerCase().includes(q) ?? false) ||
-        PAYMENT_METHOD_LABELS[s.paymentMethod].toLowerCase().includes(q)
+        PAYMENT_METHOD_LABELS[s.paymentMethod].toLowerCase().includes(q) ||
+        mode.includes(q)
       );
     });
-  }, [sales, search, statusFilter]);
+  }, [sales, search, statusFilter, saleTypeFilter]);
 
   const openRefund = (sale: Sale) => {
     const initial: Record<string, number> = {};
@@ -120,6 +169,37 @@ export function SalesView({
 
   return (
     <div className="space-y-4">
+      {toast && (
+        <div className="px-4 py-2.5 text-xs bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl flex items-center justify-between gap-2">
+          <span>{toast}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="text-emerald-700 hover:text-emerald-900 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+      {pendingVoidSaleIds.size > 0 && (
+        <div className="px-4 py-2.5 text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded-xl flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              <strong>{pendingVoidSaleIds.size}</strong> receipt void request(s) pending Maker-Checker approval.
+            </span>
+          </div>
+          {onOpenApprovals && (
+            <button
+              type="button"
+              onClick={onOpenApprovals}
+              className="px-2.5 py-1 text-[11px] font-medium bg-amber-600 text-white rounded hover:bg-amber-700 cursor-pointer"
+            >
+              Open Approvals
+            </button>
+          )}
+        </div>
+      )}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex flex-col sm:flex-row gap-2.5 flex-1">
           <div className="relative flex-1 max-w-md">
@@ -133,6 +213,15 @@ export function SalesView({
             />
           </div>
           <select
+            value={saleTypeFilter}
+            onChange={(e) => setSaleTypeFilter(e.target.value as typeof saleTypeFilter)}
+            className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
+          >
+            <option value="all">All Sale Types</option>
+            <option value="retail">Retail</option>
+            <option value="wholesale">Wholesale</option>
+          </select>
+          <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}
             className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
@@ -141,16 +230,19 @@ export function SalesView({
             <option value="completed">Completed</option>
             <option value="partial_refund">Partial Refund</option>
             <option value="refunded">Refunded</option>
+            <option value="voided">Voided</option>
           </select>
         </div>
         <button
           onClick={() =>
             exportToCsv(
               'akt_a_ss-sales.csv',
-              ['Invoice', 'Date', 'Customer', 'Payment', 'Subtotal', 'Discount', 'Tax', 'Total', 'COGS', 'Gross Profit', 'Refunded', 'Status'],
+              ['Invoice', 'Date', 'Sale Type', 'Manual Override', 'Customer', 'Payment', 'Subtotal', 'Discount', 'Tax', 'Total', 'COGS', 'Gross Profit', 'Refunded', 'Status'],
               filtered.map((s) => [
                 s.invoiceNo,
                 s.saleDate,
+                s.saleType || s.pricingTier,
+                s.manualModeOverride ? 'yes' : 'no',
                 s.customerName || 'Walk-in',
                 PAYMENT_METHOD_LABELS[s.paymentMethod],
                 s.subtotal,
@@ -178,6 +270,7 @@ export function SalesView({
               <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
                 <th className="text-left px-4 py-2.5">Invoice</th>
                 <th className="text-left px-4 py-2.5">Date</th>
+                <th className="text-left px-4 py-2.5">Type</th>
                 <th className="text-left px-4 py-2.5">Customer</th>
                 <th className="text-left px-4 py-2.5">Payment</th>
                 <th className="text-left px-4 py-2.5">Status</th>
@@ -190,17 +283,31 @@ export function SalesView({
             <tbody className="divide-y divide-slate-100">
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-14 text-center text-xs text-slate-500">
+                  <td colSpan={10} className="py-14 text-center text-xs text-slate-500">
                     No matching sales invoices.
                   </td>
                 </tr>
               ) : (
-                filtered.map((s) => (
+                filtered.map((s) => {
+                  const saleMode = s.saleType || s.pricingTier;
+                  return (
                   <tr key={s.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3 font-mono text-xs font-medium text-slate-900">
                       {s.invoiceNo}
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-600 tabular-nums">{s.saleDate}</td>
+                    <td className="px-4 py-3 text-xs">
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide rounded border ${
+                          saleMode === 'wholesale'
+                            ? 'bg-amber-50 text-amber-800 border-amber-300'
+                            : 'bg-teal-50 text-teal-800 border-teal-200'
+                        }`}
+                      >
+                        {saleMode}
+                        {s.manualModeOverride ? ' *' : ''}
+                      </span>
+                    </td>
                     <td className="px-4 py-3 text-xs text-slate-700">
                       {s.customerName || 'Walk-in'}
                     </td>
@@ -208,21 +315,32 @@ export function SalesView({
                       {PAYMENT_METHOD_LABELS[s.paymentMethod]}
                     </td>
                     <td className="px-4 py-3 text-xs font-medium">
-                      <span
-                        className={
-                          s.status === 'completed'
-                            ? 'text-emerald-700'
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={
+                            s.status === 'completed'
+                              ? 'text-emerald-700'
+                              : s.status === 'partial_refund'
+                                ? 'text-amber-700'
+                                : s.status === 'voided'
+                                  ? 'text-slate-500'
+                                  : 'text-red-700'
+                          }
+                        >
+                          {s.status === 'completed'
+                            ? 'Completed'
                             : s.status === 'partial_refund'
-                              ? 'text-amber-700'
-                              : 'text-red-700'
-                        }
-                      >
-                        {s.status === 'completed'
-                          ? 'Completed'
-                          : s.status === 'partial_refund'
-                            ? `Partial (-${formatMoney(s.refundedAmount, store.currency)})`
-                            : 'Refunded'}
-                      </span>
+                              ? `Partial (-${formatMoney(s.refundedAmount, store.currency)})`
+                              : s.status === 'voided'
+                                ? 'Voided'
+                                : 'Refunded'}
+                        </span>
+                        {pendingVoidSaleIds.has(s.id) && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-200 rounded">
+                            Pending Void
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-xs tabular-nums font-medium text-slate-900">
                       {formatMoney(s.total, store.currency)}
@@ -242,19 +360,31 @@ export function SalesView({
                         >
                           <Printer className="w-3.5 h-3.5" />
                         </button>
-                        {!readOnly && s.status !== 'refunded' && (
-                          <button
-                            onClick={() => openRefund(s)}
-                            title="Issue refund"
-                            className="p-1.5 text-slate-500 hover:text-red-700 rounded cursor-pointer"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                          </button>
+                        {!readOnly && s.status !== 'refunded' && s.status !== 'voided' && (
+                          <>
+                            <button
+                              onClick={() => openRefund(s)}
+                              title="Issue refund"
+                              className="p-1.5 text-slate-500 hover:text-amber-700 rounded cursor-pointer"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                            {maker && !pendingVoidSaleIds.has(s.id) && (
+                              <button
+                                onClick={() => setVoidDraft({ sale: s, restock: true, reason: '' })}
+                                title="Void / Cancel receipt (Maker-Checker)"
+                                className="p-1.5 text-slate-500 hover:text-red-700 rounded cursor-pointer"
+                              >
+                                <Ban className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -386,6 +516,142 @@ export function SalesView({
             </div>
           </form>
         </div>
+      )}
+      {voidDraft && maker && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const policy = resolveApprovalPolicy(store.approvalPolicy, voidDraft.sale.warehouseId);
+              const evalRes = evaluateVoidApproval(policy, voidDraft.sale);
+              const snap = buildVoidPayloadSnapshot(voidDraft.sale, voidDraft.restock);
+              setVoidApprovalTarget({
+                sale: voidDraft.sale,
+                restock: voidDraft.restock,
+                reason: voidDraft.reason,
+                payloadJson: JSON.stringify(snap),
+                reasons: evalRes.reasons.length
+                  ? evalRes.reasons
+                  : [`Receipt void for ${voidDraft.sale.invoiceNo} requires Checker sign-off.`],
+              });
+              setVoidDraft(null);
+            }}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-md overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Void Receipt {voidDraft.sale.invoiceNo}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setVoidDraft(null)}
+                className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-red-800">
+                Voiding permanently cancels <strong>{voidDraft.sale.invoiceNo}</strong> (
+                {formatMoney(voidDraft.sale.total, store.currency)}), reverses customer credit/points,
+                and logs an immutable Maker-Checker approval record.
+              </div>
+              <label className="flex items-center gap-2 text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={voidDraft.restock}
+                  onChange={(e) => setVoidDraft({ ...voidDraft, restock: e.target.checked })}
+                />
+                <span>Return sold quantities back to FIFO/FEFO inventory</span>
+              </label>
+              <div>
+                <label className="block text-slate-600 mb-1">Void Reason *</label>
+                <input
+                  required
+                  minLength={5}
+                  value={voidDraft.reason}
+                  onChange={(e) => setVoidDraft({ ...voidDraft, reason: e.target.value })}
+                  placeholder="Wrong customer, duplicate bill, cashier mistake..."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setVoidDraft(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer"
+              >
+                Continue to Approval
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {voidApprovalTarget && maker && (
+        <ApprovalPinModal
+          store={store}
+          members={members}
+          maker={maker}
+          branchId={voidApprovalTarget.sale.warehouseId}
+          actionType="VOID"
+          entityType="sale"
+          entityId={voidApprovalTarget.sale.id}
+          entityRef={voidApprovalTarget.sale.invoiceNo}
+          summary={`Void ${voidApprovalTarget.sale.invoiceNo} (${formatMoney(voidApprovalTarget.sale.total, store.currency)})`}
+          payloadJson={voidApprovalTarget.payloadJson}
+          reasons={voidApprovalTarget.reasons}
+          severity="critical"
+          initialReason={voidApprovalTarget.reason}
+          diffRows={buildApprovalDiffRows(
+            {
+              id: 'preview',
+              ownerId: store.id,
+              tenantId: store.id,
+              branchId: voidApprovalTarget.sale.warehouseId,
+              actionType: 'VOID',
+              entityType: 'sale',
+              entityId: voidApprovalTarget.sale.id,
+              summary: '',
+              payloadJson: voidApprovalTarget.payloadJson,
+              reason: voidApprovalTarget.reason,
+              status: 'PENDING',
+              approvalMode: 'queue',
+              makerUserId: maker.userId,
+              makerName: maker.name,
+              makerRole: maker.role,
+              idempotencyKey: 'preview',
+              createdAtMs: Date.now(),
+              expiresAtMs: Date.now() + 86400000,
+            },
+            store.currency,
+          )}
+          onApprovedByPin={async (checker, finalReason, checkerNote) => {
+            await executeInlinePinVoid({
+              store,
+              sale: voidApprovalTarget.sale,
+              restock: voidApprovalTarget.restock,
+              reason: finalReason,
+              maker,
+              checker,
+              checkerNote,
+              payloadJson: voidApprovalTarget.payloadJson,
+            });
+            setToast(`Voided ${voidApprovalTarget.sale.invoiceNo} (approved by ${checker.name} via PIN).`);
+            setVoidApprovalTarget(null);
+          }}
+          onSubmittedToQueue={() => {
+            setToast(`Submitted void request for ${voidApprovalTarget.sale.invoiceNo} to Approval Queue.`);
+          }}
+          onClose={() => setVoidApprovalTarget(null)}
+        />
       )}
     </div>
   );

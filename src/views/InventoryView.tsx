@@ -1,6 +1,21 @@
 import { useMemo, useState } from 'react';
-import { SlidersHorizontal, ArrowDownRight, ArrowUpRight, AlertTriangle, ScanBarcode, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
+  Clock,
+  ScanBarcode,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
+import { ApprovalPinModal } from '../components/ApprovalPinModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import {
+  buildApprovalDiffRows,
+  buildStockAdjustPayloadSnapshot,
+  evaluateStockAdjustmentApproval,
+  resolveApprovalPolicy,
+} from '../lib/approvalPolicy';
 import {
   getDaysUntilExpiry,
   getExpiryStatus,
@@ -9,11 +24,16 @@ import {
 } from '../lib/expiry';
 import { formatMoney, formatNumber, formatTimestamp } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
+import { recordInlinePinApproval } from '../services/approvalService';
 import { adjustStock } from '../services/erpService';
 import type {
+  ApprovalActor,
+  ApprovalRequest,
   FifoLot,
   InventoryMovement,
   Product,
+  StockAdjustmentCategory,
+  StoreMember,
   StoreSettings,
   Warehouse,
 } from '../types/erp';
@@ -24,8 +44,21 @@ interface InventoryViewProps {
   warehouses: Warehouse[];
   fifoLots: FifoLot[];
   movements: InventoryMovement[];
+  approvalRequests?: ApprovalRequest[];
+  members?: StoreMember[];
+  maker?: ApprovalActor;
+  onOpenApprovals?: () => void;
   onOpenBarcodes?: () => void;
 }
+
+const ADJUST_CATEGORIES: { value: StockAdjustmentCategory; label: string }[] = [
+  { value: 'damage', label: 'Damage' },
+  { value: 'write_off', label: 'Write-Off' },
+  { value: 'shrinkage', label: 'Shrinkage / Loss' },
+  { value: 'recount', label: 'Physical Recount' },
+  { value: 'bonus', label: 'Supplier Bonus' },
+  { value: 'correction', label: 'Manual Correction' },
+];
 
 export function InventoryView({
   store,
@@ -33,6 +66,10 @@ export function InventoryView({
   warehouses,
   fifoLots,
   movements,
+  approvalRequests = [],
+  members = [],
+  maker,
+  onOpenApprovals,
   onOpenBarcodes,
 }: InventoryViewProps) {
   const confirmAction = useCriticalAction();
@@ -42,6 +79,7 @@ export function InventoryView({
   const [productId, setProductId] = useState(products[0]?.id ?? '');
   const [warehouseId, setWarehouseId] = useState(warehouses[0]?.id ?? 'wh_main');
   const [direction, setDirection] = useState<'in' | 'out'>('in');
+  const [category, setCategory] = useState<StockAdjustmentCategory>('recount');
   const [qty, setQty] = useState(1);
   const [unitCost, setUnitCost] = useState(0);
   const [batchNo, setBatchNo] = useState('');
@@ -49,9 +87,32 @@ export function InventoryView({
   const [expiryDate, setExpiryDate] = useState('');
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [adjustApprovalTarget, setAdjustApprovalTarget] = useState<{
+    product: Product;
+    warehouseId: string;
+    direction: 'in' | 'out';
+    category: StockAdjustmentCategory;
+    qty: number;
+    unitCost: number;
+    batchNo?: string;
+    mfgDate?: string;
+    expiryDate?: string;
+    note: string;
+    payloadJson: string;
+    reasons: string[];
+    severity: 'warning' | 'critical';
+  } | null>(null);
 
   const stockMethod = store.stockMethod ?? 'FIFO';
   const alertDays = store.expiryAlertDays ?? 30;
+  const pendingAdjustCount = useMemo(
+    () =>
+      approvalRequests.filter(
+        (r) => r.status === 'PENDING' && r.actionType === 'STOCK_ADJUSTMENT',
+      ).length,
+    [approvalRequests],
+  );
 
   const valuation = useMemo(() => {
     const activeLots = fifoLots.filter((l) => l.qtyRemaining > 0);
@@ -78,6 +139,7 @@ export function InventoryView({
     setUnitCost(first?.lastCost ?? 0);
     setWarehouseId(warehouses.find((w) => w.isDefault)?.id ?? warehouses[0]?.id ?? 'wh_main');
     setDirection('in');
+    setCategory('recount');
     setQty(1);
     setBatchNo('');
     setMfgDate('');
@@ -93,6 +155,46 @@ export function InventoryView({
     if (!product) return;
     const isOut = direction === 'out';
     const nextStock = isOut ? Math.max(0, product.stock - qty) : product.stock + qty;
+    const effectiveCost = isOut ? product.lastCost : unitCost;
+    const policy = resolveApprovalPolicy(store.approvalPolicy, warehouseId);
+    const evalRes = evaluateStockAdjustmentApproval(policy, {
+      direction,
+      qty,
+      unitCost: effectiveCost,
+      category,
+    });
+
+    if (evalRes.requiresApproval && maker) {
+      const snap = buildStockAdjustPayloadSnapshot({
+        product,
+        warehouseId,
+        direction,
+        qty,
+        unitCost: effectiveCost,
+        category,
+        batchNo: direction === 'in' ? batchNo.trim() || undefined : undefined,
+        mfgDate: direction === 'in' ? mfgDate.trim() || undefined : undefined,
+        expiryDate: direction === 'in' ? expiryDate.trim() || undefined : undefined,
+      });
+      setAdjustApprovalTarget({
+        product,
+        warehouseId,
+        direction,
+        category,
+        qty,
+        unitCost: effectiveCost,
+        batchNo: direction === 'in' ? batchNo.trim() || undefined : undefined,
+        mfgDate: direction === 'in' ? mfgDate.trim() || undefined : undefined,
+        expiryDate: direction === 'in' ? expiryDate.trim() || undefined : undefined,
+        note: note.trim(),
+        payloadJson: JSON.stringify(snap),
+        reasons: evalRes.reasons,
+        severity: evalRes.severity,
+      });
+      setShowAdjust(false);
+      return;
+    }
+
     const check = await confirmAction({
       severity: isOut ? 'critical' : 'warning',
       title: isOut
@@ -105,13 +207,13 @@ export function InventoryView({
       action: isOut ? 'STOCK_ADJUST_OUT' : 'STOCK_ADJUST_IN',
       entity: 'inventory',
       storeId: store.id,
-      beforeAfter: `stock: ${product.stock} → ${nextStock} ${product.unit} (${isOut ? '-' : '+'}${qty})`,
+      beforeAfter: `category=${category}, stock: ${product.stock} → ${nextStock} ${product.unit} (${isOut ? '-' : '+'}${qty})`,
       requireKeyword: isOut ? 'ADJUST' : undefined,
       confirmLabel: isOut ? 'Confirm Stock Deduction' : 'Confirm Stock Addition',
     });
     if (!check.confirmed) return;
 
-    const finalNote = note.trim() ? `${note.trim()} — ${check.comment}` : check.comment;
+    const finalNote = `${category}: ${note.trim() ? `${note.trim()} — ${check.comment}` : check.comment}`;
     setSaving(true);
     try {
       await adjustStock({
@@ -121,7 +223,7 @@ export function InventoryView({
         fifoLots,
         direction,
         qty,
-        unitCost,
+        unitCost: effectiveCost,
         stockMethod,
         batchNo: direction === 'in' ? batchNo.trim() || undefined : undefined,
         mfgDate: direction === 'in' ? mfgDate.trim() || undefined : undefined,
@@ -136,6 +238,37 @@ export function InventoryView({
 
   return (
     <div className="space-y-4">
+      {toast && (
+        <div className="px-4 py-2.5 text-xs bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl flex items-center justify-between gap-2">
+          <span>{toast}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="text-emerald-700 hover:text-emerald-900 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+      {pendingAdjustCount > 0 && (
+        <div className="px-4 py-2.5 text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded-xl flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              <strong>{pendingAdjustCount}</strong> stock adjustment request(s) awaiting Maker-Checker approval.
+            </span>
+          </div>
+          {onOpenApprovals && (
+            <button
+              type="button"
+              onClick={onOpenApprovals}
+              className="px-2.5 py-1 text-[11px] font-medium bg-amber-600 text-white rounded hover:bg-amber-700 cursor-pointer"
+            >
+              Review Queue
+            </button>
+          )}
+        </div>
+      )}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1">
           <div className="flex items-center justify-between text-xs text-slate-500">
@@ -448,7 +581,11 @@ export function InventoryView({
                   <label className="block text-slate-600 mb-1">Direction</label>
                   <select
                     value={direction}
-                    onChange={(e) => setDirection(e.target.value as 'in' | 'out')}
+                    onChange={(e) => {
+                      const next = e.target.value as 'in' | 'out';
+                      setDirection(next);
+                      setCategory(next === 'out' ? 'damage' : 'recount');
+                    }}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
                   >
                     <option value="in">Stock In (+)</option>
@@ -466,6 +603,20 @@ export function InventoryView({
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
                   />
                 </div>
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">Adjustment Category</label>
+                <select
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value as StockAdjustmentCategory)}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                >
+                  {ADJUST_CATEGORIES.map((c) => (
+                    <option key={c.value} value={c.value}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
               </div>
               {direction === 'in' && (
                 <>
@@ -540,6 +691,85 @@ export function InventoryView({
             </div>
           </form>
         </div>
+      )}
+      {adjustApprovalTarget && maker && (
+        <ApprovalPinModal
+          store={store}
+          members={members}
+          maker={maker}
+          branchId={adjustApprovalTarget.warehouseId}
+          actionType="STOCK_ADJUSTMENT"
+          entityType="product"
+          entityId={adjustApprovalTarget.product.id}
+          entityRef={adjustApprovalTarget.product.sku}
+          summary={`${adjustApprovalTarget.direction === 'out' ? '-' : '+'}${adjustApprovalTarget.qty} ${adjustApprovalTarget.product.unit} ${adjustApprovalTarget.product.name} (${adjustApprovalTarget.category.replace('_', ' ')})`}
+          payloadJson={adjustApprovalTarget.payloadJson}
+          reasons={adjustApprovalTarget.reasons}
+          severity={adjustApprovalTarget.severity}
+          initialReason={adjustApprovalTarget.note}
+          diffRows={buildApprovalDiffRows(
+            {
+              id: 'preview',
+              ownerId: store.id,
+              tenantId: store.id,
+              branchId: adjustApprovalTarget.warehouseId,
+              actionType: 'STOCK_ADJUSTMENT',
+              entityType: 'product',
+              entityId: adjustApprovalTarget.product.id,
+              summary: '',
+              payloadJson: adjustApprovalTarget.payloadJson,
+              reason: adjustApprovalTarget.note,
+              status: 'PENDING',
+              approvalMode: 'queue',
+              makerUserId: maker.userId,
+              makerName: maker.name,
+              makerRole: maker.role,
+              idempotencyKey: 'preview',
+              createdAtMs: Date.now(),
+              expiresAtMs: Date.now() + 86400000,
+            },
+            store.currency,
+          )}
+          onApprovedByPin={async (checker, finalReason, checkerNote) => {
+            await adjustStock({
+              storeId: store.id,
+              product: adjustApprovalTarget.product,
+              warehouseId: adjustApprovalTarget.warehouseId,
+              fifoLots,
+              direction: adjustApprovalTarget.direction,
+              qty: adjustApprovalTarget.qty,
+              unitCost: adjustApprovalTarget.unitCost,
+              stockMethod,
+              batchNo: adjustApprovalTarget.batchNo,
+              mfgDate: adjustApprovalTarget.mfgDate,
+              expiryDate: adjustApprovalTarget.expiryDate,
+              note: `${adjustApprovalTarget.category}: ${finalReason} (PIN approved by ${checker.name})`,
+            });
+            await recordInlinePinApproval({
+              store,
+              branchId: adjustApprovalTarget.warehouseId,
+              actionType: 'STOCK_ADJUSTMENT',
+              entityType: 'product',
+              entityId: adjustApprovalTarget.product.id,
+              entityRef: adjustApprovalTarget.product.sku,
+              summary: `${adjustApprovalTarget.direction === 'out' ? '-' : '+'}${adjustApprovalTarget.qty} ${adjustApprovalTarget.product.unit} ${adjustApprovalTarget.product.name}`,
+              payloadJson: adjustApprovalTarget.payloadJson,
+              reason: finalReason,
+              maker,
+              checker,
+              checkerNote,
+              markExecuted: true,
+            });
+            setToast(`Stock adjustment applied (approved by ${checker.name} via PIN).`);
+            setAdjustApprovalTarget(null);
+          }}
+          onSubmittedToQueue={() => {
+            setToast(
+              `Stock adjustment for ${adjustApprovalTarget.product.name} submitted to Approval Queue.`,
+            );
+          }}
+          onClose={() => setAdjustApprovalTarget(null)}
+        />
       )}
     </div>
   );

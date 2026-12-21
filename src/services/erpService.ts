@@ -1214,6 +1214,9 @@ export interface CompleteSaleParams {
   paymentRef?: string;
   cashReceived?: number;
   note?: string;
+  approvalRequestId?: string;
+  manualModeOverride?: boolean;
+  modeOverrideReason?: string;
 }
 
 export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
@@ -1231,6 +1234,9 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     paymentRef,
     cashReceived,
     note,
+    approvalRequestId,
+    manualModeOverride,
+    modeOverrideReason,
   } = params;
 
   const invoiceNo = generateDocCode('INV');
@@ -1338,6 +1344,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     warehouseId: warehouse.id,
     customerName: customer ? customer.name.slice(0, 120) : 'Walk-in Customer',
     pricingTier,
+    saleType: pricingTier,
     items: saleItems,
     subtotal: Math.round(subtotal),
     discountAmount: Math.round(safeOrderDiscount),
@@ -1357,6 +1364,8 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   if (customer) salePayload.customerId = customer.id;
   if (paymentRef?.trim()) salePayload.paymentRef = paymentRef.trim().slice(0, 80);
   if (note?.trim()) salePayload.note = note.trim().slice(0, 240);
+  if (approvalRequestId?.trim()) salePayload.approvalRequestId = approvalRequestId.trim().slice(0, 128);
+  if (manualModeOverride) salePayload.manualModeOverride = true;
 
   batch.set(saleRef, salePayload);
 
@@ -1377,10 +1386,23 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       storeId,
       'SALE',
       'sale',
-      `Completed ${invoiceNo} · ${total} via ${paymentMethod.toUpperCase()} (COGS: ${roundedCogs})`,
+      `Completed ${invoiceNo} [${pricingTier.toUpperCase()}${manualModeOverride ? ' · MANUAL OVERRIDE' : ''}] · ${total} via ${paymentMethod.toUpperCase()} (COGS: ${roundedCogs})`,
       invoiceNo,
     ),
   );
+
+  if (manualModeOverride) {
+    batch.set(
+      doc(subCol(storeId, 'auditLogs')),
+      makeAuditPayload(
+        storeId,
+        'POS_MODE_OVERRIDE',
+        'sale',
+        `[WARNING] ${invoiceNo} completed with manual ${pricingTier.toUpperCase()} override (${customer ? customer.name : 'Walk-in'})${modeOverrideReason ? ` · ${modeOverrideReason.slice(0, 100)}` : ''}`,
+        invoiceNo,
+      ),
+    );
+  }
 
   try {
     await commitOfflineSafe(batch.commit(), `Sale ${invoiceNo} (${total})`);
@@ -1391,6 +1413,49 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/sales/${saleRef.id}`);
+  }
+}
+
+export async function logPosModeSwitchAudit(params: {
+  storeId: string;
+  fromMode: PricingTier;
+  toMode: PricingTier;
+  oldTotal: number;
+  newTotal: number;
+  itemCount: number;
+  customerName: string;
+  actorName?: string;
+  actorEmail?: string;
+  reason?: string;
+}): Promise<void> {
+  const {
+    storeId,
+    fromMode,
+    toMode,
+    oldTotal,
+    newTotal,
+    itemCount,
+    customerName,
+    actorName,
+    actorEmail,
+    reason,
+  } = params;
+  try {
+    await commitOfflineSafe(
+      setDoc(
+        doc(subCol(storeId, 'auditLogs')),
+        makeAuditPayload(
+          storeId,
+          'POS_MODE_SWITCH',
+          'pos',
+          `Switched cart (${itemCount} item${itemCount === 1 ? '' : 's'}, ${customerName}) from ${fromMode.toUpperCase()} (${oldTotal.toLocaleString()}) → ${toMode.toUpperCase()} (${newTotal.toLocaleString()})${actorName ? ` by ${actorName}` : ''}${actorEmail ? ` (${actorEmail})` : ''}${reason?.trim() ? ` · Reason: ${reason.trim().slice(0, 80)}` : ''}`,
+          `${fromMode}_to_${toMode}`,
+        ),
+      ),
+      'Log POS mode switch',
+    );
+  } catch (error) {
+    console.warn('Could not write POS mode switch audit log:', error);
   }
 }
 

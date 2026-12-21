@@ -1,0 +1,898 @@
+import {
+  collection,
+  doc,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  OperationType,
+  auth,
+  commitOfflineSafe,
+  db,
+  handleFirestoreError,
+} from '../lib/firebase';
+import { verifySecret } from '../lib/crypto';
+import {
+  canActAsCheckerRole,
+  generateApprovalIdempotencyKey,
+  isSelfApproval,
+  parseApprovalPayload,
+  resolveApprovalPolicy,
+  type StockAdjustPayloadSnapshot,
+  type VoidPayloadSnapshot,
+} from '../lib/approvalPolicy';
+import { sortLotsByMethod } from '../lib/expiry';
+import { normalizeDateInput } from '../lib/expiry';
+import type {
+  ApprovalActionType,
+  ApprovalActor,
+  ApprovalEntityType,
+  ApprovalPolicy,
+  ApprovalRequest,
+  Customer,
+  FifoLot,
+  Product,
+  Sale,
+  StockMethod,
+  StoreMember,
+  StoreSettings,
+} from '../types/erp';
+
+function subCol(storeId: string, name: string) {
+  return collection(db, 'stores', storeId, name);
+}
+
+function makeAudit(
+  storeId: string,
+  action: string,
+  entity: string,
+  summary: string,
+  entityRef?: string,
+  actorEmail?: string,
+) {
+  const payload: Record<string, unknown> = {
+    ownerId: storeId,
+    action: action.slice(0, 64),
+    entity: entity.slice(0, 64),
+    summary: summary.slice(0, 300),
+    createdAt: serverTimestamp(),
+  };
+  if (entityRef) payload.entityRef = entityRef.slice(0, 80);
+  const email = actorEmail || auth.currentUser?.email;
+  if (email) payload.actorEmail = email.slice(0, 120);
+  return payload;
+}
+
+export interface CheckerCandidate {
+  id: string;
+  userId: string;
+  name: string;
+  email: string;
+  role: 'owner' | 'admin' | 'manager';
+  isOwner: boolean;
+  member?: StoreMember;
+}
+
+export function getCheckerCandidates(
+  store: StoreSettings,
+  members: StoreMember[],
+  ownerEmail?: string | null,
+): CheckerCandidate[] {
+  const list: CheckerCandidate[] = [];
+  if (store.adminPinHash && store.adminPinSalt) {
+    list.push({
+      id: 'owner',
+      userId: store.ownerId,
+      name: 'Store Owner',
+      email: ownerEmail || 'owner@store',
+      role: 'owner',
+      isOwner: true,
+    });
+  }
+  for (const m of members) {
+    if (
+      m.status === 'active' &&
+      canActAsCheckerRole(m.role) &&
+      m.pinHash &&
+      m.pinSalt
+    ) {
+      list.push({
+        id: m.id,
+        userId: `op_${m.id}`,
+        name: m.displayName,
+        email: m.email,
+        role: m.role as 'admin' | 'manager',
+        isOwner: false,
+        member: m,
+      });
+    }
+  }
+  return list;
+}
+
+export async function verifyCheckerPin(params: {
+  store: StoreSettings;
+  candidate: CheckerCandidate;
+  pin: string;
+  makerUserId: string;
+}): Promise<ApprovalActor> {
+  const { store, candidate, pin, makerUserId } = params;
+  if (!pin.trim()) {
+    throw new Error('Please enter the Checker PIN.');
+  }
+  if (isSelfApproval(makerUserId, candidate.userId)) {
+    throw new Error(
+      'Separation of Duties: Maker cannot approve their own request. Select a different authorized Manager/Owner.',
+    );
+  }
+
+  let ok = false;
+  if (candidate.isOwner) {
+    if (!store.adminPinHash || !store.adminPinSalt) {
+      throw new Error('Store Owner PIN is not configured yet (Settings → Security).');
+    }
+    ok = await verifySecret(pin, store.adminPinSalt, store.adminPinHash);
+  } else if (candidate.member?.pinHash && candidate.member?.pinSalt) {
+    ok = await verifySecret(pin, candidate.member.pinSalt, candidate.member.pinHash);
+  }
+
+  if (!ok) {
+    throw new Error('Incorrect Checker PIN.');
+  }
+
+  return {
+    userId: candidate.userId,
+    email: candidate.email,
+    name: candidate.name,
+    role: candidate.role,
+  };
+}
+
+export interface CreateApprovalRequestInput {
+  store: StoreSettings;
+  branchId: string;
+  actionType: ApprovalActionType;
+  entityType: ApprovalEntityType;
+  entityId: string;
+  entityRef?: string;
+  summary: string;
+  payloadJson: string;
+  reason: string;
+  maker: ApprovalActor;
+  idempotencyKey?: string;
+}
+
+export async function createApprovalRequest(
+  input: CreateApprovalRequestInput,
+): Promise<ApprovalRequest> {
+  const cleanReason = input.reason.trim().slice(0, 400);
+  if (cleanReason.length < 5) {
+    throw new Error('Please enter a reason (at least 5 characters).');
+  }
+  if (input.payloadJson.length > 8000) {
+    throw new Error('Approval request payload is too large.');
+  }
+
+  const policy = resolveApprovalPolicy(input.store.approvalPolicy, input.branchId);
+  const nowMs = Date.now();
+  const expiresAtMs = nowMs + policy.requestTtlHours * 3600 * 1000;
+  const idempotencyKey =
+    input.idempotencyKey || generateApprovalIdempotencyKey(input.actionType, input.entityId);
+
+  const reqRef = doc(subCol(input.store.id, 'approvalRequests'));
+  const docData: Record<string, unknown> = {
+    ownerId: input.store.id,
+    tenantId: input.store.id,
+    branchId: input.branchId || 'wh_main',
+    actionType: input.actionType,
+    entityType: input.entityType,
+    entityId: input.entityId,
+    summary: input.summary.trim().slice(0, 300),
+    payloadJson: input.payloadJson,
+    reason: cleanReason,
+    status: 'PENDING',
+    approvalMode: 'queue',
+    makerUserId: input.maker.userId,
+    makerName: input.maker.name.slice(0, 120),
+    makerRole: input.maker.role,
+    idempotencyKey,
+    createdAtMs: nowMs,
+    expiresAtMs,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (input.entityRef?.trim()) docData.entityRef = input.entityRef.trim().slice(0, 80);
+  if (input.maker.email?.trim()) docData.makerEmail = input.maker.email.trim().slice(0, 120);
+
+  const batch = writeBatch(db);
+  batch.set(reqRef, docData);
+  batch.set(
+    doc(subCol(input.store.id, 'auditLogs')),
+    makeAudit(
+      input.store.id,
+      'APPROVAL_SUBMIT',
+      'approval',
+      `[${input.actionType}] Submitted by ${input.maker.name} (${input.maker.role}): ${input.summary.slice(0, 120)} · Reason: ${cleanReason.slice(0, 90)}`,
+      input.entityRef || reqRef.id.slice(0, 12),
+      input.maker.email,
+    ),
+  );
+
+  try {
+    await commitOfflineSafe(batch.commit(), `Submit approval: ${input.actionType}`);
+    return {
+      id: reqRef.id,
+      ...(docData as unknown as Omit<ApprovalRequest, 'id'>),
+      createdAt: { seconds: Math.floor(nowMs / 1000), nanoseconds: 0 },
+      updatedAt: { seconds: Math.floor(nowMs / 1000), nanoseconds: 0 },
+    };
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.CREATE,
+      `stores/${input.store.id}/approvalRequests/${reqRef.id}`,
+    );
+  }
+}
+
+export async function recordInlinePinApproval(params: {
+  store: StoreSettings;
+  branchId: string;
+  actionType: ApprovalActionType;
+  entityType: ApprovalEntityType;
+  entityId: string;
+  entityRef?: string;
+  summary: string;
+  payloadJson: string;
+  reason: string;
+  maker: ApprovalActor;
+  checker: ApprovalActor;
+  checkerNote?: string;
+  markExecuted?: boolean;
+}): Promise<string> {
+  if (!canActAsCheckerRole(params.checker.role)) {
+    throw new Error('Only Manager, Admin, or Owner can approve requests.');
+  }
+  if (isSelfApproval(params.maker.userId, params.checker.userId)) {
+    throw new Error('Separation of Duties violation: Checker cannot be the same user as Maker.');
+  }
+  const cleanReason = params.reason.trim().slice(0, 400);
+  if (cleanReason.length < 5) {
+    throw new Error('Please enter a reason (at least 5 characters).');
+  }
+
+  const nowMs = Date.now();
+  const idempotencyKey = generateApprovalIdempotencyKey(params.actionType, params.entityId);
+  const reqRef = doc(subCol(params.store.id, 'approvalRequests'));
+
+  const docData: Record<string, unknown> = {
+    ownerId: params.store.id,
+    tenantId: params.store.id,
+    branchId: params.branchId || 'wh_main',
+    actionType: params.actionType,
+    entityType: params.entityType,
+    entityId: params.entityId,
+    summary: params.summary.trim().slice(0, 300),
+    payloadJson: params.payloadJson,
+    reason: cleanReason,
+    status: 'APPROVED',
+    approvalMode: 'pin',
+    makerUserId: params.maker.userId,
+    makerName: params.maker.name.slice(0, 120),
+    makerRole: params.maker.role,
+    checkerUserId: params.checker.userId,
+    checkerName: params.checker.name.slice(0, 120),
+    checkerRole: params.checker.role,
+    idempotencyKey,
+    createdAtMs: nowMs,
+    decidedAtMs: nowMs,
+    expiresAtMs: nowMs + 3600 * 1000,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (params.entityRef?.trim()) docData.entityRef = params.entityRef.trim().slice(0, 80);
+  if (params.maker.email?.trim()) docData.makerEmail = params.maker.email.trim().slice(0, 120);
+  if (params.checker.email?.trim()) docData.checkerEmail = params.checker.email.trim().slice(0, 120);
+  if (params.checkerNote?.trim()) docData.checkerNote = params.checkerNote.trim().slice(0, 400);
+  if (params.markExecuted !== false) docData.executedAtMs = nowMs;
+
+  const batch = writeBatch(db);
+  batch.set(reqRef, docData);
+  batch.set(
+    doc(subCol(params.store.id, 'auditLogs')),
+    makeAudit(
+      params.store.id,
+      'APPROVAL_PIN_OVERRIDE',
+      'approval',
+      `[CRITICAL] [${params.actionType}] Inline PIN approved by ${params.checker.name} (${params.checker.role}) for ${params.maker.name}: ${params.summary.slice(0, 100)} · Reason: ${cleanReason.slice(0, 70)}`,
+      params.entityRef || reqRef.id.slice(0, 12),
+      params.checker.email,
+    ),
+  );
+
+  try {
+    await commitOfflineSafe(batch.commit(), `PIN approval: ${params.actionType}`);
+    return reqRef.id;
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.CREATE,
+      `stores/${params.store.id}/approvalRequests/${reqRef.id}`,
+    );
+  }
+}
+
+/**
+ * Atomically approves and executes a PENDING request inside a Firestore transaction.
+ * Enforces Separation of Duties, expiry check, double-approval lock, and stale-state validation.
+ */
+export async function approveAndExecuteRequest(params: {
+  store: StoreSettings;
+  request: ApprovalRequest;
+  checker: ApprovalActor;
+  checkerNote?: string;
+  approvalMode?: 'queue' | 'pin';
+  fifoLots: FifoLot[];
+  stockMethod?: StockMethod;
+}): Promise<void> {
+  const {
+    store,
+    request,
+    checker,
+    checkerNote,
+    approvalMode = 'queue',
+    fifoLots,
+    stockMethod = 'FIFO',
+  } = params;
+
+  if (!canActAsCheckerRole(checker.role)) {
+    throw new Error('Only Manager, Admin, or Owner roles can approve requests.');
+  }
+  if (isSelfApproval(request.makerUserId, checker.userId)) {
+    throw new Error(
+      'Separation of Duties violation: You cannot approve a request that you submitted.',
+    );
+  }
+
+  const reqRef = doc(subCol(store.id, 'approvalRequests'), request.id);
+  const parsed = parseApprovalPayload(request.payloadJson);
+  if (!parsed) {
+    throw new Error('Approval payload snapshot is invalid or corrupted.');
+  }
+
+  const nowMs = Date.now();
+  const noteClean = checkerNote?.trim().slice(0, 400) || '';
+
+  try {
+    await runTransaction(db, async (tx) => {
+      // 1. Re-read request inside transaction (prevents double-approval & replay)
+      const freshReqSnap = await tx.get(reqRef);
+      if (!freshReqSnap.exists()) {
+        throw new Error('Approval request no longer exists.');
+      }
+      const freshReq = freshReqSnap.data() as ApprovalRequest;
+      if (freshReq.status !== 'PENDING') {
+        throw new Error(`Request is already ${freshReq.status} (double-approval blocked).`);
+      }
+      if (freshReq.expiresAtMs && freshReq.expiresAtMs <= nowMs) {
+        throw new Error('This approval request has expired. Please resubmit.');
+      }
+      if (isSelfApproval(freshReq.makerUserId, checker.userId)) {
+        throw new Error('Separation of Duties violation: Checker cannot equal Maker.');
+      }
+
+      // 2. Read target docs & run stale-state checks + apply mutation atomically
+      if (parsed.kind === 'VOID') {
+        await executeVoidInTx(tx, store.id, parsed, request.id, checker, noteClean, nowMs);
+      } else if (parsed.kind === 'STOCK_ADJUSTMENT') {
+        await executeStockAdjustInTx(
+          tx,
+          store.id,
+          parsed,
+          fifoLots,
+          stockMethod,
+          checker,
+          noteClean,
+          nowMs,
+        );
+      }
+      // Note: DISCOUNT & PRICE_OVERRIDE targeting a POS cart are marked APPROVED
+      // so the cashier can immediately resume and complete the sale with approvalRequestId attached.
+
+      // 3. Transition request status PENDING -> APPROVED (immutable afterwards via rules)
+      const updatePayload: Record<string, unknown> = {
+        status: 'APPROVED',
+        approvalMode,
+        checkerUserId: checker.userId,
+        checkerName: checker.name.slice(0, 120),
+        checkerRole: checker.role,
+        decidedAtMs: nowMs,
+        updatedAt: serverTimestamp(),
+      };
+      if (checker.email?.trim()) updatePayload.checkerEmail = checker.email.trim().slice(0, 120);
+      if (noteClean) updatePayload.checkerNote = noteClean;
+      if (parsed.kind === 'VOID' || parsed.kind === 'STOCK_ADJUSTMENT') {
+        updatePayload.executedAtMs = nowMs;
+      }
+
+      tx.update(reqRef, updatePayload);
+
+      // 4. Write immutable audit log in the same transaction
+      tx.set(
+        doc(subCol(store.id, 'auditLogs')),
+        makeAudit(
+          store.id,
+          `APPROVAL_EXECUTE`,
+          'approval',
+          `[CRITICAL] [${freshReq.actionType}] Approved by ${checker.name} (${checker.role}) · Maker: ${freshReq.makerName}${noteClean ? ` · Note: ${noteClean.slice(0, 80)}` : ''}`,
+          freshReq.entityRef || request.id.slice(0, 12),
+          checker.email,
+        ),
+      );
+    });
+  } catch (error) {
+    // Re-throw business/stale errors clearly without wrapping them as permission failures
+    const msg = error instanceof Error ? error.message : String(error);
+    if (
+      msg.includes('Separation of Duties') ||
+      msg.includes('double-approval') ||
+      msg.includes('expired') ||
+      msg.includes('Stale state') ||
+      msg.includes('no longer exists') ||
+      msg.includes('already ')
+    ) {
+      throw error;
+    }
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `stores/${store.id}/approvalRequests/${request.id}`,
+    );
+  }
+}
+
+async function executeVoidInTx(
+  tx: Parameters<Parameters<typeof runTransaction>[1]>[0],
+  storeId: string,
+  snap: VoidPayloadSnapshot,
+  approvalRequestId: string,
+  checker: ApprovalActor,
+  checkerNote: string,
+  nowMs: number,
+) {
+  const saleRef = doc(subCol(storeId, 'sales'), snap.saleId);
+  const saleSnap = await tx.get(saleRef);
+  if (!saleSnap.exists()) {
+    throw new Error('Stale state: Target receipt no longer exists.');
+  }
+  const sale = saleSnap.data() as Sale;
+  if (sale.status === 'voided' || sale.status === 'refunded') {
+    throw new Error(`Stale state: Receipt ${sale.invoiceNo} is already ${sale.status}.`);
+  }
+  if (
+    sale.status !== snap.expectedStatus ||
+    sale.refundedAmount !== snap.expectedRefundedAmount ||
+    sale.total !== snap.expectedTotal
+  ) {
+    throw new Error(
+      `Stale state: Receipt ${sale.invoiceNo} was modified after submission. Please cancel and resubmit.`,
+    );
+  }
+
+  // Pre-read all product docs & optional customer doc BEFORE issuing any writes (Firestore tx rule)
+  const productRefs = snap.restock
+    ? sale.items.map((item) => ({
+        item,
+        ref: doc(subCol(storeId, 'products'), item.productId),
+      }))
+    : [];
+  const productSnaps = await Promise.all(productRefs.map((p) => tx.get(p.ref)));
+
+  let customerRef = null;
+  let customerData: Customer | null = null;
+  if (sale.customerId) {
+    customerRef = doc(subCol(storeId, 'customers'), sale.customerId);
+    const cSnap = await tx.get(customerRef);
+    if (cSnap.exists()) {
+      customerData = cSnap.data() as Customer;
+    }
+  }
+
+  const voidReason = checkerNote || 'Voided via Maker-Checker approval';
+
+  tx.update(saleRef, {
+    status: 'voided',
+    refundedAmount: sale.total,
+    voidReason: voidReason.slice(0, 300),
+    voidedAtMs: nowMs,
+    approvalRequestId,
+    updatedAt: serverTimestamp(),
+  });
+
+  if (snap.restock) {
+    productRefs.forEach(({ item, ref }, idx) => {
+      const pSnap = productSnaps[idx];
+      if (pSnap.exists()) {
+        const currentStock = Number((pSnap.data() as Product).stock) || 0;
+        tx.update(ref, {
+          stock: currentStock + item.qty,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      const unitCost = item.unitCogs || 0;
+      tx.set(doc(subCol(storeId, 'fifoLots')), {
+        ownerId: storeId,
+        productId: item.productId,
+        warehouseId: sale.warehouseId,
+        sourceType: 'refund',
+        sourceRef: `VOID-${sale.invoiceNo}`.slice(0, 80),
+        unitCost: Math.max(0, unitCost),
+        qtyInitial: item.qty,
+        qtyRemaining: item.qty,
+        receivedAtMs: nowMs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(doc(subCol(storeId, 'inventoryMovements')), {
+        ownerId: storeId,
+        productId: item.productId,
+        productName: item.name.slice(0, 140),
+        warehouseId: sale.warehouseId,
+        type: 'void_restock',
+        qtyChange: item.qty,
+        unitCost: Math.max(0, unitCost),
+        refNo: sale.invoiceNo.slice(0, 80),
+        note: `Receipt void approved by ${checker.name}`.slice(0, 200),
+        createdAt: serverTimestamp(),
+      });
+    });
+  }
+
+  if (customerRef && customerData) {
+    const deductBalance = sale.paymentMethod === 'credit' ? Math.max(0, sale.total - sale.refundedAmount) : 0;
+    const deductPoints = Math.floor(sale.total / 1000);
+    tx.update(customerRef, {
+      balance: Math.max(0, (Number(customerData.balance) || 0) - deductBalance),
+      totalSpent: Math.max(0, (Number(customerData.totalSpent) || 0) - sale.total),
+      points: Math.max(0, (Number(customerData.points) || 0) - deductPoints),
+      updatedAt: serverTimestamp(),
+    });
+  }
+}
+
+async function executeStockAdjustInTx(
+  tx: Parameters<Parameters<typeof runTransaction>[1]>[0],
+  storeId: string,
+  snap: StockAdjustPayloadSnapshot,
+  fifoLots: FifoLot[],
+  stockMethod: StockMethod,
+  checker: ApprovalActor,
+  checkerNote: string,
+  nowMs: number,
+) {
+  const prodRef = doc(subCol(storeId, 'products'), snap.productId);
+  const prodSnap = await tx.get(prodRef);
+  if (!prodSnap.exists()) {
+    throw new Error(`Stale state: Product ${snap.sku} no longer exists.`);
+  }
+  const prod = prodSnap.data() as Product;
+  if (prod.stock !== snap.expectedStock) {
+    throw new Error(
+      `Stale state: ${prod.name} stock changed (${snap.expectedStock} → ${prod.stock}) after submission. Please resubmit.`,
+    );
+  }
+
+  // Read fresh FIFO/FEFO lots before writes when deducting
+  const lotsToUpdate: { ref: ReturnType<typeof doc>; nextRemaining: number }[] = [];
+  if (snap.direction === 'out') {
+    const candidates = sortLotsByMethod(
+      fifoLots.filter((l) => l.productId === snap.productId && l.qtyRemaining > 0),
+      stockMethod,
+    );
+    const freshLotSnaps = await Promise.all(
+      candidates.map((l) => tx.get(doc(subCol(storeId, 'fifoLots'), l.id))),
+    );
+    let need = snap.qty;
+    for (let i = 0; i < candidates.length && need > 0; i++) {
+      const lSnap = freshLotSnaps[i];
+      if (!lSnap.exists()) continue;
+      const liveRem = Number((lSnap.data() as FifoLot).qtyRemaining) || 0;
+      if (liveRem <= 0) continue;
+      const take = Math.min(liveRem, need);
+      lotsToUpdate.push({
+        ref: doc(subCol(storeId, 'fifoLots'), candidates[i].id),
+        nextRemaining: Math.max(0, liveRem - take),
+      });
+      need -= take;
+    }
+  }
+
+  const nextStock =
+    snap.direction === 'in' ? prod.stock + snap.qty : Math.max(0, prod.stock - snap.qty);
+
+  tx.update(prodRef, {
+    stock: nextStock,
+    updatedAt: serverTimestamp(),
+  });
+
+  if (snap.direction === 'in') {
+    const cleanExp = normalizeDateInput(snap.expiryDate);
+    const cleanMfg = normalizeDateInput(snap.mfgDate);
+    const lotPayload: Record<string, unknown> = {
+      ownerId: storeId,
+      productId: snap.productId,
+      warehouseId: snap.warehouseId,
+      sourceType: 'adjustment',
+      sourceRef: `ADJ-${snap.category.toUpperCase()}`.slice(0, 80),
+      unitCost: Math.max(0, snap.unitCost),
+      qtyInitial: snap.qty,
+      qtyRemaining: snap.qty,
+      receivedAtMs: nowMs,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (snap.batchNo) lotPayload.batchNo = snap.batchNo;
+    if (cleanMfg) lotPayload.mfgDate = cleanMfg;
+    if (cleanExp) lotPayload.expiryDate = cleanExp;
+    tx.set(doc(subCol(storeId, 'fifoLots')), lotPayload);
+  } else {
+    for (const lu of lotsToUpdate) {
+      tx.update(lu.ref, {
+        qtyRemaining: lu.nextRemaining,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+
+  tx.set(doc(subCol(storeId, 'inventoryMovements')), {
+    ownerId: storeId,
+    productId: snap.productId,
+    productName: snap.productName.slice(0, 140),
+    warehouseId: snap.warehouseId,
+    type: snap.direction === 'in' ? 'adjustment_in' : 'adjustment_out',
+    qtyChange: snap.direction === 'in' ? snap.qty : -snap.qty,
+    unitCost: Math.max(0, snap.unitCost),
+    refNo: `ADJ-${snap.category.toUpperCase()}`.slice(0, 80),
+    note: `${snap.category}: approved by ${checker.name}${checkerNote ? ` (${checkerNote})` : ''}`.slice(
+      0,
+      200,
+    ),
+    createdAt: serverTimestamp(),
+  });
+}
+
+/**
+ * Executes an inline PIN-approved VOID directly (atomically inside a Firestore transaction)
+ * and logs an immutable APPROVED ApprovalRequest with approvalMode: 'pin'.
+ */
+export async function executeInlinePinVoid(params: {
+  store: StoreSettings;
+  sale: Sale;
+  restock: boolean;
+  reason: string;
+  maker: ApprovalActor;
+  checker: ApprovalActor;
+  checkerNote?: string;
+  payloadJson: string;
+}): Promise<string> {
+  const { store, sale, restock, reason, maker, checker, checkerNote, payloadJson } = params;
+  if (!canActAsCheckerRole(checker.role)) {
+    throw new Error('Only Manager, Admin, or Owner can approve receipt voids.');
+  }
+  if (isSelfApproval(maker.userId, checker.userId)) {
+    throw new Error('Separation of Duties violation: Checker cannot equal Maker.');
+  }
+  const reqRef = doc(subCol(store.id, 'approvalRequests'));
+  const nowMs = Date.now();
+  const idempotencyKey = generateApprovalIdempotencyKey('VOID', sale.id);
+
+  await runTransaction(db, async (tx) => {
+    const snap: VoidPayloadSnapshot = {
+      kind: 'VOID',
+      saleId: sale.id,
+      invoiceNo: sale.invoiceNo,
+      warehouseId: sale.warehouseId,
+      customerId: sale.customerId,
+      customerName: sale.customerName,
+      paymentMethod: sale.paymentMethod,
+      restock,
+      original: {
+        status: sale.status,
+        total: sale.total,
+        subtotal: sale.subtotal,
+        discountAmount: sale.discountAmount,
+        refundedAmount: sale.refundedAmount,
+        itemsCount: sale.items.length,
+      },
+      requested: {
+        status: 'voided',
+        refundedAmount: sale.total,
+        restock,
+      },
+      expectedStatus: sale.status,
+      expectedRefundedAmount: sale.refundedAmount,
+      expectedTotal: sale.total,
+    };
+
+    await executeVoidInTx(tx, store.id, snap, reqRef.id, checker, checkerNote || reason, nowMs);
+
+    const reqDoc: Record<string, unknown> = {
+      ownerId: store.id,
+      tenantId: store.id,
+      branchId: sale.warehouseId || 'wh_main',
+      actionType: 'VOID',
+      entityType: 'sale',
+      entityId: sale.id,
+      entityRef: sale.invoiceNo.slice(0, 80),
+      summary: `Void receipt ${sale.invoiceNo} (${sale.total.toLocaleString()} ${store.currency})`.slice(0, 300),
+      payloadJson,
+      reason: reason.trim().slice(0, 400),
+      status: 'APPROVED',
+      approvalMode: 'pin',
+      makerUserId: maker.userId,
+      makerName: maker.name.slice(0, 120),
+      makerRole: maker.role,
+      checkerUserId: checker.userId,
+      checkerName: checker.name.slice(0, 120),
+      checkerRole: checker.role,
+      idempotencyKey,
+      createdAtMs: nowMs,
+      decidedAtMs: nowMs,
+      executedAtMs: nowMs,
+      expiresAtMs: nowMs + 3600 * 1000,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (maker.email?.trim()) reqDoc.makerEmail = maker.email.trim().slice(0, 120);
+    if (checker.email?.trim()) reqDoc.checkerEmail = checker.email.trim().slice(0, 120);
+    if (checkerNote?.trim()) reqDoc.checkerNote = checkerNote.trim().slice(0, 400);
+
+    tx.set(reqRef, reqDoc);
+    tx.set(
+      doc(subCol(store.id, 'auditLogs')),
+      makeAudit(
+        store.id,
+        'VOID_RECEIPT',
+        'sale',
+        `[CRITICAL] Voided ${sale.invoiceNo} via PIN (${checker.name} for ${maker.name}) · Reason: ${reason.trim().slice(0, 90)}`,
+        sale.invoiceNo,
+        checker.email,
+      ),
+    );
+  });
+
+  return reqRef.id;
+}
+
+export async function rejectApprovalRequest(params: {
+  store: StoreSettings;
+  request: ApprovalRequest;
+  checker: ApprovalActor;
+  checkerNote: string;
+}): Promise<void> {
+  const { store, request, checker, checkerNote } = params;
+  if (!canActAsCheckerRole(checker.role)) {
+    throw new Error('Only Manager, Admin, or Owner roles can reject requests.');
+  }
+  if (isSelfApproval(request.makerUserId, checker.userId)) {
+    throw new Error('Separation of Duties violation: Maker cannot decide their own request.');
+  }
+  const cleanNote = checkerNote.trim().slice(0, 400);
+  if (cleanNote.length < 3) {
+    throw new Error('Please provide a brief rejection reason.');
+  }
+
+  const reqRef = doc(subCol(store.id, 'approvalRequests'), request.id);
+  const nowMs = Date.now();
+  const batch = writeBatch(db);
+  const updateData: Record<string, unknown> = {
+    status: 'REJECTED',
+    checkerUserId: checker.userId,
+    checkerName: checker.name.slice(0, 120),
+    checkerRole: checker.role,
+    checkerNote: cleanNote,
+    decidedAtMs: nowMs,
+    updatedAt: serverTimestamp(),
+  };
+  if (checker.email?.trim()) updateData.checkerEmail = checker.email.trim().slice(0, 120);
+
+  batch.update(reqRef, updateData);
+  batch.set(
+    doc(subCol(store.id, 'auditLogs')),
+    makeAudit(
+      store.id,
+      'APPROVAL_REJECT',
+      'approval',
+      `[${request.actionType}] Rejected by ${checker.name} (${checker.role}) · Note: ${cleanNote.slice(0, 120)}`,
+      request.entityRef || request.id.slice(0, 12),
+      checker.email,
+    ),
+  );
+  try {
+    await commitOfflineSafe(batch.commit(), `Reject approval: ${request.actionType}`);
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `stores/${store.id}/approvalRequests/${request.id}`,
+    );
+  }
+}
+
+export async function cancelApprovalRequest(params: {
+  store: StoreSettings;
+  request: ApprovalRequest;
+  actor: ApprovalActor;
+  note?: string;
+}): Promise<void> {
+  const reqRef = doc(subCol(params.store.id, 'approvalRequests'), params.request.id);
+  const batch = writeBatch(db);
+  batch.update(reqRef, {
+    status: 'CANCELLED',
+    checkerNote: (params.note?.trim() || `Cancelled by ${params.actor.name}`).slice(0, 400),
+    decidedAtMs: Date.now(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(
+    doc(subCol(params.store.id, 'auditLogs')),
+    makeAudit(
+      params.store.id,
+      'APPROVAL_CANCEL',
+      'approval',
+      `[${params.request.actionType}] Cancelled by ${params.actor.name}`,
+      params.request.entityRef || params.request.id.slice(0, 12),
+      params.actor.email,
+    ),
+  );
+  try {
+    await commitOfflineSafe(batch.commit(), `Cancel approval: ${params.request.actionType}`);
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `stores/${params.store.id}/approvalRequests/${params.request.id}`,
+    );
+  }
+}
+
+export async function expireApprovalRequest(storeId: string, request: ApprovalRequest): Promise<void> {
+  const reqRef = doc(subCol(storeId, 'approvalRequests'), request.id);
+  await commitOfflineSafe(
+    updateDoc(reqRef, {
+      status: 'EXPIRED',
+      decidedAtMs: Date.now(),
+      updatedAt: serverTimestamp(),
+    }),
+    `Expire approval: ${request.actionType}`,
+  );
+}
+
+export async function saveApprovalPolicy(storeId: string, policy: ApprovalPolicy): Promise<void> {
+  const path = `stores/${storeId}`;
+  try {
+    await commitOfflineSafe(
+      updateDoc(doc(db, 'stores', storeId), {
+        approvalPolicy: policy,
+        updatedAt: serverTimestamp(),
+      }),
+      'Update Maker-Checker approval policy',
+    );
+    await commitOfflineSafe(
+      setDoc(
+        doc(subCol(storeId, 'auditLogs')),
+        makeAudit(
+          storeId,
+          'UPDATE',
+          'approval_policy',
+          `Updated Maker-Checker thresholds (discount>${policy.discountAutoApprovePct}%, qty>${policy.stockAdjustQtyThreshold}, val>${policy.stockAdjustValueThreshold})`,
+        ),
+      ),
+      'Audit: update approval policy',
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}

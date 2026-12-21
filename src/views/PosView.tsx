@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Clock,
   Minus,
   Package,
   PauseCircle,
@@ -8,12 +9,25 @@ import {
   Plus,
   QrCode,
   Search,
+  ShieldAlert,
   ShoppingCart,
+  Store,
   Trash2,
+  X,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
+import { ApprovalPinModal } from '../components/ApprovalPinModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { ProductImage } from '../components/ProductImage';
+import {
+  buildApprovalDiffRows,
+  evaluateCartApproval,
+  parseApprovalPayload,
+  resolveApprovalPolicy,
+  type DiscountPayloadSnapshot,
+  type PriceOverrideLineEval,
+  type PriceOverridePayloadSnapshot,
+} from '../lib/approvalPolicy';
 import { summarizeExpiryAlerts } from '../lib/expiry';
 import {
   PAYMENT_METHOD_LABELS,
@@ -26,8 +40,12 @@ import { t } from '../lib/i18n';
 import { useLocalProductImages } from '../lib/localMediaStore';
 import { evaluateProductPrice } from '../lib/pricingEngine';
 import { useReadOnly } from '../lib/readOnly';
-import { completeSale, type CheckoutCartLine } from '../services/erpService';
+import { recordInlinePinApproval } from '../services/approvalService';
+import { completeSale, logPosModeSwitchAudit, type CheckoutCartLine } from '../services/erpService';
 import type {
+  ApprovalActionType,
+  ApprovalActor,
+  ApprovalRequest,
   Category,
   Customer,
   FifoLot,
@@ -37,6 +55,7 @@ import type {
   PricingTier,
   Product,
   Sale,
+  StoreMember,
   StoreSettings,
   Warehouse,
 } from '../types/erp';
@@ -52,6 +71,10 @@ interface PosViewProps {
   lang: LanguageCode;
   maxDiscountPct?: number;
   defaultWarehouseId?: string;
+  approvalRequests?: ApprovalRequest[];
+  members?: StoreMember[];
+  maker?: ApprovalActor;
+  onOpenApprovals?: () => void;
   onSaleCompleted: (sale: Sale) => void;
 }
 
@@ -60,9 +83,10 @@ interface HeldOrder {
   label: string;
   pricingTier: PricingTier;
   customerId: string;
-  lines: { productId: string; qty: number; manualDiscount: number }[];
+  lines: { productId: string; qty: number; manualDiscount: number; overridePrice?: number }[];
   orderDiscount: number;
   heldAt: string;
+  pendingApprovalId?: string;
 }
 
 const PAYMENT_OPTIONS: PaymentMethod[] = [
@@ -89,6 +113,10 @@ export function PosView({
   lang,
   maxDiscountPct = 100,
   defaultWarehouseId,
+  approvalRequests = [],
+  members = [],
+  maker,
+  onOpenApprovals,
   onSaleCompleted,
 }: PosViewProps) {
   const confirmAction = useCriticalAction();
@@ -102,14 +130,35 @@ export function PosView({
   const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>(
     defaultWarehouseId || warehouses.find((w) => w.isDefault)?.id || warehouses[0]?.id || 'wh_main',
   );
-  const [cart, setCart] = useState<{ product: Product; qty: number; manualDiscount: number }[]>([]);
+  const [cart, setCart] = useState<
+    { product: Product; qty: number; manualDiscount: number; overridePrice?: number }[]
+  >([]);
   const [orderDiscount, setOrderDiscount] = useState<number>(0);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [cashReceivedInput, setCashReceivedInput] = useState<string>('');
   const [paymentRef, setPaymentRef] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [showQrPreview, setShowQrPreview] = useState(false);
+  const [manualModeOverride, setManualModeOverride] = useState(false);
+  const [modeOverrideReason, setModeOverrideReason] = useState('');
+  const [modeSwitchModal, setModeSwitchModal] = useState<{
+    fromMode: PricingTier;
+    toMode: PricingTier;
+    nextCustomerId?: string;
+    oldTotal: number;
+    newTotal: number;
+    reason: string;
+  } | null>(null);
+  const [cartApprovalModal, setCartApprovalModal] = useState<{
+    actionType: ApprovalActionType;
+    payloadJson: string;
+    reasons: string[];
+    severity: 'warning' | 'critical';
+    summary: string;
+    cartId: string;
+  } | null>(null);
   const [heldOrders, setHeldOrders] = useState<HeldOrder[]>(() => {
     try {
       const raw = localStorage.getItem(HELD_KEY);
@@ -149,8 +198,9 @@ export function PosView({
     return { expired, soon };
   }, [cart, expirySummary]);
 
-  // Apply Pricing Engine dynamically to every cart line
+  // Apply Pricing Engine dynamically to every cart line (supports manual unit price override)
   const evaluatedCart = useMemo(() => {
+    const activePolicy = resolveApprovalPolicy(store.approvalPolicy, activeWarehouse?.id);
     return cart.map((line) => {
       const evalPrice = evaluateProductPrice({
         product: line.product,
@@ -160,16 +210,46 @@ export function PosView({
         rules: pricingRules,
         dateIso: today,
       });
-      const totalLineDiscount = evalPrice.totalAutoDiscount + Math.max(0, line.manualDiscount);
-      const netLineTotal = Math.max(0, evalPrice.baseUnitPrice * line.qty - totalLineDiscount);
+      const hasManualOverride =
+        typeof line.overridePrice === 'number' &&
+        Number.isFinite(line.overridePrice) &&
+        line.overridePrice >= 0 &&
+        line.overridePrice !== evalPrice.baseUnitPrice;
+      const effectiveUnitPrice = hasManualOverride
+        ? Math.round(line.overridePrice!)
+        : evalPrice.baseUnitPrice;
+      const isBelowCost =
+        line.product.lastCost > 0 && effectiveUnitPrice < line.product.lastCost;
+      const isWholesaleOverride =
+        pricingTier === 'wholesale' &&
+        activeCustomer?.tier !== 'wholesale' &&
+        line.qty < activePolicy.wholesaleMoqMinQty;
+      const autoDisc = hasManualOverride ? 0 : evalPrice.totalAutoDiscount;
+      const totalLineDiscount = autoDisc + Math.max(0, line.manualDiscount);
+      const netLineTotal = Math.max(0, effectiveUnitPrice * line.qty - totalLineDiscount);
       return {
         ...line,
         evalPrice,
+        effectiveUnitPrice,
+        hasManualOverride,
+        isBelowCost,
+        isWholesaleOverride,
         totalLineDiscount,
         netLineTotal,
       };
     });
-  }, [cart, pricingTier, activeCustomer?.tier, pricingRules, today]);
+  }, [cart, pricingTier, activeCustomer?.tier, pricingRules, today, store.approvalPolicy, activeWarehouse?.id]);
+
+  const cartSignature = useMemo(() => {
+    const parts = evaluatedCart
+      .map(
+        (l) =>
+          `${l.product.id}:${l.qty}:${l.effectiveUnitPrice}:${Math.max(0, l.manualDiscount)}`,
+      )
+      .sort()
+      .join('|');
+    return `${pricingTier}|${selectedCustomerId || 'walkin'}|${Math.max(0, orderDiscount)}|${parts}`;
+  }, [evaluatedCart, pricingTier, selectedCustomerId, orderDiscount]);
 
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -241,7 +321,118 @@ export function PosView({
     );
   };
 
-  const holdCurrentOrder = () => {
+  const activePolicy = useMemo(
+    () => resolveApprovalPolicy(store.approvalPolicy, activeWarehouse?.id),
+    [store.approvalPolicy, activeWarehouse?.id],
+  );
+
+  const wholesaleRuleWarnings = useMemo(() => {
+    if (pricingTier !== 'wholesale') return { walkIn: false, belowMoqItems: [] as string[] };
+    const walkIn = !activeCustomer || activeCustomer.tier !== 'wholesale';
+    const belowMoqItems = evaluatedCart
+      .filter((l) => l.qty < activePolicy.wholesaleMoqMinQty)
+      .map((l) => `${l.product.name} (${l.qty}/${activePolicy.wholesaleMoqMinQty})`);
+    return { walkIn, belowMoqItems };
+  }, [pricingTier, activeCustomer, evaluatedCart, activePolicy.wholesaleMoqMinQty]);
+
+  const computeTotalForMode = (targetMode: PricingTier, targetCustomerId: string) => {
+    const custTier = customers.find((c) => c.id === targetCustomerId)?.tier;
+    let sub = 0;
+    for (const line of cart) {
+      const ep = evaluateProductPrice({
+        product: line.product,
+        qty: line.qty,
+        pricingTier: targetMode,
+        customerTier: custTier,
+        rules: pricingRules,
+        dateIso: today,
+      });
+      const hasOverride =
+        typeof line.overridePrice === 'number' &&
+        Number.isFinite(line.overridePrice) &&
+        line.overridePrice >= 0 &&
+        line.overridePrice !== ep.baseUnitPrice;
+      const unitP = hasOverride ? Math.round(line.overridePrice!) : ep.baseUnitPrice;
+      const autoDisc = hasOverride ? 0 : ep.totalAutoDiscount;
+      const net = Math.max(0, unitP * line.qty - (autoDisc + Math.max(0, line.manualDiscount)));
+      sub += net;
+    }
+    const disc = Math.min(sub, Math.max(0, orderDiscount));
+    const taxableBase = Math.max(0, sub - disc);
+    const tax = Math.round((taxableBase * Math.max(0, store.taxRate)) / 100);
+    return Math.round(taxableBase + tax);
+  };
+
+  const requestModeChange = (toMode: PricingTier, nextCustomerId?: string) => {
+    if (toMode === pricingTier && nextCustomerId === undefined) return;
+    const effCustomerId = nextCustomerId !== undefined ? nextCustomerId : selectedCustomerId;
+    if (toMode === pricingTier) {
+      setSelectedCustomerId(effCustomerId);
+      return;
+    }
+    if (cart.length === 0) {
+      setPricingTier(toMode);
+      if (nextCustomerId !== undefined) setSelectedCustomerId(nextCustomerId);
+      const cust = customers.find((c) => c.id === effCustomerId);
+      const isOverride =
+        (toMode === 'wholesale' && cust?.tier !== 'wholesale') ||
+        (toMode === 'retail' && cust?.tier === 'wholesale');
+      setManualModeOverride(isOverride);
+      setModeOverrideReason('');
+      return;
+    }
+    const newTotal = computeTotalForMode(toMode, effCustomerId);
+    setModeSwitchModal({
+      fromMode: pricingTier,
+      toMode,
+      nextCustomerId,
+      oldTotal: grandTotal,
+      newTotal,
+      reason: '',
+    });
+  };
+
+  const confirmModeSwitch = async () => {
+    if (!modeSwitchModal) return;
+    const effCustomerId =
+      modeSwitchModal.nextCustomerId !== undefined
+        ? modeSwitchModal.nextCustomerId
+        : selectedCustomerId;
+    const cust = customers.find((c) => c.id === effCustomerId);
+    setPricingTier(modeSwitchModal.toMode);
+    if (modeSwitchModal.nextCustomerId !== undefined) {
+      setSelectedCustomerId(modeSwitchModal.nextCustomerId);
+    }
+    const isOverride =
+      (modeSwitchModal.toMode === 'wholesale' && cust?.tier !== 'wholesale') ||
+      (modeSwitchModal.toMode === 'retail' && cust?.tier === 'wholesale');
+    setManualModeOverride(isOverride);
+    setModeOverrideReason(modeSwitchModal.reason.trim());
+    if (!readOnly) {
+      void logPosModeSwitchAudit({
+        storeId: store.id,
+        fromMode: modeSwitchModal.fromMode,
+        toMode: modeSwitchModal.toMode,
+        oldTotal: modeSwitchModal.oldTotal,
+        newTotal: modeSwitchModal.newTotal,
+        itemCount: cart.length,
+        customerName: cust?.name || 'Walk-in',
+        actorName: maker?.name,
+        actorEmail: maker?.email,
+        reason: modeSwitchModal.reason,
+      });
+    }
+    setModeSwitchModal(null);
+  };
+
+  const resetToRetailMode = () => {
+    setPricingTier('retail');
+    setSelectedCustomerId('');
+    setManualModeOverride(false);
+    setModeOverrideReason('');
+  };
+
+  const holdCurrentOrder = (pendingApprovalId?: string) => {
     if (cart.length === 0) return;
     const label = activeCustomer?.name ?? `Order #${heldOrders.length + 1}`;
     const held: HeldOrder = {
@@ -253,27 +444,93 @@ export function PosView({
         productId: l.product.id,
         qty: l.qty,
         manualDiscount: l.manualDiscount,
+        ...(typeof l.overridePrice === 'number' ? { overridePrice: l.overridePrice } : {}),
       })),
       orderDiscount,
       heldAt: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
+      ...(pendingApprovalId ? { pendingApprovalId } : {}),
     };
     setHeldOrders((prev) => [held, ...prev]);
     setCart([]);
     setOrderDiscount(0);
-    setSelectedCustomerId('');
+    resetToRetailMode();
   };
 
   const resumeOrder = (held: HeldOrder) => {
-    const restored: { product: Product; qty: number; manualDiscount: number }[] = [];
+    const restored: {
+      product: Product;
+      qty: number;
+      manualDiscount: number;
+      overridePrice?: number;
+    }[] = [];
     for (const l of held.lines) {
       const p = products.find((item) => item.id === l.productId);
-      if (p) restored.push({ product: p, qty: l.qty, manualDiscount: l.manualDiscount });
+      if (p) {
+        restored.push({
+          product: p,
+          qty: l.qty,
+          manualDiscount: l.manualDiscount,
+          ...(typeof l.overridePrice === 'number' ? { overridePrice: l.overridePrice } : {}),
+        });
+      }
     }
     setCart(restored);
     setPricingTier(held.pricingTier);
     setSelectedCustomerId(held.customerId);
     setOrderDiscount(held.orderDiscount);
+    const cust = customers.find((c) => c.id === held.customerId);
+    setManualModeOverride(
+      (held.pricingTier === 'wholesale' && cust?.tier !== 'wholesale') ||
+        (held.pricingTier === 'retail' && cust?.tier === 'wholesale'),
+    );
     setHeldOrders((prev) => prev.filter((h) => h.id !== held.id));
+  };
+
+  const executeCheckout = async (approvalRequestId?: string) => {
+    if (!activeWarehouse) return;
+    setSubmitting(true);
+    try {
+      const checkoutLines: CheckoutCartLine[] = evaluatedCart.map((l) => ({
+        product: l.product,
+        qty: l.qty,
+        unitPrice: l.effectiveUnitPrice,
+        discount: l.totalLineDiscount,
+      }));
+      const isOverride =
+        manualModeOverride ||
+        (pricingTier === 'wholesale' && activeCustomer?.tier !== 'wholesale') ||
+        (pricingTier === 'retail' && activeCustomer?.tier === 'wholesale');
+      const sale = await completeSale({
+        storeId: store.id,
+        warehouse: activeWarehouse,
+        customer: activeCustomer,
+        pricingTier,
+        cart: checkoutLines,
+        fifoLots,
+        stockMethod,
+        orderDiscount: safeDiscount,
+        taxRate: store.taxRate,
+        paymentMethod,
+        paymentRef: paymentRef.trim() || undefined,
+        cashReceived: paymentMethod === 'cash' ? parsedCash : grandTotal,
+        approvalRequestId,
+        manualModeOverride: isOverride || undefined,
+        modeOverrideReason: modeOverrideReason || undefined,
+      });
+      setCart([]);
+      setOrderDiscount(0);
+      setCashReceivedInput('');
+      setPaymentRef('');
+      setShowQrPreview(false);
+      // ALWAYS reset to Retail mode after every completed checkout
+      resetToRetailMode();
+      setNotice('Sale completed. POS automatically reset to RETAIL mode.');
+      onSaleCompleted(sale);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Checkout failed.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleCheckout = async () => {
@@ -282,6 +539,7 @@ export function PosView({
       return;
     }
     setError(null);
+    setNotice(null);
     if (evaluatedCart.length === 0) return;
     if (!activeWarehouse) {
       setError('Please configure at least one warehouse in Settings.');
@@ -289,13 +547,6 @@ export function PosView({
     }
     if (paymentMethod === 'credit' && !activeCustomer) {
       setError('Please select a customer for credit sales.');
-      return;
-    }
-    const maxAllowedDiscount = Math.round((subtotal * Math.max(0, Math.min(100, maxDiscountPct))) / 100);
-    if (safeDiscount > maxAllowedDiscount) {
-      setError(
-        `Your account discount limit is ${maxDiscountPct}% (${formatMoney(maxAllowedDiscount, store.currency)} max).`,
-      );
       return;
     }
     if (paymentMethod === 'cash' && parsedCash < grandTotal) {
@@ -307,13 +558,150 @@ export function PosView({
       (acc, l) => acc + Math.max(0, l.manualDiscount),
       0,
     );
+    const totalManualDiscount = safeDiscount + totalManualLineDiscount;
+    const grossBeforeManual = evaluatedCart.reduce(
+      (acc, l) => acc + l.effectiveUnitPrice * l.qty,
+      0,
+    );
+    const priceOverrideLines: PriceOverrideLineEval[] = evaluatedCart
+      .filter((l) => l.isBelowCost || l.isWholesaleOverride || l.hasManualOverride)
+      .map((l) => ({
+        productId: l.product.id,
+        sku: l.product.sku,
+        name: l.product.name,
+        qty: l.qty,
+        standardPrice: l.evalPrice.baseUnitPrice,
+        requestedPrice: l.effectiveUnitPrice,
+        unitCost: l.product.lastCost,
+        isBelowCost: l.isBelowCost,
+        isWholesaleOverride: l.isWholesaleOverride,
+        isManualOverride: l.hasManualOverride,
+      }));
+
+    const policy = resolveApprovalPolicy(store.approvalPolicy, activeWarehouse.id);
+    const evalRes = evaluateCartApproval(policy, {
+      grossBeforeDiscount: grossBeforeManual,
+      totalDiscountAmount: totalManualDiscount,
+      pricingTier,
+      customerTier: activeCustomer?.tier,
+      priceOverrides: priceOverrideLines,
+      makerMaxDiscountPct: maxDiscountPct,
+    });
+
+    // Check if there is an already-APPROVED request matching this exact cart snapshot
+    const matchedApproved = evalRes.requiresApproval
+      ? approvalRequests.find((r) => {
+          if (r.status !== 'APPROVED') return false;
+          if (r.actionType !== 'DISCOUNT' && r.actionType !== 'PRICE_OVERRIDE') return false;
+          const p = parseApprovalPayload(r.payloadJson);
+          return p && (p.kind === 'DISCOUNT' || p.kind === 'PRICE_OVERRIDE') && p.cartSignature === cartSignature;
+        })
+      : undefined;
+
+    if (evalRes.requiresApproval && !matchedApproved && maker) {
+      const cartId = `cart_${Date.now()}`;
+      const effectiveDiscountPct =
+        grossBeforeManual > 0
+          ? Math.round((totalManualDiscount / grossBeforeManual) * 10000) / 100
+          : 0;
+      let payloadJson: string;
+      let summary: string;
+
+      if (evalRes.actionType === 'PRICE_OVERRIDE') {
+        const origSub = evaluatedCart.reduce(
+          (acc, l) => acc + l.evalPrice.baseUnitPrice * l.qty,
+          0,
+        );
+        const origTotal = Math.round(
+          origSub * (1 + Math.max(0, store.taxRate) / 100),
+        );
+        const snap: PriceOverridePayloadSnapshot = {
+          kind: 'PRICE_OVERRIDE',
+          cartId,
+          customerName: activeCustomer?.name || 'Walk-in',
+          pricingTier,
+          original: {
+            subtotal: origSub,
+            total: origTotal,
+            overrides: priceOverrideLines.map((o) => ({
+              productId: o.productId,
+              sku: o.sku,
+              name: o.name,
+              qty: o.qty,
+              standardPrice: o.standardPrice,
+              unitCost: o.unitCost,
+            })),
+          },
+          requested: {
+            subtotal,
+            total: grandTotal,
+            discountAmount: totalManualDiscount,
+            overrides: priceOverrideLines.map((o) => ({
+              productId: o.productId,
+              sku: o.sku,
+              name: o.name,
+              qty: o.qty,
+              requestedPrice: o.requestedPrice,
+              isBelowCost: o.isBelowCost,
+              isWholesaleOverride: o.isWholesaleOverride,
+            })),
+          },
+          cartSignature,
+        };
+        payloadJson = JSON.stringify(snap);
+        summary = `Price override on ${priceOverrideLines.length} item(s) · ${formatMoney(grandTotal, store.currency)}`;
+      } else {
+        const origTotal = Math.round(
+          grossBeforeManual * (1 + Math.max(0, store.taxRate) / 100),
+        );
+        const snap: DiscountPayloadSnapshot = {
+          kind: 'DISCOUNT',
+          cartId,
+          customerName: activeCustomer?.name || 'Walk-in',
+          pricingTier,
+          grossSubtotal: grossBeforeManual,
+          original: {
+            discountAmount: 0,
+            discountPct: 0,
+            total: origTotal,
+          },
+          requested: {
+            discountAmount: totalManualDiscount,
+            discountPct: effectiveDiscountPct,
+            total: grandTotal,
+          },
+          lines: evaluatedCart.map((l) => ({
+            productId: l.product.id,
+            sku: l.product.sku,
+            name: l.product.name,
+            qty: l.qty,
+            unitPrice: l.effectiveUnitPrice,
+            discount: l.totalLineDiscount,
+          })),
+          cartSignature,
+        };
+        payloadJson = JSON.stringify(snap);
+        summary = `${effectiveDiscountPct.toFixed(1)}% discount (${formatMoney(totalManualDiscount, store.currency)}) · ${activeCustomer?.name || 'Walk-in'}`;
+      }
+
+      setCartApprovalModal({
+        actionType: evalRes.actionType,
+        payloadJson,
+        reasons: evalRes.reasons,
+        severity: evalRes.severity,
+        summary,
+        cartId,
+      });
+      return;
+    }
+
     const hasManualDiscount = safeDiscount > 0 || totalManualLineDiscount > 0;
     const isCreditSale = paymentMethod === 'credit';
-    if (hasManualDiscount || isCreditSale) {
+    if (!matchedApproved && (hasManualDiscount || isCreditSale)) {
       const reasons: string[] = [];
       if (hasManualDiscount) {
         reasons.push(
-          `manual discount=${formatMoney(safeDiscount + totalManualLineDiscount, store.currency)}`,
+          `manual discount=${formatMoney(totalManualDiscount, store.currency)}`,
         );
       }
       if (isCreditSale) {
@@ -340,39 +728,7 @@ export function PosView({
       if (!check.confirmed) return;
     }
 
-    setSubmitting(true);
-    try {
-      const checkoutLines: CheckoutCartLine[] = evaluatedCart.map((l) => ({
-        product: l.product,
-        qty: l.qty,
-        unitPrice: l.evalPrice.baseUnitPrice,
-        discount: l.totalLineDiscount,
-      }));
-      const sale = await completeSale({
-        storeId: store.id,
-        warehouse: activeWarehouse,
-        customer: activeCustomer,
-        pricingTier,
-        cart: checkoutLines,
-        fifoLots,
-        stockMethod,
-        orderDiscount: safeDiscount,
-        taxRate: store.taxRate,
-        paymentMethod,
-        paymentRef: paymentRef.trim() || undefined,
-        cashReceived: paymentMethod === 'cash' ? parsedCash : grandTotal,
-      });
-      setCart([]);
-      setOrderDiscount(0);
-      setCashReceivedInput('');
-      setPaymentRef('');
-      setShowQrPreview(false);
-      onSaleCompleted(sale);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Checkout failed.');
-    } finally {
-      setSubmitting(false);
-    }
+    await executeCheckout(matchedApproved?.id);
   };
 
   // Keyboard shortcuts: / focus search, F2 clear, F8 complete sale
@@ -406,7 +762,49 @@ export function PosView({
   );
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+    <div className="space-y-4">
+      {/* Unmistakable Active Mode Banner */}
+      <div
+        className={`rounded-xl px-4 py-2.5 border flex flex-wrap items-center justify-between gap-3 transition-colors ${
+          pricingTier === 'wholesale'
+            ? 'bg-amber-500 border-amber-600 text-slate-950 shadow-sm'
+            : 'bg-teal-800 border-teal-900 text-white'
+        }`}
+      >
+        <div className="flex items-center gap-2.5">
+          {pricingTier === 'wholesale' ? (
+            <ShieldAlert className="w-5 h-5 shrink-0" />
+          ) : (
+            <Store className="w-4 h-4 shrink-0" />
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs sm:text-sm font-bold tracking-wider uppercase">
+              {pricingTier === 'wholesale' ? 'WHOLESALE MODE ACTIVE' : 'RETAIL MODE'}
+            </span>
+            {manualModeOverride && (
+              <span className="px-1.5 py-0.5 text-[10px] font-mono font-bold uppercase bg-black/20 rounded">
+                Manual Override
+              </span>
+            )}
+            <span className="text-[11px] opacity-90">
+              {pricingTier === 'wholesale'
+                ? `Applying wholesale rates (MOQ ${activePolicy.wholesaleMoqMinQty}+ units · auto-resets to Retail after checkout)`
+                : 'Default standard retail pricing · resets automatically after every sale'}
+            </span>
+          </div>
+        </div>
+        {pricingTier === 'wholesale' && (
+          <button
+            type="button"
+            onClick={() => requestModeChange('retail')}
+            className="px-3 py-1 text-xs font-semibold bg-slate-950 text-white hover:bg-slate-800 rounded-lg whitespace-nowrap cursor-pointer"
+          >
+            Switch Back to Retail
+          </button>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
       {/* Left Catalog Pane */}
       <div className="xl:col-span-8 space-y-4">
         {heldOrders.length > 0 && (
@@ -414,18 +812,32 @@ export function PosView({
             <span className="text-[11px] font-semibold text-amber-900 whitespace-nowrap shrink-0">
               Held ({heldOrders.length}):
             </span>
-            {heldOrders.map((h) => (
-              <button
-                key={h.id}
-                onClick={() => resumeOrder(h)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-white border border-amber-300 text-amber-900 rounded-md hover:bg-amber-100 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <PlayCircle className="w-3.5 h-3.5" />
-                <span>
-                  {h.label} · {h.heldAt}
-                </span>
-              </button>
-            ))}
+            {heldOrders.map((h) => {
+              const linkedReq = h.pendingApprovalId
+                ? approvalRequests.find((r) => r.id === h.pendingApprovalId)
+                : undefined;
+              const isApproved = linkedReq?.status === 'APPROVED';
+              const isPending = linkedReq?.status === 'PENDING';
+              return (
+                <button
+                  key={h.id}
+                  onClick={() => resumeOrder(h)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-white border rounded-md whitespace-nowrap shrink-0 cursor-pointer ${
+                    isApproved
+                      ? 'border-emerald-400 text-emerald-800 hover:bg-emerald-50'
+                      : isPending
+                        ? 'border-amber-400 text-amber-900 hover:bg-amber-100'
+                        : 'border-amber-300 text-amber-900 hover:bg-amber-100'
+                  }`}
+                >
+                  {isPending ? <Clock className="w-3.5 h-3.5" /> : <PlayCircle className="w-3.5 h-3.5" />}
+                  <span>
+                    {h.label} · {h.heldAt}
+                    {isApproved ? ' (Approved!)' : isPending ? ' (Pending)' : ''}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         )}
 
@@ -456,22 +868,30 @@ export function PosView({
               />
             </div>
 
-            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg shrink-0">
+            <div
+              className={`flex items-center gap-1 p-1 rounded-lg shrink-0 border ${
+                pricingTier === 'wholesale'
+                  ? 'bg-amber-100 border-amber-300'
+                  : 'bg-slate-100 border-slate-200'
+              }`}
+            >
               <button
-                onClick={() => setPricingTier('retail')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                type="button"
+                onClick={() => requestModeChange('retail')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                   pricingTier === 'retail'
-                    ? 'bg-white text-slate-900 shadow-xs'
+                    ? 'bg-teal-700 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 {t(lang, 'pos.retail')}
               </button>
               <button
-                onClick={() => setPricingTier('wholesale')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                type="button"
+                onClick={() => requestModeChange('wholesale')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                   pricingTier === 'wholesale'
-                    ? 'bg-white text-slate-900 shadow-xs'
+                    ? 'bg-amber-500 text-slate-950 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -608,17 +1028,40 @@ export function PosView({
       </div>
 
       {/* Right Order & Checkout Pane */}
-      <div className="xl:col-span-4 bg-white border border-slate-200 rounded-xl flex flex-col xl:sticky xl:top-20 max-h-[calc(100vh-6rem)]">
-        <div className="px-4 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
+      <div
+        className={`xl:col-span-4 bg-white border-2 rounded-xl flex flex-col xl:sticky xl:top-20 max-h-[calc(100vh-6rem)] ${
+          pricingTier === 'wholesale' ? 'border-amber-400' : 'border-slate-200'
+        }`}
+      >
+        <div
+          className={`px-4 py-3 border-b flex items-center justify-between gap-2 rounded-t-[10px] ${
+            pricingTier === 'wholesale'
+              ? 'bg-amber-50 border-amber-300'
+              : 'bg-white border-slate-200'
+          }`}
+        >
           <div className="flex items-center gap-2">
-            <ShoppingCart className="w-4 h-4 text-teal-700" />
+            <ShoppingCart
+              className={`w-4 h-4 ${
+                pricingTier === 'wholesale' ? 'text-amber-700' : 'text-teal-700'
+              }`}
+            />
             <h3 className="text-sm font-semibold text-slate-900">{t(lang, 'pos.cart')}</h3>
+            <span
+              className={`px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded ${
+                pricingTier === 'wholesale'
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'bg-teal-100 text-teal-900'
+              }`}
+            >
+              {pricingTier}
+            </span>
             <span className="text-xs text-slate-500 tabular-nums">({cart.length})</span>
           </div>
           {cart.length > 0 && (
             <div className="flex items-center gap-2">
               <button
-                onClick={holdCurrentOrder}
+                onClick={() => holdCurrentOrder()}
                 title="Hold order for later"
                 className="inline-flex items-center gap-1 text-xs text-amber-700 hover:text-amber-800 cursor-pointer"
               >
@@ -626,7 +1069,11 @@ export function PosView({
                 <span>Hold</span>
               </button>
               <button
-                onClick={() => setCart([])}
+                onClick={() => {
+                  setCart([]);
+                  setOrderDiscount(0);
+                  resetToRetailMode();
+                }}
                 className="text-xs text-slate-500 hover:text-red-700 transition-colors cursor-pointer"
               >
                 {t(lang, 'pos.clearCart')}
@@ -635,6 +1082,23 @@ export function PosView({
           )}
         </div>
 
+        {(wholesaleRuleWarnings.walkIn || wholesaleRuleWarnings.belowMoqItems.length > 0) && (
+          <div className="px-4 py-2 bg-amber-100 border-b border-amber-300 text-[11px] text-amber-950 space-y-0.5">
+            {wholesaleRuleWarnings.walkIn && (
+              <div className="font-semibold">
+                ⚠ Walk-in / non-wholesale customer in WHOLESALE mode
+                {activePolicy.wholesaleOverrideRequiresApproval ? ' — approval required on checkout.' : '.'}
+              </div>
+            )}
+            {wholesaleRuleWarnings.belowMoqItems.length > 0 && (
+              <div>
+                Below MOQ ({activePolicy.wholesaleMoqMinQty}+):{' '}
+                {wholesaleRuleWarnings.belowMoqItems.join(', ')}
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="px-4 py-3 border-b border-slate-100 grid grid-cols-2 gap-2">
           <div>
             <label className="block text-[11px] text-slate-500 mb-1">Customer</label>
@@ -642,9 +1106,12 @@ export function PosView({
               value={selectedCustomerId}
               onChange={(e) => {
                 const cid = e.target.value;
-                setSelectedCustomerId(cid);
                 const c = customers.find((item) => item.id === cid);
-                if (c?.tier === 'wholesale') setPricingTier('wholesale');
+                if (c?.tier === 'wholesale' && pricingTier !== 'wholesale') {
+                  requestModeChange('wholesale', cid);
+                } else {
+                  setSelectedCustomerId(cid);
+                }
               }}
               className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700"
             >
@@ -686,10 +1153,31 @@ export function PosView({
                     <div className="text-xs font-medium text-slate-900 truncate">
                       {line.product.name}
                     </div>
-                    <div className="text-[11px] font-mono tabular-nums text-slate-500">
-                      {formatMoney(line.evalPrice.baseUnitPrice, store.currency)} each
-                      {line.evalPrice.appliedRule && (
-                        <span className="ml-1.5 font-sans text-emerald-700">
+                    <div className="text-[11px] font-mono tabular-nums text-slate-500 flex flex-wrap items-center gap-1">
+                      {line.hasManualOverride ? (
+                        <>
+                          <span className="line-through text-slate-400">
+                            {formatMoney(line.evalPrice.baseUnitPrice, store.currency)}
+                          </span>
+                          <span className="font-semibold text-purple-700">
+                            {formatMoney(line.effectiveUnitPrice, store.currency)}
+                          </span>
+                        </>
+                      ) : (
+                        <span>{formatMoney(line.effectiveUnitPrice, store.currency)} each</span>
+                      )}
+                      {line.isBelowCost && (
+                        <span className="px-1 py-0.5 text-[9px] font-sans font-semibold bg-red-100 text-red-700 rounded">
+                          Below Cost
+                        </span>
+                      )}
+                      {line.isWholesaleOverride && (
+                        <span className="px-1 py-0.5 text-[9px] font-sans font-semibold bg-amber-100 text-amber-800 rounded">
+                          WS Override
+                        </span>
+                      )}
+                      {!line.hasManualOverride && line.evalPrice.appliedRule && (
+                        <span className="font-sans text-emerald-700">
                           · {line.evalPrice.appliedRule.name} (-{formatMoney(line.evalPrice.totalAutoDiscount, store.currency)})
                         </span>
                       )}
@@ -725,7 +1213,28 @@ export function PosView({
                     </button>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={0}
+                      value={typeof line.overridePrice === 'number' ? line.overridePrice : ''}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setCart((prev) =>
+                          prev.map((c) =>
+                            c.product.id === line.product.id
+                              ? {
+                                  ...c,
+                                  overridePrice: raw === '' ? undefined : Math.max(0, Number(raw) || 0),
+                                }
+                              : c,
+                          ),
+                        );
+                      }}
+                      title="Override unit price (requires approval)"
+                      placeholder="Price"
+                      className="w-16 px-1.5 py-1 text-[11px] font-mono text-right bg-purple-50/50 border border-purple-200 rounded"
+                    />
                     <input
                       type="number"
                       min={0}
@@ -740,9 +1249,9 @@ export function PosView({
                         )
                       }
                       placeholder="Disc"
-                      className="w-16 px-1.5 py-1 text-[11px] font-mono text-right bg-slate-50 border border-slate-200 rounded"
+                      className="w-14 px-1.5 py-1 text-[11px] font-mono text-right bg-slate-50 border border-slate-200 rounded"
                     />
-                    <span className="text-xs font-mono tabular-nums font-semibold text-slate-900 min-w-[72px] text-right">
+                    <span className="text-xs font-mono tabular-nums font-semibold text-slate-900 min-w-[68px] text-right">
                       {formatMoney(line.netLineTotal, store.currency)}
                     </span>
                   </div>
@@ -902,6 +1411,21 @@ export function PosView({
             </div>
           )}
 
+          {notice && (
+            <div className="p-2.5 text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg flex items-center justify-between gap-2">
+              <span>{notice}</span>
+              {onOpenApprovals && (
+                <button
+                  type="button"
+                  onClick={onOpenApprovals}
+                  className="text-[11px] font-semibold underline whitespace-nowrap cursor-pointer"
+                >
+                  Approvals
+                </button>
+              )}
+            </div>
+          )}
+
           {error && (
             <div className="p-2.5 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg">
               {error}
@@ -911,16 +1435,197 @@ export function PosView({
           <button
             onClick={() => void handleCheckout()}
             disabled={readOnly || cart.length === 0 || submitting}
-            className="w-full py-2.5 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+            className={`w-full py-2.5 text-sm font-semibold rounded-lg transition-colors disabled:opacity-50 cursor-pointer ${
+              pricingTier === 'wholesale'
+                ? 'text-slate-950 bg-amber-500 hover:bg-amber-600'
+                : 'text-white bg-teal-700 hover:bg-teal-800'
+            }`}
           >
             {readOnly
               ? 'Read-Only Mode (View Only)'
               : submitting
                 ? 'Processing...'
-                : `${t(lang, 'pos.checkout')} · ${formatMoney(grandTotal, store.currency)}`}
+                : `${pricingTier.toUpperCase()} · ${t(lang, 'pos.checkout')} · ${formatMoney(grandTotal, store.currency)}`}
           </button>
         </div>
       </div>
+      </div>
+
+      {modeSwitchModal && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/60 p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md overflow-hidden shadow-xl">
+            <div
+              className={`px-5 py-4 border-b flex items-center justify-between ${
+                modeSwitchModal.toMode === 'wholesale'
+                  ? 'bg-amber-50 border-amber-200'
+                  : 'bg-teal-50 border-teal-200'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <ShieldAlert
+                  className={`w-4 h-4 ${
+                    modeSwitchModal.toMode === 'wholesale' ? 'text-amber-700' : 'text-teal-700'
+                  }`}
+                />
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Switch Sale Mode? ({modeSwitchModal.fromMode.toUpperCase()} →{' '}
+                  {modeSwitchModal.toMode.toUpperCase()})
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModeSwitchModal(null)}
+                className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <p className="text-slate-600">
+                Your cart already has <strong>{cart.length} item(s)</strong>. Switching mode will
+                recalculate every item using{' '}
+                <strong className="uppercase">{modeSwitchModal.toMode}</strong> pricing and log this
+                change in the Audit Log.
+              </p>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-[10px] uppercase tracking-wide text-slate-500">
+                    Old Total ({modeSwitchModal.fromMode})
+                  </div>
+                  <div className="text-base font-mono font-semibold text-slate-700 mt-0.5 tabular-nums">
+                    {formatMoney(modeSwitchModal.oldTotal, store.currency)}
+                  </div>
+                </div>
+                <div
+                  className={`p-3 border rounded-lg ${
+                    modeSwitchModal.toMode === 'wholesale'
+                      ? 'bg-amber-50 border-amber-300'
+                      : 'bg-teal-50 border-teal-300'
+                  }`}
+                >
+                  <div className="text-[10px] uppercase tracking-wide text-slate-600">
+                    New Total ({modeSwitchModal.toMode})
+                  </div>
+                  <div className="text-base font-mono font-bold text-slate-900 mt-0.5 tabular-nums">
+                    {formatMoney(modeSwitchModal.newTotal, store.currency)}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center justify-between px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono text-[11px]">
+                <span className="font-sans text-slate-600">Total Difference</span>
+                <span
+                  className={`font-semibold ${
+                    modeSwitchModal.newTotal < modeSwitchModal.oldTotal
+                      ? 'text-amber-700'
+                      : 'text-emerald-700'
+                  }`}
+                >
+                  {modeSwitchModal.newTotal >= modeSwitchModal.oldTotal ? '+' : ''}
+                  {formatMoney(modeSwitchModal.newTotal - modeSwitchModal.oldTotal, store.currency)}
+                </span>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                  Reason for mode switch (optional, recorded in Audit Log)
+                </label>
+                <input
+                  type="text"
+                  value={modeSwitchModal.reason}
+                  onChange={(e) =>
+                    setModeSwitchModal({ ...modeSwitchModal, reason: e.target.value })
+                  }
+                  placeholder="Regular reseller, manager approved bulk quote..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/70 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setModeSwitchModal(null)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+              >
+                Keep {modeSwitchModal.fromMode.toUpperCase()}
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmModeSwitch()}
+                className={`px-4 py-2 text-xs font-semibold rounded-lg cursor-pointer ${
+                  modeSwitchModal.toMode === 'wholesale'
+                    ? 'bg-amber-500 hover:bg-amber-600 text-slate-950'
+                    : 'bg-teal-700 hover:bg-teal-800 text-white'
+                }`}
+              >
+                Switch to {modeSwitchModal.toMode.toUpperCase()}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {cartApprovalModal && maker && activeWarehouse && (
+        <ApprovalPinModal
+          store={store}
+          members={members}
+          maker={maker}
+          branchId={activeWarehouse.id}
+          actionType={cartApprovalModal.actionType}
+          entityType="cart"
+          entityId={cartApprovalModal.cartId}
+          entityRef={activeCustomer?.name || 'Walk-in'}
+          summary={cartApprovalModal.summary}
+          payloadJson={cartApprovalModal.payloadJson}
+          reasons={cartApprovalModal.reasons}
+          severity={cartApprovalModal.severity}
+          diffRows={buildApprovalDiffRows(
+            {
+              id: 'preview',
+              ownerId: store.id,
+              tenantId: store.id,
+              branchId: activeWarehouse.id,
+              actionType: cartApprovalModal.actionType,
+              entityType: 'cart',
+              entityId: cartApprovalModal.cartId,
+              summary: cartApprovalModal.summary,
+              payloadJson: cartApprovalModal.payloadJson,
+              reason: '',
+              status: 'PENDING',
+              approvalMode: 'queue',
+              makerUserId: maker.userId,
+              makerName: maker.name,
+              makerRole: maker.role,
+              idempotencyKey: 'preview',
+              createdAtMs: Date.now(),
+              expiresAtMs: Date.now() + 86400000,
+            },
+            store.currency,
+          )}
+          onApprovedByPin={async (checker, finalReason, checkerNote) => {
+            const approvalId = await recordInlinePinApproval({
+              store,
+              branchId: activeWarehouse.id,
+              actionType: cartApprovalModal.actionType,
+              entityType: 'cart',
+              entityId: cartApprovalModal.cartId,
+              entityRef: activeCustomer?.name || 'Walk-in',
+              summary: cartApprovalModal.summary,
+              payloadJson: cartApprovalModal.payloadJson,
+              reason: finalReason,
+              maker,
+              checker,
+              checkerNote,
+              markExecuted: true,
+            });
+            setCartApprovalModal(null);
+            await executeCheckout(approvalId);
+          }}
+          onSubmittedToQueue={(req) => {
+            holdCurrentOrder(req.id);
+            setNotice(`Pending Approval submitted (${cartApprovalModal.actionType}). Order held for resume.`);
+          }}
+          onClose={() => setCartApprovalModal(null)}
+        />
+      )}
     </div>
   );
 }

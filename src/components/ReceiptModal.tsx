@@ -78,9 +78,18 @@ export function ReceiptModal({ sale, store, onClose }: ReceiptModalProps) {
                 <span className="text-slate-500">Customer</span>
                 <span>{sale.customerName || 'Walk-in'}</span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Pricing</span>
-                <span className="capitalize">{sale.pricingTier}</span>
+              <div className="flex justify-between items-center pt-0.5">
+                <span className="text-slate-500">Sale Type</span>
+                <span
+                  className={`px-1.5 py-0.5 text-[9px] font-bold tracking-wider uppercase rounded border ${
+                    (sale.saleType || sale.pricingTier) === 'wholesale'
+                      ? 'bg-amber-100 text-amber-900 border-amber-400'
+                      : 'bg-slate-100 text-slate-800 border-slate-300'
+                  }`}
+                >
+                  {(sale.saleType || sale.pricingTier).toUpperCase()}
+                  {sale.manualModeOverride ? ' · OVR' : ''}
+                </span>
               </div>
             </div>
 

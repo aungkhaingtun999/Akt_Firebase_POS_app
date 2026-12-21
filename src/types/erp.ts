@@ -11,7 +11,7 @@ export type PaymentMethod =
   | 'mmqr'
   | 'bank'
   | 'credit';
-export type SaleStatus = 'completed' | 'partial_refund' | 'refunded';
+export type SaleStatus = 'completed' | 'partial_refund' | 'refunded' | 'voided';
 export type PurchasePaymentStatus = 'paid' | 'partial' | 'credit';
 export type PurchaseStatus = 'received' | 'cancelled';
 export type LotSourceType = 'opening' | 'purchase' | 'adjustment' | 'refund';
@@ -22,6 +22,7 @@ export type MovementType =
   | 'adjustment_in'
   | 'adjustment_out'
   | 'refund'
+  | 'void_restock'
   | 'opening';
 
 export interface PaymentAccountConfig {
@@ -47,6 +48,7 @@ export interface StoreSettings {
   adminPinHash?: string;
   adminPinSalt?: string;
   lockEnabled?: boolean;
+  approvalPolicy?: ApprovalPolicy;
   sampleSeeded: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -164,6 +166,8 @@ export interface Sale {
   customerId?: string;
   customerName?: string;
   pricingTier: PricingTier;
+  saleType?: PricingTier;
+  manualModeOverride?: boolean;
   items: SaleItem[];
   subtotal: number;
   discountAmount: number;
@@ -178,6 +182,9 @@ export interface Sale {
   changeGiven?: number;
   status: SaleStatus;
   note?: string;
+  voidReason?: string;
+  voidedAtMs?: number;
+  approvalRequestId?: string;
   saleDate: string;
   createdAt?: { seconds: number; nanoseconds: number } | unknown;
   updatedAt?: unknown;
@@ -449,6 +456,87 @@ export interface OwnerChangeLog {
   createdAt?: { seconds: number; nanoseconds: number } | unknown;
 }
 
+export type ApprovalActionType =
+  | 'VOID'
+  | 'DISCOUNT'
+  | 'STOCK_ADJUSTMENT'
+  | 'PRICE_OVERRIDE';
+
+export type ApprovalStatus =
+  | 'PENDING'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'EXPIRED'
+  | 'CANCELLED';
+
+export type ApprovalMode = 'queue' | 'pin';
+
+export type ApprovalEntityType = 'sale' | 'cart' | 'inventory' | 'product';
+
+export type StockAdjustmentCategory =
+  | 'damage'
+  | 'write_off'
+  | 'shrinkage'
+  | 'recount'
+  | 'bonus'
+  | 'correction';
+
+export interface ApprovalThresholdConfig {
+  enabled: boolean;
+  discountAutoApprovePct: number;
+  stockAdjustQtyThreshold: number;
+  stockAdjustValueThreshold: number;
+  voidAlwaysRequiresApproval: boolean;
+  belowCostAlwaysRequiresApproval: boolean;
+  wholesaleOverrideRequiresApproval: boolean;
+  wholesaleMoqMinQty: number;
+  requestTtlHours: number;
+}
+
+export interface ApprovalPolicy extends ApprovalThresholdConfig {
+  branchOverrides?: Record<string, Partial<ApprovalThresholdConfig>>;
+}
+
+export interface ApprovalActor {
+  userId: string;
+  email: string;
+  name: string;
+  role: EffectiveRole;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  ownerId: string;
+  tenantId: string;
+  branchId: string;
+  actionType: ApprovalActionType;
+  entityType: ApprovalEntityType;
+  entityId: string;
+  entityRef?: string;
+  summary: string;
+  payloadJson: string;
+  reason: string;
+  status: ApprovalStatus;
+  approvalMode: ApprovalMode;
+  makerUserId: string;
+  makerEmail?: string;
+  makerName: string;
+  makerRole: EffectiveRole;
+  checkerUserId?: string;
+  checkerEmail?: string;
+  checkerName?: string;
+  checkerRole?: EffectiveRole;
+  checkerNote?: string;
+  idempotencyKey: string;
+  createdAtMs: number;
+  decidedAtMs?: number;
+  executedAtMs?: number;
+  expiresAtMs: number;
+  executionError?: string;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+  updatedAt?: unknown;
+}
+
 export type AppRoute =
   | 'dashboard'
   | 'pos'
@@ -463,6 +551,7 @@ export type AppRoute =
   | 'customers'
   | 'suppliers'
   | 'reports'
+  | 'approvals'
   | 'import_backup'
   | 'users'
   | 'saas_admin'
