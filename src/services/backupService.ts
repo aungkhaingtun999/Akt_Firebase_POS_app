@@ -687,7 +687,7 @@ const ALLOWED_KEYS_MAP: Record<StoreBackupCollectionName, readonly string[]> = {
     'ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName',
     'pricingTier', 'items', 'subtotal', 'discountAmount', 'taxAmount',
     'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod',
-    'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note',
+    'splitPayments', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note',
     'saleDate', 'createdAt', 'updatedAt',
   ],
   purchases: [

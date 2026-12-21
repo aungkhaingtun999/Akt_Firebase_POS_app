@@ -420,7 +420,7 @@ service cloud.firestore {
 
     function isValidSale(data, storeId) {
       return data.keys().hasAll(['ownerId', 'invoiceNo', 'warehouseId', 'pricingTier', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'status', 'saleDate', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'pricingTier', 'saleType', 'manualModeOverride', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'saleDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'pricingTier', 'saleType', 'manualModeOverride', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'splitPayments', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'saleDate', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.invoiceNo is string && data.invoiceNo.size() >= 1 && data.invoiceNo.size() <= 48
         && isValidId(data.warehouseId)
@@ -437,7 +437,13 @@ service cloud.firestore {
         && data.totalCogs is number && data.totalCogs >= 0 && data.totalCogs <= 10000000000
         && data.grossProfit is number
         && data.refundedAmount is number && data.refundedAmount >= 0 && data.refundedAmount <= data.total
-        && data.paymentMethod in ['cash', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'mmqr', 'bank', 'credit']
+        && data.paymentMethod in ['cash', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'mmqr', 'bank', 'credit', 'split']
+        && (!('splitPayments' in data) || (
+          data.splitPayments is list
+          && data.splitPayments.size() >= 2
+          && data.splitPayments.size() <= 6
+          && data.splitPayments[0] is map
+        ))
         && optStr(data, 'paymentRef', 80)
         && optNum(data, 'cashReceived')
         && optNum(data, 'changeGiven')

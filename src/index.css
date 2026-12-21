@@ -86,4 +86,58 @@
     height: auto;
     display: block;
   }
+  #nexora-print-report,
+  #nexora-print-report * {
+    visibility: visible;
+  }
+  #nexora-print-report {
+    display: block !important;
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    background: #ffffff;
+    color: #0f172a;
+    padding: 0;
+    margin: 0;
+    font-family: var(--font-sans);
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  #nexora-print-report table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 9.5px;
+    line-height: 1.35;
+  }
+  #nexora-print-report thead {
+    display: table-header-group;
+  }
+  #nexora-print-report tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  #nexora-print-report th,
+  #nexora-print-report td {
+    border: 1px solid #cbd5e1;
+    padding: 4px 6px;
+    vertical-align: top;
+  }
+  #nexora-print-report th {
+    background-color: #f1f5f9 !important;
+    font-weight: 700;
+    color: #0f172a;
+  }
+  .report-print-section {
+    margin-bottom: 14px;
+    break-inside: auto;
+  }
+  .report-print-section-title {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+}
+
+#nexora-print-report {
+  display: none;
 }

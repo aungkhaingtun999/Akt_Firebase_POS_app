@@ -319,20 +319,23 @@ export function CustomerDisplayView() {
                       {PAYMENT_METHOD_LABELS[snapshot.paymentMethod]}
                     </span>
                   </div>
-                  {snapshot.paymentMethod === 'cash' && snapshot.cashReceived > 0 && (
-                    <>
-                      <div className="flex justify-between font-mono text-slate-300 tabular-nums">
-                        <span className="font-sans">Cash Received</span>
-                        <span>{formatMoney(snapshot.cashReceived, currency)}</span>
-                      </div>
-                      {snapshot.changeDue > 0 && (
-                        <div className="flex justify-between font-mono text-amber-300 font-bold text-lg tabular-nums pt-1">
-                          <span className="font-sans">Change Due</span>
-                          <span>{formatMoney(snapshot.changeDue, currency)}</span>
+                  {(snapshot.paymentMethod === 'cash' || snapshot.paymentMethod === 'split') &&
+                    snapshot.cashReceived > 0 && (
+                      <>
+                        <div className="flex justify-between font-mono text-slate-300 tabular-nums">
+                          <span className="font-sans">
+                            {snapshot.paymentMethod === 'split' ? 'Split Paid' : 'Cash Received'}
+                          </span>
+                          <span>{formatMoney(snapshot.cashReceived, currency)}</span>
                         </div>
-                      )}
-                    </>
-                  )}
+                        {snapshot.changeDue > 0 && (
+                          <div className="flex justify-between font-mono text-amber-300 font-bold text-lg tabular-nums pt-1">
+                            <span className="font-sans">Change Due</span>
+                            <span>{formatMoney(snapshot.changeDue, currency)}</span>
+                          </div>
+                        )}
+                      </>
+                    )}
                 </div>
               )}
             </div>

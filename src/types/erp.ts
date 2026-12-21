@@ -10,7 +10,14 @@ export type PaymentMethod =
   | 'cbpay'
   | 'mmqr'
   | 'bank'
-  | 'credit';
+  | 'credit'
+  | 'split';
+export type SinglePaymentMethod = Exclude<PaymentMethod, 'split'>;
+export interface SplitPaymentPart {
+  method: SinglePaymentMethod;
+  amount: number;
+  ref?: string;
+}
 export type SaleStatus = 'completed' | 'partial_refund' | 'refunded' | 'voided';
 export type PurchasePaymentStatus = 'paid' | 'partial' | 'credit';
 export type PurchaseStatus = 'received' | 'cancelled';
@@ -177,6 +184,7 @@ export interface Sale {
   grossProfit: number;
   refundedAmount: number;
   paymentMethod: PaymentMethod;
+  splitPayments?: SplitPaymentPart[];
   paymentRef?: string;
   cashReceived?: number;
   changeGiven?: number;

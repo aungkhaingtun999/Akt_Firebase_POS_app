@@ -1,4 +1,4 @@
-import type { CurrencyCode, PaymentMethod } from '../types/erp';
+import type { CurrencyCode, PaymentMethod, SplitPaymentPart } from '../types/erp';
 
 export function formatMoney(amount: number, currency: CurrencyCode = 'MMK'): string {
   const safe = Number.isFinite(amount) ? amount : 0;
@@ -68,7 +68,21 @@ export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   mmqr: 'MMQR',
   bank: 'Bank Transfer',
   credit: 'Credit (Debt)',
+  split: 'Split Payment',
 };
+
+export function formatPaymentSummary(
+  method: PaymentMethod,
+  splitPayments?: SplitPaymentPart[],
+): string {
+  if (method !== 'split' || !splitPayments || splitPayments.length === 0) {
+    return PAYMENT_METHOD_LABELS[method] || method;
+  }
+  const labels = splitPayments
+    .filter((p) => p.amount > 0)
+    .map((p) => PAYMENT_METHOD_LABELS[p.method] || p.method);
+  return labels.length > 0 ? `Split (${labels.join(' + ')})` : 'Split Payment';
+}
 
 export function isQrPaymentMethod(method: PaymentMethod): boolean {
   return ['kbzpay', 'wavepay', 'ayapay', 'cbpay', 'mmqr'].includes(method);

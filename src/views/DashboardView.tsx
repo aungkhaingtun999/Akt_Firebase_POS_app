@@ -11,9 +11,9 @@ import {
 import { AlertTriangle, ArrowRight, Database, Eraser, Package, ReceiptText } from 'lucide-react';
 import { summarizeExpiryAlerts } from '../lib/expiry';
 import {
-  PAYMENT_METHOD_LABELS,
   formatMoney,
   formatNumber,
+  formatPaymentSummary,
   todayIsoDate,
 } from '../lib/format';
 import { t } from '../lib/i18n';
@@ -505,7 +505,7 @@ export function DashboardView({
                       {sale.customerName || 'Walk-in Customer'}
                     </td>
                     <td className="px-5 py-3 text-xs text-slate-600">
-                      {PAYMENT_METHOD_LABELS[sale.paymentMethod]}
+                      {formatPaymentSummary(sale.paymentMethod, sale.splitPayments)}
                     </td>
                     <td className="px-5 py-3 text-xs font-medium">
                       <span

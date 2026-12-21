@@ -1531,6 +1531,11 @@ function NexoraWorkspace() {
               expenses={expenses}
               products={products}
               fifoLots={fifoLots}
+              categories={categories}
+              customers={customers}
+              suppliers={suppliers}
+              shifts={shifts}
+              refunds={refunds}
             />
           )}
           {route === 'import_backup' && effectivePermissions.importBackup && (

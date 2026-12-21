@@ -9,9 +9,9 @@ import {
   resolveApprovalPolicy,
 } from '../lib/approvalPolicy';
 import {
-  PAYMENT_METHOD_LABELS,
   exportToCsv,
   formatMoney,
+  formatPaymentSummary,
   formatTimestamp,
 } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
@@ -92,7 +92,7 @@ export function SalesView({
       return (
         s.invoiceNo.toLowerCase().includes(q) ||
         (s.customerName?.toLowerCase().includes(q) ?? false) ||
-        PAYMENT_METHOD_LABELS[s.paymentMethod].toLowerCase().includes(q) ||
+        formatPaymentSummary(s.paymentMethod, s.splitPayments).toLowerCase().includes(q) ||
         mode.includes(q)
       );
     });
@@ -244,7 +244,7 @@ export function SalesView({
                 s.saleType || s.pricingTier,
                 s.manualModeOverride ? 'yes' : 'no',
                 s.customerName || 'Walk-in',
-                PAYMENT_METHOD_LABELS[s.paymentMethod],
+                formatPaymentSummary(s.paymentMethod, s.splitPayments),
                 s.subtotal,
                 s.discountAmount,
                 s.taxAmount,
@@ -312,7 +312,7 @@ export function SalesView({
                       {s.customerName || 'Walk-in'}
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-600">
-                      {PAYMENT_METHOD_LABELS[s.paymentMethod]}
+                      {formatPaymentSummary(s.paymentMethod, s.splitPayments)}
                     </td>
                     <td className="px-4 py-3 text-xs font-medium">
                       <div className="flex flex-wrap items-center gap-1.5">

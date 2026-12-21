@@ -39,26 +39,30 @@ export function ShiftsView({ store, shifts, sales }: ShiftsViewProps) {
     [sortedShifts],
   );
 
-  const liveCashSales = useMemo(() => {
-    if (!activeShift) return 0;
-    return sales
-      .filter(
-        (s) =>
-          s.paymentMethod === 'cash' &&
-          getSaleTimestampMs(s) >= activeShift.openedAtMs,
-      )
-      .reduce((acc, s) => acc + (s.total - (s.refundedAmount || 0)), 0);
-  }, [activeShift, sales]);
-
-  const liveDigitalSales = useMemo(() => {
-    if (!activeShift) return 0;
-    return sales
-      .filter(
-        (s) =>
-          s.paymentMethod !== 'cash' &&
-          getSaleTimestampMs(s) >= activeShift.openedAtMs,
-      )
-      .reduce((acc, s) => acc + (s.total - (s.refundedAmount || 0)), 0);
+  const { liveCashSales, liveDigitalSales } = useMemo(() => {
+    if (!activeShift) return { liveCashSales: 0, liveDigitalSales: 0 };
+    let cash = 0;
+    let digital = 0;
+    for (const s of sales) {
+      if (getSaleTimestampMs(s) < activeShift.openedAtMs) continue;
+      if (s.status === 'voided') continue;
+      const netTotal = Math.max(0, s.total - (s.refundedAmount || 0));
+      if (s.paymentMethod === 'cash') {
+        cash += netTotal;
+      } else if (s.paymentMethod === 'split' && s.splitPayments && s.splitPayments.length > 0) {
+        const ratio = s.total > 0 ? netTotal / s.total : 0;
+        const grossCash = s.splitPayments
+          .filter((p) => p.method === 'cash')
+          .reduce((acc, p) => acc + Math.max(0, p.amount), 0);
+        const netCashCollected = Math.max(0, grossCash - (s.changeGiven || 0));
+        const cappedCash = Math.min(s.total, netCashCollected);
+        cash += Math.round(cappedCash * ratio);
+        digital += Math.round(Math.max(0, s.total - cappedCash) * ratio);
+      } else {
+        digital += netTotal;
+      }
+    }
+    return { liveCashSales: cash, liveDigitalSales: digital };
   }, [activeShift, sales]);
 
   const expectedCash = activeShift ? activeShift.openingCash + liveCashSales : 0;

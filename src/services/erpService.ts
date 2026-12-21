@@ -33,6 +33,7 @@ import type {
   RefundItem,
   Sale,
   SaleItem,
+  SplitPaymentPart,
   StockMethod,
   StoreSettings,
   Supplier,
@@ -1211,6 +1212,7 @@ export interface CompleteSaleParams {
   orderDiscount: number;
   taxRate: number;
   paymentMethod: PaymentMethod;
+  splitPayments?: SplitPaymentPart[];
   paymentRef?: string;
   cashReceived?: number;
   note?: string;
@@ -1231,6 +1233,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     orderDiscount,
     taxRate,
     paymentMethod,
+    splitPayments,
     paymentRef,
     cashReceived,
     note,
@@ -1335,8 +1338,49 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   const total = Math.round(taxableBase + taxAmount);
   const roundedCogs = Math.round(totalCogs);
   const grossProfit = Math.round(taxableBase - roundedCogs);
-  const safeCash = paymentMethod === 'cash' ? Math.max(0, cashReceived ?? total) : total;
-  const changeGiven = paymentMethod === 'cash' ? Math.max(0, safeCash - total) : 0;
+
+  let normalizedSplit: SplitPaymentPart[] | undefined;
+  let safeCash = total;
+  let changeGiven = 0;
+  let addedBalance = 0;
+
+  if (paymentMethod === 'split') {
+    normalizedSplit = (splitPayments || [])
+      .map((p) => {
+        const cleanAmt = Math.round(Math.max(0, Number(p.amount) || 0));
+        const cleanRef = p.ref?.trim().slice(0, 80);
+        return cleanRef
+          ? { method: p.method, amount: cleanAmt, ref: cleanRef }
+          : { method: p.method, amount: cleanAmt };
+      })
+      .filter((p) => p.amount > 0);
+    if (normalizedSplit.length < 2 || normalizedSplit.length > 6) {
+      throw new Error('Split payment requires between 2 and 6 payment methods with positive amounts.');
+    }
+    const splitTotal = normalizedSplit.reduce((acc, p) => acc + p.amount, 0);
+    if (splitTotal < total) {
+      throw new Error(`Split payment total (${splitTotal}) is less than grand total (${total}).`);
+    }
+    const nonCashTotal = normalizedSplit
+      .filter((p) => p.method !== 'cash')
+      .reduce((acc, p) => acc + p.amount, 0);
+    if (nonCashTotal > total) {
+      throw new Error('Non-cash split amounts cannot exceed the grand total.');
+    }
+    const creditTotal = normalizedSplit
+      .filter((p) => p.method === 'credit')
+      .reduce((acc, p) => acc + p.amount, 0);
+    if (creditTotal > 0 && !customer) {
+      throw new Error('Please select a customer when including Credit in a split payment.');
+    }
+    safeCash = splitTotal;
+    changeGiven = Math.max(0, splitTotal - total);
+    addedBalance = creditTotal;
+  } else {
+    safeCash = paymentMethod === 'cash' ? Math.max(0, cashReceived ?? total) : total;
+    changeGiven = paymentMethod === 'cash' ? Math.max(0, safeCash - total) : 0;
+    addedBalance = paymentMethod === 'credit' ? total : 0;
+  }
 
   const salePayload: Record<string, unknown> = {
     ownerId: storeId,
@@ -1361,6 +1405,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
+  if (normalizedSplit) salePayload.splitPayments = normalizedSplit;
   if (customer) salePayload.customerId = customer.id;
   if (paymentRef?.trim()) salePayload.paymentRef = paymentRef.trim().slice(0, 80);
   if (note?.trim()) salePayload.note = note.trim().slice(0, 240);
@@ -1370,7 +1415,6 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   batch.set(saleRef, salePayload);
 
   if (customer) {
-    const addedBalance = paymentMethod === 'credit' ? total : 0;
     const earnedPoints = Math.floor(total / 1000);
     batch.update(doc(subCol(storeId, 'customers'), customer.id), {
       balance: customer.balance + addedBalance,
@@ -1380,13 +1424,17 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     });
   }
 
+  const paymentSummary = normalizedSplit
+    ? `SPLIT (${normalizedSplit.map((p) => `${p.method.toUpperCase()} ${p.amount}`).join(' + ')})`
+    : paymentMethod.toUpperCase();
+
   batch.set(
     doc(subCol(storeId, 'auditLogs')),
     makeAuditPayload(
       storeId,
       'SALE',
       'sale',
-      `Completed ${invoiceNo} [${pricingTier.toUpperCase()}${manualModeOverride ? ' · MANUAL OVERRIDE' : ''}] · ${total} via ${paymentMethod.toUpperCase()} (COGS: ${roundedCogs})`,
+      `Completed ${invoiceNo} [${pricingTier.toUpperCase()}${manualModeOverride ? ' · MANUAL OVERRIDE' : ''}] · ${total} via ${paymentSummary} (COGS: ${roundedCogs})`,
       invoiceNo,
     ),
   );

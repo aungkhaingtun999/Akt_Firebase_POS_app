@@ -133,12 +133,27 @@ export function ReceiptModal({ sale, store, onClose }: ReceiptModalProps) {
                 <span>TOTAL</span>
                 <span>{formatMoney(sale.total, store.currency)}</span>
               </div>
-              <div className="flex justify-between text-[10px] pt-1">
-                <span className="text-slate-600">
-                  Paid ({PAYMENT_METHOD_LABELS[sale.paymentMethod]})
-                </span>
-                <span>{formatMoney(sale.cashReceived ?? sale.total, store.currency)}</span>
-              </div>
+              {sale.paymentMethod === 'split' && sale.splitPayments && sale.splitPayments.length > 0 ? (
+                <div className="pt-1 space-y-0.5 text-[10px]">
+                  <div className="text-slate-500 font-semibold">Split Payment:</div>
+                  {sale.splitPayments.map((part, idx) => (
+                    <div key={`${part.method}-${idx}`} className="flex justify-between pl-2">
+                      <span className="text-slate-600">
+                        {PAYMENT_METHOD_LABELS[part.method] || part.method}
+                        {part.ref ? ` (${part.ref})` : ''}
+                      </span>
+                      <span>{formatMoney(part.amount, store.currency)}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="flex justify-between text-[10px] pt-1">
+                  <span className="text-slate-600">
+                    Paid ({PAYMENT_METHOD_LABELS[sale.paymentMethod]})
+                  </span>
+                  <span>{formatMoney(sale.cashReceived ?? sale.total, store.currency)}</span>
+                </div>
+              )}
               {(sale.changeGiven ?? 0) > 0 && (
                 <div className="flex justify-between text-[10px]">
                   <span className="text-slate-600">Change</span>

@@ -552,7 +552,19 @@ async function executeVoidInTx(
   }
 
   if (customerRef && customerData) {
-    const deductBalance = sale.paymentMethod === 'credit' ? Math.max(0, sale.total - sale.refundedAmount) : 0;
+    const remaining = Math.max(0, sale.total - sale.refundedAmount);
+    const creditPortion =
+      sale.paymentMethod === 'credit'
+        ? remaining
+        : sale.paymentMethod === 'split' && sale.splitPayments?.length
+          ? Math.min(
+              remaining,
+              sale.splitPayments
+                .filter((p) => p.method === 'credit')
+                .reduce((acc, p) => acc + Math.max(0, p.amount), 0),
+            )
+          : 0;
+    const deductBalance = Math.max(0, creditPortion);
     const deductPoints = Math.floor(sale.total / 1000);
     tx.update(customerRef, {
       balance: Math.max(0, (Number(customerData.balance) || 0) - deductBalance),

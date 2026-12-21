@@ -63,6 +63,8 @@ import type {
   PricingTier,
   Product,
   Sale,
+  SinglePaymentMethod,
+  SplitPaymentPart,
   StoreMember,
   StoreSettings,
   Warehouse,
@@ -98,7 +100,7 @@ interface HeldOrder {
   pendingApprovalId?: string;
 }
 
-const PAYMENT_OPTIONS: PaymentMethod[] = [
+const SINGLE_PAYMENT_OPTIONS: SinglePaymentMethod[] = [
   'cash',
   'kbzpay',
   'wavepay',
@@ -108,6 +110,8 @@ const PAYMENT_OPTIONS: PaymentMethod[] = [
   'bank',
   'credit',
 ];
+
+const PAYMENT_OPTIONS: PaymentMethod[] = [...SINGLE_PAYMENT_OPTIONS, 'split'];
 
 const HELD_KEY = 'nexora_held_orders_v1';
 
@@ -147,6 +151,13 @@ export function PosView({
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [cashReceivedInput, setCashReceivedInput] = useState<string>('');
   const [paymentRef, setPaymentRef] = useState<string>('');
+  const [splitRows, setSplitRows] = useState<
+    { id: string; method: SinglePaymentMethod; amount: string; ref: string }[]
+  >([
+    { id: 'sp_1', method: 'cash', amount: '', ref: '' },
+    { id: 'sp_2', method: 'kbzpay', amount: '', ref: '' },
+  ]);
+  const [splitQrRowId, setSplitQrRowId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -293,9 +304,44 @@ export function PosView({
   const taxAmount = Math.round((taxable * Math.max(0, store.taxRate)) / 100);
   const grandTotal = Math.round(taxable + taxAmount);
 
+  const parsedSplitParts: SplitPaymentPart[] = useMemo(
+    () =>
+      splitRows
+        .map((r) => ({
+          method: r.method,
+          amount: Math.round(Math.max(0, Number(r.amount) || 0)),
+          ...(r.ref.trim() ? { ref: r.ref.trim().slice(0, 80) } : {}),
+        }))
+        .filter((r) => r.amount > 0),
+    [splitRows],
+  );
+  const splitPaidTotal = useMemo(
+    () => parsedSplitParts.reduce((acc, p) => acc + p.amount, 0),
+    [parsedSplitParts],
+  );
+  const splitNonCashTotal = useMemo(
+    () => parsedSplitParts.filter((p) => p.method !== 'cash').reduce((acc, p) => acc + p.amount, 0),
+    [parsedSplitParts],
+  );
+  const splitCreditTotal = useMemo(
+    () => parsedSplitParts.filter((p) => p.method === 'credit').reduce((acc, p) => acc + p.amount, 0),
+    [parsedSplitParts],
+  );
+  const splitRemaining = Math.max(0, grandTotal - splitPaidTotal);
+  const splitChange = paymentMethod === 'split' ? Math.max(0, splitPaidTotal - grandTotal) : 0;
+
   const parsedCash =
-    cashReceivedInput.trim() === '' ? grandTotal : Math.max(0, Number(cashReceivedInput) || 0);
-  const changeDue = paymentMethod === 'cash' ? Math.max(0, parsedCash - grandTotal) : 0;
+    paymentMethod === 'split'
+      ? splitPaidTotal
+      : cashReceivedInput.trim() === ''
+        ? grandTotal
+        : Math.max(0, Number(cashReceivedInput) || 0);
+  const changeDue =
+    paymentMethod === 'cash'
+      ? Math.max(0, parsedCash - grandTotal)
+      : paymentMethod === 'split'
+        ? splitChange
+        : 0;
 
   const addToCart = (product: Product) => {
     setError(null);
@@ -525,8 +571,14 @@ export function PosView({
         orderDiscount: safeDiscount,
         taxRate: store.taxRate,
         paymentMethod,
-        paymentRef: paymentRef.trim() || undefined,
-        cashReceived: paymentMethod === 'cash' ? parsedCash : grandTotal,
+        splitPayments: paymentMethod === 'split' ? parsedSplitParts : undefined,
+        paymentRef: paymentMethod === 'split' ? undefined : paymentRef.trim() || undefined,
+        cashReceived:
+          paymentMethod === 'cash'
+            ? parsedCash
+            : paymentMethod === 'split'
+              ? splitPaidTotal
+              : grandTotal,
         approvalRequestId,
         manualModeOverride: isOverride || undefined,
         modeOverrideReason: modeOverrideReason || undefined,
@@ -539,8 +591,16 @@ export function PosView({
         discount: l.totalLineDiscount,
         lineTotal: l.netLineTotal,
       }));
-      const paidAmount = paymentMethod === 'cash' ? parsedCash : sale.total;
-      const changeAmount = paymentMethod === 'cash' ? Math.max(0, paidAmount - sale.total) : 0;
+      const paidAmount =
+        paymentMethod === 'cash'
+          ? parsedCash
+          : paymentMethod === 'split'
+            ? splitPaidTotal
+            : sale.total;
+      const changeAmount =
+        paymentMethod === 'cash' || paymentMethod === 'split'
+          ? Math.max(0, paidAmount - sale.total)
+          : 0;
       const completedQr = isQrPaymentMethod(paymentMethod)
         ? buildPaymentQrPayload(
             paymentMethod,
@@ -609,6 +669,12 @@ export function PosView({
       setCashReceivedInput('');
       setPaymentRef('');
       setShowQrPreview(false);
+      setSplitQrRowId(null);
+      setSplitRows([
+        { id: `sp_${Date.now()}_1`, method: 'cash', amount: '', ref: '' },
+        { id: `sp_${Date.now()}_2`, method: 'kbzpay', amount: '', ref: '' },
+      ]);
+      setPaymentMethod('cash');
       // ALWAYS reset to Retail mode after every completed checkout
       resetToRetailMode();
       setNotice('Sale completed. POS automatically reset to RETAIL mode.');
@@ -639,6 +705,26 @@ export function PosView({
     if (paymentMethod === 'cash' && parsedCash < grandTotal) {
       setError('Cash received is less than the grand total.');
       return;
+    }
+    if (paymentMethod === 'split') {
+      if (parsedSplitParts.length < 2) {
+        setError('Split payment requires at least 2 payment methods with amounts greater than 0.');
+        return;
+      }
+      if (splitPaidTotal < grandTotal) {
+        setError(
+          `Split payment is short by ${formatMoney(grandTotal - splitPaidTotal, store.currency)}.`,
+        );
+        return;
+      }
+      if (splitNonCashTotal > grandTotal) {
+        setError('Non-cash split amounts cannot exceed the grand total.');
+        return;
+      }
+      if (splitCreditTotal > 0 && !activeCustomer) {
+        setError('Please select a customer when including Credit in a split payment.');
+        return;
+      }
     }
 
     const totalManualLineDiscount = evaluatedCart.reduce(
@@ -783,7 +869,13 @@ export function PosView({
     }
 
     const hasManualDiscount = safeDiscount > 0 || totalManualLineDiscount > 0;
-    const isCreditSale = paymentMethod === 'credit';
+    const creditAmount =
+      paymentMethod === 'credit'
+        ? grandTotal
+        : paymentMethod === 'split'
+          ? splitCreditTotal
+          : 0;
+    const isCreditSale = creditAmount > 0;
     if (!matchedApproved && (hasManualDiscount || isCreditSale)) {
       const reasons: string[] = [];
       if (hasManualDiscount) {
@@ -792,7 +884,7 @@ export function PosView({
         );
       }
       if (isCreditSale) {
-        reasons.push(`credit receivable=${formatMoney(grandTotal, store.currency)}`);
+        reasons.push(`credit receivable=${formatMoney(creditAmount, store.currency)}`);
       }
       const check = await confirmAction({
         severity: 'warning',
@@ -1517,6 +1609,20 @@ export function PosView({
                 const m = e.target.value as PaymentMethod;
                 setPaymentMethod(m);
                 setShowQrPreview(isQrPaymentMethod(m));
+                setSplitQrRowId(null);
+                if (m === 'split') {
+                  const currentSum = splitRows.reduce(
+                    (acc, r) => acc + Math.max(0, Number(r.amount) || 0),
+                    0,
+                  );
+                  if (currentSum === 0 && grandTotal > 0) {
+                    const half = Math.round(grandTotal / 2);
+                    setSplitRows([
+                      { id: 'sp_1', method: 'cash', amount: String(half), ref: '' },
+                      { id: 'sp_2', method: 'kbzpay', amount: String(grandTotal - half), ref: '' },
+                    ]);
+                  }
+                }
               }}
               className="w-full px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700"
             >
@@ -1567,20 +1673,205 @@ export function PosView({
               </div>
             )}
 
-            {paymentMethod !== 'cash' && paymentMethod !== 'credit' && (
-              <div>
-                <label className="block text-[11px] text-slate-500 mb-1">
-                  {t(lang, 'pos.paymentRef')}
-                </label>
-                <input
-                  type="text"
-                  value={paymentRef}
-                  onChange={(e) => setPaymentRef(e.target.value)}
-                  placeholder="Optional reference number"
-                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
-                />
+            {paymentMethod === 'split' && (
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 space-y-2">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-semibold text-slate-700">
+                    Split Breakdown ({splitRows.length}/6)
+                  </span>
+                  {splitRows.length < 6 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const used = new Set(splitRows.map((r) => r.method));
+                        const nextMethod =
+                          SINGLE_PAYMENT_OPTIONS.find((m) => !used.has(m)) || 'wavepay';
+                        setSplitRows((prev) => [
+                          ...prev,
+                          {
+                            id: `sp_${Date.now()}`,
+                            method: nextMethod,
+                            amount: splitRemaining > 0 ? String(splitRemaining) : '',
+                            ref: '',
+                          },
+                        ]);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-700 hover:text-teal-800 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      Add
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  {splitRows.map((row) => {
+                    const rowAmt = Math.round(Math.max(0, Number(row.amount) || 0));
+                    const otherSum = splitPaidTotal - rowAmt;
+                    const rowRemaining = Math.max(0, grandTotal - otherSum);
+                    const rowAccount = store.paymentAccounts?.[row.method];
+                    const showRowQr =
+                      splitQrRowId === row.id && isQrPaymentMethod(row.method) && rowAmt > 0;
+                    return (
+                      <div key={row.id} className="space-y-1">
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={row.method}
+                            onChange={(e) => {
+                              const nextM = e.target.value as SinglePaymentMethod;
+                              setSplitRows((prev) =>
+                                prev.map((r) => (r.id === row.id ? { ...r, method: nextM } : r)),
+                              );
+                            }}
+                            className="w-[104px] shrink-0 px-2 py-1.5 text-[11px] bg-white border border-slate-200 rounded-md"
+                          >
+                            {SINGLE_PAYMENT_OPTIONS.map((m) => (
+                              <option key={m} value={m}>
+                                {PAYMENT_METHOD_LABELS[m]}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="number"
+                            min={0}
+                            value={row.amount}
+                            onChange={(e) =>
+                              setSplitRows((prev) =>
+                                prev.map((r) =>
+                                  r.id === row.id ? { ...r, amount: e.target.value } : r,
+                                ),
+                              )
+                            }
+                            placeholder={String(rowRemaining)}
+                            className="flex-1 min-w-0 px-2 py-1.5 text-right text-[11px] font-mono bg-white border border-slate-200 rounded-md"
+                          />
+                          {rowRemaining !== rowAmt && rowRemaining >= 0 && (
+                            <button
+                              type="button"
+                              title={`Fill remaining (${formatMoney(rowRemaining, store.currency)})`}
+                              onClick={() =>
+                                setSplitRows((prev) =>
+                                  prev.map((r) =>
+                                    r.id === row.id
+                                      ? { ...r, amount: String(rowRemaining) }
+                                      : r,
+                                  ),
+                                )
+                              }
+                              className="px-1.5 py-1.5 text-[10px] font-medium text-teal-700 bg-white border border-teal-200 hover:bg-teal-50 rounded-md shrink-0 cursor-pointer"
+                            >
+                              Rest
+                            </button>
+                          )}
+                          {isQrPaymentMethod(row.method) && rowAmt > 0 && (
+                            <button
+                              type="button"
+                              title="Show QR for this split amount"
+                              onClick={() =>
+                                setSplitQrRowId((cur) => (cur === row.id ? null : row.id))
+                              }
+                              className="p-1.5 text-teal-700 bg-white border border-slate-200 hover:bg-teal-50 rounded-md shrink-0 cursor-pointer"
+                            >
+                              <QrCode className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {splitRows.length > 2 && (
+                            <button
+                              type="button"
+                              title="Remove split row"
+                              onClick={() =>
+                                setSplitRows((prev) => prev.filter((r) => r.id !== row.id))
+                              }
+                              className="p-1.5 text-slate-400 hover:text-red-600 rounded-md shrink-0 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        {row.method !== 'cash' && row.method !== 'credit' && (
+                          <input
+                            type="text"
+                            value={row.ref}
+                            onChange={(e) =>
+                              setSplitRows((prev) =>
+                                prev.map((r) =>
+                                  r.id === row.id ? { ...r, ref: e.target.value } : r,
+                                ),
+                              )
+                            }
+                            placeholder={`${PAYMENT_METHOD_LABELS[row.method]} ref (optional)`}
+                            className="w-full px-2 py-1 text-[10px] font-mono bg-white border border-slate-200 rounded"
+                          />
+                        )}
+                        {showRowQr && (
+                          <div className="bg-white border border-slate-200 rounded-md p-2.5 flex flex-col items-center gap-1">
+                            <QRCodeSVG
+                              value={buildPaymentQrPayload(
+                                row.method,
+                                rowAmt,
+                                'SPLIT',
+                                store.name,
+                                rowAccount?.accountName,
+                                rowAccount?.accountNo,
+                              )}
+                              size={96}
+                              level="M"
+                            />
+                            <div className="text-[10px] font-medium text-slate-800">
+                              {PAYMENT_METHOD_LABELS[row.method]} ·{' '}
+                              {formatMoney(rowAmt, store.currency)}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="pt-1.5 border-t border-slate-200 space-y-0.5 text-[11px] font-mono tabular-nums">
+                  <div className="flex justify-between text-slate-600">
+                    <span className="font-sans">Total Split Paid</span>
+                    <span className="font-semibold text-slate-900">
+                      {formatMoney(splitPaidTotal, store.currency)}
+                    </span>
+                  </div>
+                  {splitRemaining > 0 && (
+                    <div className="flex justify-between text-red-600 font-semibold">
+                      <span className="font-sans">Remaining Due</span>
+                      <span>{formatMoney(splitRemaining, store.currency)}</span>
+                    </div>
+                  )}
+                  {splitNonCashTotal > grandTotal && (
+                    <div className="text-[10px] font-sans text-red-600">
+                      Non-cash total exceeds grand total.
+                    </div>
+                  )}
+                  {splitChange > 0 && splitNonCashTotal <= grandTotal && (
+                    <div className="flex justify-between text-emerald-700 font-semibold">
+                      <span className="font-sans">Cash Change Due</span>
+                      <span>{formatMoney(splitChange, store.currency)}</span>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
+
+            {paymentMethod !== 'cash' &&
+              paymentMethod !== 'credit' &&
+              paymentMethod !== 'split' && (
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-1">
+                    {t(lang, 'pos.paymentRef')}
+                  </label>
+                  <input
+                    type="text"
+                    value={paymentRef}
+                    onChange={(e) => setPaymentRef(e.target.value)}
+                    placeholder="Optional reference number"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                  />
+                </div>
+              )}
           </div>
 
           {(cartExpiryIssues.expired.length > 0 || cartExpiryIssues.soon.length > 0) && (
