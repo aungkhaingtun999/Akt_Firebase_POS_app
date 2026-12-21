@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Clock,
   Minus,
+  Monitor,
   Package,
   PauseCircle,
   PlayCircle,
@@ -18,6 +19,7 @@ import {
 import { QRCodeSVG } from 'qrcode.react';
 import { ApprovalPinModal } from '../components/ApprovalPinModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import { CustomerDisplayPairModal } from '../components/CustomerDisplayPairModal';
 import { ProductImage } from '../components/ProductImage';
 import {
   buildApprovalDiffRows,
@@ -28,6 +30,11 @@ import {
   type PriceOverrideLineEval,
   type PriceOverridePayloadSnapshot,
 } from '../lib/approvalPolicy';
+import {
+  getSavedTerminalId,
+  publishCustomerDisplay,
+  saveTerminalId,
+} from '../lib/cfdChannel';
 import { summarizeExpiryAlerts } from '../lib/expiry';
 import {
   PAYMENT_METHOD_LABELS,
@@ -48,6 +55,7 @@ import type {
   ApprovalRequest,
   Category,
   Customer,
+  CustomerDisplayItem,
   FifoLot,
   LanguageCode,
   PaymentMethod,
@@ -74,6 +82,7 @@ interface PosViewProps {
   approvalRequests?: ApprovalRequest[];
   members?: StoreMember[];
   maker?: ApprovalActor;
+  isSyncAuthorized?: boolean;
   onOpenApprovals?: () => void;
   onSaleCompleted: (sale: Sale) => void;
 }
@@ -116,6 +125,7 @@ export function PosView({
   approvalRequests = [],
   members = [],
   maker,
+  isSyncAuthorized = true,
   onOpenApprovals,
   onSaleCompleted,
 }: PosViewProps) {
@@ -141,6 +151,10 @@ export function PosView({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [showQrPreview, setShowQrPreview] = useState(false);
+  const [terminalId, setTerminalId] = useState<string>(() => getSavedTerminalId());
+  const [cfdPairOpen, setCfdPairOpen] = useState(false);
+  const completedHoldUntilRef = useRef<number>(0);
+  const idleResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [manualModeOverride, setManualModeOverride] = useState(false);
   const [modeOverrideReason, setModeOverrideReason] = useState('');
   const [modeSwitchModal, setModeSwitchModal] = useState<{
@@ -517,6 +531,79 @@ export function PosView({
         manualModeOverride: isOverride || undefined,
         modeOverrideReason: modeOverrideReason || undefined,
       });
+      const cfdItems: CustomerDisplayItem[] = evaluatedCart.map((l) => ({
+        productId: l.product.id,
+        name: l.product.name,
+        qty: l.qty,
+        unitPrice: l.effectiveUnitPrice,
+        discount: l.totalLineDiscount,
+        lineTotal: l.netLineTotal,
+      }));
+      const paidAmount = paymentMethod === 'cash' ? parsedCash : sale.total;
+      const changeAmount = paymentMethod === 'cash' ? Math.max(0, paidAmount - sale.total) : 0;
+      const completedQr = isQrPaymentMethod(paymentMethod)
+        ? buildPaymentQrPayload(
+            paymentMethod,
+            sale.total,
+            sale.invoiceNo,
+            store.name,
+            store.paymentAccounts?.[paymentMethod]?.accountName,
+            store.paymentAccounts?.[paymentMethod]?.accountNo,
+          )
+        : undefined;
+      completedHoldUntilRef.current = Date.now() + 9000;
+      if (idleResetTimerRef.current) clearTimeout(idleResetTimerRef.current);
+      publishCustomerDisplay(
+        {
+          ownerId: store.id,
+          terminalId,
+          state: 'completed',
+          storeName: store.name,
+          storeNameMm: store.nameMm,
+          currency: store.currency,
+          pricingTier,
+          items: cfdItems,
+          subtotal: sale.subtotal,
+          discountAmount: sale.discountAmount,
+          taxRate: store.taxRate,
+          taxAmount: sale.taxAmount,
+          grandTotal: sale.total,
+          paymentMethod,
+          cashReceived: sale.cashReceived ?? paidAmount,
+          changeDue: sale.changeGiven ?? changeAmount,
+          invoiceNo: sale.invoiceNo,
+          qrPayload: completedQr,
+          footerText: store.receiptFooter,
+          updatedAtMs: Date.now(),
+        },
+        { syncCloud: isSyncAuthorized && !readOnly, immediate: true },
+      );
+      idleResetTimerRef.current = setTimeout(() => {
+        if (Date.now() >= completedHoldUntilRef.current) {
+          publishCustomerDisplay(
+            {
+              ownerId: store.id,
+              terminalId,
+              state: 'idle',
+              storeName: store.name,
+              storeNameMm: store.nameMm,
+              currency: store.currency,
+              pricingTier: 'retail',
+              items: [],
+              subtotal: 0,
+              discountAmount: 0,
+              taxRate: store.taxRate,
+              taxAmount: 0,
+              grandTotal: 0,
+              cashReceived: 0,
+              changeDue: 0,
+              footerText: store.receiptFooter,
+              updatedAtMs: Date.now(),
+            },
+            { syncCloud: isSyncAuthorized && !readOnly, immediate: true },
+          );
+        }
+      }, 9100);
       setCart([]);
       setOrderDiscount(0);
       setCashReceivedInput('');
@@ -761,6 +848,104 @@ export function PosView({
     qrAccount?.accountNo,
   );
 
+  useEffect(() => {
+    return () => {
+      if (idleResetTimerRef.current) clearTimeout(idleResetTimerRef.current);
+    };
+  }, []);
+
+  // Broadcast live cart changes to paired Customer-Facing Display (CFD)
+  useEffect(() => {
+    const syncCloud = isSyncAuthorized && !readOnly;
+    if (evaluatedCart.length === 0) {
+      if (Date.now() < completedHoldUntilRef.current) return;
+      publishCustomerDisplay(
+        {
+          ownerId: store.id,
+          terminalId,
+          state: 'idle',
+          storeName: store.name,
+          storeNameMm: store.nameMm,
+          currency: store.currency,
+          pricingTier,
+          items: [],
+          subtotal: 0,
+          discountAmount: 0,
+          taxRate: store.taxRate,
+          taxAmount: 0,
+          grandTotal: 0,
+          cashReceived: 0,
+          changeDue: 0,
+          footerText: store.receiptFooter,
+          updatedAtMs: Date.now(),
+        },
+        { syncCloud },
+      );
+      return;
+    }
+
+    // New customer started scanning before Thank You timer ended
+    completedHoldUntilRef.current = 0;
+    if (idleResetTimerRef.current) {
+      clearTimeout(idleResetTimerRef.current);
+      idleResetTimerRef.current = null;
+    }
+
+    const items: CustomerDisplayItem[] = evaluatedCart.map((l) => ({
+      productId: l.product.id,
+      name: l.product.name,
+      qty: l.qty,
+      unitPrice: l.effectiveUnitPrice,
+      discount: l.totalLineDiscount,
+      lineTotal: l.netLineTotal,
+    }));
+
+    publishCustomerDisplay(
+      {
+        ownerId: store.id,
+        terminalId,
+        state: 'active',
+        storeName: store.name,
+        storeNameMm: store.nameMm,
+        currency: store.currency,
+        pricingTier,
+        items,
+        subtotal,
+        discountAmount: safeDiscount,
+        taxRate: store.taxRate,
+        taxAmount,
+        grandTotal,
+        paymentMethod,
+        cashReceived: paymentMethod === 'cash' ? parsedCash : grandTotal,
+        changeDue,
+        qrPayload: isQrPaymentMethod(paymentMethod) ? liveQrPayload : undefined,
+        footerText: store.receiptFooter,
+        updatedAtMs: Date.now(),
+      },
+      { syncCloud },
+    );
+  }, [
+    store.id,
+    store.name,
+    store.nameMm,
+    store.currency,
+    store.taxRate,
+    store.receiptFooter,
+    terminalId,
+    pricingTier,
+    evaluatedCart,
+    subtotal,
+    safeDiscount,
+    taxAmount,
+    grandTotal,
+    paymentMethod,
+    parsedCash,
+    changeDue,
+    liveQrPayload,
+    isSyncAuthorized,
+    readOnly,
+  ]);
+
   return (
     <div className="space-y-4">
       {/* Unmistakable Active Mode Banner */}
@@ -793,15 +978,30 @@ export function PosView({
             </span>
           </div>
         </div>
-        {pricingTier === 'wholesale' && (
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => requestModeChange('retail')}
-            className="px-3 py-1 text-xs font-semibold bg-slate-950 text-white hover:bg-slate-800 rounded-lg whitespace-nowrap cursor-pointer"
+            onClick={() => setCfdPairOpen(true)}
+            title="Pair Customer-Facing Display"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border whitespace-nowrap cursor-pointer transition-colors ${
+              pricingTier === 'wholesale'
+                ? 'bg-amber-400/60 border-amber-700/30 text-slate-950 hover:bg-amber-400'
+                : 'bg-white/10 border-white/20 text-white hover:bg-white/20'
+            }`}
           >
-            Switch Back to Retail
+            <Monitor className="w-3.5 h-3.5" />
+            <span>Display #{terminalId}</span>
           </button>
-        )}
+          {pricingTier === 'wholesale' && (
+            <button
+              type="button"
+              onClick={() => requestModeChange('retail')}
+              className="px-3 py-1 text-xs font-semibold bg-slate-950 text-white hover:bg-slate-800 rounded-lg whitespace-nowrap cursor-pointer"
+            >
+              Switch Back to Retail
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
@@ -1624,6 +1824,18 @@ export function PosView({
             setNotice(`Pending Approval submitted (${cartApprovalModal.actionType}). Order held for resume.`);
           }}
           onClose={() => setCartApprovalModal(null)}
+        />
+      )}
+      {cfdPairOpen && (
+        <CustomerDisplayPairModal
+          storeId={store.id}
+          terminalId={terminalId}
+          syncAuthorized={isSyncAuthorized && !readOnly}
+          onChangeTerminal={(id) => {
+            const clean = saveTerminalId(id);
+            setTerminalId(clean);
+          }}
+          onClose={() => setCfdPairOpen(false)}
         />
       )}
     </div>

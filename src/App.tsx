@@ -1423,6 +1423,7 @@ function NexoraWorkspace() {
               approvalRequests={approvalRequests}
               members={members}
               maker={currentMakerActor}
+              isSyncAuthorized={isSyncAuthorized}
               onOpenApprovals={() => navigate('approvals')}
               onSaleCompleted={(sale) => setReceiptSale(sale)}
             />

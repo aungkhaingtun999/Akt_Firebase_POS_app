@@ -557,3 +557,37 @@ export type AppRoute =
   | 'saas_admin'
   | 'audit'
   | 'settings';
+
+export type CustomerDisplayState = 'idle' | 'active' | 'completed';
+
+export interface CustomerDisplayItem {
+  productId: string;
+  name: string;
+  qty: number;
+  unitPrice: number;
+  discount: number;
+  lineTotal: number;
+}
+
+export interface CustomerDisplaySnapshot {
+  ownerId: string;
+  terminalId: string;
+  state: CustomerDisplayState;
+  storeName: string;
+  storeNameMm?: string;
+  currency: CurrencyCode;
+  pricingTier: PricingTier;
+  items: CustomerDisplayItem[];
+  subtotal: number;
+  discountAmount: number;
+  taxRate: number;
+  taxAmount: number;
+  grandTotal: number;
+  paymentMethod?: PaymentMethod;
+  cashReceived: number;
+  changeDue: number;
+  invoiceNo?: string;
+  qrPayload?: string;
+  footerText?: string;
+  updatedAtMs: number;
+}

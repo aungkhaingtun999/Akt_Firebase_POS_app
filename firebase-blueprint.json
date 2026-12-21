@@ -479,6 +479,35 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "tenantId", "branchId", "actionType", "entityType", "entityId", "summary", "payloadJson", "reason", "status", "approvalMode", "makerUserId", "makerName", "makerRole", "idempotencyKey", "createdAtMs", "expiresAtMs", "createdAt", "updatedAt"]
+    },
+    "CustomerDisplay": {
+      "title": "CustomerDisplay",
+      "description": "Live non-PII cart state streamed to a paired Customer-Facing Display (CFD) terminal.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "terminalId": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "state": { "type": "string", "enum": ["idle", "active", "completed"] },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "storeNameMm": { "type": "string", "maxLength": 120 },
+        "currency": { "type": "string", "minLength": 1, "maxLength": 8 },
+        "pricingTier": { "type": "string", "enum": ["retail", "wholesale"] },
+        "itemsJson": { "type": "string", "minLength": 2, "maxLength": 12000 },
+        "subtotal": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "taxRate": { "type": "number" },
+        "taxAmount": { "type": "number" },
+        "grandTotal": { "type": "number" },
+        "paymentMethod": { "type": "string", "maxLength": 32 },
+        "cashReceived": { "type": "number" },
+        "changeDue": { "type": "number" },
+        "invoiceNo": { "type": "string", "maxLength": 48 },
+        "qrPayload": { "type": "string", "maxLength": 512 },
+        "footerText": { "type": "string", "maxLength": 240 },
+        "updatedAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "terminalId", "state", "storeName", "currency", "pricingTier", "itemsJson", "subtotal", "discountAmount", "taxRate", "taxAmount", "grandTotal", "cashReceived", "changeDue", "updatedAtMs", "updatedAt"]
     }
   },
   "firestore": {
@@ -499,6 +528,7 @@
     "/stores/{storeId}/shifts/{shiftId}": { "schema": { "$ref": "#/entities/Shift" }, "description": "Cash register shift records." },
     "/stores/{storeId}/members/{memberId}": { "schema": { "$ref": "#/entities/StoreMember" }, "description": "Store team members, RBAC roles, permissions, and operator PINs (PII isolated to owner/admins/self)." },
     "/stores/{storeId}/approvalRequests/{requestId}": { "schema": { "$ref": "#/entities/ApprovalRequest" }, "description": "Maker-Checker approval requests with strict separation of duties and terminal-state immutability." },
+    "/stores/{storeId}/customerDisplays/{terminalId}": { "schema": { "$ref": "#/entities/CustomerDisplay" }, "description": "Real-time Customer-Facing Display (CFD) live cart state per register terminal." },
     "/storeInvites/{inviteId}": { "schema": { "$ref": "#/entities/StoreInvite" }, "description": "Scoped store access pointers queried strictly by own verified email or store ownerId." },
     "/tenantLicenses/{storeId}": { "schema": { "$ref": "#/entities/TenantLicense" }, "description": "SaaS rental license & subscription status per store." },
     "/tenantEmails/{emailKey}": { "schema": { "$ref": "#/entities/TenantEmail" }, "description": "Unique email-to-store lock index preventing duplicate tenants per email." },

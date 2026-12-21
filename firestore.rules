@@ -1213,6 +1213,46 @@ service cloud.firestore {
           );
         allow delete: if isValidId(requestId) && canPlatformAdminPurgeStore(storeId);
       }
+
+      // Real-Time Customer-Facing Display (CFD) terminal state (non-PII live cart mirror)
+      function isValidCustomerDisplay(data, storeId) {
+        return data.keys().hasAll(['ownerId', 'terminalId', 'state', 'storeName', 'currency', 'pricingTier', 'itemsJson', 'subtotal', 'discountAmount', 'taxRate', 'taxAmount', 'grandTotal', 'cashReceived', 'changeDue', 'updatedAtMs', 'updatedAt'])
+          && data.keys().hasOnly(['ownerId', 'terminalId', 'state', 'storeName', 'storeNameMm', 'currency', 'pricingTier', 'itemsJson', 'subtotal', 'discountAmount', 'taxRate', 'taxAmount', 'grandTotal', 'paymentMethod', 'cashReceived', 'changeDue', 'invoiceNo', 'qrPayload', 'footerText', 'updatedAtMs', 'updatedAt'])
+          && data.ownerId == storeId
+          && data.terminalId is string && data.terminalId.size() >= 1 && data.terminalId.size() <= 40
+          && data.state in ['idle', 'active', 'completed']
+          && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120
+          && optStr(data, 'storeNameMm', 120)
+          && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 8
+          && data.pricingTier in ['retail', 'wholesale']
+          && data.itemsJson is string && data.itemsJson.size() >= 2 && data.itemsJson.size() <= 12000
+          && data.subtotal is number && data.subtotal >= 0
+          && data.discountAmount is number && data.discountAmount >= 0
+          && data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 100
+          && data.taxAmount is number && data.taxAmount >= 0
+          && data.grandTotal is number && data.grandTotal >= 0
+          && optStr(data, 'paymentMethod', 32)
+          && data.cashReceived is number && data.cashReceived >= 0
+          && data.changeDue is number && data.changeDue >= 0
+          && optStr(data, 'invoiceNo', 48)
+          && optStr(data, 'qrPayload', 512)
+          && optStr(data, 'footerText', 240)
+          && data.updatedAtMs is number && data.updatedAtMs > 0
+          && data.updatedAt is timestamp;
+      }
+
+      match /customerDisplays/{terminalId} {
+        allow get: if isValidId(terminalId) && isStoreMember(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create, update: if isValidId(terminalId)
+          && isValidCustomerDisplay(incoming(), storeId)
+          && canSell(storeId)
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(terminalId)
+          && (isManagerUp(storeId) || canPlatformAdminPurgeStore(storeId));
+      }
     }
   }
 }

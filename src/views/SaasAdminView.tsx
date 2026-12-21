@@ -360,6 +360,19 @@ export function SaasAdminView({
   };
 
   const handleDeleteRequest = async (req: SignupRequest) => {
+    const check = await confirmAction({
+      severity: 'warning',
+      title: `Delete Sign-Up Request: ${req.storeName}`,
+      description:
+        'Permanently removes this sign-up request from the queue. This action cannot be undone.',
+      target: `${req.storeName} (${req.ownerEmail})`,
+      action: 'SAAS_DELETE_SIGNUP',
+      entity: 'signupRequest',
+      beforeAfter: `status=${req.status}${req.contactPhone ? `, phone=${req.contactPhone}` : ''} → DELETED`,
+      confirmLabel: 'Delete Request',
+      commentPlaceholder: 'e.g. Duplicate or spam registration request',
+    });
+    if (!check.confirmed) return;
     try {
       await deleteSignupRequest(req.id);
       setFeedback(`Removed sign-up request for ${req.storeName}.`);
