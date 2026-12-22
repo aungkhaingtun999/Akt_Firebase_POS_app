@@ -17,9 +17,16 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import { MultiDeviceSyncCard } from '../components/MultiDeviceSyncCard';
 import { useSyncState } from '../components/SyncStatusControl';
 import { generateSaltHex, hashSecret, verifySecret } from '../lib/crypto';
 import { PAYMENT_METHOD_LABELS } from '../lib/format';
+import type {
+  DeviceSyncMode,
+  LanCatalogSnapshot,
+  LanHostStatus,
+  SecondaryLanConfig,
+} from '../lib/lanSync';
 import { useReadOnly } from '../lib/readOnly';
 import {
   DEFAULT_SESSION_POLICY,
@@ -52,6 +59,17 @@ interface SettingsViewProps {
   platformSessionPolicy?: SessionSecurityPolicy;
   currentSession?: UserSessionLock | null;
   idleRemainingSeconds?: number;
+  lanMode?: DeviceSyncMode;
+  onLanModeChange?: (mode: DeviceSyncMode) => void;
+  lanHostStatus?: LanHostStatus | null;
+  onLanHostStatusChange?: (status: LanHostStatus | null) => void;
+  lanCatalogSnapshot?: LanCatalogSnapshot;
+  secondaryLanConfig?: SecondaryLanConfig | null;
+  secondaryLanConnected?: boolean;
+  secondaryPendingCount?: number;
+  onSecondaryLanConfigChange?: (cfg: SecondaryLanConfig | null) => void;
+  onSecondaryLanRefresh?: () => Promise<void>;
+  onHostFlushToCloud?: () => Promise<{ synced: number; failed: number; remaining: number; lastError: string | null }>;
   onRequestEnroll2FA?: () => void;
   onOwnerSecurityChanged?: (next: OwnerSecurityConfig | null) => void;
   onCheckSyncAuthorization?: () => Promise<boolean>;
@@ -69,6 +87,17 @@ export function SettingsView({
   platformSessionPolicy = DEFAULT_SESSION_POLICY,
   currentSession,
   idleRemainingSeconds = 0,
+  lanMode = 'standalone',
+  onLanModeChange,
+  lanHostStatus = null,
+  onLanHostStatusChange,
+  lanCatalogSnapshot,
+  secondaryLanConfig = null,
+  secondaryLanConnected = false,
+  secondaryPendingCount = 0,
+  onSecondaryLanConfigChange,
+  onSecondaryLanRefresh,
+  onHostFlushToCloud,
   onRequestEnroll2FA,
   onOwnerSecurityChanged,
   onCheckSyncAuthorization,
@@ -756,6 +785,26 @@ export function SettingsView({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Multi-Device Offline Realtime Sync (Standalone / Main POS Host / Secondary Terminal) */}
+      {onLanModeChange && onLanHostStatusChange && onSecondaryLanConfigChange && lanCatalogSnapshot && (
+        <MultiDeviceSyncCard
+          store={store}
+          mode={lanMode}
+          onModeChange={onLanModeChange}
+          hostStatus={lanHostStatus}
+          onHostStatusChange={onLanHostStatusChange}
+          catalogSnapshot={lanCatalogSnapshot}
+          secondaryConfig={secondaryLanConfig}
+          secondaryConnected={secondaryLanConnected}
+          secondaryPendingCount={secondaryPendingCount}
+          onSecondaryConfigChange={onSecondaryLanConfigChange}
+          onSecondaryRefresh={onSecondaryLanRefresh}
+          onHostFlushToCloud={onHostFlushToCloud}
+          isOnlineForCloud={syncState.isEffectivelyOnline && syncState.syncAuthorized}
+          currency={store.currency}
+        />
       )}
 
       {/* Offline-First & Cloud Synchronization */}

@@ -42,10 +42,18 @@ import {
   PAYMENT_METHOD_LABELS,
   buildPaymentQrPayload,
   formatMoney,
+  generateDocCode,
   isQrPaymentMethod,
   todayIsoDate,
 } from '../lib/format';
 import { t } from '../lib/i18n';
+import {
+  makeClientSaleId,
+  sendSaleToLanHost,
+  type DeviceSyncMode,
+  type LanQueuedSale,
+  type SecondaryLanConfig,
+} from '../lib/lanSync';
 import { useLocalProductImages } from '../lib/localMediaStore';
 import { evaluateProductPrice } from '../lib/pricingEngine';
 import { useReadOnly } from '../lib/readOnly';
@@ -87,6 +95,10 @@ interface PosViewProps {
   members?: StoreMember[];
   maker?: ApprovalActor;
   isSyncAuthorized?: boolean;
+  lanMode?: DeviceSyncMode;
+  secondaryConfig?: SecondaryLanConfig | null;
+  secondaryConnected?: boolean;
+  onSecondaryQueueChanged?: () => void;
   onOpenApprovals?: () => void;
   onSaleCompleted: (sale: Sale) => void;
 }
@@ -132,6 +144,9 @@ export function PosView({
   members = [],
   maker,
   isSyncAuthorized = true,
+  lanMode = 'standalone',
+  secondaryConfig = null,
+  onSecondaryQueueChanged,
   onOpenApprovals,
   onSaleCompleted,
 }: PosViewProps) {
@@ -563,29 +578,130 @@ export function PosView({
         manualModeOverride ||
         (pricingTier === 'wholesale' && activeCustomer?.tier !== 'wholesale') ||
         (pricingTier === 'retail' && activeCustomer?.tier === 'wholesale');
-      const sale = await completeSale({
-        storeId: store.id,
-        warehouse: activeWarehouse,
-        customer: activeCustomer,
-        pricingTier,
-        cart: checkoutLines,
-        fifoLots,
-        stockMethod,
-        orderDiscount: safeDiscount,
-        taxRate: store.taxRate,
-        paymentMethod,
-        splitPayments: paymentMethod === 'split' ? parsedSplitParts : undefined,
-        paymentRef: paymentMethod === 'split' ? undefined : paymentRef.trim() || undefined,
-        cashReceived:
+      let sale: Sale;
+      if (lanMode === 'secondary' && secondaryConfig) {
+        const clientSaleId = makeClientSaleId();
+        const invoiceNo = generateDocCode('INV');
+        const nowMs = Date.now();
+        const lanPaid =
           paymentMethod === 'cash'
             ? parsedCash
             : paymentMethod === 'split'
               ? splitPaidTotal
-              : grandTotal,
-        approvalRequestId,
-        manualModeOverride: isOverride || undefined,
-        modeOverrideReason: modeOverrideReason || undefined,
-      });
+              : grandTotal;
+        const lanChange =
+          paymentMethod === 'cash' || paymentMethod === 'split'
+            ? Math.max(0, lanPaid - grandTotal)
+            : 0;
+        const subtotalLan = checkoutLines.reduce(
+          (acc, l) => acc + Math.max(0, l.unitPrice * Math.max(1, Math.floor(l.qty)) - Math.max(0, l.discount)),
+          0,
+        );
+        const queuedRecord: LanQueuedSale = {
+          clientSaleId,
+          terminalId: secondaryConfig.terminalId,
+          terminalName: secondaryConfig.terminalName,
+          storeId: store.id,
+          receivedAtMs: nowMs,
+          sale: {
+            invoiceNo,
+            warehouseId: activeWarehouse.id,
+            customerId: activeCustomer?.id,
+            pricingTier,
+            items: checkoutLines.map((l) => ({
+              productId: l.product.id,
+              sku: l.product.sku,
+              name: l.product.name,
+              qty: Math.max(1, Math.floor(l.qty)),
+              unitPrice: l.unitPrice,
+              discount: Math.max(0, l.discount),
+            })),
+            orderDiscount: safeDiscount,
+            taxRate: store.taxRate,
+            paymentMethod,
+            splitPayments: paymentMethod === 'split' ? parsedSplitParts : undefined,
+            paymentRef: paymentMethod === 'split' ? undefined : paymentRef.trim() || undefined,
+            cashReceived: lanPaid,
+            note: modeOverrideReason || undefined,
+            total: grandTotal,
+            createdAtMs: nowMs,
+          },
+        };
+        const delivery = await sendSaleToLanHost(secondaryConfig, queuedRecord);
+        onSecondaryQueueChanged?.();
+        sale = {
+          id: clientSaleId,
+          ownerId: store.id,
+          invoiceNo,
+          warehouseId: activeWarehouse.id,
+          customerId: activeCustomer?.id,
+          customerName: activeCustomer?.name,
+          pricingTier,
+          saleType: pricingTier,
+          manualModeOverride: isOverride || undefined,
+          items: checkoutLines.map((l) => {
+            const q = Math.max(1, Math.floor(l.qty));
+            const lineTotal = Math.max(0, l.unitPrice * q - Math.max(0, l.discount));
+            return {
+              productId: l.product.id,
+              sku: l.product.sku,
+              name: l.product.name,
+              qty: q,
+              unitPrice: l.unitPrice,
+              discount: Math.max(0, l.discount),
+              lineTotal,
+              unitCogs: l.product.lastCost || 0,
+              lineCogs: (l.product.lastCost || 0) * q,
+            };
+          }),
+          subtotal: subtotalLan,
+          discountAmount: safeDiscount,
+          taxAmount: Math.max(0, grandTotal - Math.max(0, subtotalLan - safeDiscount)),
+          total: grandTotal,
+          totalCogs: checkoutLines.reduce(
+            (acc, l) => acc + (l.product.lastCost || 0) * Math.max(1, Math.floor(l.qty)),
+            0,
+          ),
+          grossProfit: 0,
+          refundedAmount: 0,
+          paymentMethod,
+          splitPayments: paymentMethod === 'split' ? parsedSplitParts : undefined,
+          paymentRef: paymentMethod === 'split' ? undefined : paymentRef.trim() || undefined,
+          cashReceived: lanPaid,
+          changeGiven: lanChange,
+          status: 'completed',
+          note:
+            delivery.status === 'buffered'
+              ? `[Buffered offline for ${secondaryConfig.terminalName}]`
+              : `[LAN Host synced · ${secondaryConfig.terminalName}]`,
+          saleDate: todayIsoDate(),
+          createdAt: { seconds: Math.floor(nowMs / 1000), nanoseconds: 0 },
+        };
+      } else {
+        sale = await completeSale({
+          storeId: store.id,
+          warehouse: activeWarehouse,
+          customer: activeCustomer,
+          pricingTier,
+          cart: checkoutLines,
+          fifoLots,
+          stockMethod,
+          orderDiscount: safeDiscount,
+          taxRate: store.taxRate,
+          paymentMethod,
+          splitPayments: paymentMethod === 'split' ? parsedSplitParts : undefined,
+          paymentRef: paymentMethod === 'split' ? undefined : paymentRef.trim() || undefined,
+          cashReceived:
+            paymentMethod === 'cash'
+              ? parsedCash
+              : paymentMethod === 'split'
+                ? splitPaidTotal
+                : grandTotal,
+          approvalRequestId,
+          manualModeOverride: isOverride || undefined,
+          modeOverrideReason: modeOverrideReason || undefined,
+        });
+      }
       const cfdItems: CustomerDisplayItem[] = evaluatedCart.map((l) => ({
         productId: l.product.id,
         name: l.product.name,

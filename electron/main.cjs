@@ -1,7 +1,8 @@
-const { app, BrowserWindow, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, shell } = require('electron');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { LanHostServer } = require('./lanHostServer.cjs');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -21,6 +22,28 @@ const MIME_TYPES = {
 
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
 let staticServer = null;
+let lanHostServer = null;
+let mainWindow = null;
+
+function initLanHost() {
+  if (lanHostServer) return lanHostServer;
+  lanHostServer = new LanHostServer(app.getPath('userData'), (eventPayload) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('lan:event', eventPayload);
+    }
+  });
+
+  ipcMain.handle('lan:get-status', () => lanHostServer.getStatus());
+  ipcMain.handle('lan:start', (_e, opts) => lanHostServer.start(opts || {}));
+  ipcMain.handle('lan:stop', () => lanHostServer.stop());
+  ipcMain.handle('lan:regenerate-token', () => lanHostServer.regenerateToken());
+  ipcMain.handle('lan:push-catalog', (_e, catalog, meta) =>
+    lanHostServer.pushCatalog(catalog, meta || {}),
+  );
+  ipcMain.handle('lan:get-queued-sales', () => lanHostServer.getQueuedSales());
+  ipcMain.handle('lan:ack-synced-sales', (_e, ids) => lanHostServer.ackSyncedSales(ids));
+  return lanHostServer;
+}
 
 function startStaticServer() {
   return new Promise((resolve, reject) => {
@@ -84,10 +107,15 @@ async function createWindow() {
     autoHideMenuBar: true,
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+  mainWindow = win;
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -112,6 +140,7 @@ async function createWindow() {
 }
 
 app.whenReady().then(() => {
+  initLanHost();
   void createWindow();
 
   app.on('activate', () => {
@@ -122,6 +151,10 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  if (lanHostServer) {
+    void lanHostServer.stop();
+    lanHostServer = null;
+  }
   if (staticServer) {
     staticServer.close();
     staticServer = null;

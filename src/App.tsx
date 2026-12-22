@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   collection,
@@ -74,6 +74,22 @@ import {
   resolveSessionPolicy,
   setLogoutNotice,
 } from './lib/sessionPolicy';
+import {
+  fetchHostCatalog,
+  flushHostQueuedSalesToCloud,
+  flushSecondaryPendingSales,
+  getDeviceSyncMode,
+  getLanHostBridge,
+  getSecondaryConfig,
+  loadCachedHostCatalog,
+  loadSecondaryPendingSales,
+  openLanEventStream,
+  setDeviceSyncMode,
+  type DeviceSyncMode,
+  type LanCatalogSnapshot,
+  type LanHostStatus,
+  type SecondaryLanConfig,
+} from './lib/lanSync';
 import {
   clearWorkspaceCache,
   loadWorkspaceCache,
@@ -246,6 +262,19 @@ function NexoraWorkspace() {
   );
   const [activeUserSessions, setActiveUserSessions] = useState<UserSessionLock[]>([]);
   const [sessionRetryTick, setSessionRetryTick] = useState(0);
+  const [lanMode, setLanMode] = useState<DeviceSyncMode>(() => getDeviceSyncMode());
+  const [lanHostStatus, setLanHostStatus] = useState<LanHostStatus | null>(null);
+  const [secondaryLanConfig, setSecondaryLanConfig] = useState<SecondaryLanConfig | null>(() =>
+    getSecondaryConfig(),
+  );
+  const [secondaryLanConnected, setSecondaryLanConnected] = useState(false);
+  const [secondaryPendingCount, setSecondaryPendingCount] = useState(
+    () => loadSecondaryPendingSales().length,
+  );
+  const [secondaryHostCatalog, setSecondaryHostCatalog] = useState<LanCatalogSnapshot | null>(
+    () => loadCachedHostCatalog()?.catalog ?? null,
+  );
+  const hostFlushingRef = useRef(false);
 
   useEffect(() => {
     void testConnection();
@@ -966,6 +995,157 @@ function NexoraWorkspace() {
 
   const activeSessionPolicy = platformSessionPolicy;
 
+  const lanCatalogSnapshot: LanCatalogSnapshot = useMemo(
+    () => ({ products, categories, customers, warehouses, fifoLots }),
+    [products, categories, customers, warehouses, fifoLots],
+  );
+
+  const handleLanModeChange = (next: DeviceSyncMode) => {
+    setDeviceSyncMode(next);
+    setLanMode(next);
+    if (next !== 'secondary') {
+      setSecondaryLanConnected(false);
+    }
+  };
+
+  // Main POS Host (Electron .exe): track status, live events, and push catalog updates
+  useEffect(() => {
+    const bridge = getLanHostBridge();
+    if (!bridge) return;
+    let active = true;
+    bridge
+      .getStatus()
+      .then((st) => {
+        if (active) setLanHostStatus(st);
+      })
+      .catch(() => {});
+    const unsub = bridge.onHostEvent((ev) => {
+      if (active && ev?.status) setLanHostStatus(ev.status);
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
+
+  useEffect(() => {
+    const bridge = getLanHostBridge();
+    if (!bridge || !store || lanMode !== 'host' || !lanHostStatus?.running) return;
+    const timer = setTimeout(() => {
+      void bridge
+        .pushCatalog(lanCatalogSnapshot, { storeId: store.id, storeName: store.name })
+        .catch(() => {});
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [store, lanMode, lanHostStatus?.running, lanCatalogSnapshot]);
+
+  const handleHostFlushToCloud = async () => {
+    if (!store || hostFlushingRef.current) {
+      return { synced: 0, failed: 0, remaining: lanHostStatus?.queuedSalesCount ?? 0, lastError: null };
+    }
+    hostFlushingRef.current = true;
+    try {
+      const res = await flushHostQueuedSalesToCloud({
+        storeId: store.id,
+        products,
+        customers,
+        warehouses,
+        fifoLots,
+        stockMethod: store.stockMethod ?? 'FIFO',
+      });
+      const bridge = getLanHostBridge();
+      if (bridge) {
+        setLanHostStatus(await bridge.getStatus());
+      }
+      return res;
+    } finally {
+      hostFlushingRef.current = false;
+    }
+  };
+
+  // Auto-flush LAN Host queued sales back to Cloud Firestore whenever online & authorized
+  useEffect(() => {
+    if (
+      lanMode !== 'host' ||
+      !lanHostStatus?.running ||
+      lanHostStatus.queuedSalesCount === 0 ||
+      !store ||
+      !isSyncAuthorized ||
+      !syncManager.isEffectivelyOnline() ||
+      hostFlushingRef.current
+    ) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void handleHostFlushToCloud();
+    }, 1200);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lanMode, lanHostStatus?.running, lanHostStatus?.queuedSalesCount, store?.id, isSyncAuthorized]);
+
+  // Secondary Terminal: real-time SSE stream + catalog refresh + offline buffer auto-flush
+  const refreshSecondaryCatalogAndQueue = async () => {
+    setSecondaryPendingCount(loadSecondaryPendingSales().length);
+    if (!secondaryLanConfig) return;
+    try {
+      const res = await fetchHostCatalog(secondaryLanConfig);
+      if (res.catalog) setSecondaryHostCatalog(res.catalog);
+      await flushSecondaryPendingSales(secondaryLanConfig);
+      setSecondaryPendingCount(loadSecondaryPendingSales().length);
+    } catch {
+      // keep cached catalog when Wi-Fi blips
+    }
+  };
+
+  useEffect(() => {
+    if (lanMode !== 'secondary' || !secondaryLanConfig) {
+      setSecondaryLanConnected(false);
+      return;
+    }
+    const close = openLanEventStream(secondaryLanConfig, {
+      onOpen: () => {
+        setSecondaryLanConnected(true);
+        void refreshSecondaryCatalogAndQueue();
+      },
+      onError: () => {
+        setSecondaryLanConnected(false);
+      },
+      onCatalogUpdated: () => {
+        void fetchHostCatalog(secondaryLanConfig)
+          .then((res) => {
+            if (res.catalog) setSecondaryHostCatalog(res.catalog);
+          })
+          .catch(() => {});
+      },
+      onSalesSynced: () => {
+        setSecondaryPendingCount(loadSecondaryPendingSales().length);
+      },
+    });
+    return close;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lanMode, secondaryLanConfig?.hostUrl, secondaryLanConfig?.pairingToken, secondaryLanConfig?.terminalId]);
+
+  const effectivePosCategories =
+    lanMode === 'secondary' && secondaryHostCatalog?.categories?.length
+      ? secondaryHostCatalog.categories
+      : categories;
+  const effectivePosWarehouses =
+    lanMode === 'secondary' && secondaryHostCatalog?.warehouses?.length
+      ? secondaryHostCatalog.warehouses
+      : warehouses;
+  const effectivePosProducts =
+    lanMode === 'secondary' && secondaryHostCatalog?.products?.length
+      ? secondaryHostCatalog.products
+      : products;
+  const effectivePosCustomers =
+    lanMode === 'secondary' && secondaryHostCatalog?.customers?.length
+      ? secondaryHostCatalog.customers
+      : customers;
+  const effectivePosFifoLots =
+    lanMode === 'secondary' && secondaryHostCatalog?.fifoLots?.length
+      ? secondaryHostCatalog.fifoLots
+      : fifoLots;
+
   const idleGuard = useIdleSessionGuard({
     enabled: Boolean(user && store && sessionCheckState === 'allowed'),
     uid,
@@ -1670,11 +1850,11 @@ function NexoraWorkspace() {
           {route === 'pos' && effectivePermissions.pos && (
             <PosView
               store={store}
-              categories={categories}
-              warehouses={warehouses}
-              products={products}
-              customers={customers}
-              fifoLots={fifoLots}
+              categories={effectivePosCategories}
+              warehouses={effectivePosWarehouses}
+              products={effectivePosProducts}
+              customers={effectivePosCustomers}
+              fifoLots={effectivePosFifoLots}
               pricingRules={pricingRules}
               lang={lang}
               maxDiscountPct={effectiveMaxDiscountPct}
@@ -1683,6 +1863,12 @@ function NexoraWorkspace() {
               members={members}
               maker={currentMakerActor}
               isSyncAuthorized={isSyncAuthorized}
+              lanMode={lanMode}
+              secondaryConfig={secondaryLanConfig}
+              secondaryConnected={secondaryLanConnected}
+              onSecondaryQueueChanged={() =>
+                setSecondaryPendingCount(loadSecondaryPendingSales().length)
+              }
               onOpenApprovals={() => navigate('approvals')}
               onSaleCompleted={(sale) => setReceiptSale(sale)}
             />
@@ -1889,6 +2075,17 @@ function NexoraWorkspace() {
               platformSessionPolicy={platformSessionPolicy}
               currentSession={activeSession}
               idleRemainingSeconds={idleGuard.remainingSeconds}
+              lanMode={lanMode}
+              onLanModeChange={handleLanModeChange}
+              lanHostStatus={lanHostStatus}
+              onLanHostStatusChange={setLanHostStatus}
+              lanCatalogSnapshot={lanCatalogSnapshot}
+              secondaryLanConfig={secondaryLanConfig}
+              secondaryLanConnected={secondaryLanConnected}
+              secondaryPendingCount={secondaryPendingCount}
+              onSecondaryLanConfigChange={setSecondaryLanConfig}
+              onSecondaryLanRefresh={refreshSecondaryCatalogAndQueue}
+              onHostFlushToCloud={handleHostFlushToCloud}
               onRequestEnroll2FA={() => setEnroll2FAOpen(true)}
               onOwnerSecurityChanged={(next) => {
                 setOwnerSecurity(next);
