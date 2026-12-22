@@ -41,6 +41,7 @@ export interface ApprovalPinModalProps {
   diffRows: DiffRow[];
   initialReason?: string;
   allowInlinePin?: boolean;
+  allowQueue?: boolean;
   onApprovedByPin: (
     checker: ApprovalActor,
     reason: string,
@@ -56,6 +57,7 @@ const ACTION_LABELS: Record<ApprovalActionType, string> = {
   STOCK_ADJUSTMENT: 'Stock Adjustment',
   PRICE_OVERRIDE: 'Price Override',
   SUPPLIER_PAYMENT: 'Supplier Payment',
+  BATCH_IMPORT: 'Batch Import',
 };
 
 export function ApprovalPinModal({
@@ -75,6 +77,7 @@ export function ApprovalPinModal({
   diffRows,
   initialReason = '',
   allowInlinePin = true,
+  allowQueue = true,
   onApprovedByPin,
   onSubmittedToQueue,
   onClose,
@@ -89,7 +92,9 @@ export function ApprovalPinModal({
   );
 
   const canUsePinTab = allowInlinePin && eligibleCandidates.length > 0;
-  const [mode, setMode] = useState<'pin' | 'queue'>(canUsePinTab ? 'pin' : 'queue');
+  const [mode, setMode] = useState<'pin' | 'queue'>(
+    canUsePinTab || !allowQueue ? 'pin' : 'queue',
+  );
   const [selectedCandidateId, setSelectedCandidateId] = useState<string>(
     eligibleCandidates[0]?.id ?? candidates[0]?.id ?? '',
   );
@@ -311,20 +316,27 @@ export function ApprovalPinModal({
             </button>
             <button
               type="button"
+              disabled={!allowQueue}
               onClick={() => {
+                if (!allowQueue) return;
                 setError(null);
                 setMode('queue');
               }}
-              className={`inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+              className={`inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-md transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
                 mode === 'queue'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Clock className="w-3.5 h-3.5" />
-              <span>Submit to Queue</span>
+              <span>{allowQueue ? 'Submit to Queue' : 'Queue (File > 60 KB)'}</span>
             </button>
           </div>
+          {!allowQueue && (
+            <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-[11px] text-amber-800">
+              This batch file exceeds the 60 KB queue payload limit. Ask an authorized Manager, Admin, or Owner to approve via <strong>Manager PIN Override</strong> for immediate audited execution.
+            </div>
+          )}
 
           {mode === 'pin' && (
             <div className="space-y-3 p-3.5 border border-slate-200 rounded-lg bg-slate-50/60">

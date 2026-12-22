@@ -16,16 +16,24 @@ import {
 } from '../lib/firebase';
 import { verifySecret } from '../lib/crypto';
 import {
+  MAX_APPROVAL_PAYLOAD_LEN,
   canActAsCheckerRole,
   generateApprovalIdempotencyKey,
   isSelfApproval,
   parseApprovalPayload,
   resolveApprovalPolicy,
+  type BatchImportPayloadSnapshot,
   type StockAdjustPayloadSnapshot,
   type VoidPayloadSnapshot,
 } from '../lib/approvalPolicy';
 import { sortLotsByMethod } from '../lib/expiry';
 import { normalizeDateInput } from '../lib/expiry';
+import {
+  batchImportCustomers,
+  batchImportProducts,
+  batchImportSuppliers,
+  type ProductImportRow,
+} from './erpAdvancedService';
 import { executeSupplierPaymentInTx } from './supplierApService';
 import type {
   ApprovalActionType,
@@ -33,6 +41,7 @@ import type {
   ApprovalEntityType,
   ApprovalPolicy,
   ApprovalRequest,
+  Category,
   Customer,
   FifoLot,
   Product,
@@ -40,6 +49,7 @@ import type {
   StockMethod,
   StoreMember,
   StoreSettings,
+  Supplier,
 } from '../types/erp';
 
 function subCol(storeId: string, name: string) {
@@ -173,8 +183,10 @@ export async function createApprovalRequest(
   if (cleanReason.length < 5) {
     throw new Error('Please enter a reason (at least 5 characters).');
   }
-  if (input.payloadJson.length > 8000) {
-    throw new Error('Approval request payload is too large.');
+  if (input.payloadJson.length > MAX_APPROVAL_PAYLOAD_LEN) {
+    throw new Error(
+      `Approval request payload is too large (max ${Math.round(MAX_APPROVAL_PAYLOAD_LEN / 1000)} KB). Use Manager PIN Override for large batch imports.`,
+    );
   }
 
   const policy = resolveApprovalPolicy(input.store.approvalPolicy, input.branchId);
@@ -338,6 +350,10 @@ export async function approveAndExecuteRequest(params: {
   approvalMode?: 'queue' | 'pin';
   fifoLots: FifoLot[];
   stockMethod?: StockMethod;
+  products?: Product[];
+  categories?: Category[];
+  customers?: Customer[];
+  suppliers?: Supplier[];
 }): Promise<void> {
   const {
     store,
@@ -347,6 +363,10 @@ export async function approveAndExecuteRequest(params: {
     approvalMode = 'queue',
     fifoLots,
     stockMethod = 'FIFO',
+    products = [],
+    categories = [],
+    customers = [],
+    suppliers = [],
   } = params;
 
   if (!canActAsCheckerRole(checker.role)) {
@@ -423,6 +443,12 @@ export async function approveAndExecuteRequest(params: {
       // Note: DISCOUNT & PRICE_OVERRIDE targeting a POS cart are marked APPROVED
       // so the cashier can immediately resume and complete the sale with approvalRequestId attached.
 
+      if (parsed.kind === 'BATCH_IMPORT' && parsed.truncatedForPinOnly) {
+        throw new Error(
+          'This batch import payload was summary-only (large file). It must be executed via inline Manager PIN Override.',
+        );
+      }
+
       // 3. Transition request status PENDING -> APPROVED (immutable afterwards via rules)
       const updatePayload: Record<string, unknown> = {
         status: 'APPROVED',
@@ -438,7 +464,8 @@ export async function approveAndExecuteRequest(params: {
       if (
         parsed.kind === 'VOID' ||
         parsed.kind === 'STOCK_ADJUSTMENT' ||
-        parsed.kind === 'SUPPLIER_PAYMENT'
+        parsed.kind === 'SUPPLIER_PAYMENT' ||
+        parsed.kind === 'BATCH_IMPORT'
       ) {
         updatePayload.executedAtMs = nowMs;
       }
@@ -458,6 +485,16 @@ export async function approveAndExecuteRequest(params: {
         ),
       );
     });
+
+    // 5. Execute BATCH_IMPORT after atomic claim lock prevents double-approval
+    if (parsed.kind === 'BATCH_IMPORT') {
+      await executeBatchImportPayload(store.id, parsed, {
+        products,
+        categories,
+        customers,
+        suppliers,
+      });
+    }
   } catch (error) {
     // Re-throw business/stale errors clearly without wrapping them as permission failures
     const msg = error instanceof Error ? error.message : String(error);
@@ -467,7 +504,8 @@ export async function approveAndExecuteRequest(params: {
       msg.includes('expired') ||
       msg.includes('Stale state') ||
       msg.includes('no longer exists') ||
-      msg.includes('already ')
+      msg.includes('already ') ||
+      msg.includes('summary-only')
     ) {
       throw error;
     }
@@ -477,6 +515,45 @@ export async function approveAndExecuteRequest(params: {
       `stores/${store.id}/approvalRequests/${request.id}`,
     );
   }
+}
+
+async function executeBatchImportPayload(
+  storeId: string,
+  snap: BatchImportPayloadSnapshot,
+  ctx: {
+    products: Product[];
+    categories: Category[];
+    customers: Customer[];
+    suppliers: Supplier[];
+  },
+) {
+  if (!Array.isArray(snap.rows) || snap.rows.length === 0) {
+    throw new Error('Batch import approval payload contains no rows to import.');
+  }
+  if (snap.target === 'products') {
+    await batchImportProducts({
+      storeId,
+      rows: snap.rows as unknown as ProductImportRow[],
+      existingProducts: ctx.products,
+      categories: ctx.categories,
+      warehouseId: snap.warehouseId || 'wh_main',
+      updateExisting: snap.updateExisting,
+    });
+    return;
+  }
+  if (snap.target === 'customers') {
+    await batchImportCustomers(
+      storeId,
+      snap.rows as unknown as { name: string; phone?: string; address?: string; tier?: string }[],
+      ctx.customers,
+    );
+    return;
+  }
+  await batchImportSuppliers(
+    storeId,
+    snap.rows as unknown as { name: string; contactName?: string; phone?: string; address?: string }[],
+    ctx.suppliers,
+  );
 }
 
 async function executeVoidInTx(

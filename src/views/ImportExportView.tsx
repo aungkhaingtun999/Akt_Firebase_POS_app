@@ -8,10 +8,21 @@ import {
   FileSpreadsheet,
   Upload,
 } from 'lucide-react';
+import { ShieldCheck } from 'lucide-react';
+import { ApprovalPinModal } from '../components/ApprovalPinModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import {
+  MAX_APPROVAL_PAYLOAD_LEN,
+  buildApprovalDiffRows,
+  evaluateBatchImportApproval,
+  resolveApprovalPolicy,
+  type BatchImportPayloadSnapshot,
+  type DiffRow,
+} from '../lib/approvalPolicy';
 import { getExpiryStatus, normalizeDateInput } from '../lib/expiry';
 import { exportToCsv, todayIsoDate } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
+import { recordInlinePinApproval } from '../services/approvalService';
 import {
   exportLocalMediaBundle,
   importLocalMediaBundle,
@@ -35,6 +46,8 @@ import {
   type ProductImportRow,
 } from '../services/erpAdvancedService';
 import type {
+  ApprovalActor,
+  ApprovalRequest,
   AuditLog,
   Category,
   Customer,
@@ -72,6 +85,9 @@ interface ImportExportViewProps {
   shifts: Shift[];
   members?: StoreMember[];
   license?: TenantLicense | null;
+  maker?: ApprovalActor;
+  ownerEmail?: string | null;
+  onOpenApprovals?: () => void;
 }
 
 type ImportTarget = 'products' | 'customers' | 'suppliers';
@@ -179,7 +195,16 @@ export function ImportExportView({
   shifts,
   members = [],
   license,
+  maker,
+  ownerEmail,
+  onOpenApprovals,
 }: ImportExportViewProps) {
+  const effectiveMaker: ApprovalActor = maker ?? {
+    userId: store.ownerId,
+    email: ownerEmail || '',
+    name: 'Store Owner',
+    role: 'owner',
+  };
   const confirmAction = useCriticalAction();
   const readOnly = useReadOnly();
   const [importTarget, setImportTarget] = useState<ImportTarget>('products');
@@ -195,7 +220,28 @@ export function ImportExportView({
   const [fileName, setFileName] = useState('');
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState('');
+  const [importQueued, setImportQueued] = useState(false);
   const [importError, setImportError] = useState('');
+  const [pendingBatchApproval, setPendingBatchApproval] = useState<{
+    target: ImportTarget;
+    entityId: string;
+    entityRef: string;
+    summary: string;
+    payloadJson: string;
+    pinSummaryPayloadJson: string;
+    reasons: string[];
+    severity: 'warning' | 'critical';
+    diffRows: DiffRow[];
+    allowQueue: boolean;
+    rows: Record<string, unknown>[];
+    productRows?: ProductImportRow[];
+    customerRows?: { name: string; phone?: string; address?: string; tier?: string }[];
+    supplierRows?: { name: string; contactName?: string; phone?: string; address?: string }[];
+    rowCount: number;
+    createCount: number;
+    updateCount: number;
+    skipCount: number;
+  } | null>(null);
 
   // Backup state
   const [backupFile, setBackupFile] = useState<LoadedTenantBackup | null>(null);
@@ -481,10 +527,49 @@ export function ImportExportView({
     return { rows, createCount, updateCount, errorCount, skipCount };
   }, [importTarget, parsedRows, columnMap, existingSkus, updateExisting]);
 
+  const runDirectBatchImport = async (ctx: {
+    target: ImportTarget;
+    productRows?: ProductImportRow[];
+    customerRows?: { name: string; phone?: string; address?: string; tier?: string }[];
+    supplierRows?: { name: string; contactName?: string; phone?: string; address?: string }[];
+  }): Promise<{ created: number; updated: number; skipped: number }> => {
+    if (ctx.target === 'products' && ctx.productRows) {
+      return batchImportProducts({
+        storeId: store.id,
+        rows: ctx.productRows,
+        existingProducts: products,
+        categories,
+        warehouseId,
+        updateExisting,
+      });
+    }
+    if (ctx.target === 'customers' && ctx.customerRows) {
+      const res = await batchImportCustomers(store.id, ctx.customerRows, customers);
+      return { created: res.created, updated: 0, skipped: res.skipped };
+    }
+    if (ctx.target === 'suppliers' && ctx.supplierRows) {
+      const res = await batchImportSuppliers(store.id, ctx.supplierRows, suppliers);
+      return { created: res.created, updated: 0, skipped: res.skipped };
+    }
+    return { created: 0, updated: 0, skipped: 0 };
+  };
+
+  const resetParsedImport = () => {
+    setParsedRows([]);
+    setHeaders([]);
+    setFileName('');
+  };
+
   const handleExecuteImport = async () => {
     if (readOnly || parsedRows.length === 0) return;
     setImportResult('');
+    setImportQueued(false);
     setImportError('');
+
+    const policy = resolveApprovalPolicy(store.approvalPolicy, warehouseId);
+    const col = getHeaderMap(headers);
+    const safeRef = (fileName || `${importTarget}_${todayIsoDate()}`).slice(0, 80);
+    const entityId = `batch_${importTarget}_${Date.now()}`.slice(0, 80);
 
     if (importTarget === 'products' && productPreview) {
       if (license && products.length + productPreview.createCount > license.maxProducts) {
@@ -500,6 +585,67 @@ export function ImportExportView({
         setImportError('No valid rows ready to import. Check column mapping above.');
         return;
       }
+
+      const approvalEval = evaluateBatchImportApproval(policy, {
+        target: 'products',
+        rowCount: validRows.length,
+        updateCount: productPreview.updateCount,
+        updateExisting,
+      });
+
+      if (approvalEval.requiresApproval) {
+        const snapshot: BatchImportPayloadSnapshot = {
+          kind: 'BATCH_IMPORT',
+          target: 'products',
+          fileName: safeRef,
+          warehouseId,
+          updateExisting,
+          rowCount: validRows.length,
+          createCount: productPreview.createCount,
+          updateCount: productPreview.updateCount,
+          skipCount: productPreview.skipCount,
+          rows: validRows as unknown as Record<string, unknown>[],
+          original: { existingCount: products.length },
+          requested: {
+            createCount: productPreview.createCount,
+            updateCount: productPreview.updateCount,
+            skipCount: productPreview.skipCount,
+          },
+        };
+        const fullJson = JSON.stringify(snapshot);
+        const allowQueue = fullJson.length <= MAX_APPROVAL_PAYLOAD_LEN;
+        const pinSummarySnapshot: BatchImportPayloadSnapshot = {
+          ...snapshot,
+          truncatedForPinOnly: !allowQueue,
+          rows: [],
+        };
+        const pinSummaryJson = JSON.stringify(pinSummarySnapshot);
+        const payloadJson = allowQueue ? fullJson : pinSummaryJson;
+        const diffRows = buildApprovalDiffRows(
+          { payloadJson } as ApprovalRequest,
+          store.currency,
+        );
+        setPendingBatchApproval({
+          target: 'products',
+          entityId,
+          entityRef: safeRef,
+          summary: `Batch products import: +${productPreview.createCount} new, ${productPreview.updateCount} update (${safeRef})`.slice(0, 300),
+          payloadJson,
+          pinSummaryPayloadJson: pinSummaryJson,
+          reasons: approvalEval.reasons,
+          severity: approvalEval.severity,
+          diffRows,
+          allowQueue,
+          rows: validRows as unknown as Record<string, unknown>[],
+          productRows: validRows,
+          rowCount: validRows.length,
+          createCount: productPreview.createCount,
+          updateCount: productPreview.updateCount,
+          skipCount: productPreview.skipCount,
+        });
+        return;
+      }
+
       const willOverwrite = updateExisting && productPreview.updateCount > 0;
       const check = await confirmAction({
         severity: willOverwrite ? 'critical' : 'warning',
@@ -521,25 +667,108 @@ export function ImportExportView({
 
       setImporting(true);
       try {
-        const res = await batchImportProducts({
-          storeId: store.id,
-          rows: validRows,
-          existingProducts: products,
-          categories,
-          warehouseId,
-          updateExisting,
-        });
+        const res = await runDirectBatchImport({ target: 'products', productRows: validRows });
         setImportResult(
           `Batch import complete: ${res.created} created, ${res.updated} updated, ${res.skipped} skipped.`,
         );
-        setParsedRows([]);
-        setHeaders([]);
-        setFileName('');
+        resetParsedImport();
       } catch {
         setImportError('Import failed. Please verify values and try again.');
       } finally {
         setImporting(false);
       }
+      return;
+    }
+
+    const mappedCustomers =
+      importTarget === 'customers'
+        ? parsedRows.map((r) => ({
+            name: col(['name', 'customername'], r),
+            phone: col(['phone', 'tel', 'mobile'], r),
+            address: col(['address'], r),
+            tier: col(['tier', 'type'], r).toLowerCase(),
+          }))
+        : undefined;
+    const mappedSuppliers =
+      importTarget === 'suppliers'
+        ? parsedRows.map((r) => ({
+            name: col(['name', 'suppliername', 'company'], r),
+            contactName: col(['contactname', 'contact'], r),
+            phone: col(['phone', 'tel', 'mobile'], r),
+            address: col(['address'], r),
+          }))
+        : undefined;
+    const dirRows = mappedCustomers ?? mappedSuppliers ?? [];
+    const existingCount = importTarget === 'customers' ? customers.length : suppliers.length;
+    const existingNames = new Set(
+      (importTarget === 'customers' ? customers : suppliers).map((x) => x.name.toLowerCase()),
+    );
+    let createCount = 0;
+    let skipCount = 0;
+    for (const r of dirRows) {
+      const key = r.name.trim().toLowerCase();
+      if (!key || existingNames.has(key)) {
+        skipCount += 1;
+      } else {
+        existingNames.add(key);
+        createCount += 1;
+      }
+    }
+
+    const dirEval = evaluateBatchImportApproval(policy, {
+      target: importTarget,
+      rowCount: dirRows.length,
+      updateCount: 0,
+      updateExisting: false,
+    });
+
+    if (dirEval.requiresApproval) {
+      const snapshot: BatchImportPayloadSnapshot = {
+        kind: 'BATCH_IMPORT',
+        target: importTarget,
+        fileName: safeRef,
+        warehouseId,
+        updateExisting: false,
+        rowCount: dirRows.length,
+        createCount,
+        updateCount: 0,
+        skipCount,
+        rows: dirRows as unknown as Record<string, unknown>[],
+        original: { existingCount },
+        requested: { createCount, updateCount: 0, skipCount },
+      };
+      const fullJson = JSON.stringify(snapshot);
+      const allowQueue = fullJson.length <= MAX_APPROVAL_PAYLOAD_LEN;
+      const pinSummarySnapshot: BatchImportPayloadSnapshot = {
+        ...snapshot,
+        truncatedForPinOnly: !allowQueue,
+        rows: [],
+      };
+      const pinSummaryJson = JSON.stringify(pinSummarySnapshot);
+      const payloadJson = allowQueue ? fullJson : pinSummaryJson;
+      const diffRows = buildApprovalDiffRows(
+        { payloadJson } as ApprovalRequest,
+        store.currency,
+      );
+      setPendingBatchApproval({
+        target: importTarget,
+        entityId,
+        entityRef: safeRef,
+        summary: `Batch ${importTarget} import: +${createCount} new, ${skipCount} skip (${safeRef})`.slice(0, 300),
+        payloadJson,
+        pinSummaryPayloadJson: pinSummaryJson,
+        reasons: dirEval.reasons,
+        severity: dirEval.severity,
+        diffRows,
+        allowQueue,
+        rows: dirRows as unknown as Record<string, unknown>[],
+        customerRows: mappedCustomers,
+        supplierRows: mappedSuppliers,
+        rowCount: dirRows.length,
+        createCount,
+        updateCount: 0,
+        skipCount,
+      });
       return;
     }
 
@@ -557,30 +786,16 @@ export function ImportExportView({
     if (!dirCheck.confirmed) return;
 
     setImporting(true);
-    const col = getHeaderMap(headers);
     try {
-      if (importTarget === 'customers') {
-        const mapped = parsedRows.map((r) => ({
-          name: col(['name', 'customername'], r),
-          phone: col(['phone', 'tel', 'mobile'], r),
-          address: col(['address'], r),
-          tier: col(['tier', 'type'], r).toLowerCase(),
-        }));
-        const res = await batchImportCustomers(store.id, mapped, customers);
-        setImportResult(`Customers imported: ${res.created} created, ${res.skipped} skipped.`);
-      } else {
-        const mapped = parsedRows.map((r) => ({
-          name: col(['name', 'suppliername', 'company'], r),
-          contactName: col(['contactname', 'contact'], r),
-          phone: col(['phone', 'tel', 'mobile'], r),
-          address: col(['address'], r),
-        }));
-        const res = await batchImportSuppliers(store.id, mapped, suppliers);
-        setImportResult(`Suppliers imported: ${res.created} created, ${res.skipped} skipped.`);
-      }
-      setParsedRows([]);
-      setHeaders([]);
-      setFileName('');
+      const res = await runDirectBatchImport({
+        target: importTarget,
+        customerRows: mappedCustomers,
+        supplierRows: mappedSuppliers,
+      });
+      setImportResult(
+        `${importTarget === 'customers' ? 'Customers' : 'Suppliers'} imported: ${res.created} created, ${res.skipped} skipped.`,
+      );
+      resetParsedImport();
     } catch {
       setImportError('Import failed. Please verify your file columns and try again.');
     } finally {
@@ -922,9 +1137,24 @@ export function ImportExportView({
             </div>
           )}
           {importResult && (
-            <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-              <span>{importResult}</span>
+            <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {importQueued ? (
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                )}
+                <span>{importResult}</span>
+              </div>
+              {importQueued && onOpenApprovals && (
+                <button
+                  type="button"
+                  onClick={onOpenApprovals}
+                  className="px-2.5 py-1 text-[11px] font-medium bg-emerald-700 hover:bg-emerald-800 text-white rounded-md cursor-pointer"
+                >
+                  Open Approvals Queue
+                </button>
+              )}
             </div>
           )}
 
@@ -1401,6 +1631,72 @@ export function ImportExportView({
           )}
         </div>
       </div>
+
+      {pendingBatchApproval && (
+        <ApprovalPinModal
+          store={store}
+          members={members}
+          ownerEmail={ownerEmail}
+          maker={effectiveMaker}
+          branchId={warehouseId}
+          actionType="BATCH_IMPORT"
+          entityType="batch_import"
+          entityId={pendingBatchApproval.entityId}
+          entityRef={pendingBatchApproval.entityRef}
+          summary={pendingBatchApproval.summary}
+          payloadJson={pendingBatchApproval.payloadJson}
+          reasons={pendingBatchApproval.reasons}
+          severity={pendingBatchApproval.severity}
+          diffRows={pendingBatchApproval.diffRows}
+          allowInlinePin={true}
+          allowQueue={pendingBatchApproval.allowQueue}
+          onApprovedByPin={async (checker, reason, checkerNote) => {
+            const pending = pendingBatchApproval;
+            setImporting(true);
+            try {
+              const res = await runDirectBatchImport({
+                target: pending.target,
+                productRows: pending.productRows,
+                customerRows: pending.customerRows,
+                supplierRows: pending.supplierRows,
+              });
+              await recordInlinePinApproval({
+                store,
+                branchId: warehouseId,
+                actionType: 'BATCH_IMPORT',
+                entityType: 'batch_import',
+                entityId: pending.entityId,
+                entityRef: pending.entityRef,
+                summary: pending.summary,
+                payloadJson: pending.pinSummaryPayloadJson,
+                reason,
+                maker: effectiveMaker,
+                checker,
+                checkerNote,
+                markExecuted: true,
+              });
+              setImportQueued(false);
+              setImportResult(
+                pending.target === 'products'
+                  ? `Approved by ${checker.name} · Batch import complete: ${res.created} created, ${res.updated} updated, ${res.skipped} skipped.`
+                  : `Approved by ${checker.name} · ${pending.target === 'customers' ? 'Customers' : 'Suppliers'} imported: ${res.created} created, ${res.skipped} skipped.`,
+              );
+              resetParsedImport();
+              setPendingBatchApproval(null);
+            } finally {
+              setImporting(false);
+            }
+          }}
+          onSubmittedToQueue={async () => {
+            setImportQueued(true);
+            setImportResult(
+              `Batch ${pendingBatchApproval.target} import (${pendingBatchApproval.rowCount} rows) submitted to Maker-Checker Approvals Queue.`,
+            );
+            resetParsedImport();
+          }}
+          onClose={() => setPendingBatchApproval(null)}
+        />
+      )}
     </div>
   );
 }

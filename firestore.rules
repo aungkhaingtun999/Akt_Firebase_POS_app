@@ -633,12 +633,12 @@ service cloud.firestore {
         && data.ownerId == storeId
         && data.tenantId == storeId
         && isValidId(data.branchId)
-        && data.actionType in ['VOID', 'DISCOUNT', 'STOCK_ADJUSTMENT', 'PRICE_OVERRIDE', 'SUPPLIER_PAYMENT']
-        && data.entityType in ['sale', 'cart', 'inventory', 'product', 'supplier_payment']
+        && data.actionType in ['VOID', 'DISCOUNT', 'STOCK_ADJUSTMENT', 'PRICE_OVERRIDE', 'SUPPLIER_PAYMENT', 'BATCH_IMPORT']
+        && data.entityType in ['sale', 'cart', 'inventory', 'product', 'supplier_payment', 'batch_import']
         && isValidId(data.entityId)
         && optStr(data, 'entityRef', 80)
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
-        && data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 8000
+        && data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 60000
         && data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 400
         && data.status in ['PENDING', 'APPROVED', 'REJECTED', 'EXPIRED', 'CANCELLED']
         && data.approvalMode in ['queue', 'pin']

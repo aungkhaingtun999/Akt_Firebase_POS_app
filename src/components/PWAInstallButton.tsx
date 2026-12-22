@@ -66,7 +66,7 @@ export function PWAInstallButton() {
   return null;
 }
 
-export function OfflineIndicator() {
+export function OfflineIndicator({ variant = 'header' }: { variant?: 'header' | 'mobile-banner' }) {
   const isOnline = useOnlineStatus();
   const [syncState, setSyncState] = useState(() => syncManager.getState());
 
@@ -75,22 +75,39 @@ export function OfflineIndicator() {
   const offline = !isOnline || syncState.manualOffline;
   if (!offline && syncState.pendingCount === 0) return null;
 
+  const label = offline
+    ? syncState.pendingCount > 0
+      ? `Offline · ${syncState.pendingCount} queued to sync`
+      : syncState.manualOffline
+        ? 'Offline (manual) · saved locally'
+        : 'Offline · saved locally'
+    : `Syncing ${syncState.pendingCount} pending change${syncState.pendingCount === 1 ? '' : 's'}...`;
+
+  if (variant === 'mobile-banner') {
+    return (
+      <div
+        className={`md:hidden mb-3 inline-flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[11px] font-medium text-white ${
+          offline ? 'bg-amber-600' : 'bg-teal-700'
+        }`}
+      >
+        <WifiOff className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate">{label}</span>
+      </div>
+    );
+  }
+
   return (
     <div
-      className={`fixed bottom-4 left-4 z-50 inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium text-white shadow-sm ${
-        offline ? 'bg-amber-600' : 'bg-teal-700'
+      title={label}
+      className={`hidden md:inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 ${
+        offline
+          ? 'bg-amber-50 text-amber-800 border border-amber-200'
+          : 'bg-teal-50 text-teal-800 border border-teal-200'
       }`}
     >
-      <WifiOff className="w-3.5 h-3.5 shrink-0" />
-      <span>
-        {offline
-          ? syncState.pendingCount > 0
-            ? `Offline mode — ${syncState.pendingCount} queued to sync`
-            : syncState.manualOffline
-              ? 'Offline mode (manual) — saved locally'
-              : 'Offline mode — saved locally on this device'
-          : `Reconnected — syncing ${syncState.pendingCount} pending change${syncState.pendingCount === 1 ? '' : 's'}...`}
-      </span>
+      <WifiOff className="w-3 h-3 shrink-0" />
+      <span>{label}</span>
     </div>
   );
 }
+

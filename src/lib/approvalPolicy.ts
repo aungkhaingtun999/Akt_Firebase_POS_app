@@ -14,6 +14,8 @@ import type {
   StoreMember,
 } from '../types/erp';
 
+export const MAX_APPROVAL_PAYLOAD_LEN = 60000;
+
 export const DEFAULT_APPROVAL_POLICY: ApprovalPolicy = {
   enabled: true,
   discountAutoApprovePct: 5,
@@ -23,6 +25,7 @@ export const DEFAULT_APPROVAL_POLICY: ApprovalPolicy = {
   voidAlwaysRequiresApproval: true,
   belowCostAlwaysRequiresApproval: true,
   wholesaleOverrideRequiresApproval: true,
+  batchImportRequiresApproval: true,
   wholesaleMoqMinQty: 5,
   requestTtlHours: 24,
   branchOverrides: {},
@@ -66,6 +69,9 @@ export function resolveApprovalPolicy(
     wholesaleOverrideRequiresApproval:
       storePolicy?.wholesaleOverrideRequiresApproval ??
       DEFAULT_APPROVAL_POLICY.wholesaleOverrideRequiresApproval,
+    batchImportRequiresApproval:
+      storePolicy?.batchImportRequiresApproval ??
+      DEFAULT_APPROVAL_POLICY.batchImportRequiresApproval,
     wholesaleMoqMinQty: clampNum(
       storePolicy?.wholesaleMoqMinQty,
       1,
@@ -105,6 +111,9 @@ export function resolveApprovalPolicy(
         : {}),
       ...(typeof ov.wholesaleOverrideRequiresApproval === 'boolean'
         ? { wholesaleOverrideRequiresApproval: ov.wholesaleOverrideRequiresApproval }
+        : {}),
+      ...(typeof ov.batchImportRequiresApproval === 'boolean'
+        ? { batchImportRequiresApproval: ov.batchImportRequiresApproval }
         : {}),
       ...(typeof ov.wholesaleMoqMinQty === 'number'
         ? { wholesaleMoqMinQty: clampNum(ov.wholesaleMoqMinQty, 1, 10000, base.wholesaleMoqMinQty) }
@@ -265,6 +274,37 @@ export function evaluateSupplierPaymentApproval(
     actionType: 'SUPPLIER_PAYMENT',
     reasons,
     severity: cashFromDrawer > threshold || totalAmount > threshold * 2 ? 'critical' : 'warning',
+  };
+}
+
+export function evaluateBatchImportApproval(
+  policy: ApprovalThresholdConfig,
+  params: {
+    target: 'products' | 'customers' | 'suppliers';
+    rowCount: number;
+    updateCount?: number;
+    updateExisting?: boolean;
+  },
+): PolicyEvaluationResult {
+  if (!policy.enabled || policy.batchImportRequiresApproval === false) {
+    return {
+      requiresApproval: false,
+      actionType: 'BATCH_IMPORT',
+      reasons: [],
+      severity: 'warning',
+    };
+  }
+  const willOverwrite = Boolean(params.updateExisting && (params.updateCount ?? 0) > 0);
+  const reasons = [
+    willOverwrite
+      ? `Batch ${params.target} import will overwrite ${params.updateCount} existing record(s) and add new rows.`
+      : `Batch ${params.target} import (${params.rowCount} row(s)) requires Maker-Checker approval before modifying catalog/directory.`,
+  ];
+  return {
+    requiresApproval: true,
+    actionType: 'BATCH_IMPORT',
+    reasons,
+    severity: willOverwrite ? 'critical' : 'warning',
   };
 }
 
@@ -474,12 +514,35 @@ export interface SupplierPaymentPayloadSnapshot {
   };
 }
 
+export interface BatchImportPayloadSnapshot {
+  kind: 'BATCH_IMPORT';
+  target: 'products' | 'customers' | 'suppliers';
+  fileName: string;
+  warehouseId: string;
+  updateExisting: boolean;
+  rowCount: number;
+  createCount: number;
+  updateCount: number;
+  skipCount: number;
+  truncatedForPinOnly?: boolean;
+  rows: Record<string, unknown>[];
+  original: {
+    existingCount: number;
+  };
+  requested: {
+    createCount: number;
+    updateCount: number;
+    skipCount: number;
+  };
+}
+
 export type ApprovalPayloadSnapshot =
   | VoidPayloadSnapshot
   | StockAdjustPayloadSnapshot
   | DiscountPayloadSnapshot
   | PriceOverridePayloadSnapshot
-  | SupplierPaymentPayloadSnapshot;
+  | SupplierPaymentPayloadSnapshot
+  | BatchImportPayloadSnapshot;
 
 export function buildVoidPayloadSnapshot(sale: Sale, restock: boolean): VoidPayloadSnapshot {
   return {
@@ -688,6 +751,48 @@ export function buildApprovalDiffRows(
         highlight: 'neutral',
       },
     ];
+    return rows;
+  }
+
+  if (payload.kind === 'BATCH_IMPORT') {
+    const label =
+      payload.target === 'products'
+        ? 'Products'
+        : payload.target === 'customers'
+          ? 'Customers'
+          : 'Suppliers';
+    const nextTotal = payload.original.existingCount + payload.requested.createCount;
+    const rows: DiffRow[] = [
+      {
+        label: `${label} Total`,
+        before: `${payload.original.existingCount.toLocaleString()} existing`,
+        after: `~${nextTotal.toLocaleString()} (+${payload.requested.createCount})`,
+        highlight: payload.requested.updateCount > 0 ? 'danger' : 'warning',
+      },
+      {
+        label: 'Update / Overwrite',
+        before: payload.updateExisting ? 'Overwrite enabled' : 'Skip existing',
+        after:
+          payload.requested.updateCount > 0
+            ? `${payload.requested.updateCount} record(s) overwritten`
+            : '0 overwritten',
+        highlight: payload.requested.updateCount > 0 ? 'danger' : 'neutral',
+      },
+      {
+        label: 'Batch Rows',
+        before: payload.fileName || 'Uploaded file',
+        after: `${payload.rowCount} valid (${payload.requested.skipCount} skipped)`,
+        highlight: 'neutral',
+      },
+    ];
+    if (payload.truncatedForPinOnly) {
+      rows.push({
+        label: 'Execution Mode',
+        before: 'Large file (>60 KB)',
+        after: 'Inline Manager PIN Override',
+        highlight: 'warning',
+      });
+    }
     return rows;
   }
 

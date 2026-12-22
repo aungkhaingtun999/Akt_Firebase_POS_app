@@ -35,6 +35,8 @@ import type {
   ApprovalRequest,
   ApprovalStatus,
   ApprovalThresholdConfig,
+  Category,
+  Customer,
   EffectiveRole,
   FifoLot,
   Product,
@@ -49,6 +51,8 @@ interface ApprovalsViewProps {
   warehouses: Warehouse[];
   sales: Sale[];
   products: Product[];
+  categories?: Category[];
+  customers?: Customer[];
   suppliers?: Supplier[];
   fifoLots: FifoLot[];
   requests: ApprovalRequest[];
@@ -65,6 +69,7 @@ const ACTION_BADGE: Record<ApprovalActionType, { label: string; cls: string }> =
   STOCK_ADJUSTMENT: { label: 'Stock Adj', cls: 'bg-orange-50 text-orange-800 border-orange-200' },
   PRICE_OVERRIDE: { label: 'Price Override', cls: 'bg-purple-50 text-purple-800 border-purple-200' },
   SUPPLIER_PAYMENT: { label: 'Supplier Pay', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
+  BATCH_IMPORT: { label: 'Batch Import', cls: 'bg-sky-50 text-sky-800 border-sky-200' },
 };
 
 const STATUS_BADGE: Record<ApprovalStatus, string> = {
@@ -116,6 +121,10 @@ function getStaleReason(
     }
   }
 
+  if (payload.kind === 'BATCH_IMPORT' && payload.truncatedForPinOnly) {
+    return 'Large file payload (>60 KB) is summary-only and must be executed via Manager PIN Override.';
+  }
+
   return null;
 }
 
@@ -133,6 +142,8 @@ export function ApprovalsView({
   warehouses,
   sales,
   products,
+  categories = [],
+  customers = [],
   suppliers = [],
   fifoLots,
   requests,
@@ -195,6 +206,10 @@ export function ApprovalsView({
         approvalMode: 'queue',
         fifoLots,
         stockMethod: store.stockMethod ?? 'FIFO',
+        products,
+        categories,
+        customers,
+        suppliers,
       });
       setFeedback({
         type: 'ok',
@@ -426,6 +441,7 @@ export function ApprovalsView({
             <option value="STOCK_ADJUSTMENT">Stock Adjustment</option>
             <option value="PRICE_OVERRIDE">Price Override</option>
             <option value="SUPPLIER_PAYMENT">Supplier Payment</option>
+            <option value="BATCH_IMPORT">Batch Import</option>
           </select>
         )}
       </div>
@@ -900,6 +916,23 @@ export function ApprovalsView({
                   <span className="font-semibold text-slate-900 block">Wholesale / MOQ Mismatch</span>
                   <span className="text-[11px] text-slate-500">
                     Require approval when walk-in buys wholesale below MOQ
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2.5 p-3 border border-slate-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={activeConfig.batchImportRequiresApproval !== false}
+                  disabled={!isOwnerOrAdmin || readOnly}
+                  onChange={(e) =>
+                    updatePolicyField('batchImportRequiresApproval', e.target.checked)
+                  }
+                  className="mt-0.5"
+                />
+                <span>
+                  <span className="font-semibold text-slate-900 block">Batch Import (CSV/Excel)</span>
+                  <span className="text-[11px] text-slate-500">
+                    Require Checker approval before importing products, customers, or suppliers
                   </span>
                 </span>
               </label>

@@ -222,6 +222,63 @@ export function ProductsView({
         });
         if (!check.confirmed) return;
       }
+    } else {
+      const risks: string[] = [];
+      let severity: 'warning' | 'critical' = 'warning';
+      if (form.retailPrice <= 0) {
+        risks.push(lang === 'my' ? 'လက်လီဈေး 0 ဖြစ်နေပါသည်' : 'Retail price is 0');
+        severity = 'critical';
+      } else if (form.lastCost >= form.retailPrice) {
+        risks.push(
+          lang === 'my'
+            ? 'ဝယ်ဈေးသည် လက်လီဈေးထက် ကြီးနေ/တူနေပါသည် (အမြတ်မရှိ)'
+            : 'Cost is equal to or higher than retail price (no margin)',
+        );
+        severity = 'critical';
+      }
+      if (form.wholesalePrice > 0 && form.retailPrice > 0 && form.wholesalePrice > form.retailPrice) {
+        risks.push(
+          lang === 'my'
+            ? 'လက်ကားဈေးသည် လက်လီဈေးထက် ကြီးနေပါသည်'
+            : 'Wholesale price is higher than retail price',
+        );
+        severity = 'critical';
+      }
+      if (form.initialStock <= 0) {
+        risks.push(lang === 'my' ? 'စတော့အရေအတွက် 0 ဖြစ်နေပါသည်' : 'Opening stock is 0');
+      }
+      const summaryLines = [
+        `SKU: ${form.sku.trim()}`,
+        `cost: ${formatMoney(form.lastCost, store.currency)}`,
+        `retail: ${formatMoney(form.retailPrice, store.currency)}`,
+        `wholesale: ${formatMoney(form.wholesalePrice, store.currency)}`,
+        `stock: ${form.initialStock}`,
+      ];
+      const description =
+        risks.length > 0
+          ? `${risks.join(' · ')}. ${
+              lang === 'my'
+                ? 'ဤပစ္စည်းအသစ်ကို သိမ်းဆည်းမည်မှာ သေချာပါသလား?'
+                : 'Please double-check before saving this new product.'
+            }`
+          : lang === 'my'
+            ? 'ပစ္စည်းအသစ်၏ SKU၊ ဝယ်ဈေး၊ ရောင်းဈေးနှင့် စတော့အရေအတွက် မှန်ကန်ကြောင်း စစ်ဆေးပြီးမှ သိမ်းဆည်းပါ။'
+            : 'Please verify SKU, cost, selling prices, and opening stock before adding this new product.';
+      const check = await confirmAction({
+        severity,
+        title:
+          lang === 'my'
+            ? `ပစ္စည်းအသစ် သိမ်းမည်: ${form.name.trim()}`
+            : `Save New Product: ${form.name.trim()}`,
+        description,
+        target: `${form.name.trim()} (${form.sku.trim()})`,
+        action: 'CREATE_PRODUCT',
+        entity: 'product',
+        storeId: store.id,
+        beforeAfter: summaryLines.join(' | '),
+        confirmLabel: lang === 'my' ? 'သိမ်းဆည်းမည်' : 'Confirm & Save Product',
+      });
+      if (!check.confirmed) return;
     }
     setSaving(true);
     try {

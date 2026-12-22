@@ -1216,6 +1216,7 @@ function NexoraWorkspace() {
             <h1 className="text-base font-semibold text-slate-900 truncate whitespace-nowrap">
               {routeTitle[route]}
             </h1>
+            <OfflineIndicator variant="header" />
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -1271,6 +1272,7 @@ function NexoraWorkspace() {
         </header>
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
+          <OfflineIndicator variant="mobile-banner" />
           {!isPlatformAdmin && !isSyncAuthorized && (
             <div className="mb-4 px-4 py-3 bg-slate-100 border border-slate-300 text-slate-800 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2.5">
@@ -1455,6 +1457,8 @@ function NexoraWorkspace() {
               warehouses={warehouses}
               sales={sales}
               products={products}
+              categories={categories}
+              customers={customers}
               suppliers={suppliers}
               fifoLots={fifoLots}
               requests={approvalRequests}
@@ -1584,6 +1588,9 @@ function NexoraWorkspace() {
               shifts={shifts}
               members={members}
               license={storeLicense}
+              maker={currentMakerActor}
+              ownerEmail={accountRole === 'owner' ? user.email : null}
+              onOpenApprovals={() => navigate('approvals')}
             />
           )}
           {route === 'saas_admin' && isPlatformAdmin && (
@@ -1662,7 +1669,6 @@ function NexoraWorkspace() {
           }}
         />
       )}
-      <OfflineIndicator />
     </div>
     </CriticalActionProvider>
     </ReadOnlyProvider>
