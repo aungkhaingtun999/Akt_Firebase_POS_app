@@ -1219,7 +1219,8 @@ function NexoraWorkspace() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-                  <SyncStatusControl
+            <OfflineIndicator />
+            <SyncStatusControl
               lang={lang}
               onCheckAuthorization={handleCheckSyncAuthorization}
               onSyncComplete={() => {
@@ -1662,7 +1663,6 @@ function NexoraWorkspace() {
           }}
         />
       )}
-      <OfflineIndicator />
     </div>
     </CriticalActionProvider>
     </ReadOnlyProvider>
