@@ -5,6 +5,7 @@ import type {
   ApprovalPolicy,
   ApprovalRequest,
   ApprovalThresholdConfig,
+  CashFundingSource,
   CurrencyCode,
   EffectiveRole,
   PricingTier,
@@ -12,6 +13,7 @@ import type {
   Sale,
   StockAdjustmentCategory,
   StoreMember,
+  SupplierPaymentMethod,
 } from '../types/erp';
 
 export const MAX_APPROVAL_PAYLOAD_LEN = 60000;
@@ -26,6 +28,7 @@ export const DEFAULT_APPROVAL_POLICY: ApprovalPolicy = {
   belowCostAlwaysRequiresApproval: true,
   wholesaleOverrideRequiresApproval: true,
   batchImportRequiresApproval: true,
+  purchaseReceiveRequiresApproval: true,
   wholesaleMoqMinQty: 5,
   requestTtlHours: 24,
   branchOverrides: {},
@@ -72,6 +75,9 @@ export function resolveApprovalPolicy(
     batchImportRequiresApproval:
       storePolicy?.batchImportRequiresApproval ??
       DEFAULT_APPROVAL_POLICY.batchImportRequiresApproval,
+    purchaseReceiveRequiresApproval:
+      storePolicy?.purchaseReceiveRequiresApproval ??
+      DEFAULT_APPROVAL_POLICY.purchaseReceiveRequiresApproval,
     wholesaleMoqMinQty: clampNum(
       storePolicy?.wholesaleMoqMinQty,
       1,
@@ -114,6 +120,9 @@ export function resolveApprovalPolicy(
         : {}),
       ...(typeof ov.batchImportRequiresApproval === 'boolean'
         ? { batchImportRequiresApproval: ov.batchImportRequiresApproval }
+        : {}),
+      ...(typeof ov.purchaseReceiveRequiresApproval === 'boolean'
+        ? { purchaseReceiveRequiresApproval: ov.purchaseReceiveRequiresApproval }
         : {}),
       ...(typeof ov.wholesaleMoqMinQty === 'number'
         ? { wholesaleMoqMinQty: clampNum(ov.wholesaleMoqMinQty, 1, 10000, base.wholesaleMoqMinQty) }
@@ -305,6 +314,38 @@ export function evaluateBatchImportApproval(
     actionType: 'BATCH_IMPORT',
     reasons,
     severity: willOverwrite ? 'critical' : 'warning',
+  };
+}
+
+export function evaluatePurchaseReceiveApproval(
+  policy: ApprovalThresholdConfig,
+  params: {
+    total: number;
+    cashFromDrawer: number;
+    totalUnits: number;
+  },
+): PolicyEvaluationResult {
+  if (!policy.enabled || policy.purchaseReceiveRequiresApproval === false) {
+    return {
+      requiresApproval: false,
+      actionType: 'PURCHASE_RECEIVE',
+      reasons: [],
+      severity: 'warning',
+    };
+  }
+  const reasons: string[] = [
+    `Receiving ${params.totalUnits} unit(s) into stock (total ${Math.round(params.total).toLocaleString()}) requires Maker-Checker approval before creating GRN/AP/cost layers.`,
+  ];
+  if (params.cashFromDrawer > 0) {
+    reasons.push(
+      `Includes immediate POS cash drawer Pay Out of ${Math.round(params.cashFromDrawer).toLocaleString()}.`,
+    );
+  }
+  return {
+    requiresApproval: true,
+    actionType: 'PURCHASE_RECEIVE',
+    reasons,
+    severity: params.cashFromDrawer > 0 || params.total >= 500000 ? 'critical' : 'warning',
   };
 }
 
@@ -536,13 +577,54 @@ export interface BatchImportPayloadSnapshot {
   };
 }
 
+export interface PurchaseReceivePayloadSnapshot {
+  kind: 'PURCHASE_RECEIVE';
+  supplierId: string;
+  supplierName: string;
+  warehouseId: string;
+  warehouseName: string;
+  supplierInvoiceNo?: string;
+  dueDate?: string;
+  paidAmount: number;
+  paidMethod: SupplierPaymentMethod;
+  fundingSource: CashFundingSource;
+  cashFromDrawer: number;
+  shiftId?: string;
+  note?: string;
+  total: number;
+  totalUnits: number;
+  items: {
+    productId: string;
+    sku: string;
+    name: string;
+    qty: number;
+    unitCost: number;
+    lineTotal: number;
+    expectedStock: number;
+    batchNo?: string;
+    expiryDate?: string;
+  }[];
+  original: {
+    supplierBalance: number;
+    totalUnits: number;
+  };
+  requested: {
+    total: number;
+    paidAmount: number;
+    unpaidAddedToAp: number;
+    cashFromDrawer: number;
+    nextSupplierBalance: number;
+  };
+}
+
 export type ApprovalPayloadSnapshot =
   | VoidPayloadSnapshot
   | StockAdjustPayloadSnapshot
   | DiscountPayloadSnapshot
   | PriceOverridePayloadSnapshot
   | SupplierPaymentPayloadSnapshot
-  | BatchImportPayloadSnapshot;
+  | BatchImportPayloadSnapshot
+  | PurchaseReceivePayloadSnapshot;
 
 export function buildVoidPayloadSnapshot(sale: Sale, restock: boolean): VoidPayloadSnapshot {
   return {
@@ -791,6 +873,51 @@ export function buildApprovalDiffRows(
         before: 'Large file (>60 KB)',
         after: 'Inline Manager PIN Override',
         highlight: 'warning',
+      });
+    }
+    return rows;
+  }
+
+  if (payload.kind === 'PURCHASE_RECEIVE') {
+    const methodLabel =
+      payload.paidAmount > 0
+        ? `${payload.paidMethod.replace('_', ' ').toUpperCase()} (${payload.fundingSource})`
+        : '100% Credit (AP)';
+    const rows: DiffRow[] = [
+      {
+        label: 'PO / GRN Total',
+        before: formatMoney(0, currency),
+        after: formatMoney(payload.requested.total, currency),
+        highlight: payload.requested.cashFromDrawer > 0 ? 'danger' : 'warning',
+      },
+      {
+        label: 'Stock Received',
+        before: `${payload.items.length} line(s)`,
+        after: `+${payload.totalUnits.toLocaleString()} units (${payload.warehouseName})`,
+        highlight: 'warning',
+      },
+      {
+        label: 'Supplier Payable (AP)',
+        before: formatMoney(payload.original.supplierBalance, currency),
+        after: formatMoney(payload.requested.nextSupplierBalance, currency),
+        highlight: payload.requested.unpaidAddedToAp > 0 ? 'warning' : 'neutral',
+      },
+      {
+        label: 'POS Drawer Pay Out',
+        before: formatMoney(0, currency),
+        after:
+          payload.requested.cashFromDrawer > 0
+            ? `-${formatMoney(payload.requested.cashFromDrawer, currency)}`
+            : `None (${methodLabel})`,
+        highlight: payload.requested.cashFromDrawer > 0 ? 'danger' : 'neutral',
+      },
+    ];
+    if (payload.supplierInvoiceNo || payload.dueDate) {
+      rows.push({
+        label: 'Invoice / Due Date',
+        before: payload.supplierInvoiceNo || 'No Inv #',
+        after: payload.dueDate || 'COD / No due date',
+        highlight: 'neutral',
       });
     }
     return rows;

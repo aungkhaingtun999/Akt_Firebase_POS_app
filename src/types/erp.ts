@@ -559,7 +559,8 @@ export type ApprovalActionType =
   | 'STOCK_ADJUSTMENT'
   | 'PRICE_OVERRIDE'
   | 'SUPPLIER_PAYMENT'
-  | 'BATCH_IMPORT';
+  | 'BATCH_IMPORT'
+  | 'PURCHASE_RECEIVE';
 
 export type ApprovalStatus =
   | 'PENDING'
@@ -576,7 +577,8 @@ export type ApprovalEntityType =
   | 'inventory'
   | 'product'
   | 'supplier_payment'
-  | 'batch_import';
+  | 'batch_import'
+  | 'purchase';
 
 export type StockAdjustmentCategory =
   | 'damage'
@@ -596,6 +598,7 @@ export interface ApprovalThresholdConfig {
   belowCostAlwaysRequiresApproval: boolean;
   wholesaleOverrideRequiresApproval: boolean;
   batchImportRequiresApproval?: boolean;
+  purchaseReceiveRequiresApproval?: boolean;
   wholesaleMoqMinQty: number;
   requestTtlHours: number;
 }

@@ -1772,6 +1772,11 @@ function NexoraWorkspace() {
               warehouses={warehouses}
               products={products}
               shifts={shifts}
+              approvalRequests={approvalRequests}
+              members={members}
+              maker={currentMakerActor}
+              ownerEmail={accountRole === 'owner' ? user.email : null}
+              onOpenApprovals={() => navigate('approvals')}
             />
           )}
           {route === 'expenses' && effectivePermissions.expenses && (

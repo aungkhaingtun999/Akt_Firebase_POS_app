@@ -633,8 +633,8 @@ service cloud.firestore {
         && data.ownerId == storeId
         && data.tenantId == storeId
         && isValidId(data.branchId)
-        && data.actionType in ['VOID', 'DISCOUNT', 'STOCK_ADJUSTMENT', 'PRICE_OVERRIDE', 'SUPPLIER_PAYMENT', 'BATCH_IMPORT']
-        && data.entityType in ['sale', 'cart', 'inventory', 'product', 'supplier_payment', 'batch_import']
+        && data.actionType in ['VOID', 'DISCOUNT', 'STOCK_ADJUSTMENT', 'PRICE_OVERRIDE', 'SUPPLIER_PAYMENT', 'BATCH_IMPORT', 'PURCHASE_RECEIVE']
+        && data.entityType in ['sale', 'cart', 'inventory', 'product', 'supplier_payment', 'batch_import', 'purchase']
         && isValidId(data.entityId)
         && optStr(data, 'entityRef', 80)
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300

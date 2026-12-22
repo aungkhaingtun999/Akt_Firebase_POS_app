@@ -70,6 +70,7 @@ const ACTION_BADGE: Record<ApprovalActionType, { label: string; cls: string }> =
   PRICE_OVERRIDE: { label: 'Price Override', cls: 'bg-purple-50 text-purple-800 border-purple-200' },
   SUPPLIER_PAYMENT: { label: 'Supplier Pay', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
   BATCH_IMPORT: { label: 'Batch Import', cls: 'bg-sky-50 text-sky-800 border-sky-200' },
+  PURCHASE_RECEIVE: { label: 'Receive GRN', cls: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
 };
 
 const STATUS_BADGE: Record<ApprovalStatus, string> = {
@@ -123,6 +124,15 @@ function getStaleReason(
 
   if (payload.kind === 'BATCH_IMPORT' && payload.truncatedForPinOnly) {
     return 'Large file payload (>60 KB) is summary-only and must be executed via Manager PIN Override.';
+  }
+
+  if (payload.kind === 'PURCHASE_RECEIVE') {
+    const sup = suppliers.find((s) => s.id === payload.supplierId);
+    if (!sup) return `Supplier ${payload.supplierName} no longer exists.`;
+    const missingProd = payload.items.find((it) => !products.some((p) => p.id === it.productId));
+    if (missingProd) {
+      return `Product ${missingProd.sku} no longer exists.`;
+    }
   }
 
   return null;
@@ -442,6 +452,7 @@ export function ApprovalsView({
             <option value="PRICE_OVERRIDE">Price Override</option>
             <option value="SUPPLIER_PAYMENT">Supplier Payment</option>
             <option value="BATCH_IMPORT">Batch Import</option>
+            <option value="PURCHASE_RECEIVE">Purchase Receive (GRN)</option>
           </select>
         )}
       </div>
@@ -933,6 +944,23 @@ export function ApprovalsView({
                   <span className="font-semibold text-slate-900 block">Batch Import (CSV/Excel)</span>
                   <span className="text-[11px] text-slate-500">
                     Require Checker approval before importing products, customers, or suppliers
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2.5 p-3 border border-slate-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={activeConfig.purchaseReceiveRequiresApproval !== false}
+                  disabled={!isOwnerOrAdmin || readOnly}
+                  onChange={(e) =>
+                    updatePolicyField('purchaseReceiveRequiresApproval', e.target.checked)
+                  }
+                  className="mt-0.5"
+                />
+                <span>
+                  <span className="font-semibold text-slate-900 block">Receive into Stock (PO / GRN)</span>
+                  <span className="text-[11px] text-slate-500">
+                    Require Checker approval before creating GRN, FIFO/FEFO lots, AP, or drawer Pay Out
                   </span>
                 </span>
               </label>

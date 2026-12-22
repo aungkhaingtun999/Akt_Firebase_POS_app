@@ -1,7 +1,16 @@
 import { useMemo, useState } from 'react';
-import { AlertTriangle, Plus, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Clock, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
+import { ApprovalPinModal } from '../components/ApprovalPinModal';
+import {
+  MAX_APPROVAL_PAYLOAD_LEN,
+  buildApprovalDiffRows,
+  evaluatePurchaseReceiveApproval,
+  resolveApprovalPolicy,
+  type PurchaseReceivePayloadSnapshot,
+} from '../lib/approvalPolicy';
 import { formatMoney, todayIsoDate } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
+import { executeInlinePinPurchaseReceive } from '../services/approvalService';
 import { receivePurchase } from '../services/erpService';
 import {
   SUPPLIER_PAYMENT_METHOD_LABELS,
@@ -9,10 +18,13 @@ import {
   daysOverdue,
 } from '../services/supplierApService';
 import type {
+  ApprovalActor,
+  ApprovalRequest,
   CashFundingSource,
   Product,
   Purchase,
   Shift,
+  StoreMember,
   StoreSettings,
   Supplier,
   SupplierPaymentMethod,
@@ -26,6 +38,11 @@ interface PurchasesViewProps {
   warehouses: Warehouse[];
   products: Product[];
   shifts?: Shift[];
+  approvalRequests?: ApprovalRequest[];
+  members?: StoreMember[];
+  maker?: ApprovalActor;
+  ownerEmail?: string | null;
+  onOpenApprovals?: () => void;
 }
 
 const RECEIVE_METHODS: SupplierPaymentMethod[] = [
@@ -44,6 +61,11 @@ export function PurchasesView({
   warehouses,
   products,
   shifts = [],
+  approvalRequests = [],
+  members = [],
+  maker,
+  ownerEmail,
+  onOpenApprovals,
 }: PurchasesViewProps) {
   const readOnly = useReadOnly();
   const [showModal, setShowModal] = useState(false);
@@ -61,12 +83,40 @@ export function PurchasesView({
   const [fundingSource, setFundingSource] = useState<CashFundingSource>('SAFE');
   const [note, setNote] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ type: 'ok' | 'info'; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [pendingReceiveApproval, setPendingReceiveApproval] = useState<{
+    snapshot: PurchaseReceivePayloadSnapshot;
+    payloadJson: string;
+    reasons: string[];
+    severity: 'warning' | 'critical';
+    summary: string;
+    entityId: string;
+    entityRef?: string;
+    allowQueue: boolean;
+  } | null>(null);
 
   const activeShift = useMemo(
     () => shifts.find((s) => s.status === 'open') ?? null,
     [shifts],
   );
+
+  const pendingPurchaseApprovals = useMemo(
+    () =>
+      approvalRequests.filter(
+        (r) => r.status === 'PENDING' && r.actionType === 'PURCHASE_RECEIVE',
+      ),
+    [approvalRequests],
+  );
+
+  const effectivePolicy = useMemo(
+    () => resolveApprovalPolicy(store.approvalPolicy, warehouseId),
+    [store.approvalPolicy, warehouseId],
+  );
+  const requiresMakerChecker =
+    effectivePolicy.enabled &&
+    effectivePolicy.purchaseReceiveRequiresApproval !== false &&
+    Boolean(maker);
 
   const applySupplierDefaults = (sup: Supplier | undefined) => {
     const terms = sup?.paymentTermsDays ?? 0;
@@ -140,6 +190,81 @@ export function PurchasesView({
       );
 
     if (validItems.length === 0) return;
+
+    const totalUnits = validItems.reduce((acc, it) => acc + Math.max(1, Math.floor(it.qty)), 0);
+    const resolvedSource: CashFundingSource =
+      paidMethod === 'cash' ? (fundingSource === 'DRAWER' ? 'DRAWER' : 'SAFE') : 'BANK';
+    const cashFromDrawer =
+      resolvedPaid > 0 && paidMethod === 'cash' && resolvedSource === 'DRAWER'
+        ? Math.round(resolvedPaid)
+        : 0;
+
+    const evalRes = evaluatePurchaseReceiveApproval(effectivePolicy, {
+      total,
+      cashFromDrawer,
+      totalUnits,
+    });
+
+    if (evalRes.requiresApproval && maker) {
+      const unpaidAdded = Math.max(0, Math.round(total - resolvedPaid));
+      const snapshot: PurchaseReceivePayloadSnapshot = {
+        kind: 'PURCHASE_RECEIVE',
+        supplierId: supplier.id,
+        supplierName: supplier.name,
+        warehouseId: warehouse.id,
+        warehouseName: warehouse.name,
+        ...(supplierInvoiceNo.trim() ? { supplierInvoiceNo: supplierInvoiceNo.trim().slice(0, 64) } : {}),
+        ...(dueDate ? { dueDate } : {}),
+        paidAmount: Math.round(resolvedPaid),
+        paidMethod,
+        fundingSource: resolvedSource,
+        cashFromDrawer,
+        ...(cashFromDrawer > 0 && activeShift ? { shiftId: activeShift.id } : {}),
+        ...(note.trim() ? { note: note.trim().slice(0, 240) } : {}),
+        total: Math.round(total),
+        totalUnits,
+        items: validItems.map((it) => {
+          const q = Math.max(1, Math.floor(it.qty));
+          const c = Math.max(0, Number(it.unitCost) || 0);
+          return {
+            productId: it.product.id,
+            sku: it.product.sku,
+            name: it.product.name,
+            qty: q,
+            unitCost: c,
+            lineTotal: Math.round(q * c),
+            expectedStock: it.product.stock,
+            ...(it.batchNo ? { batchNo: it.batchNo.slice(0, 64) } : {}),
+            ...(it.expiryDate ? { expiryDate: it.expiryDate } : {}),
+          };
+        }),
+        original: {
+          supplierBalance: Number(supplier.balance) || 0,
+          totalUnits,
+        },
+        requested: {
+          total: Math.round(total),
+          paidAmount: Math.round(resolvedPaid),
+          unpaidAddedToAp: unpaidAdded,
+          cashFromDrawer,
+          nextSupplierBalance: (Number(supplier.balance) || 0) + unpaidAdded,
+        },
+      };
+      const payloadJson = JSON.stringify(snapshot);
+      const allowQueue = payloadJson.length <= MAX_APPROVAL_PAYLOAD_LEN;
+      setPendingReceiveApproval({
+        snapshot,
+        payloadJson,
+        reasons: evalRes.reasons,
+        severity: evalRes.severity,
+        summary: `Receive ${totalUnits} unit(s) from ${supplier.name} (${formatMoney(total, store.currency)})`,
+        entityId: supplier.id,
+        entityRef: supplierInvoiceNo.trim() || undefined,
+        allowQueue,
+      });
+      return;
+    }
+
     setSaving(true);
     try {
       await receivePurchase({
@@ -151,9 +276,13 @@ export function PurchasesView({
         supplierInvoiceNo: supplierInvoiceNo.trim() || undefined,
         dueDate: dueDate || undefined,
         paidMethod,
-        fundingSource: paidMethod === 'cash' ? fundingSource : 'BANK',
+        fundingSource: resolvedSource,
         activeShift,
         note,
+      });
+      setNotice({
+        type: 'ok',
+        text: `Received ${totalUnits} unit(s) from ${supplier.name} into ${store.stockMethod ?? 'FIFO'} stock.`,
       });
       setShowModal(false);
     } catch (err) {
@@ -183,6 +312,56 @@ export function PurchasesView({
           </button>
         )}
       </div>
+
+      {notice && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-4 py-3 text-xs border ${
+            notice.type === 'ok'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-sky-50 border-sky-200 text-sky-900'
+          }`}
+        >
+          <span>{notice.text}</span>
+          <div className="flex items-center gap-2">
+            {notice.type === 'info' && onOpenApprovals && (
+              <button
+                type="button"
+                onClick={onOpenApprovals}
+                className="px-2.5 py-1 text-[11px] font-medium bg-sky-700 text-white rounded hover:bg-sky-800 cursor-pointer"
+              >
+                Open Approvals
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="text-current opacity-60 hover:opacity-100 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pendingPurchaseApprovals.length > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 text-amber-700 shrink-0" />
+            <span>
+              <strong>{pendingPurchaseApprovals.length}</strong> pending Purchase Receive / GRN approval request(s) awaiting Checker review before stock is added.
+            </span>
+          </div>
+          {onOpenApprovals && (
+            <button
+              type="button"
+              onClick={onOpenApprovals}
+              className="px-3 py-1.5 text-xs font-medium text-white bg-amber-600 hover:bg-amber-700 rounded-lg whitespace-nowrap cursor-pointer"
+            >
+              Review in Approvals
+            </button>
+          )}
+        </div>
+      )}
 
       {!readOnly && (suppliers.length === 0 || products.length === 0) && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-800">
@@ -567,13 +746,95 @@ export function PurchasesView({
               <button
                 type="submit"
                 disabled={saving || lines.length === 0 || needsDrawerShift}
-                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
               >
-                {saving ? 'Receiving...' : `Receive into ${store.stockMethod ?? 'FIFO'} Stock`}
+                {requiresMakerChecker && <ShieldCheck className="w-3.5 h-3.5" />}
+                <span>
+                  {saving
+                    ? 'Receiving...'
+                    : requiresMakerChecker
+                      ? `Submit ${store.stockMethod ?? 'FIFO'} Receive for Approval`
+                      : `Receive into ${store.stockMethod ?? 'FIFO'} Stock`}
+                </span>
               </button>
             </div>
           </form>
         </div>
+      )}
+
+      {pendingReceiveApproval && maker && (
+        <ApprovalPinModal
+          store={store}
+          members={members}
+          ownerEmail={ownerEmail}
+          maker={maker}
+          branchId={pendingReceiveApproval.snapshot.warehouseId}
+          actionType="PURCHASE_RECEIVE"
+          entityType="purchase"
+          entityId={pendingReceiveApproval.entityId}
+          entityRef={pendingReceiveApproval.entityRef}
+          summary={pendingReceiveApproval.summary}
+          payloadJson={pendingReceiveApproval.payloadJson}
+          reasons={pendingReceiveApproval.reasons}
+          severity={pendingReceiveApproval.severity}
+          diffRows={buildApprovalDiffRows(
+            {
+              id: 'preview',
+              ownerId: store.id,
+              tenantId: store.id,
+              branchId: pendingReceiveApproval.snapshot.warehouseId,
+              actionType: 'PURCHASE_RECEIVE',
+              entityType: 'purchase',
+              entityId: pendingReceiveApproval.entityId,
+              summary: pendingReceiveApproval.summary,
+              payloadJson: pendingReceiveApproval.payloadJson,
+              reason: '',
+              status: 'PENDING',
+              approvalMode: 'queue',
+              makerUserId: maker.userId,
+              makerName: maker.name,
+              makerRole: maker.role,
+              idempotencyKey: 'preview_key',
+              createdAtMs: Date.now(),
+              expiresAtMs: Date.now() + 86400000,
+            },
+            store.currency,
+          )}
+          allowInlinePin={true}
+          allowQueue={pendingReceiveApproval.allowQueue}
+          onApprovedByPin={async (checker, reason, checkerNote) => {
+            const pending = pendingReceiveApproval;
+            setSaving(true);
+            try {
+              const res = await executeInlinePinPurchaseReceive({
+                store,
+                snapshot: pending.snapshot,
+                reason,
+                maker,
+                checker,
+                checkerNote,
+                payloadJson: pending.payloadJson,
+              });
+              setNotice({
+                type: 'ok',
+                text: `Approved by ${checker.name} · Received ${res.poNumber} (${res.grnNumber}) — ${pending.snapshot.totalUnits} unit(s) added to ${store.stockMethod ?? 'FIFO'} stock.`,
+              });
+              setPendingReceiveApproval(null);
+              setShowModal(false);
+            } finally {
+              setSaving(false);
+            }
+          }}
+          onSubmittedToQueue={async () => {
+            setNotice({
+              type: 'info',
+              text: `Purchase receive (${pendingReceiveApproval.snapshot.totalUnits} units from ${pendingReceiveApproval.snapshot.supplierName}) submitted to Maker-Checker Approvals Queue.`,
+            });
+            setPendingReceiveApproval(null);
+            setShowModal(false);
+          }}
+          onClose={() => setPendingReceiveApproval(null)}
+        />
       )}
     </div>
   );

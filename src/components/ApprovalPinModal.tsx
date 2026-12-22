@@ -58,6 +58,7 @@ const ACTION_LABELS: Record<ApprovalActionType, string> = {
   PRICE_OVERRIDE: 'Price Override',
   SUPPLIER_PAYMENT: 'Supplier Payment',
   BATCH_IMPORT: 'Batch Import',
+  PURCHASE_RECEIVE: 'Purchase Receive / GRN',
 };
 
 export function ApprovalPinModal({

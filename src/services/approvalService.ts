@@ -23,9 +23,11 @@ import {
   parseApprovalPayload,
   resolveApprovalPolicy,
   type BatchImportPayloadSnapshot,
+  type PurchaseReceivePayloadSnapshot,
   type StockAdjustPayloadSnapshot,
   type VoidPayloadSnapshot,
 } from '../lib/approvalPolicy';
+import { generateDocCode, todayIsoDate } from '../lib/format';
 import { sortLotsByMethod } from '../lib/expiry';
 import { normalizeDateInput } from '../lib/expiry';
 import {
@@ -41,11 +43,15 @@ import type {
   ApprovalEntityType,
   ApprovalPolicy,
   ApprovalRequest,
+  CashFundingSource,
   Category,
   Customer,
   FifoLot,
   Product,
+  PurchaseItem,
+  PurchasePaymentStatus,
   Sale,
+  Shift,
   StockMethod,
   StoreMember,
   StoreSettings,
@@ -439,6 +445,16 @@ export async function approveAndExecuteRequest(params: {
           expectedBalance: parsed.expectedBalance,
           expectedCreditBalance: parsed.expectedCreditBalance,
         });
+      } else if (parsed.kind === 'PURCHASE_RECEIVE') {
+        await executePurchaseReceiveInTx(
+          tx,
+          store.id,
+          parsed,
+          checker,
+          noteClean,
+          nowMs,
+          freshReq.makerName,
+        );
       }
       // Note: DISCOUNT & PRICE_OVERRIDE targeting a POS cart are marked APPROVED
       // so the cashier can immediately resume and complete the sale with approvalRequestId attached.
@@ -465,7 +481,8 @@ export async function approveAndExecuteRequest(params: {
         parsed.kind === 'VOID' ||
         parsed.kind === 'STOCK_ADJUSTMENT' ||
         parsed.kind === 'SUPPLIER_PAYMENT' ||
-        parsed.kind === 'BATCH_IMPORT'
+        parsed.kind === 'BATCH_IMPORT' ||
+        parsed.kind === 'PURCHASE_RECEIVE'
       ) {
         updatePayload.executedAtMs = nowMs;
       }
@@ -505,7 +522,8 @@ export async function approveAndExecuteRequest(params: {
       msg.includes('Stale state') ||
       msg.includes('no longer exists') ||
       msg.includes('already ') ||
-      msg.includes('summary-only')
+      msg.includes('summary-only') ||
+      msg.includes('No open cash register shift')
     ) {
       throw error;
     }
@@ -776,6 +794,337 @@ async function executeStockAdjustInTx(
     ),
     createdAt: serverTimestamp(),
   });
+}
+
+async function executePurchaseReceiveInTx(
+  tx: Parameters<Parameters<typeof runTransaction>[1]>[0],
+  storeId: string,
+  snap: PurchaseReceivePayloadSnapshot,
+  checker: ApprovalActor,
+  checkerNote: string,
+  nowMs: number,
+  makerName: string,
+): Promise<{ poNumber: string; grnNumber: string; purchaseId: string }> {
+  // 1. Pre-read supplier, all products, and optional shift BEFORE any writes
+  const supplierRef = doc(subCol(storeId, 'suppliers'), snap.supplierId);
+  const supplierSnap = await tx.get(supplierRef);
+  if (!supplierSnap.exists()) {
+    throw new Error(`Stale state: Supplier "${snap.supplierName}" no longer exists.`);
+  }
+  const liveSupplier = supplierSnap.data() as Supplier;
+
+  const productRefs = snap.items.map((item) => ({
+    item,
+    ref: doc(subCol(storeId, 'products'), item.productId),
+  }));
+  const productSnaps = await Promise.all(productRefs.map((p) => tx.get(p.ref)));
+  for (let i = 0; i < productRefs.length; i++) {
+    if (!productSnaps[i].exists()) {
+      throw new Error(`Stale state: Product ${productRefs[i].item.sku} no longer exists.`);
+    }
+  }
+
+  const cashFromDrawer =
+    snap.paidAmount > 0 && snap.paidMethod === 'cash' && snap.fundingSource === 'DRAWER'
+      ? Math.round(snap.paidAmount)
+      : 0;
+  let shiftRef = null;
+  let liveShift: Shift | null = null;
+  if (cashFromDrawer > 0) {
+    if (!snap.shiftId) {
+      throw new Error('No open cash register shift found for POS Cash Drawer payout.');
+    }
+    shiftRef = doc(subCol(storeId, 'shifts'), snap.shiftId);
+    const sSnap = await tx.get(shiftRef);
+    if (!sSnap.exists()) {
+      throw new Error('No open cash register shift found (shift no longer exists).');
+    }
+    liveShift = sSnap.data() as Shift;
+    if (liveShift.status !== 'open') {
+      throw new Error('No open cash register shift found (the register shift has already been closed).');
+    }
+  }
+
+  // 2. Build PO/GRN numbers & execute atomic writes using live values
+  const poNumber = generateDocCode('PO');
+  const grnNumber = generateDocCode('GRN');
+  const poRef = doc(subCol(storeId, 'purchases'));
+  const purchaseDate = todayIsoDate();
+
+  let total = 0;
+  const poItems: PurchaseItem[] = [];
+
+  for (let i = 0; i < productRefs.length; i++) {
+    const { item, ref } = productRefs[i];
+    const liveProd = productSnaps[i].data() as Product;
+    const qty = Math.max(1, Math.floor(item.qty));
+    const unitCost = Math.max(0, Number(item.unitCost) || 0);
+    const lineTotal = Math.round(qty * unitCost);
+    const cleanExp = normalizeDateInput(item.expiryDate);
+    total += lineTotal;
+
+    poItems.push({
+      productId: item.productId,
+      sku: item.sku,
+      name: item.name,
+      qty,
+      unitCost,
+      lineTotal,
+    });
+
+    tx.update(ref, {
+      stock: (Number(liveProd.stock) || 0) + qty,
+      lastCost: unitCost,
+      updatedAt: serverTimestamp(),
+    });
+
+    const lotPayload: Record<string, unknown> = {
+      ownerId: storeId,
+      productId: item.productId,
+      warehouseId: snap.warehouseId,
+      sourceType: 'purchase',
+      sourceRef: poNumber,
+      unitCost,
+      qtyInitial: qty,
+      qtyRemaining: qty,
+      receivedAtMs: nowMs,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (item.batchNo?.trim()) lotPayload.batchNo = item.batchNo.trim().slice(0, 64);
+    if (cleanExp) lotPayload.expiryDate = cleanExp;
+    tx.set(doc(subCol(storeId, 'fifoLots')), lotPayload);
+
+    tx.set(doc(subCol(storeId, 'inventoryMovements')), {
+      ownerId: storeId,
+      productId: item.productId,
+      productName: item.name.slice(0, 140),
+      warehouseId: snap.warehouseId,
+      type: 'purchase',
+      qtyChange: qty,
+      unitCost,
+      refNo: poNumber,
+      note: (
+        cleanExp
+          ? `Received from ${liveSupplier.name} (Exp: ${cleanExp}) · Checker: ${checker.name}`
+          : `Received from ${liveSupplier.name} · Checker: ${checker.name}`
+      ).slice(0, 200),
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  const safePaid = Math.max(0, Math.min(total, Math.round(snap.paidAmount)));
+  const resolvedSource: CashFundingSource =
+    snap.paidMethod === 'cash'
+      ? snap.fundingSource === 'DRAWER'
+        ? 'DRAWER'
+        : 'SAFE'
+      : 'BANK';
+  const paymentStatus: PurchasePaymentStatus =
+    safePaid >= total ? 'paid' : safePaid > 0 ? 'partial' : 'credit';
+
+  let resolvedDueDate = normalizeDateInput(snap.dueDate);
+  if (!resolvedDueDate && (liveSupplier.paymentTermsDays || 0) > 0) {
+    const base = new Date(`${purchaseDate}T00:00:00`);
+    base.setDate(base.getDate() + (liveSupplier.paymentTermsDays || 0));
+    resolvedDueDate = `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, '0')}-${String(
+      base.getDate(),
+    ).padStart(2, '0')}`;
+  }
+
+  const poPayload: Record<string, unknown> = {
+    ownerId: storeId,
+    poNumber,
+    grnNumber,
+    supplierId: snap.supplierId,
+    supplierName: liveSupplier.name.slice(0, 120),
+    warehouseId: snap.warehouseId,
+    items: poItems,
+    total,
+    paidAmount: safePaid,
+    paymentStatus,
+    status: 'received',
+    purchaseDate,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (snap.supplierInvoiceNo?.trim()) poPayload.supplierInvoiceNo = snap.supplierInvoiceNo.trim().slice(0, 64);
+  if (resolvedDueDate) poPayload.dueDate = resolvedDueDate;
+  if (safePaid > 0) {
+    poPayload.paidMethod = snap.paidMethod;
+    poPayload.fundingSource = resolvedSource;
+  }
+  const combinedNote = snap.note?.trim() || checkerNote.trim();
+  if (combinedNote) poPayload.note = combinedNote.slice(0, 240);
+
+  tx.set(poRef, poPayload);
+
+  const unpaid = Math.max(0, total - safePaid);
+  tx.update(supplierRef, {
+    balance: (Number(liveSupplier.balance) || 0) + unpaid,
+    totalPurchased: (Number(liveSupplier.totalPurchased) || 0) + total,
+    updatedAt: serverTimestamp(),
+  });
+
+  if (safePaid > 0) {
+    const paymentNo = generateDocCode('SUPPAY');
+    const payRef = doc(subCol(storeId, 'supplierPayments'));
+    const actualDrawerCash =
+      snap.paidMethod === 'cash' && resolvedSource === 'DRAWER' ? safePaid : 0;
+    const payDoc: Record<string, unknown> = {
+      ownerId: storeId,
+      paymentNo,
+      supplierId: snap.supplierId,
+      supplierName: liveSupplier.name.slice(0, 120),
+      paymentDate: purchaseDate,
+      totalAmount: safePaid,
+      cashFromDrawer: actualDrawerCash,
+      creditNoteUsed: 0,
+      creditAdded: 0,
+      parts: [{ method: snap.paidMethod, amount: safePaid, fundingSource: resolvedSource }],
+      allocations: [{ purchaseId: poRef.id, poNumber, amount: safePaid }],
+      status: 'posted',
+      idempotencyKey: `SUPPAY_PO_${poNumber}_${nowMs}`.slice(0, 120),
+      note: `Initial payment on ${poNumber} (${grnNumber}) · Approved by ${checker.name}`.slice(0, 240),
+      createdAtMs: nowMs,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (actualDrawerCash > 0 && snap.shiftId) payDoc.shiftId = snap.shiftId;
+    if (checker.email?.trim()) payDoc.createdByEmail = checker.email.trim().slice(0, 120);
+    tx.set(payRef, payDoc);
+
+    if (actualDrawerCash > 0 && shiftRef && liveShift) {
+      const nextPayOut = Math.round((Number(liveShift.payOutSupplierCash) || 0) + actualDrawerCash);
+      const nextExpected = Math.max(
+        0,
+        Math.round(
+          (Number(liveShift.openingCash) || 0) +
+            (Number(liveShift.cashSalesTotal) || 0) +
+            (Number(liveShift.payInTotal) || 0) -
+            nextPayOut -
+            (Number(liveShift.payOutExpensesCash) || 0) -
+            (Number(liveShift.payOutOtherCash) || 0),
+        ),
+      );
+      tx.update(shiftRef, {
+        payOutSupplierCash: nextPayOut,
+        expectedCash: nextExpected,
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(doc(subCol(storeId, 'cashDrawerTransactions')), {
+        ownerId: storeId,
+        shiftId: snap.shiftId,
+        type: 'PAY_OUT_SUPPLIER',
+        direction: 'out',
+        amount: actualDrawerCash,
+        refNo: paymentNo,
+        supplierPaymentId: payRef.id,
+        note: `COD Purchase ${poNumber} — ${liveSupplier.name.slice(0, 80)}`.slice(0, 240),
+        actorEmail: (checker.email || auth.currentUser?.email || '').slice(0, 120),
+        createdAtMs: nowMs,
+        createdAt: serverTimestamp(),
+      });
+    }
+  }
+
+  tx.set(
+    doc(subCol(storeId, 'auditLogs')),
+    makeAudit(
+      storeId,
+      'PURCHASE',
+      'purchase',
+      `Received ${poNumber} (${grnNumber}) from ${liveSupplier.name} · Total ${total}, Paid ${safePaid}${unpaid > 0 ? ` (AP +${unpaid})` : ''} · Maker: ${makerName}, Checker: ${checker.name}`,
+      poNumber,
+      checker.email,
+    ),
+  );
+
+  return { poNumber, grnNumber, purchaseId: poRef.id };
+}
+
+/**
+ * Executes an inline PIN-approved Purchase Receive / GRN atomically inside a Firestore transaction
+ * and logs an immutable APPROVED ApprovalRequest with approvalMode: 'pin'.
+ */
+export async function executeInlinePinPurchaseReceive(params: {
+  store: StoreSettings;
+  snapshot: PurchaseReceivePayloadSnapshot;
+  reason: string;
+  maker: ApprovalActor;
+  checker: ApprovalActor;
+  checkerNote?: string;
+  payloadJson: string;
+}): Promise<{ poNumber: string; grnNumber: string; requestId: string }> {
+  const { store, snapshot, reason, maker, checker, checkerNote, payloadJson } = params;
+  if (!canActAsCheckerRole(checker.role)) {
+    throw new Error('Only Manager, Admin, or Owner can approve purchase receives.');
+  }
+  if (isSelfApproval(maker.userId, checker.userId)) {
+    throw new Error('Separation of Duties violation: Checker cannot equal Maker.');
+  }
+  const reqRef = doc(subCol(store.id, 'approvalRequests'));
+  const nowMs = Date.now();
+  const idempotencyKey = generateApprovalIdempotencyKey('PURCHASE_RECEIVE', snapshot.supplierId);
+  let result = { poNumber: '', grnNumber: '', purchaseId: '' };
+
+  await runTransaction(db, async (tx) => {
+    result = await executePurchaseReceiveInTx(
+      tx,
+      store.id,
+      snapshot,
+      checker,
+      checkerNote || reason,
+      nowMs,
+      maker.name,
+    );
+
+    const reqDoc: Record<string, unknown> = {
+      ownerId: store.id,
+      tenantId: store.id,
+      branchId: snapshot.warehouseId || 'wh_main',
+      actionType: 'PURCHASE_RECEIVE',
+      entityType: 'purchase',
+      entityId: result.purchaseId || snapshot.supplierId,
+      entityRef: result.poNumber.slice(0, 80),
+      summary: `Receive ${result.poNumber} (${snapshot.totalUnits} units) from ${snapshot.supplierName} (${snapshot.total.toLocaleString()} ${store.currency})`.slice(0, 300),
+      payloadJson,
+      reason: reason.trim().slice(0, 400),
+      status: 'APPROVED',
+      approvalMode: 'pin',
+      makerUserId: maker.userId,
+      makerName: maker.name.slice(0, 120),
+      makerRole: maker.role,
+      checkerUserId: checker.userId,
+      checkerName: checker.name.slice(0, 120),
+      checkerRole: checker.role,
+      idempotencyKey,
+      createdAtMs: nowMs,
+      decidedAtMs: nowMs,
+      executedAtMs: nowMs,
+      expiresAtMs: nowMs + 3600 * 1000,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (maker.email?.trim()) reqDoc.makerEmail = maker.email.trim().slice(0, 120);
+    if (checker.email?.trim()) reqDoc.checkerEmail = checker.email.trim().slice(0, 120);
+    if (checkerNote?.trim()) reqDoc.checkerNote = checkerNote.trim().slice(0, 400);
+
+    tx.set(reqRef, reqDoc);
+    tx.set(
+      doc(subCol(store.id, 'auditLogs')),
+      makeAudit(
+        store.id,
+        'APPROVAL_PIN_OVERRIDE',
+        'approval',
+        `[PURCHASE_RECEIVE] Inline PIN approved by ${checker.name} (${checker.role}) for ${maker.name}: ${result.poNumber} (${snapshot.totalUnits} units)`,
+        result.poNumber,
+        checker.email,
+      ),
+    );
+  });
+
+  return { poNumber: result.poNumber, grnNumber: result.grnNumber, requestId: reqRef.id };
 }
 
 /**
