@@ -158,7 +158,7 @@ service cloud.firestore {
     // Entity validation blueprints (ownerId must always equal parent storeId)
     function isValidStore(data, storeId) {
       return data.keys().hasAll(['ownerId', 'name', 'currency', 'taxRate', 'lowStockThreshold', 'sampleSeeded', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'adminPinHash', 'adminPinSalt', 'lockEnabled', 'approvalPolicy', 'sessionPolicy', 'sampleSeeded', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'adminPinHash', 'adminPinSalt', 'lockEnabled', 'approvalPolicy', 'sampleSeeded', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && optStr(data, 'nameMm', 160)
@@ -176,7 +176,6 @@ service cloud.firestore {
         && optStr(data, 'adminPinSalt', 64)
         && (!( 'lockEnabled' in data) || data.lockEnabled is bool)
         && (!( 'approvalPolicy' in data) || (data.approvalPolicy is map && data.approvalPolicy.size() <= 16))
-        && (!( 'sessionPolicy' in data) || (data.sessionPolicy is map && data.sessionPolicy.size() <= 16))
         && data.sampleSeeded is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -843,10 +842,10 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // Single active session lock (strictly isolated to own authenticated UID)
+    // Single active session lock (own UID or Platform Admin oversight/force-release)
     match /userSessions/{userUid} {
-      allow get: if isValidId(userUid) && isSignedIn() && request.auth.uid == userUid;
-      allow list: if false;
+      allow get: if isValidId(userUid) && isSignedIn() && (request.auth.uid == userUid || isPlatformAdmin());
+      allow list: if isPlatformAdmin();
       allow create: if isValidId(userUid)
         && isSignedIn()
         && request.auth.uid == userUid
@@ -860,7 +859,35 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
-      allow delete: if isValidId(userUid) && isSignedIn() && request.auth.uid == userUid;
+      allow delete: if isValidId(userUid) && isSignedIn() && (request.auth.uid == userUid || isPlatformAdmin());
+    }
+
+    function isValidPlatformSessionPolicy(data) {
+      return data.keys().hasAll(['singleSessionEnabled', 'blockMultipleTabs', 'allowForceTakeover', 'idleTimeoutMinutes', 'warningBeforeLogoutMinutes', 'staleReleaseMinutes', 'heartbeatIntervalMinutes', 'lockOnWarning', 'showActiveDeviceDetails', 'enforceForOwners', 'updatedAt'])
+        && data.keys().hasOnly(['singleSessionEnabled', 'blockMultipleTabs', 'allowForceTakeover', 'idleTimeoutMinutes', 'warningBeforeLogoutMinutes', 'staleReleaseMinutes', 'heartbeatIntervalMinutes', 'lockOnWarning', 'showActiveDeviceDetails', 'enforceForOwners', 'updatedByEmail', 'updatedAt'])
+        && data.singleSessionEnabled is bool
+        && data.blockMultipleTabs is bool
+        && data.allowForceTakeover is bool
+        && data.idleTimeoutMinutes is number && data.idleTimeoutMinutes >= 0 && data.idleTimeoutMinutes <= 480
+        && data.warningBeforeLogoutMinutes is number && data.warningBeforeLogoutMinutes >= 1 && data.warningBeforeLogoutMinutes <= 10
+        && data.staleReleaseMinutes is number && data.staleReleaseMinutes >= 10 && data.staleReleaseMinutes <= 480
+        && data.heartbeatIntervalMinutes is number && data.heartbeatIntervalMinutes >= 1 && data.heartbeatIntervalMinutes <= 15
+        && data.lockOnWarning is bool
+        && data.showActiveDeviceDetails is bool
+        && data.enforceForOwners is bool
+        && optStr(data, 'updatedByEmail', 120)
+        && data.updatedAt is timestamp;
+    }
+
+    // Global platform security rules (readable by all signed-in users, writable ONLY by POS App Owner)
+    match /platformSettings/{settingsId} {
+      allow get: if isValidId(settingsId) && isSignedIn();
+      allow list: if isPlatformAdmin();
+      allow create, update: if settingsId == 'sessionPolicy'
+        && isPlatformAdmin()
+        && isValidPlatformSessionPolicy(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
     }
 
     // Immutable Owner Governance & Critical Change Audit Trail

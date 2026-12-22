@@ -56,7 +56,6 @@ export interface StoreSettings {
   adminPinSalt?: string;
   lockEnabled?: boolean;
   approvalPolicy?: ApprovalPolicy;
-  sessionPolicy?: SessionSecurityPolicy;
   sampleSeeded: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;

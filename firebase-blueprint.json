@@ -20,7 +20,6 @@
         "adminPinSalt": { "type": "string", "maxLength": 64 },
         "lockEnabled": { "type": "boolean" },
         "approvalPolicy": { "type": "object" },
-        "sessionPolicy": { "type": "object" },
         "sampleSeeded": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -513,6 +512,26 @@
       },
       "required": ["userId", "sessionId", "deviceLabel", "deviceType", "loginAtMs", "lastActivityAtMs", "leaseExpiresAtMs", "idleTimeoutMinutes", "createdAt", "updatedAt"]
     },
+    "PlatformSessionPolicy": {
+      "title": "PlatformSessionPolicy",
+      "description": "Global SaaS-wide session security and inactivity auto-logout policy controlled exclusively by the POS App Owner (Platform Admin).",
+      "type": "object",
+      "properties": {
+        "singleSessionEnabled": { "type": "boolean" },
+        "blockMultipleTabs": { "type": "boolean" },
+        "allowForceTakeover": { "type": "boolean" },
+        "idleTimeoutMinutes": { "type": "number" },
+        "warningBeforeLogoutMinutes": { "type": "number" },
+        "staleReleaseMinutes": { "type": "number" },
+        "heartbeatIntervalMinutes": { "type": "number" },
+        "lockOnWarning": { "type": "boolean" },
+        "showActiveDeviceDetails": { "type": "boolean" },
+        "enforceForOwners": { "type": "boolean" },
+        "updatedByEmail": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["singleSessionEnabled", "blockMultipleTabs", "allowForceTakeover", "idleTimeoutMinutes", "warningBeforeLogoutMinutes", "staleReleaseMinutes", "heartbeatIntervalMinutes", "lockOnWarning", "showActiveDeviceDetails", "enforceForOwners", "updatedAt"]
+    },
     "OwnerChangeLog": {
       "title": "OwnerChangeLog",
       "description": "Immutable governance log capturing mindful warnings, exact before/after diffs, and mandatory owner reason comments for critical mutations.",
@@ -626,6 +645,7 @@
     "/signupRequests/{requestId}": { "schema": { "$ref": "#/entities/SignupRequest" }, "description": "Public store sign-up requests (write-only create, admin-only read/update/delete)." },
     "/ownerSecurity/{ownerUid}": { "schema": { "$ref": "#/entities/OwnerSecurity" }, "description": "Private owner-only TOTP 2FA configuration and recovery code hashes." },
     "/ownerChangeLogs/{logId}": { "schema": { "$ref": "#/entities/OwnerChangeLog" }, "description": "Immutable governance change log with mandatory comments." },
-    "/userSessions/{userUid}": { "schema": { "$ref": "#/entities/UserSession" }, "description": "Per-user single active session lock preventing concurrent logins across devices." }
+    "/userSessions/{userUid}": { "schema": { "$ref": "#/entities/UserSession" }, "description": "Per-user single active session lock preventing concurrent logins across devices." },
+    "/platformSettings/{settingsId}": { "schema": { "$ref": "#/entities/PlatformSessionPolicy" }, "description": "Global platform security policy managed exclusively by the POS App Owner." }
   }
 }

@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import {
   Check,
+  Clock,
   Cloud,
   CloudOff,
   Copy,
   ExternalLink,
   HardDrive,
+  Laptop,
   Lock,
   Plus,
   RefreshCw,
@@ -15,11 +17,15 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
-import { SessionSecuritySettingsCard } from '../components/SessionSecuritySettingsCard';
 import { useSyncState } from '../components/SyncStatusControl';
 import { generateSaltHex, hashSecret, verifySecret } from '../lib/crypto';
 import { PAYMENT_METHOD_LABELS } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
+import {
+  DEFAULT_SESSION_POLICY,
+  formatCountdownMmSs,
+  getCurrentDeviceInfo,
+} from '../lib/sessionPolicy';
 import { formatRelativeSyncTime, syncManager } from '../lib/syncManager';
 import { generateRecoveryCodes } from '../lib/totp';
 import { toggleStoreLock, updateStoreAdminPin } from '../services/erpAdvancedService';
@@ -30,6 +36,7 @@ import type {
   LanguageCode,
   OwnerSecurityConfig,
   PaymentMethod,
+  SessionSecurityPolicy,
   StockMethod,
   StoreSettings,
   UserSessionLock,
@@ -42,9 +49,9 @@ interface SettingsViewProps {
   isStoreOwner?: boolean;
   ownerUid?: string;
   ownerSecurity?: OwnerSecurityConfig | null;
+  platformSessionPolicy?: SessionSecurityPolicy;
   currentSession?: UserSessionLock | null;
   idleRemainingSeconds?: number;
-  lastHeartbeatAtMs?: number;
   onRequestEnroll2FA?: () => void;
   onOwnerSecurityChanged?: (next: OwnerSecurityConfig | null) => void;
   onCheckSyncAuthorization?: () => Promise<boolean>;
@@ -59,9 +66,9 @@ export function SettingsView({
   isStoreOwner = false,
   ownerUid,
   ownerSecurity,
+  platformSessionPolicy = DEFAULT_SESSION_POLICY,
   currentSession,
-  idleRemainingSeconds,
-  lastHeartbeatAtMs,
+  idleRemainingSeconds = 0,
   onRequestEnroll2FA,
   onOwnerSecurityChanged,
   onCheckSyncAuthorization,
@@ -568,14 +575,81 @@ export function SettingsView({
         )}
       </div>
 
-      {/* Session Security & 45-Min Auto-Logout Policy */}
-      <SessionSecuritySettingsCard
-        store={store}
-        currentSession={currentSession}
-        remainingSeconds={idleRemainingSeconds}
-        lastHeartbeatAtMs={lastHeartbeatAtMs}
-        onPolicySaved={(sessionPolicy) => onSaved({ sessionPolicy })}
-      />
+      {/* Read-Only Summary of Enforced POS App Owner Session Rules */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-xs">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <ShieldCheck className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Session Security Policy · Managed by App Owner
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                These login and auto-logout rules are set globally by the POS App Owner for security and cannot be changed, disabled, or bypassed by tenant stores.
+              </p>
+            </div>
+          </div>
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200 rounded-md">
+            <Lock className="w-3 h-3" />
+            <span>Read-Only · Enforced</span>
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="text-[10px] text-slate-500">Single-Session Lock</div>
+            <div
+              className={`font-semibold mt-0.5 ${
+                platformSessionPolicy.singleSessionEnabled ? 'text-emerald-700' : 'text-amber-700'
+              }`}
+            >
+              {platformSessionPolicy.singleSessionEnabled ? 'ON (Blocked)' : 'OFF'}
+            </div>
+          </div>
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="text-[10px] text-slate-500 flex items-center gap-1">
+              <Clock className="w-3 h-3" />
+              <span>Auto-Logout</span>
+            </div>
+            <div className="font-mono font-semibold text-teal-700 mt-0.5 tabular-nums">
+              {platformSessionPolicy.idleTimeoutMinutes > 0
+                ? idleRemainingSeconds > 0
+                  ? `${platformSessionPolicy.idleTimeoutMinutes}m (${formatCountdownMmSs(idleRemainingSeconds)})`
+                  : `${platformSessionPolicy.idleTimeoutMinutes}m`
+                : 'Disabled'}
+            </div>
+          </div>
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="text-[10px] text-slate-500">Force Takeover</div>
+            <div className="font-semibold text-slate-800 mt-0.5">
+              {platformSessionPolicy.allowForceTakeover ? 'Allowed' : 'Blocked'}
+            </div>
+          </div>
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="text-[10px] text-slate-500">Single-Tab Mode</div>
+            <div className="font-semibold text-slate-800 mt-0.5">
+              {platformSessionPolicy.blockMultipleTabs ? 'ON' : 'OFF'}
+            </div>
+          </div>
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="text-[10px] text-slate-500">Warning Countdown</div>
+            <div className="font-mono font-semibold text-slate-800 mt-0.5">
+              {platformSessionPolicy.idleTimeoutMinutes > 0
+                ? `${platformSessionPolicy.warningBeforeLogoutMinutes}m`
+                : '—'}
+            </div>
+          </div>
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="text-[10px] text-slate-500 flex items-center gap-1">
+              <Laptop className="w-3 h-3" />
+              <span>Current Device</span>
+            </div>
+            <div className="font-semibold text-slate-900 mt-0.5 truncate">
+              {currentSession?.deviceLabel || getCurrentDeviceInfo().deviceLabel}
+            </div>
+          </div>
+        </div>
+      </div>
 
       {/* Owner Two-Factor Authentication (2FA) */}
       {isStoreOwner && ownerUid && (

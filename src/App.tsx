@@ -121,8 +121,10 @@ import {
 } from './services/saasService';
 import {
   claimUserSession,
-  fetchStoreSessionPolicy,
+  fetchPlatformSessionPolicy,
   releaseUserSession,
+  subscribeAllActiveUserSessions,
+  subscribePlatformSessionPolicy,
   subscribeUserSession,
 } from './services/sessionService';
 import { fetchMyMemberRecord, fetchMyStoreInvites } from './services/userControlService';
@@ -147,6 +149,7 @@ import type {
   Refund,
   RolePermissions,
   Sale,
+  SessionSecurityPolicy,
   Shift,
   SignupRequest,
   StoreInvite,
@@ -238,7 +241,10 @@ function NexoraWorkspace() {
   >('idle');
   const [activeSession, setActiveSession] = useState<UserSessionLock | null>(null);
   const [blockingSession, setBlockingSession] = useState<UserSessionLock | null>(null);
-  const [sessionPolicyHint, setSessionPolicyHint] = useState(() => DEFAULT_SESSION_POLICY);
+  const [platformSessionPolicy, setPlatformSessionPolicy] = useState<SessionSecurityPolicy>(
+    () => DEFAULT_SESSION_POLICY,
+  );
+  const [activeUserSessions, setActiveUserSessions] = useState<UserSessionLock[]>([]);
   const [sessionRetryTick, setSessionRetryTick] = useState(0);
 
   useEffect(() => {
@@ -271,7 +277,8 @@ function NexoraWorkspace() {
         setSessionCheckState('idle');
         setActiveSession(null);
         setBlockingSession(null);
-        setSessionPolicyHint(DEFAULT_SESSION_POLICY);
+        setPlatformSessionPolicy(DEFAULT_SESSION_POLICY);
+        setActiveUserSessions([]);
         registerBeforeSignOutHook(null);
         clearTwoFactorSessionFlags();
         syncManager.setSyncAuthorized(true, null, { skipNetwork: true });
@@ -503,12 +510,36 @@ function NexoraWorkspace() {
         },
       ),
     );
+    const uSess = trackFirestoreListener(
+      subscribeAllActiveUserSessions((list) => setActiveUserSessions(list)),
+    );
     return () => {
       uLic();
       uPay();
       uReq();
+      uSess();
     };
   }, [authReady, uid, isPlatformAdmin, ownerSecurityReady, twoFactorVerified]);
+
+  // Reset live active session list when signing out or not platform admin
+  useEffect(() => {
+    if (!authReady || !uid || !isPlatformAdmin || !ownerSecurityReady || !twoFactorVerified) {
+      setActiveUserSessions([]);
+    }
+  }, [authReady, uid, isPlatformAdmin, ownerSecurityReady, twoFactorVerified]);
+
+  // Live App Owner-managed global session policy (/platformSettings/sessionPolicy)
+  // Readable by all signed-in users so updates apply immediately; writable ONLY by Platform Admin.
+  useEffect(() => {
+    if (!authReady || !uid) {
+      setPlatformSessionPolicy(DEFAULT_SESSION_POLICY);
+      return;
+    }
+    const unsub = subscribePlatformSessionPolicy((raw) => {
+      setPlatformSessionPolicy(resolveSessionPolicy(raw));
+    });
+    return unsub;
+  }, [authReady, uid]);
 
   // Enforce Single Active Session Lock BEFORE attaching heavy store listeners
   useEffect(() => {
@@ -526,10 +557,10 @@ function NexoraWorkspace() {
 
     const runSessionClaim = async () => {
       try {
-        const rawPolicy = await fetchStoreSessionPolicy(activeStoreId);
+        const rawPolicy = await fetchPlatformSessionPolicy();
         if (!active) return;
         const policy = resolveSessionPolicy(rawPolicy);
-        setSessionPolicyHint(policy);
+        setPlatformSessionPolicy(policy);
 
         // Optional Strict Single-Tab Mode inside the same browser
         if (policy.blockMultipleTabs && typeof BroadcastChannel !== 'undefined') {
@@ -933,10 +964,7 @@ function NexoraWorkspace() {
     return { userId, email, name, role: effectiveRole };
   }, [uid, activeOperator, accountMember, user?.displayName, userEmail, effectiveRole]);
 
-  const activeSessionPolicy = useMemo(
-    () => resolveSessionPolicy(store?.sessionPolicy ?? sessionPolicyHint),
-    [store?.sessionPolicy, sessionPolicyHint],
-  );
+  const activeSessionPolicy = platformSessionPolicy;
 
   const idleGuard = useIdleSessionGuard({
     enabled: Boolean(user && store && sessionCheckState === 'allowed'),
@@ -1061,20 +1089,20 @@ function NexoraWorkspace() {
       <SessionBlockedScreen
         mode={sessionCheckState === 'tab_blocked' ? 'duplicate_tab' : 'concurrent_device'}
         activeSession={blockingSession}
-        policy={sessionPolicyHint}
+        policy={platformSessionPolicy}
         userEmail={userEmail}
         lang={lang}
         onRetry={async () => {
           setSessionRetryTick((t) => t + 1);
         }}
         onForceTakeover={
-          sessionPolicyHint.allowForceTakeover
+          platformSessionPolicy.allowForceTakeover
             ? async () => {
                 const res = await claimUserSession({
                   uid,
                   email: userEmail,
                   storeId: activeStoreId,
-                  policy: sessionPolicyHint,
+                  policy: platformSessionPolicy,
                   forceTakeover: true,
                 });
                 if (res.status === 'claimed' || res.status === 'offline_allowed') {
@@ -1820,6 +1848,12 @@ function NexoraWorkspace() {
               payments={allPayments}
               signupRequests={signupRequests}
               planConfigs={planConfigs}
+              platformSessionPolicy={platformSessionPolicy}
+              activeUserSessions={activeUserSessions}
+              currentSession={activeSession}
+              idleRemainingSeconds={idleGuard.remainingSeconds}
+              lastHeartbeatAtMs={idleGuard.lastHeartbeatAtMs}
+              onPlatformSessionPolicySaved={setPlatformSessionPolicy}
               onRefreshRequests={async () => {
                 const list = await fetchSignupRequestsFromServer();
                 setSignupRequests(list);
@@ -1847,9 +1881,9 @@ function NexoraWorkspace() {
               isStoreOwner={accountRole === 'owner'}
               ownerUid={uid}
               ownerSecurity={ownerSecurity}
+              platformSessionPolicy={platformSessionPolicy}
               currentSession={activeSession}
               idleRemainingSeconds={idleGuard.remainingSeconds}
-              lastHeartbeatAtMs={idleGuard.lastHeartbeatAtMs}
               onRequestEnroll2FA={() => setEnroll2FAOpen(true)}
               onOwnerSecurityChanged={(next) => {
                 setOwnerSecurity(next);

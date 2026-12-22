@@ -3,7 +3,9 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  limit,
   onSnapshot,
+  query,
   runTransaction,
   serverTimestamp,
   setDoc,
@@ -12,7 +14,6 @@ import {
 import {
   OperationType,
   auth,
-  commitOfflineSafe,
   db,
   handleFirestoreError,
   isSigningOut,
@@ -24,6 +25,8 @@ import type { SessionSecurityPolicy, UserSessionLock } from '../types/erp';
 
 const SESSION_ID_PREFIX = 'akt_ass_sid_';
 const ACTIVITY_KEY_PREFIX = 'akt_ass_last_act_';
+const PLATFORM_POLICY_COL = 'platformSettings';
+const PLATFORM_SESSION_DOC = 'sessionPolicy';
 
 function makeSessionId(): string {
   const rand =
@@ -86,10 +89,7 @@ export type ClaimSessionResult =
 
 /**
  * Atomically claims the user's single active session lock in userSessions/{uid}.
- * - Allows same-browser reloads (matching sessionId).
- * - Allows reclaiming expired/stale sessions after leaseExpiresAtMs.
- * - Blocks concurrent login on any other device when singleSessionEnabled is true
- *   (unless allowForceTakeover is enabled AND forceTakeover is requested).
+ * Policy is strictly governed by the POS App Owner (/platformSettings/sessionPolicy).
  */
 export async function claimUserSession(params: {
   uid: string;
@@ -170,7 +170,6 @@ export async function claimUserSession(params: {
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-    // If offline/unreachable during cold boot, do not lock the cashier out of POS
     if (
       msg.includes('offline') ||
       msg.includes('network') ||
@@ -199,7 +198,7 @@ export async function heartbeatUserSession(params: {
     if (!snap.exists()) return true;
     const existing = snap.data() as UserSessionLock;
     if (existing.sessionId !== sessionId) {
-      return false; // Session was taken over / cleared remotely
+      return false;
     }
     const nowMs = Date.now();
     const leaseExpiresAtMs = nowMs + policy.staleReleaseMinutes * 60 * 1000;
@@ -237,7 +236,6 @@ export async function releaseUserSession(uid: string, sessionId?: string): Promi
       const snap = await getDoc(ref);
       if (snap.exists()) {
         const data = snap.data() as UserSessionLock;
-        // Only delete the cloud lock if it belongs to THIS device session
         if (!localId || data.sessionId === localId) {
           await deleteDoc(ref);
         }
@@ -250,12 +248,15 @@ export async function releaseUserSession(uid: string, sessionId?: string): Promi
   }
 }
 
-export async function forceClearOwnSessionLock(uid: string): Promise<void> {
-  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return;
+/**
+ * POS App Owner (Platform Admin) ONLY: force-release any tenant/user active session lock.
+ */
+export async function adminReleaseUserSession(targetUserUid: string): Promise<void> {
+  if (!targetUserUid) return;
   try {
-    await deleteDoc(doc(db, 'userSessions', uid));
+    await deleteDoc(doc(db, 'userSessions', targetUserUid));
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `userSessions/${uid}`);
+    handleFirestoreError(err, OperationType.DELETE, `userSessions/${targetUserUid}`);
   }
 }
 
@@ -282,49 +283,103 @@ export function subscribeUserSession(
   );
 }
 
-export async function saveSessionPolicy(
-  storeId: string,
-  policy: SessionSecurityPolicy,
-): Promise<void> {
-  const path = `stores/${storeId}`;
-  try {
-    await commitOfflineSafe(
-      updateDoc(doc(db, 'stores', storeId), {
-        sessionPolicy: policy,
-        updatedAt: serverTimestamp(),
-      }),
-      'Update Session Security Policy',
-    );
-    await commitOfflineSafe(
-      setDoc(doc(collection(db, 'stores', storeId, 'auditLogs')), {
-        ownerId: storeId,
-        action: 'UPDATE',
-        entity: 'session_policy',
-        summary: `Updated Session Policy (single=${policy.singleSessionEnabled}, idle=${policy.idleTimeoutMinutes}m, warn=${policy.warningBeforeLogoutMinutes}m, forceTakeover=${policy.allowForceTakeover})`.slice(0, 300),
-        actorEmail: (auth.currentUser?.email || '').slice(0, 120),
-        createdAt: serverTimestamp(),
-      }),
-      'Audit: update session policy',
-    );
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+/**
+ * POS App Owner (Platform Admin) ONLY: live monitor of all active logged-in sessions.
+ */
+export function subscribeAllActiveUserSessions(
+  onUpdate: (sessions: UserSessionLock[]) => void,
+): () => void {
+  const q = query(collection(db, 'userSessions'), limit(250));
+  return trackFirestoreListener(
+    onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ ...(d.data() as UserSessionLock), userId: d.id }))
+          .sort((a, b) => (b.lastActivityAtMs || 0) - (a.lastActivityAtMs || 0));
+        onUpdate(list);
+      },
+      (err) => {
+        if (isSigningOut() || !auth.currentUser) return;
+        console.warn('Could not load active user sessions:', err);
+      },
+    ),
+  );
 }
 
 /**
- * Lightweight pre-bootstrap policy read so concurrent logins are blocked
- * BEFORE attaching heavy store subcollection listeners.
+ * Reads the global App Owner session policy (/platformSettings/sessionPolicy).
+ * Tenants can read this to enforce it, but CANNOT modify it.
  */
-export async function fetchStoreSessionPolicy(
-  storeId: string,
-): Promise<Partial<SessionSecurityPolicy> | null> {
-  if (!storeId || !syncManager.isEffectivelyOnline()) return null;
+export async function fetchPlatformSessionPolicy(): Promise<Partial<SessionSecurityPolicy> | null> {
+  if (!syncManager.isEffectivelyOnline()) return null;
   try {
-    const snap = await getDoc(doc(db, 'stores', storeId));
+    const snap = await getDoc(doc(db, PLATFORM_POLICY_COL, PLATFORM_SESSION_DOC));
     if (!snap.exists()) return null;
-    const data = snap.data() as { sessionPolicy?: Partial<SessionSecurityPolicy> };
-    return data.sessionPolicy ?? null;
+    return snap.data() as Partial<SessionSecurityPolicy>;
   } catch {
     return null;
+  }
+}
+
+export function subscribePlatformSessionPolicy(
+  onUpdate: (policy: Partial<SessionSecurityPolicy> | null) => void,
+): () => void {
+  const ref = doc(db, PLATFORM_POLICY_COL, PLATFORM_SESSION_DOC);
+  return trackFirestoreListener(
+    onSnapshot(
+      ref,
+      (snap) => {
+        onUpdate(snap.exists() ? (snap.data() as Partial<SessionSecurityPolicy>) : null);
+      },
+      (err) => {
+        if (isSigningOut() || !auth.currentUser) return;
+        console.warn('Could not subscribe to platform session policy:', err);
+      },
+    ),
+  );
+}
+
+/**
+ * POS App Owner (Platform Admin) ONLY: saves the global session security policy
+ * and writes an immutable governance audit log in ownerChangeLogs.
+ */
+export async function savePlatformSessionPolicy(
+  policy: SessionSecurityPolicy,
+  adminEmail?: string | null,
+): Promise<void> {
+  const path = `${PLATFORM_POLICY_COL}/${PLATFORM_SESSION_DOC}`;
+  const ownerUid = auth.currentUser?.uid;
+  if (!ownerUid) {
+    throw new Error('Authentication required.');
+  }
+  const emailClean = (adminEmail || auth.currentUser?.email || '').slice(0, 120);
+  try {
+    await setDoc(doc(db, PLATFORM_POLICY_COL, PLATFORM_SESSION_DOC), {
+      singleSessionEnabled: policy.singleSessionEnabled,
+      blockMultipleTabs: policy.blockMultipleTabs,
+      allowForceTakeover: policy.allowForceTakeover,
+      idleTimeoutMinutes: policy.idleTimeoutMinutes,
+      warningBeforeLogoutMinutes: policy.warningBeforeLogoutMinutes,
+      staleReleaseMinutes: policy.staleReleaseMinutes,
+      heartbeatIntervalMinutes: policy.heartbeatIntervalMinutes,
+      lockOnWarning: policy.lockOnWarning,
+      showActiveDeviceDetails: policy.showActiveDeviceDetails,
+      enforceForOwners: policy.enforceForOwners,
+      ...(emailClean ? { updatedByEmail: emailClean } : {}),
+      updatedAt: serverTimestamp(),
+    });
+    await setDoc(doc(collection(db, 'ownerChangeLogs')), {
+      ownerUid,
+      action: 'UPDATE_PLATFORM_SESSION_POLICY',
+      severity: 'critical',
+      entity: 'platformSettings',
+      target: 'Global Session Policy',
+      comment: `Updated global session rules (single=${policy.singleSessionEnabled}, idle=${policy.idleTimeoutMinutes}m, warn=${policy.warningBeforeLogoutMinutes}m, forceTakeover=${policy.allowForceTakeover}, singleTab=${policy.blockMultipleTabs})`.slice(0, 500),
+      ...(emailClean ? { actorEmail: emailClean } : {}),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

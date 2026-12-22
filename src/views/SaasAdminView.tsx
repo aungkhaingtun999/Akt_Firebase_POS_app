@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import { SessionSecuritySettingsCard } from '../components/SessionSecuritySettingsCard';
 import {
   buildAllTenantsBackupFilename,
   buildTenantBackupFilename,
@@ -59,12 +60,16 @@ import {
   setTenantSyncEnabled,
   updateSignupRequestStatus,
 } from '../services/saasService';
+import { adminReleaseUserSession } from '../services/sessionService';
+import { DEFAULT_SESSION_POLICY } from '../lib/sessionPolicy';
 import type {
+  SessionSecurityPolicy,
   SignupRequest,
   SubscriptionPlan,
   SubscriptionStatus,
   TenantLicense,
   TenantPayment,
+  UserSessionLock,
 } from '../types/erp';
 
 interface SaasAdminViewProps {
@@ -72,6 +77,12 @@ interface SaasAdminViewProps {
   payments: TenantPayment[];
   signupRequests?: SignupRequest[];
   planConfigs?: Record<SubscriptionPlan, SaasPlanConfig>;
+  platformSessionPolicy?: SessionSecurityPolicy;
+  activeUserSessions?: UserSessionLock[];
+  currentSession?: UserSessionLock | null;
+  idleRemainingSeconds?: number;
+  lastHeartbeatAtMs?: number;
+  onPlatformSessionPolicySaved?: (policy: SessionSecurityPolicy) => void;
   onRefreshRequests?: () => Promise<void>;
   adminEmail?: string | null;
 }
@@ -114,13 +125,19 @@ export function SaasAdminView({
   payments,
   signupRequests = [],
   planConfigs,
+  platformSessionPolicy = DEFAULT_SESSION_POLICY,
+  activeUserSessions = [],
+  currentSession,
+  idleRemainingSeconds = 0,
+  lastHeartbeatAtMs,
+  onPlatformSessionPolicySaved,
   onRefreshRequests,
   adminEmail,
 }: SaasAdminViewProps) {
   const confirmAction = useCriticalAction();
   const activePlans = planConfigs ?? SAAS_PLANS;
   const activePlanList = SAAS_PLAN_ORDER.map((id) => activePlans[id]);
-  const [tab, setTab] = useState<'tenants' | 'requests' | 'payments' | 'plans'>('tenants');
+  const [tab, setTab] = useState<'tenants' | 'requests' | 'payments' | 'plans' | 'session_policy'>('tenants');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | SubscriptionStatus | 'sync_allowed' | 'sync_locked'>('all');
   const [requestFilter, setRequestFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
@@ -919,7 +936,8 @@ export function SaasAdminView({
             { id: 'requests', label: 'Sign-Up Requests', badge: metrics.pendingRequests },
             { id: 'payments', label: 'Rental Payments' },
             { id: 'plans', label: 'Pricing Plans' },
-          ] as { id: 'tenants' | 'requests' | 'payments' | 'plans'; label: string; badge?: number }[]).map((tItem) => (
+            { id: 'session_policy', label: 'Session Policy', badge: activeUserSessions.length },
+          ] as { id: 'tenants' | 'requests' | 'payments' | 'plans' | 'session_policy'; label: string; badge?: number }[]).map((tItem) => (
             <button
               key={tItem.id}
               onClick={() => setTab(tItem.id)}
@@ -1592,6 +1610,23 @@ export function SaasAdminView({
             ))}
           </div>
         </div>
+      )}
+
+      {tab === 'session_policy' && (
+        <SessionSecuritySettingsCard
+          policy={platformSessionPolicy}
+          adminEmail={adminEmail}
+          activeSessions={activeUserSessions}
+          currentSession={currentSession}
+          idleRemainingSeconds={idleRemainingSeconds}
+          lastHeartbeatAtMs={lastHeartbeatAtMs}
+          onPolicySaved={(nextPolicy) => {
+            onPlatformSessionPolicySaved?.(nextPolicy);
+          }}
+          onForceReleaseUser={async (targetUid) => {
+            await adminReleaseUserSession(targetUid);
+          }}
+        />
       )}
 
       {/* Add / Edit Tenant Modal */}
