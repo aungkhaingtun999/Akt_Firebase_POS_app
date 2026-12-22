@@ -15,6 +15,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import { SessionSecuritySettingsCard } from '../components/SessionSecuritySettingsCard';
 import { useSyncState } from '../components/SyncStatusControl';
 import { generateSaltHex, hashSecret, verifySecret } from '../lib/crypto';
 import { PAYMENT_METHOD_LABELS } from '../lib/format';
@@ -31,6 +32,7 @@ import type {
   PaymentMethod,
   StockMethod,
   StoreSettings,
+  UserSessionLock,
   Warehouse,
 } from '../types/erp';
 
@@ -40,6 +42,9 @@ interface SettingsViewProps {
   isStoreOwner?: boolean;
   ownerUid?: string;
   ownerSecurity?: OwnerSecurityConfig | null;
+  currentSession?: UserSessionLock | null;
+  idleRemainingSeconds?: number;
+  lastHeartbeatAtMs?: number;
   onRequestEnroll2FA?: () => void;
   onOwnerSecurityChanged?: (next: OwnerSecurityConfig | null) => void;
   onCheckSyncAuthorization?: () => Promise<boolean>;
@@ -54,6 +59,9 @@ export function SettingsView({
   isStoreOwner = false,
   ownerUid,
   ownerSecurity,
+  currentSession,
+  idleRemainingSeconds,
+  lastHeartbeatAtMs,
   onRequestEnroll2FA,
   onOwnerSecurityChanged,
   onCheckSyncAuthorization,
@@ -559,6 +567,15 @@ export function SettingsView({
           </>
         )}
       </div>
+
+      {/* Session Security & 45-Min Auto-Logout Policy */}
+      <SessionSecuritySettingsCard
+        store={store}
+        currentSession={currentSession}
+        remainingSeconds={idleRemainingSeconds}
+        lastHeartbeatAtMs={lastHeartbeatAtMs}
+        onPolicySaved={(sessionPolicy) => onSaved({ sessionPolicy })}
+      />
 
       {/* Owner Two-Factor Authentication (2FA) */}
       {isStoreOwner && ownerUid && (

@@ -158,7 +158,7 @@ service cloud.firestore {
     // Entity validation blueprints (ownerId must always equal parent storeId)
     function isValidStore(data, storeId) {
       return data.keys().hasAll(['ownerId', 'name', 'currency', 'taxRate', 'lowStockThreshold', 'sampleSeeded', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'adminPinHash', 'adminPinSalt', 'lockEnabled', 'approvalPolicy', 'sampleSeeded', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'adminPinHash', 'adminPinSalt', 'lockEnabled', 'approvalPolicy', 'sessionPolicy', 'sampleSeeded', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && optStr(data, 'nameMm', 160)
@@ -176,6 +176,7 @@ service cloud.firestore {
         && optStr(data, 'adminPinSalt', 64)
         && (!( 'lockEnabled' in data) || data.lockEnabled is bool)
         && (!( 'approvalPolicy' in data) || (data.approvalPolicy is map && data.approvalPolicy.size() <= 16))
+        && (!( 'sessionPolicy' in data) || (data.sessionPolicy is map && data.sessionPolicy.size() <= 16))
         && data.sampleSeeded is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -820,6 +821,46 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['totpEnabled', 'totpSecret', 'recoveryCodeHashes', 'failedAttempts', 'lockUntilMs', 'updatedAt']);
       allow delete: if false;
+    }
+
+    function isValidUserSession(data, userUid) {
+      return data.keys().hasAll(['userId', 'sessionId', 'deviceLabel', 'deviceType', 'loginAtMs', 'lastActivityAtMs', 'leaseExpiresAtMs', 'idleTimeoutMinutes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'email', 'sessionId', 'deviceLabel', 'browser', 'os', 'deviceType', 'loginAtMs', 'lastActivityAtMs', 'leaseExpiresAtMs', 'idleTimeoutMinutes', 'storeId', 'createdAt', 'updatedAt'])
+        && data.userId == userUid
+        && optStr(data, 'email', 120)
+        && data.sessionId is string && data.sessionId.size() >= 8 && data.sessionId.size() <= 64
+        && data.sessionId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 120
+        && optStr(data, 'browser', 40)
+        && optStr(data, 'os', 40)
+        && data.deviceType in ['desktop', 'tablet', 'mobile']
+        && data.loginAtMs is number && data.loginAtMs > 0
+        && data.lastActivityAtMs is number && data.lastActivityAtMs > 0
+        && data.leaseExpiresAtMs is number && data.leaseExpiresAtMs > 0
+        && data.idleTimeoutMinutes is number && data.idleTimeoutMinutes >= 0 && data.idleTimeoutMinutes <= 480
+        && optStr(data, 'storeId', 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Single active session lock (strictly isolated to own authenticated UID)
+    match /userSessions/{userUid} {
+      allow get: if isValidId(userUid) && isSignedIn() && request.auth.uid == userUid;
+      allow list: if false;
+      allow create: if isValidId(userUid)
+        && isSignedIn()
+        && request.auth.uid == userUid
+        && isValidUserSession(incoming(), userUid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userUid)
+        && isSignedIn()
+        && request.auth.uid == userUid
+        && isValidUserSession(incoming(), userUid)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(userUid) && isSignedIn() && request.auth.uid == userUid;
     }
 
     // Immutable Owner Governance & Critical Change Audit Trail

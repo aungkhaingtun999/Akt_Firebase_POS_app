@@ -20,6 +20,7 @@
         "adminPinSalt": { "type": "string", "maxLength": 64 },
         "lockEnabled": { "type": "boolean" },
         "approvalPolicy": { "type": "object" },
+        "sessionPolicy": { "type": "object" },
         "sampleSeeded": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -490,6 +491,28 @@
       },
       "required": ["ownerUid", "email", "totpEnabled", "failedAttempts", "lockUntilMs", "createdAt", "updatedAt"]
     },
+    "UserSession": {
+      "title": "UserSession",
+      "description": "Single active session lock per authenticated user preventing concurrent logins until logout or idle expiry.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 120 },
+        "sessionId": { "type": "string", "minLength": 8, "maxLength": 64 },
+        "deviceLabel": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "browser": { "type": "string", "maxLength": 40 },
+        "os": { "type": "string", "maxLength": 40 },
+        "deviceType": { "type": "string", "enum": ["desktop", "tablet", "mobile"] },
+        "loginAtMs": { "type": "number" },
+        "lastActivityAtMs": { "type": "number" },
+        "leaseExpiresAtMs": { "type": "number" },
+        "idleTimeoutMinutes": { "type": "number" },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "sessionId", "deviceLabel", "deviceType", "loginAtMs", "lastActivityAtMs", "leaseExpiresAtMs", "idleTimeoutMinutes", "createdAt", "updatedAt"]
+    },
     "OwnerChangeLog": {
       "title": "OwnerChangeLog",
       "description": "Immutable governance log capturing mindful warnings, exact before/after diffs, and mandatory owner reason comments for critical mutations.",
@@ -602,6 +625,7 @@
     "/tenantPayments/{paymentId}": { "schema": { "$ref": "#/entities/TenantPayment" }, "description": "Immutable rental renewal payment ledger." },
     "/signupRequests/{requestId}": { "schema": { "$ref": "#/entities/SignupRequest" }, "description": "Public store sign-up requests (write-only create, admin-only read/update/delete)." },
     "/ownerSecurity/{ownerUid}": { "schema": { "$ref": "#/entities/OwnerSecurity" }, "description": "Private owner-only TOTP 2FA configuration and recovery code hashes." },
-    "/ownerChangeLogs/{logId}": { "schema": { "$ref": "#/entities/OwnerChangeLog" }, "description": "Immutable governance change log with mandatory comments." }
+    "/ownerChangeLogs/{logId}": { "schema": { "$ref": "#/entities/OwnerChangeLog" }, "description": "Immutable governance change log with mandatory comments." },
+    "/userSessions/{userUid}": { "schema": { "$ref": "#/entities/UserSession" }, "description": "Per-user single active session lock preventing concurrent logins across devices." }
   }
 }

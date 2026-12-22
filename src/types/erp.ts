@@ -56,6 +56,7 @@ export interface StoreSettings {
   adminPinSalt?: string;
   lockEnabled?: boolean;
   approvalPolicy?: ApprovalPolicy;
+  sessionPolicy?: SessionSecurityPolicy;
   sampleSeeded: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -698,3 +699,41 @@ export interface CustomerDisplaySnapshot {
   footerText?: string;
   updatedAtMs: number;
 }
+
+export interface SessionSecurityPolicy {
+  singleSessionEnabled: boolean;
+  blockMultipleTabs: boolean;
+  allowForceTakeover: boolean;
+  idleTimeoutMinutes: number;
+  warningBeforeLogoutMinutes: number;
+  staleReleaseMinutes: number;
+  heartbeatIntervalMinutes: number;
+  lockOnWarning: boolean;
+  showActiveDeviceDetails: boolean;
+  enforceForOwners: boolean;
+}
+
+export interface UserSessionLock {
+  userId: string;
+  email?: string;
+  sessionId: string;
+  deviceLabel: string;
+  browser?: string;
+  os?: string;
+  deviceType: 'desktop' | 'tablet' | 'mobile';
+  loginAtMs: number;
+  lastActivityAtMs: number;
+  leaseExpiresAtMs: number;
+  idleTimeoutMinutes: number;
+  storeId?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type SessionLogoutReason =
+  | 'manual'
+  | 'idle_timeout'
+  | 'session_revoked'
+  | 'concurrent_blocked'
+  | 'tab_duplicate';
+

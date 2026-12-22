@@ -48,12 +48,15 @@ import { AppLockModal } from './components/AppLockModal';
 import { AuthGate } from './components/AuthGate';
 import { CriticalActionProvider } from './components/CriticalActionModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { IdleWarningModal } from './components/IdleWarningModal';
 import { OperatorSwitchModal } from './components/OperatorSwitchModal';
 import { OwnerTwoFactorGate } from './components/OwnerTwoFactorGate';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ReceiptModal } from './components/ReceiptModal';
+import { SessionBlockedScreen } from './components/SessionBlockedScreen';
 import { SubscriptionLockScreen } from './components/SubscriptionLockScreen';
 import { SyncStatusControl } from './components/SyncStatusControl';
+import { useIdleSessionGuard } from './hooks/useIdleSessionGuard';
 import {
   OperationType,
   auth,
@@ -62,9 +65,15 @@ import {
   handleFirestoreError,
   isSigningOut,
   logOut,
+  registerBeforeSignOutHook,
   testConnection,
   trackFirestoreListener,
 } from './lib/firebase';
+import {
+  DEFAULT_SESSION_POLICY,
+  resolveSessionPolicy,
+  setLogoutNotice,
+} from './lib/sessionPolicy';
 import {
   clearWorkspaceCache,
   loadWorkspaceCache,
@@ -110,6 +119,12 @@ import {
   fetchTenantLicenseFromServer,
   findPreApprovedLicenseByEmail,
 } from './services/saasService';
+import {
+  claimUserSession,
+  fetchStoreSessionPolicy,
+  releaseUserSession,
+  subscribeUserSession,
+} from './services/sessionService';
 import { fetchMyMemberRecord, fetchMyStoreInvites } from './services/userControlService';
 import type {
   AppRoute,
@@ -142,6 +157,7 @@ import type {
   SupplierPayment,
   TenantLicense,
   TenantPayment,
+  UserSessionLock,
   Warehouse,
 } from './types/erp';
 import { ApprovalsView } from './views/ApprovalsView';
@@ -217,6 +233,13 @@ function NexoraWorkspace() {
     mergeSaasPlans(),
   );
   const [localSampleMode, setLocalSampleMode] = useState(false);
+  const [sessionCheckState, setSessionCheckState] = useState<
+    'idle' | 'checking' | 'allowed' | 'blocked' | 'tab_blocked'
+  >('idle');
+  const [activeSession, setActiveSession] = useState<UserSessionLock | null>(null);
+  const [blockingSession, setBlockingSession] = useState<UserSessionLock | null>(null);
+  const [sessionPolicyHint, setSessionPolicyHint] = useState(() => DEFAULT_SESSION_POLICY);
+  const [sessionRetryTick, setSessionRetryTick] = useState(0);
 
   useEffect(() => {
     void testConnection();
@@ -245,6 +268,11 @@ function NexoraWorkspace() {
         setOwnerChangeLogs([]);
         setPlanConfigs(mergeSaasPlans());
         setLocalSampleMode(false);
+        setSessionCheckState('idle');
+        setActiveSession(null);
+        setBlockingSession(null);
+        setSessionPolicyHint(DEFAULT_SESSION_POLICY);
+        registerBeforeSignOutHook(null);
         clearTwoFactorSessionFlags();
         syncManager.setSyncAuthorized(true, null, { skipNetwork: true });
         syncManager.clearCollectionMeta();
@@ -482,9 +510,117 @@ function NexoraWorkspace() {
     };
   }, [authReady, uid, isPlatformAdmin, ownerSecurityReady, twoFactorVerified]);
 
-  // Load store + verify membership role before attaching collection listeners
+  // Enforce Single Active Session Lock BEFORE attaching heavy store listeners
   useEffect(() => {
     if (!authReady || !uid || !ownStoreReady || !activeStoreId || !ownerSecurityReady || !twoFactorVerified) {
+      setSessionCheckState('idle');
+      setActiveSession(null);
+      setBlockingSession(null);
+      return;
+    }
+
+    let active = true;
+    let tabChannel: BroadcastChannel | null = null;
+    setSessionCheckState('checking');
+    setBlockingSession(null);
+
+    const runSessionClaim = async () => {
+      try {
+        const rawPolicy = await fetchStoreSessionPolicy(activeStoreId);
+        if (!active) return;
+        const policy = resolveSessionPolicy(rawPolicy);
+        setSessionPolicyHint(policy);
+
+        // Optional Strict Single-Tab Mode inside the same browser
+        if (policy.blockMultipleTabs && typeof BroadcastChannel !== 'undefined') {
+          const channelName = `akt_ass_tab_${uid}`;
+          const myTabId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+          let duplicateDetected = false;
+          tabChannel = new BroadcastChannel(channelName);
+          tabChannel.onmessage = (ev) => {
+            const msg = ev.data as { type?: string; tabId?: string } | null;
+            if (!msg || msg.tabId === myTabId) return;
+            if (msg.type === 'ping') {
+              tabChannel?.postMessage({ type: 'pong', tabId: myTabId });
+            } else if (msg.type === 'pong') {
+              duplicateDetected = true;
+            }
+          };
+          tabChannel.postMessage({ type: 'ping', tabId: myTabId });
+          await new Promise((r) => setTimeout(r, 180));
+          if (!active) return;
+          if (duplicateDetected) {
+            setSessionCheckState('tab_blocked');
+            return;
+          }
+        }
+
+        const result = await claimUserSession({
+          uid,
+          email: userEmail,
+          storeId: activeStoreId,
+          policy,
+        });
+        if (!active) return;
+
+        if (result.status === 'blocked') {
+          // Do NOT clear the other device's lock if this user logs out from the blocked screen
+          registerBeforeSignOutHook(null);
+          setActiveSession(null);
+          setBlockingSession(result.activeSession);
+          setSessionCheckState('blocked');
+          return;
+        }
+
+        setActiveSession(result.session);
+        setBlockingSession(null);
+        setSessionCheckState('allowed');
+        registerBeforeSignOutHook(() => releaseUserSession(uid, result.session.sessionId));
+      } catch (err) {
+        console.warn('Session claim check error (allowing fallback):', err);
+        if (!active) return;
+        setSessionCheckState('allowed');
+      }
+    };
+
+    void runSessionClaim();
+    return () => {
+      active = false;
+      tabChannel?.close();
+    };
+  }, [authReady, uid, userEmail, ownStoreReady, activeStoreId, ownerSecurityReady, twoFactorVerified, sessionRetryTick]);
+
+  // Listen for remote takeover / lock reset on the active user's session lock doc
+  useEffect(() => {
+    if (sessionCheckState !== 'allowed' || !uid || !activeSession?.sessionId) return;
+    const mySid = activeSession.sessionId;
+    const unsub = subscribeUserSession(uid, (remote) => {
+      if (isSigningOut() || !auth.currentUser) return;
+      if (remote && remote.sessionId && remote.sessionId !== mySid) {
+        setLogoutNotice(
+          'session_revoked',
+          lang === 'my'
+            ? 'သင့်အကောင့်ကို အခြားစက်မှ အတင်းဝင်ရောက်လိုက်သဖြင့် ဤစက်မှ Logout ထွက်သွားပါသည်။'
+            : `Your account was signed in on another device (${remote.deviceLabel || 'unknown'}).`,
+        );
+        registerBeforeSignOutHook(null);
+        void logOut();
+      }
+    });
+    return unsub;
+  }, [sessionCheckState, uid, activeSession?.sessionId, lang]);
+
+  // Load store + verify membership role before attaching collection listeners
+  useEffect(() => {
+    if (
+      !authReady ||
+      !uid ||
+      !ownStoreReady ||
+      !activeStoreId ||
+      !ownerSecurityReady ||
+      !twoFactorVerified ||
+      sessionCheckState !== 'allowed'
+    ) {
       setStore(null);
       return;
     }
@@ -685,7 +821,7 @@ function NexoraWorkspace() {
       active = false;
       for (const u of unsubscribers) u();
     };
-  }, [authReady, uid, userEmail, ownStoreId, ownStoreReady, activeStoreId, user?.displayName, isPlatformAdmin, licenseCheckTick, ownerSecurityReady, twoFactorVerified]);
+  }, [authReady, uid, userEmail, ownStoreId, ownStoreReady, activeStoreId, user?.displayName, isPlatformAdmin, licenseCheckTick, ownerSecurityReady, twoFactorVerified, sessionCheckState]);
 
   // Compute effective operator role & permissions (supports local POS PIN switch)
   const effectiveRole: EffectiveRole = activeOperator
@@ -797,6 +933,43 @@ function NexoraWorkspace() {
     return { userId, email, name, role: effectiveRole };
   }, [uid, activeOperator, accountMember, user?.displayName, userEmail, effectiveRole]);
 
+  const activeSessionPolicy = useMemo(
+    () => resolveSessionPolicy(store?.sessionPolicy ?? sessionPolicyHint),
+    [store?.sessionPolicy, sessionPolicyHint],
+  );
+
+  const idleGuard = useIdleSessionGuard({
+    enabled: Boolean(user && store && sessionCheckState === 'allowed'),
+    uid,
+    sessionId: activeSession?.sessionId ?? null,
+    storeId: activeStoreId,
+    policy: activeSessionPolicy,
+    isOwnerOrAdmin: isOwnerOrAdminRole(effectiveRole),
+    onTimeout: () => {
+      const mins = activeSessionPolicy.idleTimeoutMinutes;
+      setLogoutNotice(
+        'idle_timeout',
+        lang === 'my'
+          ? `${mins} မိနစ်အတွင်း လုပ်ဆောင်ချက်တစ်ခုမှ မရှိသဖြင့် အလိုအလျောက် Logout ထွက်သွားပါသည်။`
+          : `No operation was detected for ${mins} minutes, so your account was signed out automatically.`,
+      );
+      void logOut();
+    },
+    onLockOnWarning: () => {
+      if (store?.adminPinHash) setIsLocked(true);
+    },
+    onSessionRevoked: () => {
+      setLogoutNotice(
+        'session_revoked',
+        lang === 'my'
+          ? 'သင့်အကောင့် session ကို အခြားနေရာမှ ပိတ်သိမ်းလိုက်ပါသည်။'
+          : 'Your active session was ended from another device.',
+      );
+      registerBeforeSignOutHook(null);
+      void logOut();
+    },
+  });
+
   // Keep user on a permitted route when operator/role switches
   useEffect(() => {
     if (!store) return;
@@ -869,6 +1042,54 @@ function NexoraWorkspace() {
         }}
         onCancelEnroll={() => setEnroll2FAOpen(false)}
         onSignOut={() => void logOut()}
+      />
+    );
+  }
+
+  if (sessionCheckState === 'idle' || sessionCheckState === 'checking') {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
+        <div className="text-sm text-slate-500">
+          {lang === 'my' ? 'လက်ရှိ Login Session စစ်ဆေးနေပါသည်...' : 'Verifying active session...'}
+        </div>
+      </div>
+    );
+  }
+
+  if (sessionCheckState === 'blocked' || sessionCheckState === 'tab_blocked') {
+    return (
+      <SessionBlockedScreen
+        mode={sessionCheckState === 'tab_blocked' ? 'duplicate_tab' : 'concurrent_device'}
+        activeSession={blockingSession}
+        policy={sessionPolicyHint}
+        userEmail={userEmail}
+        lang={lang}
+        onRetry={async () => {
+          setSessionRetryTick((t) => t + 1);
+        }}
+        onForceTakeover={
+          sessionPolicyHint.allowForceTakeover
+            ? async () => {
+                const res = await claimUserSession({
+                  uid,
+                  email: userEmail,
+                  storeId: activeStoreId,
+                  policy: sessionPolicyHint,
+                  forceTakeover: true,
+                });
+                if (res.status === 'claimed' || res.status === 'offline_allowed') {
+                  setActiveSession(res.session);
+                  setBlockingSession(null);
+                  setSessionCheckState('allowed');
+                  registerBeforeSignOutHook(() => releaseUserSession(uid, res.session.sessionId));
+                }
+              }
+            : undefined
+        }
+        onSignOut={async () => {
+          registerBeforeSignOutHook(null);
+          await logOut();
+        }}
       />
     );
   }
@@ -1626,6 +1847,9 @@ function NexoraWorkspace() {
               isStoreOwner={accountRole === 'owner'}
               ownerUid={uid}
               ownerSecurity={ownerSecurity}
+              currentSession={activeSession}
+              idleRemainingSeconds={idleGuard.remainingSeconds}
+              lastHeartbeatAtMs={idleGuard.lastHeartbeatAtMs}
               onRequestEnroll2FA={() => setEnroll2FAOpen(true)}
               onOwnerSecurityChanged={(next) => {
                 setOwnerSecurity(next);
@@ -1667,6 +1891,15 @@ function NexoraWorkspace() {
             setIsLocked(false);
             void logOut();
           }}
+        />
+      )}
+      {idleGuard.warningOpen && (
+        <IdleWarningModal
+          remainingSeconds={idleGuard.remainingSeconds}
+          idleTimeoutMinutes={activeSessionPolicy.idleTimeoutMinutes}
+          lang={lang}
+          onStaySignedIn={() => idleGuard.resetActivity()}
+          onLogOutNow={() => void logOut()}
         />
       )}
     </div>

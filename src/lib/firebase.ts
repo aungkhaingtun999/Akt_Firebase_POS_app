@@ -175,11 +175,25 @@ export function clearTwoFactorSessionFlags(): void {
   }
 }
 
+let beforeSignOutHook: (() => Promise<void>) | null = null;
+
+export function registerBeforeSignOutHook(hook: (() => Promise<void>) | null): void {
+  beforeSignOutHook = hook;
+}
+
 export async function logOut() {
   if (signingOutInProgress) return;
   signingOutInProgress = true;
   clearTwoFactorSessionFlags();
   try {
+    if (beforeSignOutHook) {
+      await Promise.race([
+        beforeSignOutHook().catch((err) => {
+          console.warn('Before sign-out hook error:', err);
+        }),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    }
     // Unsubscribe all active Firestore onSnapshot listeners BEFORE revoking the auth token
     // so Firestore 13.5.0 does not hit internal assertion ca9/b815 on mid-stream credential loss.
     drainFirestoreListeners();

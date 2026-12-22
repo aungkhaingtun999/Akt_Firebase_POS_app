@@ -9,6 +9,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { signInWithGoogle } from '../lib/firebase';
+import { clearLogoutNotice, getLogoutNotice, type SessionLogoutNotice } from '../lib/sessionPolicy';
 import { DuplicateSignupRequestError, submitSignupRequest } from '../services/saasService';
 
 export function AuthGate({ redirectError }: { redirectError?: string | null }) {
@@ -16,6 +17,9 @@ export function AuthGate({ redirectError }: { redirectError?: string | null }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
+  const [logoutNotice, setLogoutNoticeState] = useState<SessionLogoutNotice | null>(() =>
+    getLogoutNotice(),
+  );
 
   // Sign-up request form state
   const [storeName, setStoreName] = useState('');
@@ -30,6 +34,8 @@ export function AuthGate({ redirectError }: { redirectError?: string | null }) {
   const handleLogin = async () => {
     setError(null);
     setWarning(null);
+    clearLogoutNotice();
+    setLogoutNoticeState(null);
     setLoading(true);
     try {
       await signInWithGoogle();
@@ -178,6 +184,27 @@ export function AuthGate({ redirectError }: { redirectError?: string | null }) {
                   Use your Google account to open your Akt_A_SS workspace across desktop, tablet, and phone.
                 </p>
               </div>
+
+              {logoutNotice && logoutNotice.reason !== 'manual' && (
+                <div className="p-3 text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded-lg flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5 leading-relaxed">
+                    <div className="font-semibold">
+                      {logoutNotice.reason === 'idle_timeout'
+                        ? 'Auto-Logged Out (Inactivity)'
+                        : logoutNotice.reason === 'session_revoked'
+                          ? 'Session Ended Remotely'
+                          : 'Previous Session Notice'}
+                    </div>
+                    <div>
+                      {logoutNotice.detail ||
+                        (logoutNotice.reason === 'idle_timeout'
+                          ? 'No operation was detected within the idle timeout window, so your account was signed out automatically.'
+                          : 'Your active session was closed from another device or cleared.')}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {(error || redirectError) && (
                 <div className="p-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg">
