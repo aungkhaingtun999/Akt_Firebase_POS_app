@@ -439,6 +439,14 @@ export async function flushSecondaryPendingSales(
   return { sent, remaining: loadSecondaryPendingSales().length };
 }
 
+export interface LanScanBarcodeEvent {
+  scanId: string;
+  barcode: string;
+  targetTerminalId: string;
+  scannerName: string;
+  scannedAtMs: number;
+}
+
 export function openLanEventStream(
   cfg: SecondaryLanConfig,
   handlers: {
@@ -447,6 +455,7 @@ export function openLanEventStream(
     onCatalogUpdated?: (updatedAt: number) => void;
     onSaleReceived?: (ev: { clientSaleId: string; invoiceNo?: string; total?: number }) => void;
     onSalesSynced?: (ev: { clientSaleIds: string[]; queuedSalesCount: number }) => void;
+    onScanBarcode?: (ev: LanScanBarcodeEvent) => void;
   },
 ): () => void {
   const base = normalizeHostUrl(cfg.hostUrl);
@@ -476,6 +485,13 @@ export function openLanEventStream(
   es.addEventListener('sales:synced', (e) => {
     try {
       handlers.onSalesSynced?.(JSON.parse((e as MessageEvent).data));
+    } catch {
+      // ignore
+    }
+  });
+  es.addEventListener('scan:barcode', (e) => {
+    try {
+      handlers.onScanBarcode?.(JSON.parse((e as MessageEvent).data));
     } catch {
       // ignore
     }

@@ -88,8 +88,10 @@ import {
   type DeviceSyncMode,
   type LanCatalogSnapshot,
   type LanHostStatus,
+  type LanScanBarcodeEvent,
   type SecondaryLanConfig,
 } from './lib/lanSync';
+import type { IncomingPhoneScan } from './lib/phoneScanner';
 import {
   clearWorkspaceCache,
   loadWorkspaceCache,
@@ -264,6 +266,7 @@ function NexoraWorkspace() {
   const [sessionRetryTick, setSessionRetryTick] = useState(0);
   const [lanMode, setLanMode] = useState<DeviceSyncMode>(() => getDeviceSyncMode());
   const [lanHostStatus, setLanHostStatus] = useState<LanHostStatus | null>(null);
+  const [incomingLanScan, setIncomingLanScan] = useState<IncomingPhoneScan | null>(null);
   const [secondaryLanConfig, setSecondaryLanConfig] = useState<SecondaryLanConfig | null>(() =>
     getSecondaryConfig(),
   );
@@ -1020,7 +1023,20 @@ function NexoraWorkspace() {
       })
       .catch(() => {});
     const unsub = bridge.onHostEvent((ev) => {
-      if (active && ev?.status) setLanHostStatus(ev.status);
+      if (!active) return;
+      if (ev?.status) setLanHostStatus(ev.status);
+      if (ev?.type === 'scan:barcode' && ev.payload && typeof ev.payload === 'object') {
+        const p = ev.payload as Partial<LanScanBarcodeEvent>;
+        if (p.barcode) {
+          setIncomingLanScan({
+            id: String(p.scanId || `lscan_${Date.now()}`),
+            barcode: String(p.barcode),
+            scannerName: String(p.scannerName || 'Phone Scanner'),
+            scannedAtMs: Number(p.scannedAtMs) || Date.now(),
+            transport: 'lan',
+          });
+        }
+      }
     });
     return () => {
       active = false;
@@ -1119,6 +1135,17 @@ function NexoraWorkspace() {
       },
       onSalesSynced: () => {
         setSecondaryPendingCount(loadSecondaryPendingSales().length);
+      },
+      onScanBarcode: (ev) => {
+        if (ev.barcode) {
+          setIncomingLanScan({
+            id: ev.scanId,
+            barcode: ev.barcode,
+            scannerName: ev.scannerName || 'Phone Scanner',
+            scannedAtMs: ev.scannedAtMs || Date.now(),
+            transport: 'lan',
+          });
+        }
       },
     });
     return close;
@@ -1864,6 +1891,8 @@ function NexoraWorkspace() {
               maker={currentMakerActor}
               isSyncAuthorized={isSyncAuthorized}
               lanMode={lanMode}
+              lanHostStatus={lanHostStatus}
+              incomingLanScan={incomingLanScan}
               secondaryConfig={secondaryLanConfig}
               secondaryConnected={secondaryLanConnected}
               onSecondaryQueueChanged={() =>

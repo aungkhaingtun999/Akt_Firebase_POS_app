@@ -13,6 +13,7 @@ import {
   Search,
   ShieldAlert,
   ShoppingCart,
+  Smartphone,
   Store,
   Trash2,
   X,
@@ -22,6 +23,10 @@ import { ApprovalPinModal } from '../components/ApprovalPinModal';
 import { CameraBarcodeScannerModal } from '../components/CameraBarcodeScannerModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { CustomerDisplayPairModal } from '../components/CustomerDisplayPairModal';
+import {
+  PhoneScannerPairModal,
+  type RecentRemoteScan,
+} from '../components/PhoneScannerPairModal';
 import { ProductImage } from '../components/ProductImage';
 import {
   buildApprovalDiffRows,
@@ -51,9 +56,19 @@ import {
   makeClientSaleId,
   sendSaleToLanHost,
   type DeviceSyncMode,
+  type LanHostStatus,
   type LanQueuedSale,
   type SecondaryLanConfig,
 } from '../lib/lanSync';
+import {
+  closeCloudScannerSession,
+  createCloudScannerSession,
+  loadSavedScannerSession,
+  playScannerBeep,
+  subscribeCloudScannerScans,
+  type IncomingPhoneScan,
+  type PhoneScannerSession,
+} from '../lib/phoneScanner';
 import { useLocalProductImages } from '../lib/localMediaStore';
 import { evaluateProductPrice } from '../lib/pricingEngine';
 import { useReadOnly } from '../lib/readOnly';
@@ -96,6 +111,8 @@ interface PosViewProps {
   maker?: ApprovalActor;
   isSyncAuthorized?: boolean;
   lanMode?: DeviceSyncMode;
+  lanHostStatus?: LanHostStatus | null;
+  incomingLanScan?: IncomingPhoneScan | null;
   secondaryConfig?: SecondaryLanConfig | null;
   secondaryConnected?: boolean;
   onSecondaryQueueChanged?: () => void;
@@ -145,6 +162,8 @@ export function PosView({
   maker,
   isSyncAuthorized = true,
   lanMode = 'standalone',
+  lanHostStatus = null,
+  incomingLanScan = null,
   secondaryConfig = null,
   onSecondaryQueueChanged,
   onOpenApprovals,
@@ -182,6 +201,19 @@ export function PosView({
   const [terminalId, setTerminalId] = useState<string>(() => getSavedTerminalId());
   const [cfdPairOpen, setCfdPairOpen] = useState(false);
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [phoneScannerOpen, setPhoneScannerOpen] = useState(false);
+  const [phoneScannerSession, setPhoneScannerSession] = useState<PhoneScannerSession | null>(() =>
+    loadSavedScannerSession(store.id),
+  );
+  const [phoneScannerCreating, setPhoneScannerCreating] = useState(false);
+  const [phoneScannerError, setPhoneScannerError] = useState<string | null>(null);
+  const [recentPhoneScans, setRecentPhoneScans] = useState<RecentRemoteScan[]>([]);
+  const [phoneScanToast, setPhoneScanToast] = useState<{
+    message: string;
+    status: 'ok' | 'warn';
+  } | null>(null);
+  const lastHandledLanScanIdRef = useRef<string>('');
+  const handleRemoteScanRef = useRef<(scan: IncomingPhoneScan) => void>(() => {});
   const completedHoldUntilRef = useRef<number>(0);
   const idleResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [manualModeOverride, setManualModeOverride] = useState(false);
@@ -380,6 +412,109 @@ export function PosView({
       }
       return [...prev, { product, qty: 1, manualDiscount: 0 }];
     });
+  };
+
+  handleRemoteScanRef.current = (scan: IncomingPhoneScan) => {
+    const normalized = scan.barcode.trim().toLowerCase();
+    if (!normalized) return;
+    const match = products.find(
+      (p) =>
+        p.isActive &&
+        (p.barcode?.toLowerCase() === normalized || p.sku.toLowerCase() === normalized),
+    );
+    const timeLabel = new Date(scan.scannedAtMs || Date.now()).toLocaleTimeString('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    let message = '';
+    let status: 'ok' | 'warn' = 'ok';
+    if (!match) {
+      message = lang === 'my' ? `မတွေ့ပါ: ${scan.barcode}` : `Product not found: ${scan.barcode}`;
+      status = 'warn';
+    } else if (match.stock <= 0) {
+      message = `${match.name} (${lang === 'my' ? 'လက်ကျန်ကုန်' : 'Out of stock'})`;
+      status = 'warn';
+    } else {
+      const inCart = cart.find((l) => l.product.id === match.id);
+      if (inCart && inCart.qty >= match.stock) {
+        message = `${match.name} (Max ${match.stock})`;
+        status = 'warn';
+      } else {
+        addToCart(match);
+        message = `${lang === 'my' ? 'ထည့်ပြီး' : 'Added'}: ${match.name}`;
+        status = 'ok';
+      }
+    }
+    playScannerBeep(true, status === 'ok');
+    setRecentPhoneScans((prev) =>
+      [
+        {
+          id: scan.id,
+          barcode: scan.barcode,
+          message,
+          status,
+          scannerName: scan.scannerName,
+          at: timeLabel,
+        },
+        ...prev,
+      ].slice(0, 12),
+    );
+    setPhoneScanToast({ message, status });
+  };
+
+  // Clear phone scan toast after a few seconds
+  useEffect(() => {
+    if (!phoneScanToast) return;
+    const timer = setTimeout(() => setPhoneScanToast(null), 2600);
+    return () => clearTimeout(timer);
+  }, [phoneScanToast]);
+
+  // Reset saved scanner session when switching stores
+  useEffect(() => {
+    setPhoneScannerSession(loadSavedScannerSession(store.id));
+    setRecentPhoneScans([]);
+    setPhoneScannerError(null);
+  }, [store.id]);
+
+  // Subscribe to real-time Cloud Phone Scanner scans
+  useEffect(() => {
+    if (!phoneScannerSession || !isSyncAuthorized || readOnly) return;
+    return subscribeCloudScannerScans(phoneScannerSession, {
+      onScan: (scan) => handleRemoteScanRef.current(scan),
+      onError: (err) => setPhoneScannerError(err.message),
+    });
+  }, [phoneScannerSession, isSyncAuthorized, readOnly]);
+
+  // Handle incoming offline Shop Wi-Fi LAN phone scans
+  useEffect(() => {
+    if (!incomingLanScan || incomingLanScan.id === lastHandledLanScanIdRef.current) return;
+    lastHandledLanScanIdRef.current = incomingLanScan.id;
+    handleRemoteScanRef.current(incomingLanScan);
+  }, [incomingLanScan]);
+
+  const handleCreatePhoneScannerSession = async () => {
+    setPhoneScannerCreating(true);
+    setPhoneScannerError(null);
+    try {
+      const created = await createCloudScannerSession({
+        storeId: store.id,
+        terminalId,
+      });
+      setPhoneScannerSession(created);
+    } catch (err) {
+      setPhoneScannerError(
+        err instanceof Error ? err.message : 'Could not create phone scanner session.',
+      );
+    } finally {
+      setPhoneScannerCreating(false);
+    }
+  };
+
+  const handleStopPhoneScannerSession = async () => {
+    if (!phoneScannerSession) return;
+    await closeCloudScannerSession(phoneScannerSession);
+    setPhoneScannerSession(null);
   };
 
   const updateQty = (productId: string, delta: number) => {
@@ -1287,6 +1422,28 @@ export function PosView({
               >
                 <Camera className="w-4 h-4" />
                 <span className="hidden sm:inline">{lang === 'my' ? 'Camera' : 'Scan'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPhoneScannerOpen(true)}
+                title={
+                  lang === 'my'
+                    ? 'ဖုန်း Camera ကို ကြိုးမဲ့ Scanner အဖြစ်ချိတ်မည်'
+                    : 'Pair phone camera as wireless barcode scanner'
+                }
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 cursor-pointer ${
+                  phoneScannerSession || lanHostStatus?.running
+                    ? 'text-emerald-800 bg-emerald-50 border-emerald-300 hover:bg-emerald-100'
+                    : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <Smartphone className="w-4 h-4" />
+                <span className="hidden md:inline">
+                  {lang === 'my' ? 'Phone' : 'Phone'}
+                </span>
+                {(phoneScannerSession || lanHostStatus?.running) && (
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                )}
               </button>
             </div>
 
@@ -2302,6 +2459,34 @@ export function PosView({
           }}
           onClose={() => setCameraOpen(false)}
         />
+      )}
+      {phoneScannerOpen && (
+        <PhoneScannerPairModal
+          lang={lang}
+          storeId={store.id}
+          terminalId={terminalId}
+          syncAuthorized={isSyncAuthorized && !readOnly}
+          session={phoneScannerSession}
+          creating={phoneScannerCreating}
+          error={phoneScannerError}
+          lanHostStatus={lanHostStatus}
+          recentScans={recentPhoneScans}
+          onCreateCloudSession={handleCreatePhoneScannerSession}
+          onStopCloudSession={handleStopPhoneScannerSession}
+          onClose={() => setPhoneScannerOpen(false)}
+        />
+      )}
+      {phoneScanToast && (
+        <div
+          className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[90] px-4 py-2 rounded-xl shadow-lg border text-xs font-semibold flex items-center gap-2 pointer-events-none ${
+            phoneScanToast.status === 'ok'
+              ? 'bg-emerald-700 text-white border-emerald-600'
+              : 'bg-amber-600 text-white border-amber-500'
+          }`}
+        >
+          <Smartphone className="w-4 h-4 shrink-0" />
+          <span>{phoneScanToast.message}</span>
+        </div>
       )}
     </div>
   );

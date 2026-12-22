@@ -1438,6 +1438,84 @@ service cloud.firestore {
         allow delete: if isValidId(terminalId)
           && (isManagerUp(storeId) || canPlatformAdminPurgeStore(storeId));
       }
+
+      // Wireless Phone Camera Barcode Scanner sessions (zero-trust capability-token relay)
+      function isValidRemoteScanner(data, storeId) {
+        return data.keys().hasAll(['ownerId', 'terminalId', 'pairToken', 'shortCode', 'status', 'expiresAtMs', 'createdAt', 'updatedAt'])
+          && data.keys().hasOnly(['ownerId', 'terminalId', 'pairToken', 'shortCode', 'status', 'expiresAtMs', 'createdAt', 'updatedAt'])
+          && data.ownerId == storeId
+          && data.terminalId is string && data.terminalId.size() >= 1 && data.terminalId.size() <= 40
+          && data.pairToken is string && data.pairToken.size() >= 24 && data.pairToken.size() <= 96
+          && data.shortCode is string && data.shortCode.size() >= 4 && data.shortCode.size() <= 12
+          && data.status in ['waiting', 'connected', 'closed']
+          && data.expiresAtMs is number && data.expiresAtMs > 0
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      function isValidRemoteScanEvent(data, storeId, sessionId) {
+        return data.keys().hasAll(['ownerId', 'sessionId', 'pairToken', 'barcode', 'scannerName', 'scannedAtMs', 'createdAt'])
+          && data.keys().hasOnly(['ownerId', 'sessionId', 'pairToken', 'barcode', 'scannerName', 'scannedAtMs', 'createdAt'])
+          && data.ownerId == storeId
+          && data.sessionId == sessionId
+          && data.pairToken is string && data.pairToken.size() >= 24 && data.pairToken.size() <= 96
+          && data.barcode is string && data.barcode.size() >= 1 && data.barcode.size() <= 128
+          && data.scannerName is string && data.scannerName.size() >= 1 && data.scannerName.size() <= 64
+          && data.scannedAtMs is number && data.scannedAtMs > 0
+          && data.createdAt is timestamp;
+      }
+
+      function remoteScannerPath(storeId, sessionId) {
+        return /databases/$(database)/documents/stores/$(storeId)/remoteScanners/$(sessionId);
+      }
+
+      match /remoteScanners/{sessionId} {
+        allow get: if isValidId(sessionId) && isStoreMember(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(sessionId)
+          && isValidRemoteScanner(incoming(), storeId)
+          && canSell(storeId)
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && incoming().status == 'waiting'
+          && incoming().expiresAtMs > request.time.toMillis()
+          && incoming().expiresAtMs <= request.time.toMillis() + 86400000
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(sessionId)
+          && isValidRemoteScanner(incoming(), storeId)
+          && canSell(storeId)
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().terminalId == existing().terminalId
+          && incoming().pairToken == existing().pairToken
+          && incoming().shortCode == existing().shortCode
+          && incoming().expiresAtMs == existing().expiresAtMs
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+        allow delete: if isValidId(sessionId)
+          && (canSell(storeId) || canPlatformAdminPurgeStore(storeId));
+
+        // Immutable scan events: create-only by presenting exact parent 240-bit pairToken while session is active & unexpired
+        match /scans/{scanId} {
+          allow get: if isValidId(sessionId) && isValidId(scanId) && isStoreMember(storeId);
+          allow list: if isValidId(sessionId) && isStoreMember(storeId);
+          allow create: if isValidId(sessionId)
+            && isValidId(scanId)
+            && isValidRemoteScanEvent(incoming(), storeId, sessionId)
+            && incoming().createdAt == request.time
+            && exists(remoteScannerPath(storeId, sessionId))
+            && get(remoteScannerPath(storeId, sessionId)).data.status in ['waiting', 'connected']
+            && get(remoteScannerPath(storeId, sessionId)).data.expiresAtMs > request.time.toMillis()
+            && incoming().pairToken == get(remoteScannerPath(storeId, sessionId)).data.pairToken;
+          allow update: if false;
+          allow delete: if isValidId(sessionId)
+            && isValidId(scanId)
+            && (canSell(storeId) || canPlatformAdminPurgeStore(storeId));
+        }
+      }
     }
   }
 }

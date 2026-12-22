@@ -361,6 +361,35 @@ class LanHostServer {
       return;
     }
 
+    if (req.method === 'POST' && pathname === '/api/lan/scan') {
+      try {
+        const body = await this._readJsonBody(req);
+        const term = this._touchTerminal(req, urlObj, body);
+        const barcode = String(body.barcode || '').trim().slice(0, 128);
+        if (!barcode) {
+          this._sendJson(res, 400, { ok: false, error: 'Missing barcode value.' });
+          return;
+        }
+        if (body.storeId && this.state.storeId && body.storeId !== this.state.storeId) {
+          this._sendJson(res, 403, { ok: false, error: 'Store ID mismatch with Main POS Host.' });
+          return;
+        }
+        const scanEvent = {
+          scanId: String(body.scanId || `lscan_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`).slice(0, 80),
+          barcode,
+          targetTerminalId: String(body.targetTerminalId || '1').slice(0, 40),
+          scannerName: term?.name || String(body.scannerName || 'Phone Scanner').slice(0, 60),
+          scannedAtMs: Date.now(),
+        };
+        this._broadcast('scan:barcode', scanEvent);
+        this._emit('scan:barcode', scanEvent);
+        this._sendJson(res, 200, { ok: true, ...scanEvent });
+      } catch (err) {
+        this._sendJson(res, 400, { ok: false, error: err.message });
+      }
+      return;
+    }
+
     if (req.method === 'GET' && pathname === '/api/lan/events') {
       const term = this._touchTerminal(req, urlObj);
       res.writeHead(200, {

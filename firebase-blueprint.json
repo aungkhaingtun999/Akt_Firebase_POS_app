@@ -615,6 +615,37 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "terminalId", "state", "storeName", "currency", "pricingTier", "itemsJson", "subtotal", "discountAmount", "taxRate", "taxAmount", "grandTotal", "cashReceived", "changeDue", "updatedAtMs", "updatedAt"]
+    },
+    "RemoteScannerSession": {
+      "title": "RemoteScannerSession",
+      "description": "Paired wireless phone camera scanner session holding a 240-bit CSPRNG capability token with bounded expiry.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "terminalId": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "pairToken": { "type": "string", "minLength": 24, "maxLength": 96 },
+        "shortCode": { "type": "string", "minLength": 4, "maxLength": 12 },
+        "status": { "type": "string", "enum": ["waiting", "connected", "closed"] },
+        "expiresAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "terminalId", "pairToken", "shortCode", "status", "expiresAtMs", "createdAt", "updatedAt"]
+    },
+    "RemoteScanEvent": {
+      "title": "RemoteScanEvent",
+      "description": "Immutable barcode scan pushed by a paired phone camera scanner presenting the matching capability token.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "pairToken": { "type": "string", "minLength": 24, "maxLength": 96 },
+        "barcode": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scannerName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "scannedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "sessionId", "pairToken", "barcode", "scannerName", "scannedAtMs", "createdAt"]
     }
   },
   "firestore": {
@@ -638,6 +669,8 @@
     "/stores/{storeId}/members/{memberId}": { "schema": { "$ref": "#/entities/StoreMember" }, "description": "Store team members, RBAC roles, permissions, and operator PINs (PII isolated to owner/admins/self)." },
     "/stores/{storeId}/approvalRequests/{requestId}": { "schema": { "$ref": "#/entities/ApprovalRequest" }, "description": "Maker-Checker approval requests with strict separation of duties and terminal-state immutability." },
     "/stores/{storeId}/customerDisplays/{terminalId}": { "schema": { "$ref": "#/entities/CustomerDisplay" }, "description": "Real-time Customer-Facing Display (CFD) live cart state per register terminal." },
+    "/stores/{storeId}/remoteScanners/{sessionId}": { "schema": { "$ref": "#/entities/RemoteScannerSession" }, "description": "Paired wireless phone camera scanner session." },
+    "/stores/{storeId}/remoteScanners/{sessionId}/scans/{scanId}": { "schema": { "$ref": "#/entities/RemoteScanEvent" }, "description": "Immutable barcode scan events submitted by the paired phone camera." },
     "/storeInvites/{inviteId}": { "schema": { "$ref": "#/entities/StoreInvite" }, "description": "Scoped store access pointers queried strictly by own verified email or store ownerId." },
     "/tenantLicenses/{storeId}": { "schema": { "$ref": "#/entities/TenantLicense" }, "description": "SaaS rental license & subscription status per store." },
     "/tenantEmails/{emailKey}": { "schema": { "$ref": "#/entities/TenantEmail" }, "description": "Unique email-to-store lock index preventing duplicate tenants per email." },
