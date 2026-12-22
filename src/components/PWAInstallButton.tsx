@@ -77,7 +77,7 @@ export function OfflineIndicator() {
 
   return (
     <div
-      className={`fixed bottom-4 left-4 z-50 inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium text-white shadow-sm ${
+      className={`inline-flex max-w-[220px] items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-white shadow-sm ${
         offline ? 'bg-amber-600' : 'bg-teal-700'
       }`}
     >
