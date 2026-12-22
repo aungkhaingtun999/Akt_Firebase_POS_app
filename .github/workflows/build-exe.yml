@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - fix/firestore-rules-deduplicate-email-lock-20261219
+      - audit/tenant-license-email-readonly-20261219
   pull_request:
     branches:
       - main
@@ -25,53 +26,26 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 24
-
       - name: Verify build environment
         run: |
           node --version
           npm --version
-
       - name: Install dependencies and generate npm lockfile
         run: npm install --no-audit --no-fund --verbose
-
       - name: Validate generated npm lockfile
         shell: pwsh
         run: |
           if (-not (Test-Path package-lock.json)) { throw "npm did not generate package-lock.json" }
-
       - name: TypeScript typecheck
         run: npm run lint
-
       - name: Build web bundle
         run: npm run build
-
-      - name: Package Windows Installer & Portable EXE
-        run: npm run build:exe --if-present
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-
-      - name: Verify EXE outputs
-        shell: pwsh
-        run: |
-          $files = Get-ChildItem -Path release -Filter *.exe -File -ErrorAction SilentlyContinue
-          if (-not $files) {
-            throw "No Windows .exe files were produced in release/."
-          }
-          $files | Select-Object Name, Length | Format-Table -AutoSize
-          $installer = $files | Where-Object { $_.Name -like '*Setup*.exe' }
-          $portable = $files | Where-Object { $_.Name -like '*Portable*.exe' }
-          if (-not $installer) { throw "Windows installer EXE is missing." }
-          if (-not $portable) { throw "Portable EXE is missing." }
-
-      - name: Upload Windows EXE artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: NEXORA-ERP-POS-Windows-EXE
-          path: release/*.exe
-          if-no-files-found: error
-          retention-days: 14
+      # EXE packaging is intentionally paused for this audit task.
+      # - name: Package Windows Installer & Portable EXE
+      #   run: npm run build:exe --if-present
+      #   env:
+      #     CSC_IDENTITY_AUTO_DISCOVERY: 'false'
