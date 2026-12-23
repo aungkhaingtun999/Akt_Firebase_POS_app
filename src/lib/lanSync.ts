@@ -598,6 +598,7 @@ export async function flushHostQueuedSalesToCloud(params: {
         splitPayments: rec.sale.splitPayments,
         paymentRef: rec.sale.paymentRef,
         cashReceived: rec.sale.cashReceived,
+        idempotencyKey: rec.clientSaleId,
         note: `[LAN:${rec.terminalName}] ${rec.sale.note || ''}`.trim().slice(0, 200),
       });
       ackIds.push(rec.clientSaleId);

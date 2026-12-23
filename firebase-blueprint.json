@@ -73,6 +73,7 @@
         "minStock": { "type": "number" },
         "imageUrl": { "type": "string", "maxLength": 300 },
         "isActive": { "type": "boolean" },
+        "version": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -92,6 +93,7 @@
         "qtyInitial": { "type": "number" },
         "qtyRemaining": { "type": "number" },
         "receivedAtMs": { "type": "number" },
+        "version": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -110,6 +112,7 @@
         "balance": { "type": "number" },
         "totalSpent": { "type": "number" },
         "points": { "type": "number" },
+        "version": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -167,6 +170,8 @@
         "voidReason": { "type": "string", "maxLength": 300 },
         "voidedAtMs": { "type": "number" },
         "approvalRequestId": { "type": "string", "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "maxLength": 120 },
+        "version": { "type": "number" },
         "saleDate": { "type": "string", "minLength": 10, "maxLength": 10 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

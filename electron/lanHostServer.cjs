@@ -49,8 +49,36 @@ class LanHostServer {
     this.port = DEFAULT_PORT;
     this.sseClients = new Set(); // { res, terminalId, terminalName, lastSeenMs }
     this.terminals = new Map(); // terminalId -> { id, name, ip, userAgent, lastSeenMs, connected }
+    this.ipBuckets = new Map(); // ip -> { tokens, updatedAt }
     this.state = this._loadState();
     this.heartbeatTimer = null;
+  }
+
+  _checkRateLimit(req) {
+    const ip = (req.socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+    const now = Date.now();
+    const capacity = 60;
+    const refillPerSec = 25;
+    let bucket = this.ipBuckets.get(ip);
+    if (!bucket) {
+      bucket = { tokens: capacity, updatedAt: now };
+      this.ipBuckets.set(ip, bucket);
+      // Periodically trim stale buckets to bound memory
+      if (this.ipBuckets.size > 512) {
+        for (const [k, v] of this.ipBuckets.entries()) {
+          if (now - v.updatedAt > 60000) this.ipBuckets.delete(k);
+        }
+      }
+    } else {
+      const elapsedSec = Math.max(0, (now - bucket.updatedAt) / 1000);
+      bucket.tokens = Math.min(capacity, bucket.tokens + elapsedSec * refillPerSec);
+      bucket.updatedAt = now;
+    }
+    if (bucket.tokens >= 1) {
+      bucket.tokens -= 1;
+      return { allowed: true, retryAfterSec: 0 };
+    }
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((1 - bucket.tokens) / refillPerSec)) };
   }
 
   _loadState() {
@@ -152,6 +180,7 @@ class LanHostServer {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Terminal-Id, X-Terminal-Name');
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
   }
 
   _sendJson(res, statusCode, body) {
@@ -223,6 +252,13 @@ class LanHostServer {
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    const rl = this._checkRateLimit(req);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      this._sendJson(res, 429, { ok: false, error: 'Too many requests. Please slow down.' });
       return;
     }
 
@@ -463,8 +499,11 @@ class LanHostServer {
 
     return new Promise((resolve, reject) => {
       const server = http.createServer((req, res) => {
+        req.setTimeout(15000);
         void this._handleRequest(req, res);
       });
+      server.headersTimeout = 20000;
+      server.requestTimeout = 30000;
       server.on('error', (err) => {
         reject(new Error(`Could not start LAN Host on port ${requestedPort}: ${err.message}`));
       });

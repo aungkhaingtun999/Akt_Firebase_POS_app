@@ -104,6 +104,7 @@ export interface Product {
   supplierName?: string;
   description?: string;
   isActive: boolean;
+  version?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -122,6 +123,7 @@ export interface FifoLot {
   qtyInitial: number;
   qtyRemaining: number;
   receivedAtMs: number;
+  version?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -136,6 +138,7 @@ export interface Customer {
   balance: number;
   totalSpent: number;
   points: number;
+  version?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -273,6 +276,8 @@ export interface Sale {
   voidReason?: string;
   voidedAtMs?: number;
   approvalRequestId?: string;
+  idempotencyKey?: string;
+  version?: number;
   saleDate: string;
   createdAt?: { seconds: number; nanoseconds: number } | unknown;
   updatedAt?: unknown;

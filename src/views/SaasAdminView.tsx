@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { SessionSecuritySettingsCard } from '../components/SessionSecuritySettingsCard';
+import { ResilienceMonitorPanel } from '../components/ResilienceMonitorPanel';
 import {
   buildAllTenantsBackupFilename,
   buildTenantBackupFilename,
@@ -137,7 +138,7 @@ export function SaasAdminView({
   const confirmAction = useCriticalAction();
   const activePlans = planConfigs ?? SAAS_PLANS;
   const activePlanList = SAAS_PLAN_ORDER.map((id) => activePlans[id]);
-  const [tab, setTab] = useState<'tenants' | 'requests' | 'payments' | 'plans' | 'session_policy'>('tenants');
+  const [tab, setTab] = useState<'tenants' | 'requests' | 'payments' | 'plans' | 'session_policy' | 'resilience'>('tenants');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | SubscriptionStatus | 'sync_allowed' | 'sync_locked'>('all');
   const [requestFilter, setRequestFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
@@ -937,7 +938,8 @@ export function SaasAdminView({
             { id: 'payments', label: 'Rental Payments' },
             { id: 'plans', label: 'Pricing Plans' },
             { id: 'session_policy', label: 'Session Policy', badge: activeUserSessions.length },
-          ] as { id: 'tenants' | 'requests' | 'payments' | 'plans' | 'session_policy'; label: string; badge?: number }[]).map((tItem) => (
+            { id: 'resilience', label: 'Resilience & Load Test' },
+          ] as { id: 'tenants' | 'requests' | 'payments' | 'plans' | 'session_policy' | 'resilience'; label: string; badge?: number }[]).map((tItem) => (
             <button
               key={tItem.id}
               onClick={() => setTab(tItem.id)}
@@ -1628,6 +1630,8 @@ export function SaasAdminView({
           }}
         />
       )}
+
+      {tab === 'resilience' && <ResilienceMonitorPanel />}
 
       {/* Add / Edit Tenant Modal */}
       {formOpen && (

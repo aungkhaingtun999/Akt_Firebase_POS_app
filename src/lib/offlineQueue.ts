@@ -1,0 +1,219 @@
+import {
+  firestoreCircuitBreaker,
+  isTransientError,
+  retryWithBackoff,
+  runtimeMonitor,
+} from './resilience';
+
+const STORAGE_KEY = 'akt_ass_durable_offline_queue_v1';
+const MAX_QUEUE_SIZE = 200;
+const MAX_ATTEMPTS = 5;
+
+export type QueuedOpStatus = 'pending' | 'replaying' | 'dead_letter';
+
+export interface DurableQueuedOp {
+  idempotencyKey: string;
+  storeId: string;
+  kind: string;
+  label: string;
+  payload: Record<string, unknown>;
+  createdAtMs: number;
+  attempts: number;
+  nextRetryAtMs: number;
+  status: QueuedOpStatus;
+  lastError?: string;
+}
+
+export type QueueReplayHandler = (op: DurableQueuedOp) => Promise<void>;
+
+class DurableOfflineQueue {
+  private items: DurableQueuedOp[] = [];
+  private handlers = new Map<string, QueueReplayHandler>();
+  private replaying = false;
+  private listeners = new Set<() => void>();
+
+  constructor() {
+    this.load();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', () => {
+        void this.flush();
+      });
+    }
+  }
+
+  private load(): void {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        this.items = parsed.slice(0, MAX_QUEUE_SIZE).filter(
+          (x): x is DurableQueuedOp =>
+            Boolean(x && typeof x.idempotencyKey === 'string' && typeof x.kind === 'string'),
+        );
+      }
+    } catch {
+      this.items = [];
+    }
+  }
+
+  private save(): void {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.items.slice(0, MAX_QUEUE_SIZE)));
+    } catch {
+      // ignore storage quota errors gracefully
+    }
+  }
+
+  private emit(): void {
+    for (const fn of this.listeners) {
+      try {
+        fn();
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  registerHandler(kind: string, handler: QueueReplayHandler): void {
+    this.handlers.set(kind, handler);
+  }
+
+  /**
+   * Enqueues a replayable operation idempotently (duplicate idempotencyKey is ignored).
+   */
+  enqueue(input: {
+    idempotencyKey: string;
+    storeId: string;
+    kind: string;
+    label: string;
+    payload: Record<string, unknown>;
+  }): { enqueued: boolean; duplicate: boolean; size: number } {
+    const exists = this.items.some((i) => i.idempotencyKey === input.idempotencyKey);
+    if (exists) {
+      runtimeMonitor.recordIdempotencyHit();
+      return { enqueued: false, duplicate: true, size: this.items.length };
+    }
+    if (this.items.length >= MAX_QUEUE_SIZE) {
+      // Drop oldest dead-letter item first to keep live sales safe
+      const dlIdx = this.items.findIndex((i) => i.status === 'dead_letter');
+      if (dlIdx >= 0) {
+        this.items.splice(dlIdx, 1);
+      } else {
+        throw new Error('Offline queue is full (200 operations). Please reconnect to sync.');
+      }
+    }
+    this.items.push({
+      idempotencyKey: input.idempotencyKey,
+      storeId: input.storeId,
+      kind: input.kind,
+      label: input.label.slice(0, 120),
+      payload: input.payload,
+      createdAtMs: Date.now(),
+      attempts: 0,
+      nextRetryAtMs: Date.now(),
+      status: 'pending',
+    });
+    this.save();
+    this.emit();
+    return { enqueued: true, duplicate: false, size: this.items.length };
+  }
+
+  getAll(): DurableQueuedOp[] {
+    return [...this.items];
+  }
+
+  getStats(): { pending: number; deadLetter: number; total: number } {
+    let pending = 0;
+    let deadLetter = 0;
+    for (const item of this.items) {
+      if (item.status === 'dead_letter') deadLetter += 1;
+      else pending += 1;
+    }
+    return { pending, deadLetter, total: this.items.length };
+  }
+
+  retryDeadLetters(): void {
+    let changed = false;
+    for (const item of this.items) {
+      if (item.status === 'dead_letter') {
+        item.status = 'pending';
+        item.attempts = 0;
+        item.nextRetryAtMs = Date.now();
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.save();
+      this.emit();
+      void this.flush();
+    }
+  }
+
+  remove(idempotencyKey: string): void {
+    const before = this.items.length;
+    this.items = this.items.filter((i) => i.idempotencyKey !== idempotencyKey);
+    if (this.items.length !== before) {
+      this.save();
+      this.emit();
+    }
+  }
+
+  async flush(): Promise<{ replayed: number; failed: number; remaining: number }> {
+    if (this.replaying) return { replayed: 0, failed: 0, remaining: this.items.length };
+    if (!firestoreCircuitBreaker.canExecute()) {
+      return { replayed: 0, failed: 0, remaining: this.items.length };
+    }
+    this.replaying = true;
+    let replayed = 0;
+    let failed = 0;
+
+    try {
+      const now = Date.now();
+      const snapshot = [...this.items];
+      for (const item of snapshot) {
+        if (item.status === 'dead_letter') continue;
+        if (item.nextRetryAtMs > now) continue;
+        const handler = this.handlers.get(item.kind);
+        if (!handler) continue;
+
+        item.status = 'replaying';
+        try {
+          await retryWithBackoff(() => handler(item), {
+            maxAttempts: 3,
+            baseDelayMs: 200,
+          });
+          firestoreCircuitBreaker.recordSuccess();
+          this.items = this.items.filter((i) => i.idempotencyKey !== item.idempotencyKey);
+          replayed += 1;
+        } catch (err) {
+          failed += 1;
+          item.attempts += 1;
+          item.lastError = err instanceof Error ? err.message.slice(0, 180) : 'Replay failed';
+          if (item.attempts >= MAX_ATTEMPTS || !isTransientError(err)) {
+            item.status = 'dead_letter';
+          } else {
+            item.status = 'pending';
+            item.nextRetryAtMs = Date.now() + Math.min(30000, 1000 * Math.pow(2, item.attempts));
+          }
+          firestoreCircuitBreaker.recordFailure(err);
+          if (!firestoreCircuitBreaker.canExecute()) break;
+        }
+      }
+      this.save();
+      this.emit();
+    } finally {
+      this.replaying = false;
+    }
+    return { replayed, failed, remaining: this.items.length };
+  }
+
+  subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+}
+
+export const offlineQueue = new DurableOfflineQueue();

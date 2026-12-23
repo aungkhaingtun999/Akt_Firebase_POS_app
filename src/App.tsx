@@ -1848,6 +1848,7 @@ function NexoraWorkspace() {
         </header>
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
+          <ErrorBoundary scope="route" resetKey={route}>
           <OfflineIndicator variant="mobile-banner" />
           {!isPlatformAdmin && !isSyncAuthorized && (
             <div className="mb-4 px-4 py-3 bg-slate-100 border border-slate-300 text-slate-800 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -2255,6 +2256,7 @@ function NexoraWorkspace() {
               }}
             />
           )}
+          </ErrorBoundary>
         </main>
       </div>
 
