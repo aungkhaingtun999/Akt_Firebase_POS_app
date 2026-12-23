@@ -24,6 +24,7 @@ import {
   ClipboardList,
   DatabaseBackup,
   Eye,
+  Keyboard,
   Layers,
   LayoutDashboard,
   Lock,
@@ -54,9 +55,16 @@ import { OwnerTwoFactorGate } from './components/OwnerTwoFactorGate';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ReceiptModal } from './components/ReceiptModal';
 import { SessionBlockedScreen } from './components/SessionBlockedScreen';
+import { ShortcutHelpModal } from './components/ShortcutHelpModal';
 import { SubscriptionLockScreen } from './components/SubscriptionLockScreen';
 import { SyncStatusControl } from './components/SyncStatusControl';
 import { useIdleSessionGuard } from './hooks/useIdleSessionGuard';
+import {
+  NAV_HOTKEY_BY_ROUTE,
+  useCentralHotkeyHandler,
+  withShortcutTooltip,
+  type HotkeyHandlerMap,
+} from './lib/hotkeys';
 import {
   OperationType,
   auth,
@@ -218,7 +226,11 @@ function NexoraWorkspace() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [lang, setLang] = useState<LanguageCode>('en');
   const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [isLocked, setIsLocked] = useState(false);
+  const posHotkeysRef = useRef<HotkeyHandlerMap>({});
+  const lastSaleRef = useRef<Sale | null>(null);
+  const globalHotkeyHandlersRef = useRef<HotkeyHandlerMap>({});
 
   const [categories, setCategories] = useState<Category[]>([]);
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
@@ -1205,6 +1217,98 @@ function NexoraWorkspace() {
     },
   });
 
+  // Single central keyboard shortcut handler for navigation, receipt printing, help modal, and POS actions
+  const safeNavigateRef = useRef<(target: AppRoute) => void>(() => {});
+  safeNavigateRef.current = (target: AppRoute) => {
+    if (target === 'saas_admin' && !isPlatformAdmin) return;
+    if (target !== 'saas_admin' && !canAccessRoute(target, effectiveRole, effectivePermissions)) return;
+    setRoute(target);
+    setMobileMenuOpen(false);
+  };
+
+  globalHotkeyHandlersRef.current = {
+    'general.help': () => setShortcutHelpOpen((open) => !open),
+    'general.escape': () => {
+      if (shortcutHelpOpen) {
+        setShortcutHelpOpen(false);
+        return;
+      }
+      if (receiptSale) {
+        setReceiptSale(null);
+        return;
+      }
+      if (switchModalOpen) {
+        setSwitchModalOpen(false);
+        return;
+      }
+      posHotkeysRef.current['general.escape']?.(new KeyboardEvent('keydown'));
+    },
+    'receipt.print': (e) => {
+      if (receiptSale) {
+        window.print();
+        return;
+      }
+      const targetSale = lastSaleRef.current ?? sales[0] ?? null;
+      if (targetSale) {
+        setReceiptSale(targetSale);
+        setTimeout(() => {
+          window.print();
+        }, 200);
+        return;
+      }
+      posHotkeysRef.current['receipt.print']?.(e);
+    },
+    'nav.dashboard': () => safeNavigateRef.current('dashboard'),
+    'nav.pos': () => safeNavigateRef.current('pos'),
+    'nav.sales': () => safeNavigateRef.current('sales'),
+    'nav.products': () => safeNavigateRef.current('products'),
+    'nav.inventory': () => safeNavigateRef.current('inventory'),
+    'nav.purchases': () => safeNavigateRef.current('purchases'),
+    'nav.shifts': () => safeNavigateRef.current('shifts'),
+    'nav.customers': () => safeNavigateRef.current('customers'),
+    'nav.suppliers': () => safeNavigateRef.current('suppliers'),
+    'nav.reports': () => safeNavigateRef.current('reports'),
+    'nav.approvals': () => safeNavigateRef.current('approvals'),
+    'nav.settings': () => safeNavigateRef.current('settings'),
+    'pos.search': (e) => {
+      if (route === 'pos') posHotkeysRef.current['pos.search']?.(e);
+    },
+    'pos.qtyFocus': (e) => {
+      if (route === 'pos') posHotkeysRef.current['pos.qtyFocus']?.(e);
+    },
+    'pos.paymentFocus': (e) => {
+      if (route === 'pos') posHotkeysRef.current['pos.paymentFocus']?.(e);
+    },
+    'pos.cashFocus': (e) => {
+      if (route === 'pos') posHotkeysRef.current['pos.cashFocus']?.(e);
+    },
+    'pos.checkout': (e) => {
+      if (route === 'pos') posHotkeysRef.current['pos.checkout']?.(e);
+    },
+    'pos.holdOrder': (e) => {
+      if (route === 'pos') posHotkeysRef.current['pos.holdOrder']?.(e);
+    },
+    'pos.resumeOrder': (e) => {
+      if (route === 'pos') posHotkeysRef.current['pos.resumeOrder']?.(e);
+    },
+    'pos.newSale': (e) => {
+      if (route === 'pos') posHotkeysRef.current['pos.newSale']?.(e);
+    },
+    'pos.void': (e) => {
+      if (route === 'pos') {
+        posHotkeysRef.current['pos.void']?.(e);
+      } else {
+        safeNavigateRef.current('sales');
+      }
+    },
+  };
+
+  useCentralHotkeyHandler({
+    enabled: Boolean(user && store && sessionCheckState === 'allowed' && !isLocked && !idleGuard.warningOpen),
+    hasBlockingModal: Boolean(shortcutHelpOpen || receiptSale || switchModalOpen),
+    handlersRef: globalHotkeyHandlersRef,
+  });
+
   // Keep user on a permitted route when operator/role switches
   useEffect(() => {
     if (!store) return;
@@ -1572,10 +1676,12 @@ function NexoraWorkspace() {
             {group.items.map((item) => {
               const Icon = item.icon;
               const active = route === item.id;
+              const navHotkey = NAV_HOTKEY_BY_ROUTE[item.id];
               return (
                 <button
                   key={item.id}
                   onClick={() => navigate(item.id)}
+                  title={navHotkey ? `${item.label} (${navHotkey.displayKey})` : item.label}
                   className={`w-full flex items-center gap-2.5 px-2.5 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                     active
                       ? 'bg-teal-50 text-teal-800'
@@ -1710,6 +1816,19 @@ function NexoraWorkspace() {
               </button>
             )}
             <button
+              type="button"
+              onClick={() => setShortcutHelpOpen(true)}
+              aria-label="Keyboard shortcuts"
+              title={withShortcutTooltip(
+                lang === 'my' ? 'Keyboard ဖြတ်လမ်းခလုတ်များ' : 'Keyboard Shortcuts',
+                'general.help',
+              )}
+              className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/70 rounded-md transition-colors cursor-pointer"
+            >
+              <Keyboard className="w-3.5 h-3.5" />
+              <kbd className="hidden md:inline text-[10px] font-mono text-slate-500">?</kbd>
+            </button>
+            <button
               onClick={() => setLang((prev) => (prev === 'en' ? 'my' : 'en'))}
               className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/70 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
@@ -1718,6 +1837,7 @@ function NexoraWorkspace() {
             {!isOwnerReadOnly && route !== 'pos' && canAccessRoute('pos', effectiveRole, effectivePermissions) && (
               <button
                 onClick={() => navigate('pos')}
+                title={withShortcutTooltip(t(lang, 'nav.pos'), 'nav.pos')}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <ShoppingCart className="w-3.5 h-3.5" />
@@ -1899,7 +2019,13 @@ function NexoraWorkspace() {
                 setSecondaryPendingCount(loadSecondaryPendingSales().length)
               }
               onOpenApprovals={() => navigate('approvals')}
-              onSaleCompleted={(sale) => setReceiptSale(sale)}
+              hotkeyHandlersRef={posHotkeysRef}
+              onOpenShortcutsHelp={() => setShortcutHelpOpen(true)}
+              onNavigateSales={() => navigate('sales')}
+              onSaleCompleted={(sale) => {
+                lastSaleRef.current = sale;
+                setReceiptSale(sale);
+              }}
             />
           )}
           {route === 'sales' && effectivePermissions.sales && (
@@ -2137,6 +2263,12 @@ function NexoraWorkspace() {
           sale={receiptSale}
           store={store}
           onClose={() => setReceiptSale(null)}
+        />
+      )}
+      {shortcutHelpOpen && (
+        <ShortcutHelpModal
+          lang={lang}
+          onClose={() => setShortcutHelpOpen(false)}
         />
       )}
       {switchModalOpen && (

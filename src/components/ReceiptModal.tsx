@@ -36,14 +36,19 @@ export function ReceiptModal({ sale, store, onClose }: ReceiptModalProps) {
           <div className="flex items-center gap-2">
             <button
               onClick={() => window.print()}
+              title="Print Receipt (F10)"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5" />
               <span>Print 80mm</span>
+              <kbd className="hidden sm:inline ml-0.5 px-1 py-0.2 text-[9px] font-mono bg-white/15 border border-white/25 rounded">
+                F10
+              </kbd>
             </button>
             <button
               onClick={onClose}
               aria-label="Close receipt"
+              title="Close (Esc)"
               className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg transition-colors cursor-pointer"
             >
               <X className="w-4 h-4" />

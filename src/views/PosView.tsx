@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Camera,
   Clock,
+  Keyboard,
   Minus,
   Monitor,
   Package,
@@ -51,6 +52,10 @@ import {
   isQrPaymentMethod,
   todayIsoDate,
 } from '../lib/format';
+import {
+  withShortcutTooltip,
+  type HotkeyHandlerMap,
+} from '../lib/hotkeys';
 import { t } from '../lib/i18n';
 import {
   makeClientSaleId,
@@ -117,6 +122,9 @@ interface PosViewProps {
   secondaryConnected?: boolean;
   onSecondaryQueueChanged?: () => void;
   onOpenApprovals?: () => void;
+  hotkeyHandlersRef?: React.MutableRefObject<HotkeyHandlerMap>;
+  onOpenShortcutsHelp?: () => void;
+  onNavigateSales?: () => void;
   onSaleCompleted: (sale: Sale) => void;
 }
 
@@ -167,12 +175,18 @@ export function PosView({
   secondaryConfig = null,
   onSecondaryQueueChanged,
   onOpenApprovals,
+  hotkeyHandlersRef,
+  onOpenShortcutsHelp,
+  onNavigateSales,
   onSaleCompleted,
 }: PosViewProps) {
   const confirmAction = useCriticalAction();
   const readOnly = useReadOnly();
   const { images: localImages } = useLocalProductImages(store.id);
   const searchRef = useRef<HTMLInputElement>(null);
+  const paymentSelectRef = useRef<HTMLSelectElement>(null);
+  const cashReceivedRef = useRef<HTMLInputElement>(null);
+  const qtyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const [search, setSearch] = useState('');
   const [categoryId, setCategoryId] = useState<string>('all');
   const [pricingTier, setPricingTier] = useState<PricingTier>('retail');
@@ -1164,25 +1178,100 @@ export function PosView({
     await executeCheckout(matchedApproved?.id);
   };
 
-  // Keyboard shortcuts: / focus search, F2 clear, F8 complete sale
+  // Register POS actions into the single central hotkey handler (no duplicate window keydown listener)
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
-        e.preventDefault();
+    if (!hotkeyHandlersRef) return;
+    hotkeyHandlersRef.current = {
+      'pos.search': () => {
         searchRef.current?.focus();
-      } else if (e.key === 'F2') {
-        e.preventDefault();
+        searchRef.current?.select();
+      },
+      'pos.qtyFocus': () => {
+        if (cart.length === 0) {
+          searchRef.current?.focus();
+          return;
+        }
+        const lastItem = cart[cart.length - 1];
+        const el = qtyInputRefs.current[lastItem.product.id];
+        if (el) {
+          el.focus();
+          el.select();
+        }
+      },
+      'pos.paymentFocus': () => {
+        paymentSelectRef.current?.focus();
+      },
+      'pos.cashFocus': () => {
+        if (paymentMethod !== 'cash') {
+          setPaymentMethod('cash');
+          setShowQrPreview(false);
+        }
+        setTimeout(() => {
+          cashReceivedRef.current?.focus();
+          cashReceivedRef.current?.select();
+        }, 0);
+      },
+      'pos.checkout': () => {
+        if (cart.length > 0 && !submitting && !readOnly) {
+          void handleCheckout();
+        }
+      },
+      'pos.newSale': () => {
         setCart([]);
         setOrderDiscount(0);
-      } else if (e.key === 'F8' && cart.length > 0 && !submitting) {
-        e.preventDefault();
-        void handleCheckout();
-      }
+        setCashReceivedInput('');
+        setPaymentRef('');
+        resetToRetailMode();
+        setTimeout(() => searchRef.current?.focus(), 0);
+      },
+      'pos.holdOrder': () => {
+        if (cart.length > 0) holdCurrentOrder();
+      },
+      'pos.resumeOrder': () => {
+        if (heldOrders.length > 0) resumeOrder(heldOrders[0]);
+      },
+      'pos.void': () => {
+        if (cart.length > 0) {
+          void confirmAction({
+            severity: 'warning',
+            title: lang === 'my' ? 'လက်ရှိအော်ဒါကို ပယ်ဖျက်မည်လား?' : 'Void Current Order?',
+            description:
+              lang === 'my'
+                ? 'လက်ရှိ Cart ထဲရှိ ပစ္စည်းအားလုံးကို ရှင်းလင်းပယ်ဖျက်ပါမည်။'
+                : 'This clears all items in the active cart. To void a completed invoice, clear cart first and press F9 again.',
+            target: `Active Cart (${cart.length} items)`,
+            action: 'pos_void_cart',
+            entity: 'cart',
+            storeId: store.id,
+            confirmLabel: lang === 'my' ? 'ပယ်ဖျက်မည်' : 'Void Order',
+            minCommentLength: 0,
+          }).then((res) => {
+            if (res.confirmed) {
+              setCart([]);
+              setOrderDiscount(0);
+              setCashReceivedInput('');
+              setPaymentRef('');
+              resetToRetailMode();
+            }
+          });
+        } else if (onNavigateSales) {
+          onNavigateSales();
+        }
+      },
+      'general.escape': () => {
+        if (cameraOpen) setCameraOpen(false);
+        else if (phoneScannerOpen) setPhoneScannerOpen(false);
+        else if (cfdPairOpen) setCfdPairOpen(false);
+        else if (modeSwitchModal) setModeSwitchModal(null);
+      },
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
   });
+
+  useEffect(() => {
+    return () => {
+      if (hotkeyHandlersRef) hotkeyHandlersRef.current = {};
+    };
+  }, [hotkeyHandlersRef]);
 
   const qrAccount = store.paymentAccounts?.[paymentMethod];
   const liveQrPayload = buildPaymentQrPayload(
@@ -1368,6 +1457,11 @@ export function PosView({
                 <button
                   key={h.id}
                   onClick={() => resumeOrder(h)}
+                  title={
+                    h.id === heldOrders[0]?.id
+                      ? withShortcutTooltip('Resume held order', 'pos.resumeOrder')
+                      : 'Resume held order'
+                  }
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-white border rounded-md whitespace-nowrap shrink-0 cursor-pointer ${
                     isApproved
                       ? 'border-emerald-400 text-emerald-800 hover:bg-emerald-50'
@@ -1410,7 +1504,8 @@ export function PosView({
                       }
                     }
                   }}
-                  placeholder="Search name, SKU, or barcode (press /)..."
+                  placeholder="Search name, SKU, or barcode (F3 or /)..."
+                  title={withShortcutTooltip('Product search', 'pos.search')}
                   className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/20 focus:border-teal-700"
                 />
               </div>
@@ -1641,7 +1736,7 @@ export function PosView({
             <div className="flex items-center gap-2">
               <button
                 onClick={() => holdCurrentOrder()}
-                title="Hold order for later"
+                title={withShortcutTooltip('Hold order for later', 'pos.holdOrder')}
                 className="inline-flex items-center gap-1 text-xs text-amber-700 hover:text-amber-800 cursor-pointer"
               >
                 <PauseCircle className="w-3.5 h-3.5" />
@@ -1651,8 +1746,11 @@ export function PosView({
                 onClick={() => {
                   setCart([]);
                   setOrderDiscount(0);
+                  setCashReceivedInput('');
+                  setPaymentRef('');
                   resetToRetailMode();
                 }}
+                title={withShortcutTooltip('New sale / Clear cart', 'pos.newSale')}
                 className="text-xs text-slate-500 hover:text-red-700 transition-colors cursor-pointer"
               >
                 {t(lang, 'pos.clearCart')}
@@ -1720,9 +1818,22 @@ export function PosView({
 
         <div className="flex-1 overflow-y-auto px-4 py-2 divide-y divide-slate-100 min-h-[140px]">
           {evaluatedCart.length === 0 ? (
-            <div className="py-12 text-center text-xs text-slate-400 space-y-1">
+            <div className="py-12 text-center text-xs text-slate-400 space-y-2">
               <div>{t(lang, 'pos.emptyCart')}</div>
-              <div className="text-[11px]">Shortcuts: / search · F2 clear · F8 checkout</div>
+              <div className="text-[11px] flex flex-wrap items-center justify-center gap-1.5">
+                <span>F3 search</span>·<span>F4 qty</span>·<span>F7 pay</span>·<span>F8 checkout</span>
+              </div>
+              {onOpenShortcutsHelp && (
+                <button
+                  type="button"
+                  onClick={onOpenShortcutsHelp}
+                  title={withShortcutTooltip('View all keyboard shortcuts', 'general.help')}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-teal-700 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-md cursor-pointer"
+                >
+                  <Keyboard className="w-3 h-3" />
+                  <span>All Shortcuts (?)</span>
+                </button>
+              )}
             </div>
           ) : (
             evaluatedCart.map((line) => (
@@ -1777,15 +1888,49 @@ export function PosView({
                   <div className="flex items-center gap-1">
                     <button
                       onClick={() => updateQty(line.product.id, -1)}
+                      aria-label="Decrease quantity"
+                      title="Decrease quantity"
                       className="w-7 h-7 flex items-center justify-center rounded-md border border-slate-200 hover:bg-slate-100 cursor-pointer"
                     >
                       <Minus className="w-3 h-3" />
                     </button>
-                    <span className="w-8 text-center text-xs font-mono tabular-nums font-medium">
-                      {line.qty}
-                    </span>
+                    <input
+                      ref={(el) => {
+                        qtyInputRefs.current[line.product.id] = el;
+                      }}
+                      type="number"
+                      min={1}
+                      max={line.product.stock}
+                      value={line.qty}
+                      onChange={(e) => {
+                        const raw = Math.floor(Number(e.target.value));
+                        if (!Number.isFinite(raw) || raw <= 0) return;
+                        const clamped = Math.min(raw, line.product.stock);
+                        if (raw > line.product.stock) {
+                          setError(`Maximum stock reached (${line.product.stock}).`);
+                        } else {
+                          setError(null);
+                        }
+                        setCart((prev) =>
+                          prev.map((l) =>
+                            l.product.id === line.product.id ? { ...l, qty: clamped } : l,
+                          ),
+                        );
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          searchRef.current?.focus();
+                          searchRef.current?.select();
+                        }
+                      }}
+                      title={withShortcutTooltip('Quantity (press Enter to return to search)', 'pos.qtyFocus')}
+                      className="w-11 h-7 px-1 text-center text-xs font-mono tabular-nums font-medium bg-white border border-slate-200 rounded-md focus:outline-none focus:border-teal-700"
+                    />
                     <button
                       onClick={() => updateQty(line.product.id, 1)}
+                      aria-label="Increase quantity"
+                      title="Increase quantity"
                       className="w-7 h-7 flex items-center justify-center rounded-md border border-slate-200 hover:bg-slate-100 cursor-pointer"
                     >
                       <Plus className="w-3 h-3" />
@@ -1891,7 +2036,9 @@ export function PosView({
               )}
             </div>
             <select
+              ref={paymentSelectRef}
               value={paymentMethod}
+              title={withShortcutTooltip('Payment method', 'pos.paymentFocus')}
               onChange={(e) => {
                 const m = e.target.value as PaymentMethod;
                 setPaymentMethod(m);
@@ -1941,12 +2088,14 @@ export function PosView({
                     {t(lang, 'pos.cashReceived')}
                   </label>
                   <input
+                    ref={cashReceivedRef}
                     type="number"
                     min={0}
                     value={cashReceivedInput}
+                    title={withShortcutTooltip('Cash received amount', 'pos.cashFocus')}
                     onChange={(e) => setCashReceivedInput(e.target.value)}
                     placeholder={String(grandTotal)}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700"
                   />
                 </div>
                 <div>
@@ -2213,17 +2362,25 @@ export function PosView({
           <button
             onClick={() => void handleCheckout()}
             disabled={readOnly || cart.length === 0 || submitting}
-            className={`w-full py-2.5 text-sm font-semibold rounded-lg transition-colors disabled:opacity-50 cursor-pointer ${
+            title={withShortcutTooltip(t(lang, 'pos.checkout'), 'pos.checkout')}
+            className={`w-full py-2.5 text-sm font-semibold rounded-lg transition-colors disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2 ${
               pricingTier === 'wholesale'
                 ? 'text-slate-950 bg-amber-500 hover:bg-amber-600'
                 : 'text-white bg-teal-700 hover:bg-teal-800'
             }`}
           >
-            {readOnly
-              ? 'Read-Only Mode (View Only)'
-              : submitting
-                ? 'Processing...'
-                : `${pricingTier.toUpperCase()} · ${t(lang, 'pos.checkout')} · ${formatMoney(grandTotal, store.currency)}`}
+            <span>
+              {readOnly
+                ? 'Read-Only Mode (View Only)'
+                : submitting
+                  ? 'Processing...'
+                  : `${pricingTier.toUpperCase()} · ${t(lang, 'pos.checkout')} · ${formatMoney(grandTotal, store.currency)}`}
+            </span>
+            {!readOnly && !submitting && (
+              <kbd className="hidden sm:inline px-1.5 py-0.5 text-[10px] font-mono bg-black/15 border border-black/15 rounded">
+                F8
+              </kbd>
+            )}
           </button>
         </div>
       </div>
