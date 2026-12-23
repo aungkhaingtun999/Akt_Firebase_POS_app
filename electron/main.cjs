@@ -85,6 +85,9 @@ function isAuthPopupUrl(targetUrl) {
       host.endsWith('firebaseapp.com') ||
       host.endsWith('googleapis.com') ||
       host.endsWith('gstatic.com') ||
+      // Firebase Auth opens its configured authDomain before redirecting to Google.
+      // Keep this exact project host inside Electron so Firebase can receive the popup callback.
+      host === 'gen-lang-client-0297552690.web.app' ||
       host === '127.0.0.1' ||
       host === 'localhost'
     );
