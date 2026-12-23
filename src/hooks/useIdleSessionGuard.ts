@@ -52,6 +52,7 @@ export function useIdleSessionGuard({
   const lastActivityRef = useRef<number>(Date.now());
   const lastStorageWriteRef = useRef<number>(0);
   const lastHeartbeatRef = useRef<number>(Date.now());
+  const lastReportedMinRef = useRef<number>(-1);
   const warningTriggeredRef = useRef(false);
   const timedOutRef = useRef(false);
   const heartbeatInFlightRef = useRef(false);
@@ -103,7 +104,12 @@ export function useIdleSessionGuard({
     setWarningOpen(false);
     setLastActivityAtMs(nowMs);
     if (timeoutMs > 0) {
-      setRemainingSeconds(Math.ceil(timeoutMs / 1000));
+      const remSec = Math.ceil(timeoutMs / 1000);
+      lastReportedMinRef.current = Math.ceil(remSec / 60);
+      setRemainingSeconds(remSec);
+    } else {
+      lastReportedMinRef.current = 0;
+      setRemainingSeconds(0);
     }
     if (uid) {
       writeSharedActivityTimestamp(uid, nowMs);
@@ -123,12 +129,14 @@ export function useIdleSessionGuard({
     setWarningOpen(false);
     setLastActivityAtMs(nowMs);
     setLastHeartbeatAtMs(nowMs);
-    setRemainingSeconds(timeoutMs > 0 ? Math.ceil(timeoutMs / 1000) : 0);
+    const initialSec = timeoutMs > 0 ? Math.ceil(timeoutMs / 1000) : 0;
+    lastReportedMinRef.current = initialSec > 0 ? Math.ceil(initialSec / 60) : 0;
+    setRemainingSeconds(initialSec);
     writeSharedActivityTimestamp(uid, nowMs);
     lastStorageWriteRef.current = nowMs;
   }, [enabled, uid, sessionId, timeoutMs]);
 
-  // Track real user operations (passive, throttled to 1s; cross-tab sync throttled to 10s)
+  // Track real user operations (passive, zero React re-renders so inputs and dropdowns never lag)
   useEffect(() => {
     if (!enabled || !uid) return;
     let lastEventTs = 0;
@@ -144,7 +152,6 @@ export function useIdleSessionGuard({
       if (warningTriggeredRef.current) return;
 
       lastActivityRef.current = nowMs;
-      setLastActivityAtMs(nowMs);
 
       if (nowMs - lastStorageWriteRef.current >= 10_000) {
         lastStorageWriteRef.current = nowMs;
@@ -161,10 +168,12 @@ export function useIdleSessionGuard({
       const otherTs = Number(e.newValue);
       if (Number.isFinite(otherTs) && otherTs > lastActivityRef.current) {
         lastActivityRef.current = otherTs;
-        setLastActivityAtMs(otherTs);
         if (warningTriggeredRef.current && timeoutMs > 0 && Date.now() - otherTs < timeoutMs - warningMs) {
           warningTriggeredRef.current = false;
           setWarningOpen(false);
+          const remSec = Math.max(0, Math.ceil((timeoutMs - (Date.now() - otherTs)) / 1000));
+          lastReportedMinRef.current = Math.ceil(remSec / 60);
+          setRemainingSeconds(remSec);
         }
       }
     };
@@ -190,7 +199,8 @@ export function useIdleSessionGuard({
     };
   }, [enabled, uid, timeoutMs, warningMs, heartbeatIntervalMs, maybeSendHeartbeat]);
 
-  // 1s wall-clock ticker + visibility wake-up check (immune to background tab throttling & sleep)
+  // 1s wall-clock ticker for exact timeout detection, but only re-renders React every second
+  // when the warning modal is active (at most once per minute otherwise).
   useEffect(() => {
     if (!enabled || !uid) return;
 
@@ -203,29 +213,43 @@ export function useIdleSessionGuard({
       }
 
       if (timeoutMs <= 0) {
-        setRemainingSeconds(0);
-        setWarningOpen(false);
+        if (lastReportedMinRef.current !== 0) {
+          lastReportedMinRef.current = 0;
+          setRemainingSeconds(0);
+          setWarningOpen(false);
+        }
         return;
       }
 
       const elapsed = Date.now() - lastActivityRef.current;
       const remMs = timeoutMs - elapsed;
       const remSec = Math.max(0, Math.ceil(remMs / 1000));
-      setRemainingSeconds(remSec);
 
       if (remMs <= 0) {
         timedOutRef.current = true;
+        setRemainingSeconds(0);
         setWarningOpen(false);
         onTimeoutRef.current();
         return;
       }
 
-      if (warningMs > 0 && remMs <= warningMs && !warningTriggeredRef.current) {
-        warningTriggeredRef.current = true;
-        setWarningOpen(true);
-        if (policy.lockOnWarning) {
-          onLockRef.current?.();
+      if (warningMs > 0 && remMs <= warningMs) {
+        if (!warningTriggeredRef.current) {
+          warningTriggeredRef.current = true;
+          setWarningOpen(true);
+          if (policy.lockOnWarning) {
+            onLockRef.current?.();
+          }
         }
+        setRemainingSeconds(remSec);
+        return;
+      }
+
+      // Normal active usage: update React state at most once per minute to prevent global re-render lag
+      const remMin = Math.ceil(remSec / 60);
+      if (remMin !== lastReportedMinRef.current) {
+        lastReportedMinRef.current = remMin;
+        setRemainingSeconds(remMin * 60);
       }
     };
 
