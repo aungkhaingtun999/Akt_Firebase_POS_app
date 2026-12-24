@@ -111,15 +111,18 @@ export function expiryDateSortValue(expiryDate?: string | null): number {
  */
 export function sortLotsByMethod(lots: FifoLot[], method: StockMethod = 'FIFO'): FifoLot[] {
   const copy = lots.slice();
+  const byReceivedAndId = (a: FifoLot, b: FifoLot): number =>
+    a.receivedAtMs - b.receivedAtMs || a.id.localeCompare(b.id);
+
   if (method === 'FEFO') {
     return copy.sort((a, b) => {
       const aExp = expiryDateSortValue(a.expiryDate);
       const bExp = expiryDateSortValue(b.expiryDate);
       if (aExp !== bExp) return aExp - bExp;
-      return a.receivedAtMs - b.receivedAtMs;
+      return byReceivedAndId(a, b);
     });
   }
-  return copy.sort((a, b) => a.receivedAtMs - b.receivedAtMs);
+  return copy.sort(byReceivedAndId);
 }
 
 export interface ExpiryAlertItem {
