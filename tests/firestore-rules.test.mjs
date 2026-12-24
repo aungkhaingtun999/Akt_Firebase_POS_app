@@ -740,5 +740,8 @@ test("POS checkout atomically updates sale, stock, FIFO, customer, movement and 
 
   assert.equal((await getDocs(collection(db, "stores", POS_SHOP_ID, "sales"))).size, 1);
   assert.equal((await getDocs(collection(db, "stores", POS_SHOP_ID, "inventoryMovements"))).size, 1);
-  assert.equal((await getDocs(collection(db, "stores", POS_SHOP_ID, "auditLogs"))).size, 1);
+  // Audit logs are manager/admin-readable only; verify their count with the
+  // privileged test context rather than granting Cashier list access.
+  const auditDb = adminDb();
+  assert.equal((await getDocs(collection(auditDb, "stores", POS_SHOP_ID, "auditLogs"))).size, 1);
 });
