@@ -18,12 +18,13 @@ import {
 } from 'firebase/firestore';
 import {
   OperationType,
-  commitOfflineSafe,
   db,
   handleFirestoreError,
+  initializeTenantTrialLicenseCallable,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
 import { SAAS_PLANS, SAAS_PLAN_ORDER, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
+import { tenantEmailLockId, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail.js';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
   SignupRequest,
@@ -40,8 +41,8 @@ function licenseRef(storeId: string) {
   return doc(db, 'tenantLicenses', storeId);
 }
 
-function tenantEmailRef(email: string) {
-  return doc(db, 'tenantEmails', emailToLockKey(email));
+function tenantEmailLockRef(email: string) {
+  return doc(db, 'tenantLicenseEmailLocks', tenantEmailLockId(email));
 }
 
 export function emailToLockKey(email: string): string {
@@ -122,12 +123,13 @@ export async function ensureTenantTrialLicense(params: {
   const normalizedEmail = ownerEmail.trim().toLowerCase().slice(0, 120);
   const ref = licenseRef(storeId);
   try {
+    // Preserve cached license access for already-enrolled tenants while offline.
     let snap = null;
     if (!syncManager.isEffectivelyOnline()) {
       try {
         snap = await withTimeout(getDocFromCache(ref), 2500);
       } catch {
-        snap = null;
+        return null;
       }
     } else {
       try {
@@ -143,59 +145,24 @@ export async function ensureTenantTrialLicense(params: {
     if (snap && snap.exists()) {
       return { id: snap.id, ...(snap.data() as Omit<TenantLicense, 'id'>) };
     }
-    // Platform admin's own store doesn't need a restricting trial license
-    if (isPlatformAdminEmail(normalizedEmail)) {
-      return null;
-    }
-    // Check if the App Owner already pre-approved a license for this verified email
+    if (isPlatformAdminEmail(normalizedEmail)) return null;
+
+    // Pre-approved paid/starter licenses remain an App Owner-controlled path.
     const preApproved = await findPreApprovedLicenseByEmail(normalizedEmail);
-    if (preApproved) {
-      return preApproved;
-    }
-    // Honor App Owner's customized trial plan limits & duration if present
-    let trialMaxProducts = SAAS_PLANS.trial.maxProducts;
-    let trialMaxUsers = SAAS_PLANS.trial.maxUsers;
-    let trialDays = SAAS_PLANS.trial.durationDays ?? 14;
-    if (syncManager.isEffectivelyOnline()) {
-      try {
-        const planSnap = await withTimeout(getDoc(doc(db, 'saasPlans', 'trial')), 3000);
-        if (planSnap.exists()) {
-          const pd = planSnap.data() as Partial<SaasPlanConfig>;
-          if (typeof pd.maxProducts === 'number' && pd.maxProducts >= 1) trialMaxProducts = Math.round(pd.maxProducts);
-          if (typeof pd.maxUsers === 'number' && pd.maxUsers >= 1) trialMaxUsers = Math.round(pd.maxUsers);
-          if (typeof pd.durationDays === 'number' && pd.durationDays >= 1) trialDays = Math.round(pd.durationDays);
-        }
-      } catch {
-        // Fallback to built-in trial defaults
-      }
-    }
-    const trialExpiresAtMs = Date.now() + trialDays * DAY_MS;
-    const payload = {
-      storeId,
-      ownerEmail: normalizedEmail,
-      storeName: storeName.trim().slice(0, 120) || 'Akt_A_SS Store',
-      plan: 'trial' as const,
-      status: 'trial' as const,
-      monthlyFee: 0,
-      maxProducts: trialMaxProducts,
-      maxUsers: trialMaxUsers,
-      expiresAtMs: trialExpiresAtMs,
-      syncEnabled: false,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    const batch = writeBatch(db);
-    batch.set(ref, payload);
-    batch.set(tenantEmailRef(normalizedEmail), {
-      storeId,
-      ownerEmail: normalizedEmail,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await commitOfflineSafe(batch.commit(), 'Initialize trial license');
+    if (preApproved) return preApproved;
+
+    // A Trial can only be issued by the trusted, verified-Google Cloud Callable.
+    if (!syncManager.isEffectivelyOnline()) return null;
+    const result = await withTimeout(
+      initializeTenantTrialLicenseCallable(
+        storeName.trim().slice(0, 120) || 'Akt_A_SS Store',
+      ),
+      12000,
+    );
+    if (!result?.license || typeof result.license !== 'object') return null;
     return {
       id: storeId,
-      ...payload,
+      ...(result.license as Omit<TenantLicense, 'id'>),
     };
   } catch (error) {
     console.warn('Could not load/init tenant license:', error);
@@ -215,6 +182,7 @@ export async function fetchTenantLicense(storeId: string): Promise<TenantLicense
     return null;
   }
 }
+
 
 export interface SaveTenantLicenseInput {
   isEdit?: boolean;
