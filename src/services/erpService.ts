@@ -1495,6 +1495,111 @@ function normalizeSaleTotals(params: {
   };
 }
 
+async function diagnoseCheckoutPermission(params: {
+  storeId: string;
+  productIds: string[];
+  lotIds: string[];
+  txOps: string[];
+}): Promise<string> {
+  const { storeId, productIds, lotIds, txOps } = params;
+  const notes: string[] = [];
+  const user = auth.currentUser;
+  if (!user) return 'no-auth-user';
+  const email = (user.email || '').trim().toLowerCase();
+  if (!user.emailVerified) notes.push('emailVerified=false');
+  if (!email) notes.push('email-missing');
+
+  let licOwner = '';
+  try {
+    const licSnap = await getDoc(doc(db, 'tenantLicenses', storeId));
+    if (!licSnap.exists()) {
+      notes.push('license=missing');
+    } else {
+      const ld = licSnap.data() as Record<string, unknown>;
+      licOwner = typeof ld.ownerEmail === 'string' ? ld.ownerEmail : '';
+      const syncEnabled = ld.syncEnabled;
+      const status = String(ld.status ?? 'missing');
+      const exp = typeof ld.expiresAtMs === 'number' ? ld.expiresAtMs : 0;
+      if (syncEnabled !== true) notes.push(`license.syncEnabled=${String(syncEnabled)}`);
+      if (status !== 'trial' && status !== 'active') notes.push(`license.status=${status}`);
+      if (exp <= Date.now()) notes.push(`license.expired(${exp})`);
+      if (email && licOwner && licOwner !== email && user.uid !== storeId) {
+        notes.push(`license.ownerEmail=${licOwner}!=${email}`);
+      }
+      if (licOwner && licOwner !== licOwner.toLowerCase()) {
+        notes.push('license.ownerEmail-not-lowercase');
+      }
+    }
+  } catch (e) {
+    notes.push(`license.read-err=${extractErrorCode(e)}`);
+  }
+
+  if (user.uid !== storeId && email && licOwner !== email) {
+    try {
+      const emailKey = email.replace(/[^a-z0-9]/g, '_');
+      const mSnap = await getDoc(doc(subCol(storeId, 'members'), emailKey));
+      if (!mSnap.exists()) {
+        notes.push(`member/${emailKey}=missing`);
+      } else {
+        const md = mSnap.data() as Record<string, unknown>;
+        if (md.status !== 'active') notes.push(`member.status=${String(md.status)}`);
+        if (!['admin', 'manager', 'cashier'].includes(String(md.role))) {
+          notes.push(`member.role=${String(md.role)}`);
+        }
+      }
+    } catch (e) {
+      notes.push(`member.read-err=${extractErrorCode(e)}`);
+    }
+  }
+
+  for (const pid of productIds.slice(0, 3)) {
+    try {
+      const pSnap = await getDoc(doc(subCol(storeId, 'products'), pid));
+      if (!pSnap.exists()) {
+        notes.push(`prod/${pid}=missing`);
+        continue;
+      }
+      const pd = pSnap.data() as Record<string, unknown>;
+      if (pd.ownerId !== storeId) notes.push(`prod/${pid}.ownerId-mismatch`);
+      if (!('createdAt' in pd) || pd.createdAt == null) notes.push(`prod/${pid}.createdAt-missing`);
+      if ('version' in pd && pd.version != null && typeof pd.version !== 'number') {
+        notes.push(`prod/${pid}.version-type=${typeof pd.version}`);
+      }
+      if (typeof pd.stock !== 'number' || !Number.isFinite(pd.stock)) {
+        notes.push(`prod/${pid}.stock-type=${typeof pd.stock}`);
+      }
+    } catch (e) {
+      notes.push(`prod/${pid}.read-err=${extractErrorCode(e)}`);
+    }
+  }
+
+  for (const lid of lotIds.slice(0, 3)) {
+    try {
+      const lSnap = await getDoc(doc(subCol(storeId, 'fifoLots'), lid));
+      if (!lSnap.exists()) {
+        notes.push(`lot/${lid}=missing`);
+        continue;
+      }
+      const ld = lSnap.data() as Record<string, unknown>;
+      if (ld.ownerId !== storeId) notes.push(`lot/${lid}.ownerId-mismatch`);
+      if (!('createdAt' in ld) || ld.createdAt == null) notes.push(`lot/${lid}.createdAt-missing`);
+      if ('version' in ld && ld.version != null && typeof ld.version !== 'number') {
+        notes.push(`lot/${lid}.version-type=${typeof ld.version}`);
+      }
+      if (typeof ld.qtyRemaining !== 'number' || typeof ld.qtyInitial !== 'number') {
+        notes.push(`lot/${lid}.qty-type-invalid`);
+      }
+    } catch (e) {
+      notes.push(`lot/${lid}.read-err=${extractErrorCode(e)}`);
+    }
+  }
+
+  if (notes.length === 0) {
+    notes.push(`preconditions-ok(ops=${txOps.length};check-live-rules-for-inventoryMovements/sales/auditLogs)`);
+  }
+  return notes.join('; ');
+}
+
 export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   const {
     storeId,
@@ -2068,6 +2173,20 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     // Graceful degradation: on transient outage, queue idempotently for auto-replay instead of losing the sale
     if (isTransientError(error)) {
       return enqueueGracefulOfflineSale();
+    }
+    if (extractErrorCode(error) === 'permission-denied') {
+      const updatedLotIds = txOps
+        .filter((op) => op.startsWith('fifoLots/') && op.endsWith(':update'))
+        .map((op) => op.slice('fifoLots/'.length, -':update'.length));
+      const diag = await diagnoseCheckoutPermission({
+        storeId,
+        productIds: uniqueProductIds,
+        lotIds: updatedLotIds,
+        txOps,
+      }).catch(() => '');
+      if (diag) {
+        failingPath = `${failingPath} | diag: ${diag}`;
+      }
     }
     handleFirestoreError(error, failingOp, failingPath);
   }
