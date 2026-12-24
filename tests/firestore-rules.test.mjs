@@ -14,7 +14,10 @@ import {
   deleteDoc,
   writeBatch,
   serverTimestamp,
-  Timestamp
+  Timestamp,
+  collection,
+  getDocs,
+  runTransaction
 } from "firebase/firestore";
 
 const PROJECT_ID = "demo-nexora-email-lock";
@@ -488,4 +491,254 @@ test("existing active cashier member keeps read access to store transaction reco
     email_verified: true
   }).firestore();
   await assertSucceeds(getDoc(doc(cashierDb, "stores", storeId, "sales", "sale_existing_002")));
+});
+
+
+const POS_SHOP_ID = "pos_integrity_shop";
+const POS_OWNER_EMAIL = "pos-owner@example.com";
+const POS_CASHIER_EMAIL = "pos-cashier@example.com";
+const POS_PRODUCT_ID = "pos_product_tea";
+const POS_WAREHOUSE_ID = "pos_wh_main";
+const POS_CUSTOMER_ID = "pos_customer_001";
+
+async function seedPosCheckoutScenario(initialStock = 1) {
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    const now = Timestamp.now();
+    await setDoc(doc(db, "tenantLicenses", POS_SHOP_ID), {
+      storeId: POS_SHOP_ID,
+      ownerEmail: POS_OWNER_EMAIL,
+      storeName: "POS Integrity Test",
+      plan: "starter",
+      status: "active",
+      monthlyFee: 25000,
+      maxProducts: 1000,
+      maxUsers: 5,
+      expiresAtMs: Date.now() + 86400000,
+      syncEnabled: true,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", POS_SHOP_ID), {
+      ownerId: POS_SHOP_ID,
+      name: "POS Integrity Test",
+      currency: "MMK",
+      taxRate: 0,
+      lowStockThreshold: 5,
+      sampleSeeded: false,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", POS_SHOP_ID, "members", "pos_cashier_example_com"), {
+      ownerId: POS_SHOP_ID,
+      email: POS_CASHIER_EMAIL,
+      displayName: "POS Cashier",
+      role: "cashier",
+      status: "active",
+      permissions: {},
+      maxDiscountPct: 0,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", POS_SHOP_ID, "warehouses", POS_WAREHOUSE_ID), {
+      ownerId: POS_SHOP_ID,
+      code: "MAIN",
+      name: "Main Warehouse",
+      isDefault: true,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID), {
+      ownerId: POS_SHOP_ID,
+      sku: "TEA-001",
+      name: "Test Tea",
+      categoryId: "cat_tea",
+      unit: "PCS",
+      retailPrice: 100,
+      wholesalePrice: 90,
+      lastCost: 50,
+      stock: initialStock,
+      minStock: 0,
+      isActive: true,
+      version: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", POS_SHOP_ID, "fifoLots", "pos_lot_001"), {
+      ownerId: POS_SHOP_ID,
+      productId: POS_PRODUCT_ID,
+      warehouseId: POS_WAREHOUSE_ID,
+      sourceType: "purchase",
+      sourceRef: "po_pos_001",
+      unitCost: 50,
+      qtyInitial: initialStock,
+      qtyRemaining: initialStock,
+      receivedAtMs: Date.now() - 1000,
+      version: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", POS_SHOP_ID, "customers", POS_CUSTOMER_ID), {
+      ownerId: POS_SHOP_ID,
+      name: "POS Test Customer",
+      tier: "retail",
+      balance: 0,
+      totalSpent: 0,
+      points: 0,
+      version: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+  });
+}
+
+function posCashierDb() {
+  return env.authenticatedContext("pos-cashier-uid", {
+    email: POS_CASHIER_EMAIL,
+    email_verified: true
+  }).firestore();
+}
+
+// This mirrors the atomic write-set used by completeSale: sale, product,
+// FIFO lot, customer balance, inventory movement, and immutable audit log.
+async function commitTestCheckout(db, saleId, idempotencyKey) {
+  const saleRef = doc(db, "stores", POS_SHOP_ID, "sales", saleId);
+  const productRef = doc(db, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID);
+  const lotRef = doc(db, "stores", POS_SHOP_ID, "fifoLots", "pos_lot_001");
+  const customerRef = doc(db, "stores", POS_SHOP_ID, "customers", POS_CUSTOMER_ID);
+
+  return runTransaction(db, async (tx) => {
+    const existing = await tx.get(saleRef);
+    if (existing.exists()) {
+      assert.equal(existing.data().idempotencyKey, idempotencyKey);
+      return "duplicate";
+    }
+
+    const [productSnap, lotSnap, customerSnap] = await Promise.all([
+      tx.get(productRef),
+      tx.get(lotRef),
+      tx.get(customerRef)
+    ]);
+    assert.ok(productSnap.exists());
+    assert.ok(lotSnap.exists());
+    assert.ok(customerSnap.exists());
+
+    const product = productSnap.data();
+    const lot = lotSnap.data();
+    const customer = customerSnap.data();
+    if (product.stock < 1 || lot.qtyRemaining < 1) {
+      throw new Error("INSUFFICIENT_STOCK");
+    }
+
+    const now = serverTimestamp();
+    tx.set(saleRef, {
+      ownerId: POS_SHOP_ID,
+      invoiceNo: saleId,
+      idempotencyKey,
+      warehouseId: POS_WAREHOUSE_ID,
+      customerId: POS_CUSTOMER_ID,
+      customerName: "POS Test Customer",
+      pricingTier: "retail",
+      items: [{
+        productId: POS_PRODUCT_ID,
+        sku: "TEA-001",
+        name: "Test Tea",
+        qty: 1,
+        unitPrice: 100,
+        discount: 0,
+        lineTotal: 100,
+        unitCogs: 50,
+        lineCogs: 50
+      }],
+      subtotal: 100,
+      discountAmount: 0,
+      taxAmount: 0,
+      total: 100,
+      totalCogs: 50,
+      grossProfit: 50,
+      refundedAmount: 0,
+      paymentMethod: "cash",
+      cashReceived: 100,
+      changeGiven: 0,
+      status: "completed",
+      saleDate: "2026-12-24",
+      createdAt: now,
+      updatedAt: now
+    });
+    tx.update(productRef, {
+      stock: product.stock - 1,
+      version: (product.version || 0) + 1,
+      updatedAt: now
+    });
+    tx.update(lotRef, {
+      qtyRemaining: lot.qtyRemaining - 1,
+      version: (lot.version || 0) + 1,
+      updatedAt: now
+    });
+    tx.update(customerRef, {
+      balance: customer.balance + 100,
+      totalSpent: customer.totalSpent + 100,
+      points: customer.points,
+      version: (customer.version || 0) + 1,
+      updatedAt: now
+    });
+    tx.set(doc(db, "stores", POS_SHOP_ID, "inventoryMovements", `move_${saleId}`), {
+      ownerId: POS_SHOP_ID,
+      productId: POS_PRODUCT_ID,
+      productName: "Test Tea",
+      warehouseId: POS_WAREHOUSE_ID,
+      type: "sale",
+      qtyChange: -1,
+      unitCost: 50,
+      refNo: saleId,
+      note: "POS integrity emulator test",
+      createdAt: now
+    });
+    tx.set(doc(db, "stores", POS_SHOP_ID, "auditLogs", `audit_${saleId}`), {
+      ownerId: POS_SHOP_ID,
+      action: "SALE",
+      entity: "sale",
+      entityRef: saleId,
+      summary: `Completed ${saleId} test checkout`,
+      createdAt: now
+    });
+    return "created";
+  });
+}
+
+test("POS checkout atomically updates sale, stock, FIFO, customer, movement and audit; concurrent and duplicate attempts stay consistent", async () => {
+  await seedPosCheckoutScenario(1);
+  const db = posCashierDb();
+
+  const outcomes = await Promise.allSettled([
+    commitTestCheckout(db, "pos_sale_concurrent_a", "pos_idem_concurrent_a"),
+    commitTestCheckout(db, "pos_sale_concurrent_b", "pos_idem_concurrent_b")
+  ]);
+  assert.equal(outcomes.filter((x) => x.status === "fulfilled").length, 1);
+  assert.equal(outcomes.filter((x) => x.status === "rejected").length, 1);
+
+  const winningSaleId = outcomes[0].status === "fulfilled"
+    ? "pos_sale_concurrent_a"
+    : "pos_sale_concurrent_b";
+  const winningKey = outcomes[0].status === "fulfilled"
+    ? "pos_idem_concurrent_a"
+    : "pos_idem_concurrent_b";
+
+  assert.equal(await commitTestCheckout(db, winningSaleId, winningKey), "duplicate");
+  await assert.rejects(
+    commitTestCheckout(db, "pos_sale_after_stock_empty", "pos_idem_after_stock_empty"),
+    /INSUFFICIENT_STOCK/
+  );
+
+  const product = (await getDoc(doc(db, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID))).data();
+  const lot = (await getDoc(doc(db, "stores", POS_SHOP_ID, "fifoLots", "pos_lot_001"))).data();
+  const customer = (await getDoc(doc(db, "stores", POS_SHOP_ID, "customers", POS_CUSTOMER_ID))).data();
+  assert.equal(product.stock, 0);
+  assert.equal(lot.qtyRemaining, 0);
+  assert.equal(customer.balance, 100);
+  assert.equal(customer.totalSpent, 100);
+
+  assert.equal((await getDocs(collection(db, "stores", POS_SHOP_ID, "sales"))).size, 1);
+  assert.equal((await getDocs(collection(db, "stores", POS_SHOP_ID, "inventoryMovements"))).size, 1);
+  assert.equal((await getDocs(collection(db, "stores", POS_SHOP_ID, "auditLogs"))).size, 1);
 });
