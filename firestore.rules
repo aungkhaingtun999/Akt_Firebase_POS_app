@@ -520,7 +520,7 @@ service cloud.firestore {
 
     function isValidMovement(data, storeId) {
       return data.keys().hasAll(['ownerId', 'productId', 'productName', 'warehouseId', 'type', 'qtyChange', 'unitCost', 'createdAt'])
-        && data.keys().hasOnly(['ownerId', 'productId', 'productName', 'warehouseId', 'type', 'qtyChange', 'unitCost', 'refNo', 'note', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'productId', 'productName', 'warehouseId', 'type', 'qtyChange', 'unitCost', 'refNo', 'note', 'actorEmail', 'actorName', 'balanceAfter', 'idempotencyKey', 'createdAt'])
         && data.ownerId == storeId
         && isValidId(data.productId)
         && data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 140
@@ -530,6 +530,10 @@ service cloud.firestore {
         && data.unitCost is number && data.unitCost >= 0
         && optStr(data, 'refNo', 80)
         && optStr(data, 'note', 200)
+        && optStr(data, 'actorEmail', 120)
+        && optStr(data, 'actorName', 120)
+        && optNum(data, 'balanceAfter')
+        && optStr(data, 'idempotencyKey', 128)
         && data.createdAt is timestamp;
     }
 

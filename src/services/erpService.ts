@@ -104,6 +104,86 @@ function nextDocVersion(raw: unknown): number {
   return typeof raw === 'number' && Number.isFinite(raw) ? raw + 1 : 1;
 }
 
+function makeMovementMeta(params: {
+  balanceAfter?: number;
+  idempotencyKey?: string;
+  actorEmail?: string;
+  actorName?: string;
+}): Record<string, unknown> {
+  const meta: Record<string, unknown> = {};
+  const email = (params.actorEmail || auth.currentUser?.email || '').trim().slice(0, 120);
+  const name = (params.actorName || auth.currentUser?.displayName || '').trim().slice(0, 120);
+  if (email) meta.actorEmail = email;
+  if (name) meta.actorName = name;
+  if (typeof params.balanceAfter === 'number' && Number.isFinite(params.balanceAfter)) {
+    meta.balanceAfter = Math.max(0, Math.round(params.balanceAfter * 1000000) / 1000000);
+  }
+  if (params.idempotencyKey?.trim()) {
+    meta.idempotencyKey = params.idempotencyKey.trim().slice(0, 128);
+  }
+  return meta;
+}
+
+export interface ProductFullStockAudit {
+  product: Product | null;
+  fifoLots: FifoLot[];
+  movements: import('../types/erp').InventoryMovement[];
+  fromServer: boolean;
+}
+
+export async function fetchProductFullStockAudit(
+  storeId: string,
+  productId: string,
+): Promise<ProductFullStockAudit> {
+  assertTenantScope(storeId);
+  const pRef = doc(subCol(storeId, 'products'), productId);
+  const lotsQ = query(subCol(storeId, 'fifoLots'), where('productId', '==', productId));
+  const movsQ = query(subCol(storeId, 'inventoryMovements'), where('productId', '==', productId));
+  let fromServer = false;
+
+  const readOnline = syncManager.isEffectivelyOnline();
+  try {
+    const [pSnap, lSnap, mSnap] = await Promise.all([
+      readOnline ? getDoc(pRef) : getDocFromCache(pRef).catch(() => null),
+      readOnline ? getDocsFromServer(lotsQ) : getDocs(lotsQ),
+      readOnline ? getDocsFromServer(movsQ) : getDocs(movsQ),
+    ]);
+    fromServer = readOnline;
+    return {
+      product:
+        pSnap && pSnap.exists()
+          ? ({ id: pSnap.id, ...(pSnap.data() as Omit<Product, 'id'>) } as Product)
+          : null,
+      fifoLots: lSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FifoLot, 'id'>) })),
+      movements: mSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<import('../types/erp').InventoryMovement, 'id'>),
+      })),
+      fromServer,
+    };
+  } catch (err) {
+    const code = extractErrorCode(err);
+    if (code === 'permission-denied' || code === 'unauthenticated') throw err;
+    const [pSnap, lSnap, mSnap] = await Promise.all([
+      getDocFromCache(pRef).catch(() => null),
+      getDocs(lotsQ),
+      getDocs(movsQ),
+    ]);
+    return {
+      product:
+        pSnap && pSnap.exists()
+          ? ({ id: pSnap.id, ...(pSnap.data() as Omit<Product, 'id'>) } as Product)
+          : null,
+      fifoLots: lSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FifoLot, 'id'>) })),
+      movements: mSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<import('../types/erp').InventoryMovement, 'id'>),
+      })),
+      fromServer: false,
+    };
+  }
+}
+
 async function fetchProductLotIds(
   storeId: string,
   productId: string,
@@ -1866,6 +1946,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               });
             }
             txOps.push('inventoryMovements:create');
+            const liveProdAfter = productSnaps.get(pid);
             tx.set(doc(subCol(storeId, 'inventoryMovements')), {
               ownerId: storeId,
               productId: pid,
@@ -1876,6 +1957,10 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               unitCost: info.unitCogs,
               refNo: invoiceNo,
               note: `POS sale (${pricingTier} · ${stockMethod})`,
+              ...makeMovementMeta({
+                balanceAfter: liveProdAfter ? Math.max(0, liveProdAfter.stock - info.qty) : undefined,
+                idempotencyKey: `${effectiveKey}:${pid}`,
+              }),
               createdAt: serverTimestamp(),
             });
           }
@@ -2209,6 +2294,9 @@ export async function receivePurchase(params: ReceivePurchaseParams) {
         unitCost: line.unitCost,
         refNo: poNumber,
         note: line.cleanExp ? `Received from ${supplier.name} (Exp: ${line.cleanExp})` : `Received from ${supplier.name}`,
+        ...makeMovementMeta({
+          idempotencyKey: `PO:${poNumber}:${line.productId}`,
+        }),
         createdAt: serverTimestamp(),
       });
     }
@@ -2530,6 +2618,11 @@ export async function adjustStock(params: {
               unitCost: Math.max(0, unitCost),
               refNo: direction === 'in' ? 'ADJ-IN' : 'ADJ-OUT',
               note: note.trim().slice(0, 200) || 'Manual adjustment',
+              ...makeMovementMeta({
+                balanceAfter:
+                  direction === 'in' ? liveStock + amount : Math.max(0, liveStock - amount),
+                idempotencyKey: `ADJ:${product.id}:${Date.now()}`,
+              }),
               createdAt: serverTimestamp(),
             });
 
@@ -2601,55 +2694,107 @@ export async function adjustStock(params: {
   }
 }
 
+export interface ReconcileProductStockResult {
+  changed: boolean;
+  duplicate?: boolean;
+  refNo: string;
+  beforeProduct: number;
+  beforeLots: number;
+  beforeLedger: number;
+  afterProduct: number;
+  afterLots: number;
+  afterLedger: number;
+  verifiedProduct: number;
+  verifiedLots: number;
+  verifiedLedger: number;
+  allThreeMatched: boolean;
+}
+
 export async function reconcileProductStock(params: {
   storeId: string;
   product: Product;
   fifoLots: FifoLot[];
-  target: 'match_product' | 'match_lots';
+  target?: 'match_product' | 'match_lots' | 'physical';
+  targetStockOverride?: number;
+  physicalCount?: number;
+  reason?: string;
+  idempotencyKey?: string;
+  approvedByEmail?: string;
+  approvedByName?: string;
+  approvedByRole?: string;
   stockMethod?: StockMethod;
   defaultWarehouseId: string;
-}): Promise<{
-  changed: boolean;
-  beforeProduct: number;
-  beforeLots: number;
-  afterProduct: number;
-  afterLots: number;
-}> {
+}): Promise<ReconcileProductStockResult> {
   const {
     storeId,
     product,
     fifoLots,
-    target,
+    target = 'match_product',
+    targetStockOverride,
+    physicalCount,
+    reason,
+    idempotencyKey,
+    approvedByEmail,
+    approvedByName,
+    approvedByRole,
     stockMethod = 'FIFO',
     defaultWarehouseId,
   } = params;
   assertTenantScope(storeId);
+  if (!syncManager.isEffectivelyOnline()) {
+    throw new Error('Stock reconciliation requires an active online connection to guarantee multi-user integrity.');
+  }
+  const cleanReason = (reason ?? '').trim();
+  if (cleanReason.length < 5) {
+    throw new Error('A reconciliation reason (at least 5 characters) is required for audit compliance.');
+  }
+
   await syncManager.awaitNetworkReady();
-
-  const nextDocVersion = (raw: unknown): number =>
-    typeof raw === 'number' && Number.isFinite(raw) ? raw + 1 : 1;
-
-  const ids = new Set<string>();
-  for (const lot of fifoLots) {
-    if (lot.ownerId === storeId && lot.productId === product.id && lot.id) {
-      ids.add(lot.id);
-    }
-  }
-  const lotQuery = query(subCol(storeId, 'fifoLots'), where('productId', '==', product.id));
-  try {
-    const snap = await getDocsFromServer(lotQuery);
-    for (const d of snap.docs) ids.add(d.id);
-  } catch (err) {
-    const code = extractErrorCode(err);
-    if (code === 'permission-denied' || code === 'unauthenticated') throw err;
-    const snap = await getDocs(lotQuery);
-    for (const d of snap.docs) ids.add(d.id);
-  }
-  const lotIds = Array.from(ids);
+  const effectiveKey = idempotencyKey?.trim() || generateIdempotencyKey('recon');
+  const recAuditId = toSafeDocId(`rec_${effectiveKey}`, 'rec');
+  const recRefNo = `RECON-${effectiveKey.slice(-6).toUpperCase()}`;
+  const recAuditRef = doc(subCol(storeId, 'auditLogs'), recAuditId);
   const productRef = doc(subCol(storeId, 'products'), product.id);
 
+  // Load authoritative live lot IDs and movement ledger before opening the transaction
+  const preAudit = await fetchProductFullStockAudit(storeId, product.id);
+  const lotIds = Array.from(
+    new Set([
+      ...fifoLots
+        .filter((l) => l.ownerId === storeId && l.productId === product.id && l.id)
+        .map((l) => l.id),
+      ...preAudit.fifoLots.map((l) => l.id),
+    ]),
+  );
+  const liveLedgerNet =
+    Math.round(
+      preAudit.movements.reduce((sum, m) => sum + (Number(m.qtyChange) || 0), 0) * 1000000,
+    ) / 1000000;
+
+  let txResult: ReconcileProductStockResult;
   try {
-    return await runTransaction(db, async (tx) => {
+    txResult = await runTransaction(db, async (tx) => {
+      // 1. Idempotency check: prevent duplicate reconciliation on double-click/retry
+      const existingAudit = await tx.get(recAuditRef);
+      if (existingAudit.exists()) {
+        return {
+          changed: false,
+          duplicate: true,
+          refNo: recRefNo,
+          beforeProduct: Number(product.stock) || 0,
+          beforeLots: 0,
+          beforeLedger: liveLedgerNet,
+          afterProduct: Number(product.stock) || 0,
+          afterLots: 0,
+          afterLedger: liveLedgerNet,
+          verifiedProduct: Number(product.stock) || 0,
+          verifiedLots: 0,
+          verifiedLedger: liveLedgerNet,
+          allThreeMatched: false,
+        };
+      }
+
+      // 2. Read live product + every FIFO lot inside transaction
       const pSnap = await tx.get(productRef);
       if (!pSnap.exists()) {
         throw new Error(`Product ${product.name} no longer exists.`);
@@ -2672,128 +2817,179 @@ export async function reconcileProductStock(params: {
         const ld = ls.data() as unknown as FifoLot & { version?: unknown };
         const rem = Math.max(0, Number(ld.qtyRemaining) || 0);
         const init = Math.max(rem, Number(ld.qtyInitial) || 0);
-        beforeLots += rem;
+        beforeLots = Math.round((beforeLots + rem) * 1000000) / 1000000;
         if (rem > 0) {
-          liveLots.push({ id: ls.id, data: { ...ld, id: ls.id }, remaining: rem, qtyInitial: init });
+          liveLots.push({
+            id: ls.id,
+            data: { ...ld, id: ls.id, qtyRemaining: rem },
+            remaining: rem,
+            qtyInitial: init,
+          });
         }
       }
 
-      const delta = Math.round((beforeProduct - beforeLots) * 1000000) / 1000000;
-      if (Math.abs(delta) < 0.000001) {
+      // 3. Determine authoritative target stock
+      const resolvedTarget =
+        typeof targetStockOverride === 'number' && Number.isFinite(targetStockOverride)
+          ? Math.max(0, Math.round(targetStockOverride * 1000000) / 1000000)
+          : target === 'match_lots'
+            ? beforeLots
+            : target === 'physical' && typeof physicalCount === 'number' && Number.isFinite(physicalCount)
+              ? Math.max(0, Math.round(physicalCount * 1000000) / 1000000)
+              : beforeProduct;
+
+      const deltaProduct = Math.round((resolvedTarget - beforeProduct) * 1000000) / 1000000;
+      const deltaLots = Math.round((resolvedTarget - beforeLots) * 1000000) / 1000000;
+      const deltaLedger = Math.round((resolvedTarget - liveLedgerNet) * 1000000) / 1000000;
+
+      if (
+        Math.abs(deltaProduct) < 0.000001 &&
+        Math.abs(deltaLots) < 0.000001 &&
+        Math.abs(deltaLedger) < 0.000001
+      ) {
         return {
           changed: false,
+          refNo: recRefNo,
           beforeProduct,
           beforeLots,
+          beforeLedger: liveLedgerNet,
           afterProduct: beforeProduct,
           afterLots: beforeLots,
+          afterLedger: liveLedgerNet,
+          verifiedProduct: beforeProduct,
+          verifiedLots: beforeLots,
+          verifiedLedger: liveLedgerNet,
+          allThreeMatched: true,
         };
       }
 
-      if (target === 'match_lots') {
+      // 4. Adjust Product Stock (only when changed)
+      if (Math.abs(deltaProduct) >= 0.000001) {
         tx.update(productRef, {
-          stock: Math.max(0, beforeLots),
+          stock: resolvedTarget,
           version: nextDocVersion(pData.version),
           updatedAt: serverTimestamp(),
         });
-        tx.set(doc(subCol(storeId, 'inventoryMovements')), {
-          ownerId: storeId,
-          productId: product.id,
-          productName: String(pData.name ?? product.name).slice(0, 140),
-          warehouseId: defaultWarehouseId,
-          type: beforeLots > beforeProduct ? 'adjustment_in' : 'adjustment_out',
-          qtyChange: beforeLots - beforeProduct,
-          unitCost: Math.max(0, Number(pData.lastCost) || 0),
-          refNo: 'RECONCILE',
-          note: `Reconciled product stock ${beforeProduct} → ${beforeLots} to match FIFO lots`,
-          createdAt: serverTimestamp(),
-        });
-        tx.set(
-          doc(subCol(storeId, 'auditLogs')),
-          makeAuditPayload(
-            storeId,
-            'RECONCILE_STOCK',
-            'inventory',
-            `Reconciled ${product.name}: product stock ${beforeProduct} → ${beforeLots} (matched FIFO lots)`.slice(0, 300),
-            product.sku,
-          ),
-        );
-        return {
-          changed: true,
-          beforeProduct,
-          beforeLots,
-          afterProduct: beforeLots,
-          afterLots: beforeLots,
-        };
       }
 
-      // target === 'match_product'
-      if (delta > 0) {
+      // 5. Adjust FIFO Lots (NEVER delete lots; only create adjustment lot or reduce qtyRemaining to 0)
+      if (deltaLots > 0.000001) {
         tx.set(doc(subCol(storeId, 'fifoLots')), {
           ownerId: storeId,
           productId: product.id,
           warehouseId: defaultWarehouseId,
           sourceType: 'adjustment',
-          sourceRef: 'RECONCILE',
+          sourceRef: recRefNo,
           unitCost: Math.max(0, Number(pData.lastCost) || 0),
-          qtyInitial: delta,
-          qtyRemaining: delta,
+          qtyInitial: deltaLots,
+          qtyRemaining: deltaLots,
           receivedAtMs: Date.now(),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-      } else {
-        let need = Math.abs(delta);
+      } else if (deltaLots < -0.000001) {
+        let need = Math.abs(deltaLots);
         const ordered = sortLotsByMethod(
           liveLots.map((l) => l.data),
           stockMethod,
         );
         for (const lot of ordered) {
-          if (need <= 0) break;
+          if (need <= 0.000001) break;
           const entry = liveLots.find((l) => l.id === lot.id);
           if (!entry || entry.remaining <= 0) continue;
-          const take = Math.min(entry.remaining, need);
+          const take = Math.round(Math.min(entry.remaining, need) * 1000000) / 1000000;
           tx.update(doc(subCol(storeId, 'fifoLots'), lot.id), {
-            qtyRemaining: Math.min(entry.qtyInitial, Math.max(0, entry.remaining - take)),
+            qtyRemaining: Math.min(entry.qtyInitial, Math.max(0, Math.round((entry.remaining - take) * 1000000) / 1000000)),
             version: nextDocVersion(entry.data.version),
             updatedAt: serverTimestamp(),
           });
-          need -= take;
+          need = Math.round((need - take) * 1000000) / 1000000;
         }
       }
 
-      tx.set(doc(subCol(storeId, 'inventoryMovements')), {
-        ownerId: storeId,
-        productId: product.id,
-        productName: String(pData.name ?? product.name).slice(0, 140),
-        warehouseId: defaultWarehouseId,
-        type: delta > 0 ? 'adjustment_in' : 'adjustment_out',
-        qtyChange: delta,
-        unitCost: Math.max(0, Number(pData.lastCost) || 0),
-        refNo: 'RECONCILE',
-        note: `Reconciled FIFO lots ${beforeLots} → ${beforeProduct} to match product stock`,
-        createdAt: serverTimestamp(),
-      });
-      tx.set(
-        doc(subCol(storeId, 'auditLogs')),
-        makeAuditPayload(
+      // 6. Append immutable Stock Movement ONLY for true ledger net delta (never alter history)
+      if (Math.abs(deltaLedger) >= 0.000001) {
+        const movId = toSafeDocId(`mov_${effectiveKey}`, 'mov');
+        tx.set(doc(subCol(storeId, 'inventoryMovements'), movId), {
+          ownerId: storeId,
+          productId: product.id,
+          productName: String(pData.name ?? product.name).slice(0, 140),
+          warehouseId: defaultWarehouseId,
+          type: deltaLedger > 0 ? 'adjustment_in' : 'adjustment_out',
+          qtyChange: deltaLedger,
+          unitCost: Math.max(0, Number(pData.lastCost) || 0),
+          refNo: recRefNo,
+          note: `Reconciled to ${resolvedTarget} (${cleanReason})`.slice(0, 200),
+          ...makeMovementMeta({
+            balanceAfter: resolvedTarget,
+            idempotencyKey: effectiveKey,
+            actorEmail: approvedByEmail,
+            actorName: approvedByName,
+          }),
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      // 7. Write immutable deterministic Audit Log entry
+      const approverLabel = approvedByName
+        ? `${approvedByName}${approvedByRole ? ` (${approvedByRole})` : ''}`
+        : approvedByEmail || 'Manager';
+      const physNote =
+        typeof physicalCount === 'number' && Number.isFinite(physicalCount)
+          ? `, Phys ${physicalCount}`
+          : '';
+      tx.set(recAuditRef, {
+        ...makeAuditPayload(
           storeId,
           'RECONCILE_STOCK',
           'inventory',
-          `Reconciled ${product.name}: FIFO lots ${beforeLots} → ${beforeProduct} (matched product stock)`.slice(0, 300),
-          product.sku,
+          `${recRefNo} ${product.name}: Product ${beforeProduct}→${resolvedTarget}, Lots ${beforeLots}→${resolvedTarget}, Ledger ${liveLedgerNet}→${resolvedTarget}${physNote} · By ${approverLabel} · ${cleanReason}`.slice(0, 300),
+          recRefNo,
         ),
-      );
+        ...(approvedByEmail ? { actorEmail: approvedByEmail.slice(0, 120) } : {}),
+      });
+
       return {
         changed: true,
+        refNo: recRefNo,
         beforeProduct,
         beforeLots,
-        afterProduct: beforeProduct,
-        afterLots: beforeProduct,
+        beforeLedger: liveLedgerNet,
+        afterProduct: resolvedTarget,
+        afterLots: resolvedTarget,
+        afterLedger: resolvedTarget,
+        verifiedProduct: resolvedTarget,
+        verifiedLots: resolvedTarget,
+        verifiedLedger: resolvedTarget,
+        allThreeMatched: true,
       };
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/products/${product.id}`);
   }
+
+  // 8. Post-Reconciliation Live 3-Way Verification directly from server
+  const verify = await fetchProductFullStockAudit(storeId, product.id);
+  const verifiedProduct = Math.max(0, Number(verify.product?.stock ?? txResult.afterProduct) || 0);
+  const verifiedLots =
+    Math.round(
+      verify.fifoLots.reduce((sum, l) => sum + Math.max(0, Number(l.qtyRemaining) || 0), 0) * 1000000,
+    ) / 1000000;
+  const verifiedLedger =
+    Math.round(
+      verify.movements.reduce((sum, m) => sum + (Number(m.qtyChange) || 0), 0) * 1000000,
+    ) / 1000000;
+  const allThreeMatched =
+    Math.abs(verifiedProduct - verifiedLots) <= 0.000001 &&
+    Math.abs(verifiedProduct - verifiedLedger) <= 0.000001;
+
+  return {
+    ...txResult,
+    verifiedProduct,
+    verifiedLots,
+    verifiedLedger,
+    allThreeMatched,
+  };
 }
 
 // Refund Processing
@@ -2860,6 +3056,9 @@ export async function processRefund(params: {
           unitCost,
           refNo: sale.invoiceNo,
           note: `Refund restock: ${reason.trim().slice(0, 120)}`,
+          ...makeMovementMeta({
+            idempotencyKey: `REF:${sale.id}:${ri.productId}`,
+          }),
           createdAt: serverTimestamp(),
         });
       }

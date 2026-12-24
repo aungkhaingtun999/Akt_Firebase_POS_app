@@ -2083,6 +2083,7 @@ function NexoraWorkspace() {
               warehouses={warehouses}
               fifoLots={fifoLots}
               movements={movements}
+              auditLogs={auditLogs}
               approvalRequests={approvalRequests}
               members={members}
               maker={currentMakerActor}

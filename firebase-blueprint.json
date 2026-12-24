@@ -235,6 +235,10 @@
         "unitCost": { "type": "number" },
         "refNo": { "type": "string", "maxLength": 80 },
         "note": { "type": "string", "maxLength": 200 },
+        "actorEmail": { "type": "string", "maxLength": 120 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "balanceAfter": { "type": "number" },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "productId", "productName", "warehouseId", "type", "qtyChange", "unitCost", "createdAt"]

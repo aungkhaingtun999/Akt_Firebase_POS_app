@@ -5,7 +5,6 @@ import {
   ArrowUpRight,
   Camera,
   Clock,
-  RefreshCw,
   ScanBarcode,
   SlidersHorizontal,
   X,
@@ -13,6 +12,8 @@ import {
 import { ApprovalPinModal } from '../components/ApprovalPinModal';
 import { CameraBarcodeScannerModal } from '../components/CameraBarcodeScannerModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import { StockLedgerTab } from '../components/inventory/StockLedgerTab';
+import { StockReconciliationTab } from '../components/inventory/StockReconciliationTab';
 import {
   buildApprovalDiffRows,
   buildStockAdjustPayloadSnapshot,
@@ -28,10 +29,11 @@ import {
 import { formatMoney, formatNumber, formatTimestamp } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
 import { recordInlinePinApproval } from '../services/approvalService';
-import { adjustStock, reconcileProductStock } from '../services/erpService';
+import { adjustStock } from '../services/erpService';
 import type {
   ApprovalActor,
   ApprovalRequest,
+  AuditLog,
   FifoLot,
   InventoryMovement,
   Product,
@@ -47,6 +49,7 @@ interface InventoryViewProps {
   warehouses: Warehouse[];
   fifoLots: FifoLot[];
   movements: InventoryMovement[];
+  auditLogs?: AuditLog[];
   approvalRequests?: ApprovalRequest[];
   members?: StoreMember[];
   maker?: ApprovalActor;
@@ -69,6 +72,7 @@ export function InventoryView({
   warehouses,
   fifoLots,
   movements,
+  auditLogs = [],
   approvalRequests = [],
   members = [],
   maker,
@@ -77,7 +81,7 @@ export function InventoryView({
 }: InventoryViewProps) {
   const confirmAction = useCriticalAction();
   const readOnly = useReadOnly();
-  const [tab, setTab] = useState<'lots' | 'movements'>('lots');
+  const [tab, setTab] = useState<'lots' | 'ledger' | 'reconcile' | 'movements'>('lots');
   const [showAdjust, setShowAdjust] = useState(false);
   const [productId, setProductId] = useState(products[0]?.id ?? '');
   const [warehouseId, setWarehouseId] = useState(warehouses[0]?.id ?? 'wh_main');
@@ -90,7 +94,6 @@ export function InventoryView({
   const [expiryDate, setExpiryDate] = useState('');
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
-  const [reconcilingId, setReconcilingId] = useState<string | null>(null);
   const [scanOpen, setScanOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [adjustApprovalTarget, setAdjustApprovalTarget] = useState<{
@@ -152,39 +155,6 @@ export function InventoryView({
       })
       .filter((row) => Math.abs(row.diff) > 0.000001);
   }, [products, fifoLots]);
-
-  const handleReconcile = async (
-    product: Product,
-    target: 'match_product' | 'match_lots',
-  ) => {
-    if (readOnly || reconcilingId) return;
-    const defaultWhId =
-      warehouses.find((w) => w.isDefault)?.id ?? warehouses[0]?.id ?? 'wh_main';
-    setReconcilingId(`${product.id}:${target}`);
-    try {
-      const res = await reconcileProductStock({
-        storeId: store.id,
-        product,
-        fifoLots,
-        target,
-        stockMethod,
-        defaultWarehouseId: defaultWhId,
-      });
-      if (res.changed) {
-        setToast(
-          `Reconciled ${product.name}: Product ${res.afterProduct} · FIFO Lots ${res.afterLots}`,
-        );
-      } else {
-        setToast(`${product.name} is already balanced.`);
-      }
-    } catch (err) {
-      setToast(
-        err instanceof Error ? `Reconcile failed: ${err.message}` : 'Reconcile failed.',
-      );
-    } finally {
-      setReconcilingId(null);
-    }
-  };
 
   const prodName = (id: string) => products.find((p) => p.id === id)?.name ?? id;
 
@@ -416,70 +386,29 @@ export function InventoryView({
         </div>
       </div>
 
-      {!readOnly && stockMismatches.length > 0 && (
-        <div className="bg-amber-50/90 border border-amber-200 rounded-xl p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs text-amber-900">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-              <span>
-                <strong>{stockMismatches.length}</strong> product(s) have a mismatch between Product Stock and {stockMethod} Lots.
-              </span>
-            </div>
-            <span className="text-[11px] text-amber-800">
-              Choose which figure is accurate to sync both sides with an audit log.
+      {stockMismatches.length > 0 && tab !== 'reconcile' && (
+        <div className="bg-amber-50/90 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs text-amber-900">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              <strong>{stockMismatches.length}</strong> product(s) have a mismatch between Product Stock and {stockMethod} Lots.
+              No stock is changed automatically — review &amp; approve in Stock Reconciliation.
             </span>
           </div>
-          <div className="divide-y divide-amber-200/70 bg-white/80 border border-amber-200/70 rounded-lg overflow-hidden">
-            {stockMismatches.map(({ product, productStock, lotStock, diff }) => {
-              const busyProduct = reconcilingId === `${product.id}:match_product`;
-              const busyLots = reconcilingId === `${product.id}:match_lots`;
-              return (
-                <div
-                  key={product.id}
-                  className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="font-medium text-slate-900 truncate">
-                      {product.name}
-                    </div>
-                    <div className="text-[11px] text-slate-600 font-mono tabular-nums">
-                      Product: <strong>{formatNumber(productStock)}</strong> · {stockMethod} Lots:{' '}
-                      <strong>{formatNumber(lotStock)}</strong>{' '}
-                      <span className="text-amber-700">
-                        ({diff > 0 ? `+${diff}` : diff})
-                      </span>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={Boolean(reconcilingId)}
-                      onClick={() => handleReconcile(product, 'match_product')}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-teal-700 text-white rounded hover:bg-teal-800 disabled:opacity-50 cursor-pointer"
-                    >
-                      <RefreshCw className={`w-3 h-3 ${busyProduct ? 'animate-spin' : ''}`} />
-                      <span>Use Product ({formatNumber(productStock)})</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={Boolean(reconcilingId)}
-                      onClick={() => handleReconcile(product, 'match_lots')}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white text-slate-800 border border-slate-300 rounded hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
-                    >
-                      <RefreshCw className={`w-3 h-3 ${busyLots ? 'animate-spin' : ''}`} />
-                      <span>Use Lots ({formatNumber(lotStock)})</span>
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+          <button
+            type="button"
+            onClick={() => setTab('reconcile')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium bg-amber-600 text-white rounded-lg hover:bg-amber-700 cursor-pointer shrink-0"
+          >
+            <span>Open Reconciliation</span>
+          </button>
         </div>
       )}
 
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-3 border-b border-slate-200 flex items-center gap-2">
+        <div className="px-5 py-3 border-b border-slate-200 flex flex-wrap items-center gap-2">
           <button
+            type="button"
             onClick={() => setTab('lots')}
             className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
               tab === 'lots'
@@ -490,6 +419,40 @@ export function InventoryView({
             {stockMethod} Cost Layers ({valuation.activeLots.length})
           </button>
           <button
+            type="button"
+            onClick={() => setTab('ledger')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+              tab === 'ledger'
+                ? 'bg-teal-700 text-white'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            Stock Ledger
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('reconcile')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+              tab === 'reconcile'
+                ? 'bg-teal-700 text-white'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            <span>Reconciliation</span>
+            {stockMismatches.length > 0 && (
+              <span
+                className={`px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded ${
+                  tab === 'reconcile'
+                    ? 'bg-amber-300 text-slate-900'
+                    : 'bg-amber-100 text-amber-900 border border-amber-300'
+                }`}
+              >
+                {stockMismatches.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             onClick={() => setTab('movements')}
             className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
               tab === 'movements'
@@ -497,14 +460,35 @@ export function InventoryView({
                 : 'text-slate-600 hover:bg-slate-100'
             }`}
           >
-            Movement Ledger ({movements.length})
+            Recent Movements ({movements.length})
           </button>
           <span className="ml-auto text-[11px] text-slate-500">
             Dispatch order: <strong className="text-slate-800">{stockMethod}</strong>
           </span>
         </div>
 
-        {tab === 'lots' ? (
+        {tab === 'ledger' ? (
+          <StockLedgerTab
+            store={store}
+            products={products}
+            warehouses={warehouses}
+            movements={movements}
+            auditLogs={auditLogs}
+          />
+        ) : tab === 'reconcile' ? (
+          <StockReconciliationTab
+            store={store}
+            products={products}
+            warehouses={warehouses}
+            fifoLots={fifoLots}
+            movements={movements}
+            auditLogs={auditLogs}
+            members={members}
+            maker={maker}
+            readOnly={readOnly}
+            onReconciled={(msg) => setToast(msg)}
+          />
+        ) : tab === 'lots' ? (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>

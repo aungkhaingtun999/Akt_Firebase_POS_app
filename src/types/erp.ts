@@ -346,6 +346,10 @@ export interface InventoryMovement {
   unitCost: number;
   refNo?: string;
   note?: string;
+  actorEmail?: string;
+  actorName?: string;
+  balanceAfter?: number;
+  idempotencyKey?: string;
   createdAt?: { seconds: number; nanoseconds: number } | unknown;
 }
 
