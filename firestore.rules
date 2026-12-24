@@ -1088,6 +1088,7 @@ service cloud.firestore {
           && isValidId(categoryId)
           && canManageStock(storeId)
           && isTenantSyncAuthorized(storeId)
+          && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
