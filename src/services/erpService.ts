@@ -4,6 +4,8 @@ import {
   doc,
   getDoc,
   getDocFromCache,
+  getDocs,
+  getDocsFromServer,
   query,
   runTransaction,
   where,
@@ -1579,8 +1581,35 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 
   try {
     const { value: committedSale, attempts } = await retryWithBackoff(
-      () =>
-        runTransaction(db, async (tx) => {
+      async () => {
+        // Fetch current lot IDs per product before opening the transaction because
+        // the Firestore Web JS SDK's tx.get() only accepts DocumentReference objects.
+        const lotIdsByProduct = new Map<string, string[]>();
+        await Promise.all(
+          uniqueProductIds.map(async (pid) => {
+            failingPath = `stores/${storeId}/fifoLots [productId: ${pid}]`;
+            failingOp = OperationType.LIST;
+            const ids = new Set<string>();
+            for (const lot of fifoLots) {
+              if (lot.ownerId === storeId && lot.productId === pid && lot.id) {
+                ids.add(lot.id);
+              }
+            }
+            const lotQuery = query(subCol(storeId, 'fifoLots'), where('productId', '==', pid));
+            try {
+              const snap = await getDocsFromServer(lotQuery);
+              for (const d of snap.docs) ids.add(d.id);
+            } catch (err) {
+              const code = extractErrorCode(err);
+              if (code === 'permission-denied' || code === 'unauthenticated') throw err;
+              const snap = await getDocs(lotQuery);
+              for (const d of snap.docs) ids.add(d.id);
+            }
+            lotIdsByProduct.set(pid, Array.from(ids));
+          }),
+        );
+
+        return runTransaction(db, async (tx) => {
           txOps = [];
           // 1. Idempotency guard: if this saleDocId already exists, return it without re-deducting stock
           failingPath = `stores/${storeId}/sales/${saleRef.id}`;
@@ -1658,14 +1687,14 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           for (const pid of uniqueProductIds) {
             failingPath = `stores/${storeId}/fifoLots [productId: ${pid}]`;
             failingOp = OperationType.GET;
-            const lotQuery = query(subCol(storeId, 'fifoLots'), where('productId', '==', pid));
-            const lotSnaps = await tx.get(lotQuery as unknown as ReturnType<typeof doc>);
+            const lotIds = lotIdsByProduct.get(pid) ?? [];
+            const lotSnaps = await Promise.all(
+              lotIds.map((lotId) => tx.get(doc(subCol(storeId, 'fifoLots'), lotId))),
+            );
             let aggregateLotStock = 0;
 
-            for (const lotSnap of (lotSnaps as unknown as { docs: Array<{
-              id: string;
-              data: () => Record<string, unknown>;
-            }> }).docs) {
+            for (const lotSnap of lotSnaps) {
+              if (!lotSnap.exists()) continue;
               const lotData = lotSnap.data() as unknown as FifoLot;
               const remaining = Number(lotData.qtyRemaining);
               const qtyInitial = Number(lotData.qtyInitial);
@@ -1883,7 +1912,8 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             ...(salePayload as unknown as Omit<Sale, 'id'>),
             createdAt: { seconds: Math.floor(Date.now() / 1000), nanoseconds: 0 },
           };
-        }),
+        });
+      },
       { maxAttempts: 4, baseDelayMs: 140, maxDelayMs: 2500, label: 'completeSale' },
     );
 
