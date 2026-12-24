@@ -4,7 +4,9 @@ import {
   doc,
   getDoc,
   getDocFromCache,
+  query,
   runTransaction,
+  where,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -1386,19 +1388,37 @@ function buildSaleArtifactsFromLotMap(params: {
   cart: CheckoutCartLine[];
   lotTracker: Map<string, { lot: FifoLot; remaining: number }>;
   stockMethod: StockMethod;
+  warehouseId?: string;
+  allowEstimatedCogs?: boolean;
+  todayIso?: string;
 }) {
   let subtotal = 0;
   let totalCogs = 0;
   const saleItems: SaleItem[] = [];
   const changedLots = new Set<string>();
+  const todayIso = params.todayIso ?? todayIsoDate();
 
   for (const line of params.cart) {
-    const qty = Math.max(1, Math.floor(line.qty));
-    const lineGross = Math.max(0, line.unitPrice * qty - Math.max(0, line.discount));
+    const qty = Math.floor(Number(line.qty));
+    if (!Number.isFinite(qty) || qty <= 0) {
+      throw new Error(`Invalid sale quantity for ${line.product.name}.`);
+    }
+    const unitPrice = Number(line.unitPrice);
+    const discount = Number(line.discount);
+    if (!Number.isFinite(unitPrice) || unitPrice < 0 || !Number.isFinite(discount) || discount < 0) {
+      throw new Error(`Invalid price or discount for ${line.product.name}.`);
+    }
+    const lineGross = Math.max(0, unitPrice * qty - discount);
     subtotal += lineGross;
 
     const candidateLots = Array.from(params.lotTracker.values())
-      .filter((entry) => entry.lot.productId === line.product.id && entry.remaining > 0)
+      .filter((entry) => {
+        if (entry.lot.productId !== line.product.id || entry.remaining <= 0) return false;
+        if (params.warehouseId && entry.lot.warehouseId !== params.warehouseId) return false;
+        const expiryDate = entry.lot.expiryDate?.trim();
+        if (expiryDate && isValidIsoDateString(expiryDate) && expiryDate < todayIso) return false;
+        return true;
+      })
       .map((entry) => entry.lot);
     const orderedLots = sortLotsByMethod(candidateLots, params.stockMethod);
 
@@ -1415,10 +1435,15 @@ function buildSaleArtifactsFromLotMap(params: {
       changedLots.add(entry.lot.id);
     }
     if (need > 0) {
-      lineCogs += need * line.product.lastCost;
+      if (!params.allowEstimatedCogs) {
+        throw new Error(
+          `Insufficient unexpired stock in the selected warehouse for ${line.product.name}. Short by ${need}.`,
+        );
+      }
+      lineCogs += need * Math.max(0, Number(line.product.lastCost) || 0);
     }
 
-    const unitCogs = qty > 0 ? Math.round((lineCogs / qty) * 100) / 100 : 0;
+    const unitCogs = Math.round((lineCogs / qty) * 100) / 100;
     totalCogs += lineCogs;
 
     saleItems.push({
@@ -1426,8 +1451,8 @@ function buildSaleArtifactsFromLotMap(params: {
       sku: line.product.sku,
       name: line.product.name,
       qty,
-      unitPrice: line.unitPrice,
-      discount: Math.max(0, line.discount),
+      unitPrice,
+      discount,
       lineTotal: lineGross,
       unitCogs,
       lineCogs: Math.round(lineCogs),
@@ -1490,11 +1515,23 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   // Pre-validate payment math upfront before running transaction
   const previewTracker = new Map<string, { lot: FifoLot; remaining: number }>();
   for (const lot of fifoLots) {
-    if (lot.qtyRemaining > 0) {
-      previewTracker.set(lot.id, { lot, remaining: lot.qtyRemaining });
+    const qtyRemaining = Number(lot.qtyRemaining);
+    if (
+      lot.ownerId === storeId &&
+      lot.warehouseId === warehouse.id &&
+      Number.isFinite(qtyRemaining) &&
+      qtyRemaining > 0
+    ) {
+      previewTracker.set(lot.id, { lot, remaining: qtyRemaining });
     }
   }
-  const previewAlloc = buildSaleArtifactsFromLotMap({ cart, lotTracker: previewTracker, stockMethod });
+  const previewAlloc = buildSaleArtifactsFromLotMap({
+    cart,
+    lotTracker: previewTracker,
+    stockMethod,
+    warehouseId: warehouse.id,
+    allowEstimatedCogs: true,
+  });
   const previewTotals = normalizeSaleTotals({
     subtotal: previewAlloc.subtotal,
     orderDiscount,
@@ -1516,6 +1553,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     const payload: Record<string, unknown> = {
       ownerId: storeId,
       invoiceNo,
+      idempotencyKey: effectiveKey,
       warehouseId: warehouse.id,
       customerName: customer ? customer.name.slice(0, 120) : 'Walk-in Customer',
       pricingTier,
@@ -1578,17 +1616,8 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     return enqueueGracefulOfflineSale();
   }
 
-  // Unique product IDs and capped candidate FIFO lots belonging to cart items
-  const uniqueProductIds = Array.from(new Set(cart.map((l) => l.product.id)));
-  const cartProductSet = new Set(uniqueProductIds);
-  const candidateLotIds = Array.from(
-    new Set(
-      fifoLots
-        .filter((l) => cartProductSet.has(l.productId) && l.qtyRemaining > 0)
-        .slice(0, 10)
-        .map((l) => l.id),
-    ),
-  );
+  // Use fresh product/warehouse-scoped lot queries inside the transaction.
+  const uniqueProductIds = Array.from(new Set(cart.map((line) => line.product.id)));
 
   let failingPath = `stores/${storeId}/sales/${saleRef.id}`;
   let failingOp: OperationType = OperationType.WRITE;
@@ -1611,62 +1640,163 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             };
           }
 
-          // 2. Read all products, candidate lots, and customer BEFORE any writes (native Firestore optimistic locking)
-          const productSnaps = new Map<string, { stock: number; exists: boolean; version: unknown }>();
+          // 2. Read authoritative product, warehouse, lot, and customer state before any writes.
+          const warehouseRef = doc(subCol(storeId, 'warehouses'), warehouse.id);
+          failingPath = `stores/${storeId}/warehouses/${warehouse.id}`;
+          failingOp = OperationType.GET;
+          const warehouseSnap = await tx.get(warehouseRef);
+          if (!warehouseSnap.exists()) {
+            throw new Error('Selected warehouse no longer exists. Refresh the POS and try again.');
+          }
+          const liveWarehouse = warehouseSnap.data();
+          if (liveWarehouse.ownerId !== storeId) {
+            throw new Error('Selected warehouse does not belong to this store.');
+          }
+
+          const productSnaps = new Map<string, {
+            stock: number;
+            version: unknown;
+            ownerId: unknown;
+            isActive: boolean;
+            name: string;
+            sku: string;
+          }>();
           for (const pid of uniqueProductIds) {
             failingPath = `stores/${storeId}/products/${pid}`;
             failingOp = OperationType.GET;
             const pSnap = await tx.get(doc(subCol(storeId, 'products'), pid));
-            if (pSnap.exists()) {
-              const pData = pSnap.data();
-              productSnaps.set(pid, {
-                stock: Math.max(0, Number(pData.stock) || 0),
-                exists: true,
-                version: pData.version,
-              });
-            } else {
-              productSnaps.set(pid, { stock: 0, exists: false, version: undefined });
+            if (!pSnap.exists()) {
+              throw new Error(`Product ${pid} no longer exists. Refresh the POS and try again.`);
             }
+            const pData = pSnap.data();
+            const stock = Number(pData.stock);
+            if (
+              pData.ownerId !== storeId ||
+              !Number.isFinite(stock) ||
+              stock < 0 ||
+              pData.isActive === false
+            ) {
+              throw new Error(`Product ${String(pData.name ?? pid)} has invalid ownership, status, or stock data.`);
+            }
+            productSnaps.set(pid, {
+              stock,
+              version: pData.version,
+              ownerId: pData.ownerId,
+              isActive: pData.isActive !== false,
+              name: String(pData.name ?? pid),
+              sku: String(pData.sku ?? ''),
+            });
           }
 
-          const liveLotTracker = new Map<string, { lot: FifoLot & { version?: unknown }; remaining: number; qtyInitial: number; version: unknown }>();
-          for (const lotId of candidateLotIds) {
-            failingPath = `stores/${storeId}/fifoLots/${lotId}`;
+          const liveLotTracker = new Map<string, {
+            lot: FifoLot & { version?: unknown };
+            remaining: number;
+            qtyInitial: number;
+            version: unknown;
+          }>();
+          for (const pid of uniqueProductIds) {
+            failingPath = `stores/${storeId}/fifoLots [productId: ${pid}]`;
             failingOp = OperationType.GET;
-            const lSnap = await tx.get(doc(subCol(storeId, 'fifoLots'), lotId));
-            if (lSnap.exists()) {
-              const lData = lSnap.data() as FifoLot;
-              const rem = Math.max(0, Number(lData.qtyRemaining) || 0);
-              const qtyInitial = Math.max(rem, Number(lData.qtyInitial) || rem);
-              if (rem > 0) {
-                liveLotTracker.set(lotId, {
-                  lot: { ...lData, id: lotId, qtyRemaining: rem },
-                  remaining: rem,
-                  qtyInitial,
-                  version: lData.version,
-                });
+            const lotQuery = query(subCol(storeId, 'fifoLots'), where('productId', '==', pid));
+            const lotSnaps = await tx.get(lotQuery);
+            let aggregateLotStock = 0;
+
+            for (const lotSnap of lotSnaps.docs) {
+              const lotData = lotSnap.data() as FifoLot;
+              const remaining = Number(lotData.qtyRemaining);
+              const qtyInitial = Number(lotData.qtyInitial);
+              const unitCost = Number(lotData.unitCost);
+              const receivedAtMs = Number(lotData.receivedAtMs);
+
+              if (
+                lotData.ownerId !== storeId ||
+                lotData.productId !== pid ||
+                typeof lotData.warehouseId !== 'string' ||
+                !Number.isFinite(remaining) ||
+                !Number.isFinite(qtyInitial) ||
+                !Number.isFinite(unitCost) ||
+                !Number.isFinite(receivedAtMs) ||
+                remaining < 0 ||
+                qtyInitial < 0 ||
+                remaining > qtyInitial ||
+                unitCost < 0
+              ) {
+                throw new Error(`FIFO lot ${lotSnap.id} has invalid ownership or quantity/cost data. Stock dispatch was stopped.`);
               }
+
+              aggregateLotStock += remaining;
+              if (remaining <= 0) continue;
+              liveLotTracker.set(lotSnap.id, {
+                lot: { ...lotData, id: lotSnap.id, qtyRemaining: remaining },
+                remaining,
+                qtyInitial,
+                version: lotData.version,
+              });
+            }
+
+            const liveProduct = productSnaps.get(pid);
+            if (!liveProduct) throw new Error(`Product ${pid} could not be loaded.`);
+            const tolerance = 0.000001;
+            if (Math.abs(aggregateLotStock - liveProduct.stock) > tolerance) {
+              throw new Error(
+                `Stock integrity mismatch for ${liveProduct.name}: Product stock ${liveProduct.stock}, FIFO lot stock ${aggregateLotStock}. Checkout was blocked for reconciliation.`,
+              );
+            }
+
+            const selectedWarehouseStock = Array.from(liveLotTracker.values())
+              .filter((entry) => entry.lot.productId === pid && entry.lot.warehouseId === warehouse.id)
+              .reduce((sum, entry) => sum + entry.remaining, 0);
+            const requiredQty = cart
+              .filter((line) => line.product.id === pid)
+              .reduce((sum, line) => sum + Math.floor(Number(line.qty)), 0);
+            if (selectedWarehouseStock + tolerance < requiredQty) {
+              throw new Error(
+                `Insufficient stock in the selected warehouse for ${liveProduct.name}. Available ${selectedWarehouseStock}, required ${requiredQty}.`,
+              );
             }
           }
 
-          let liveCustomer: { balance: number; totalSpent: number; points: number; version: unknown } | null = null;
+          let liveCustomer: {
+            balance: number;
+            totalSpent: number;
+            points: number;
+            version: unknown;
+          } | null = null;
           if (customer) {
             failingPath = `stores/${storeId}/customers/${customer.id}`;
             failingOp = OperationType.GET;
-            const cSnap = await tx.get(doc(subCol(storeId, 'customers'), customer.id));
-            if (cSnap.exists()) {
-              const cData = cSnap.data();
-              liveCustomer = {
-                balance: Number(cData.balance) || 0,
-                totalSpent: Number(cData.totalSpent) || 0,
-                points: Number(cData.points) || 0,
-                version: cData.version,
-              };
+            const customerSnap = await tx.get(doc(subCol(storeId, 'customers'), customer.id));
+            if (!customerSnap.exists()) {
+              throw new Error('Selected customer no longer exists. Refresh the POS and try again.');
             }
+            const customerData = customerSnap.data();
+            const balance = Number(customerData.balance ?? 0);
+            const totalSpent = Number(customerData.totalSpent ?? 0);
+            const points = Number(customerData.points ?? 0);
+            if (
+              customerData.ownerId !== storeId ||
+              !Number.isFinite(balance) ||
+              !Number.isFinite(totalSpent) ||
+              !Number.isFinite(points)
+            ) {
+              throw new Error('Selected customer has invalid ownership or balance data.');
+            }
+            liveCustomer = {
+              balance,
+              totalSpent,
+              points,
+              version: customerData.version,
+            };
           }
 
           // 3. Recompute FIFO/FEFO COGS and totals from live transactional state
-          const alloc = buildSaleArtifactsFromLotMap({ cart, lotTracker: liveLotTracker, stockMethod });
+          const alloc = buildSaleArtifactsFromLotMap({
+            cart,
+            lotTracker: liveLotTracker,
+            stockMethod,
+            warehouseId: warehouse.id,
+            allowEstimatedCogs: false,
+          });
           const totals = normalizeSaleTotals({
             subtotal: alloc.subtotal,
             orderDiscount,
@@ -1701,8 +1831,11 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             const liveProd = productSnaps.get(pid);
             if (liveProd?.exists) {
               txOps.push(`products/${pid}:update`);
+              if (liveProd.stock < info.qty) {
+                throw new Error(`Insufficient product stock for ${liveProd.name}. Available ${liveProd.stock}, required ${info.qty}.`);
+              }
               tx.update(doc(subCol(storeId, 'products'), pid), {
-                stock: Math.max(0, liveProd.stock - info.qty),
+                stock: liveProd.stock - info.qty,
                 version: nextDocVersion(liveProd.version),
                 updatedAt: serverTimestamp(),
               });
@@ -1734,7 +1867,9 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             }
           }
 
-          if (customer && liveCustomer) {
+          if (customer) {
+            if (!liveCustomer) throw new Error('Customer balance could not be validated. Sale was blocked.');
+
             const earnedPoints = Math.floor(totals.total / 1000);
             txOps.push(`customers/${customer.id}:update`);
             tx.update(doc(subCol(storeId, 'customers'), customer.id), {
