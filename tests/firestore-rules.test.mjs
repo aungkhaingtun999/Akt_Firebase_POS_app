@@ -129,7 +129,8 @@ test("denies a second license for the same email lock", async () => {
   first.set(doc(db, "tenantLicenseEmailLocks", LOCK_ID), {
     ownerEmail: OWNER_EMAIL,
     storeId: "shop_one",
-    createdAt: serverTimestamp()
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
   });
   first.set(doc(db, "tenantLicenses", "shop_one"), license("shop_one"));
   await assertSucceeds(first.commit());
@@ -138,7 +139,8 @@ test("denies a second license for the same email lock", async () => {
   second.set(doc(db, "tenantLicenseEmailLocks", LOCK_ID), {
     ownerEmail: OWNER_EMAIL,
     storeId: "shop_two",
-    createdAt: serverTimestamp()
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
   });
   second.set(doc(db, "tenantLicenses", "shop_two"), license("shop_two"));
   await assertFails(second.commit());
