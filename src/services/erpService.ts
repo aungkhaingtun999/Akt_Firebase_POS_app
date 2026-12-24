@@ -1459,6 +1459,9 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     idempotencyKey,
   } = params;
 
+  const nextDocVersion = (raw: unknown): number =>
+    typeof raw === 'number' && Number.isFinite(raw) ? raw + 1 : 1;
+
   const startMs = Date.now();
   assertTenantScope(storeId);
   validateSaleRequest({
@@ -1609,7 +1612,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           }
 
           // 2. Read all products, candidate lots, and customer BEFORE any writes (native Firestore optimistic locking)
-          const productSnaps = new Map<string, { stock: number; exists: boolean }>();
+          const productSnaps = new Map<string, { stock: number; exists: boolean; version: unknown }>();
           for (const pid of uniqueProductIds) {
             failingPath = `stores/${storeId}/products/${pid}`;
             failingOp = OperationType.GET;
@@ -1619,13 +1622,14 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               productSnaps.set(pid, {
                 stock: Math.max(0, Number(pData.stock) || 0),
                 exists: true,
+                version: pData.version,
               });
             } else {
-              productSnaps.set(pid, { stock: 0, exists: false });
+              productSnaps.set(pid, { stock: 0, exists: false, version: undefined });
             }
           }
 
-          const liveLotTracker = new Map<string, { lot: FifoLot; remaining: number }>();
+          const liveLotTracker = new Map<string, { lot: FifoLot & { version?: unknown }; remaining: number; qtyInitial: number; version: unknown }>();
           for (const lotId of candidateLotIds) {
             failingPath = `stores/${storeId}/fifoLots/${lotId}`;
             failingOp = OperationType.GET;
@@ -1633,16 +1637,19 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             if (lSnap.exists()) {
               const lData = lSnap.data() as FifoLot;
               const rem = Math.max(0, Number(lData.qtyRemaining) || 0);
+              const qtyInitial = Math.max(rem, Number(lData.qtyInitial) || rem);
               if (rem > 0) {
                 liveLotTracker.set(lotId, {
                   lot: { ...lData, id: lotId, qtyRemaining: rem },
                   remaining: rem,
+                  qtyInitial,
+                  version: lData.version,
                 });
               }
             }
           }
 
-          let liveCustomer: { balance: number; totalSpent: number; points: number } | null = null;
+          let liveCustomer: { balance: number; totalSpent: number; points: number; version: unknown } | null = null;
           if (customer) {
             failingPath = `stores/${storeId}/customers/${customer.id}`;
             failingOp = OperationType.GET;
@@ -1653,6 +1660,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
                 balance: Number(cData.balance) || 0,
                 totalSpent: Number(cData.totalSpent) || 0,
                 points: Number(cData.points) || 0,
+                version: cData.version,
               };
             }
           }
@@ -1695,6 +1703,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               txOps.push(`products/${pid}:update`);
               tx.update(doc(subCol(storeId, 'products'), pid), {
                 stock: Math.max(0, liveProd.stock - info.qty),
+                version: nextDocVersion(liveProd.version),
                 updatedAt: serverTimestamp(),
               });
             }
@@ -1718,7 +1727,8 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             if (entry) {
               txOps.push(`fifoLots/${lotId}:update`);
               tx.update(doc(subCol(storeId, 'fifoLots'), lotId), {
-                qtyRemaining: Math.max(0, entry.remaining),
+                qtyRemaining: Math.min(entry.qtyInitial, Math.max(0, entry.remaining)),
+                version: nextDocVersion(entry.version),
                 updatedAt: serverTimestamp(),
               });
             }
@@ -1731,6 +1741,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               balance: liveCustomer.balance + totals.addedBalance,
               totalSpent: liveCustomer.totalSpent + totals.total,
               points: liveCustomer.points + earnedPoints,
+              version: nextDocVersion(liveCustomer.version),
               updatedAt: serverTimestamp(),
             });
           }
@@ -1746,7 +1757,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               storeId,
               'SALE',
               'sale',
-              `Completed ${invoiceNo} [${pricingTier.toUpperCase()}${manualModeOverride ? ' · MANUAL OVERRIDE' : ''}] · ${totals.total} via ${paymentSummary} (COGS: ${totals.roundedCogs})`,
+              `Completed ${invoiceNo} [${pricingTier.toUpperCase()}${manualModeOverride ? ' · MANUAL OVERRIDE' : ''}] · ${totals.total} via ${paymentSummary} (COGS: ${totals.roundedCogs})`.slice(0, 300),
               invoiceNo,
             ),
           );
@@ -1759,7 +1770,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
                 storeId,
                 'POS_MODE_OVERRIDE',
                 'sale',
-                `[WARNING] ${invoiceNo} completed with manual ${pricingTier.toUpperCase()} override (${customer ? customer.name : 'Walk-in'})${modeOverrideReason ? ` · ${modeOverrideReason.slice(0, 100)}` : ''}`,
+                `[WARNING] ${invoiceNo} completed with manual ${pricingTier.toUpperCase()} override (${customer ? customer.name : 'Walk-in'})${modeOverrideReason ? ` · ${modeOverrideReason.slice(0, 100)}` : ''}`.slice(0, 300),
                 invoiceNo,
               ),
             );
