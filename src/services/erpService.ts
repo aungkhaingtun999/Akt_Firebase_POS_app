@@ -1712,7 +1712,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               id: string;
               data: () => Record<string, unknown>;
             }> }).docs) {
-              const lotData = lotSnap.data() as FifoLot;
+              const lotData = lotSnap.data() as unknown as FifoLot;
               const remaining = Number(lotData.qtyRemaining);
               const qtyInitial = Number(lotData.qtyInitial);
               const unitCost = Number(lotData.unitCost);
