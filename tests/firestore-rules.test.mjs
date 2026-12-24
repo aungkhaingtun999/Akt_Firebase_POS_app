@@ -625,6 +625,18 @@ test("cashier cannot increase product or FIFO lot stock", async () => {
     version: 3,
     updatedAt: serverTimestamp()
   }));
+  await assertFails(setDoc(doc(cashier, "stores", POS_SHOP_ID, "fifoLots", "cashier_created_lot"), {
+    ownerId: POS_SHOP_ID,
+    productId: POS_PRODUCT_ID,
+    warehouseId: POS_WAREHOUSE_ID,
+    sourceType: "adjustment",
+    unitCost: 50,
+    qtyInitial: 1,
+    qtyRemaining: 1,
+    receivedAtMs: Date.now(),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
 
   const product = (await getDoc(doc(admin, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID))).data();
   const lot = (await getDoc(doc(admin, "stores", POS_SHOP_ID, "fifoLots", "pos_lot_001"))).data();
