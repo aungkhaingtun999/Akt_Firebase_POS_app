@@ -1,14 +1,7 @@
 name: Build Windows EXE
 
+# Intentionally manual-only. Never build/package Windows EXE on push or pull request.
 on:
-  push:
-    branches:
-      - main
-      - fix/firestore-rules-deduplicate-email-lock-20261219
-  pull_request:
-    branches:
-      - main
-      - fix/firestore-rules-deduplicate-email-lock-20261219
   workflow_dispatch:
 
 permissions:
