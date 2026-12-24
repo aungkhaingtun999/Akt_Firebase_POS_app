@@ -1633,10 +1633,14 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           failingOp = OperationType.GET;
           const existingSaleSnap = await tx.get(saleRef);
           if (existingSaleSnap.exists()) {
+            const existingData = existingSaleSnap.data();
+            if (existingData.idempotencyKey !== effectiveKey) {
+              throw new Error('Idempotency key conflict: the sale document belongs to a different checkout request.');
+            }
             runtimeMonitor.recordIdempotencyHit();
             return {
               id: existingSaleSnap.id,
-              ...(existingSaleSnap.data() as Omit<Sale, 'id'>),
+              ...(existingData as Omit<Sale, 'id'>),
             };
           }
 
