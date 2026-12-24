@@ -714,7 +714,7 @@ test("POS checkout atomically updates sale, stock, FIFO, customer, movement and 
     commitTestCheckout(db, "pos_sale_concurrent_a", "pos_idem_concurrent_a"),
     commitTestCheckout(db, "pos_sale_concurrent_b", "pos_idem_concurrent_b")
   ]);
-  assert.equal(outcomes.filter((x) => x.status === "fulfilled").length, 1);
+  assert.equal(outcomes.filter((x) => x.status === "fulfilled").length, 1, JSON.stringify(outcomes.map((x) => x.status === "rejected" ? String(x.reason?.message ?? x.reason) : x.value)));
   assert.equal(outcomes.filter((x) => x.status === "rejected").length, 1);
 
   const winningSaleId = outcomes[0].status === "fulfilled"
