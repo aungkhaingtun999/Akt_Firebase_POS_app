@@ -1044,7 +1044,7 @@ service cloud.firestore {
           && (
             (isValidProduct(incoming(), storeId) && canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt']))
             || (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000 && incoming().lastCost is number && incoming().lastCost >= 0 && incoming().lastCost <= 1000000000)
-            || ((canManageStock(storeId) || canSell(storeId)) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000)
+            || ((canManageStock(storeId) || (canSell(storeId) && incoming().stock <= existing().stock)) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000)
           );
         allow delete: if isValidId(productId)
           && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
@@ -1056,12 +1056,12 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(lotId)
           && isValidFifoLot(incoming(), storeId)
-          && (canManageStock(storeId) || canSell(storeId))
+          && canManageStock(storeId)
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(lotId)
-          && (canManageStock(storeId) || canSell(storeId))
+          && (canManageStock(storeId) || (canSell(storeId) && incoming().qtyRemaining <= existing().qtyRemaining))
           && isTenantSyncAuthorized(storeId)
           && isValidVersionBump()
           && incoming().ownerId == existing().ownerId
