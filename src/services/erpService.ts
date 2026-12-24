@@ -1016,8 +1016,7 @@ export async function saveProduct(storeId: string, input: SaveProductInput): Pro
               if (!snap.exists()) {
                 throw new Error('Product no longer exists.');
               }
-              const currentVersion = Number(snap.data().version) || 0;
-              tx.update(ref, { ...payload, version: currentVersion + 1 });
+              tx.update(ref, payload);
               tx.set(
                 doc(subCol(storeId, 'auditLogs')),
                 makeAuditPayload(storeId, 'UPDATE', 'product', `Updated product ${input.name}`, input.sku),
@@ -1052,7 +1051,6 @@ export async function saveProduct(storeId: string, input: SaveProductInput): Pro
         stock: openingQty,
         minStock: Math.max(0, Number(input.minStock) || 0),
         isActive: input.isActive,
-        version: 1,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -1080,7 +1078,6 @@ export async function saveProduct(storeId: string, input: SaveProductInput): Pro
           qtyInitial: openingQty,
           qtyRemaining: openingQty,
           receivedAtMs: Date.now(),
-          version: 1,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
@@ -1387,7 +1384,7 @@ function normalizeSaleTotals(params: {
 
 function buildSaleArtifactsFromLotMap(params: {
   cart: CheckoutCartLine[];
-  lotTracker: Map<string, { lot: FifoLot; remaining: number; version: number }>;
+  lotTracker: Map<string, { lot: FifoLot; remaining: number }>;
   stockMethod: StockMethod;
 }) {
   let subtotal = 0;
@@ -1488,10 +1485,10 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   const invoiceNo = generateDocCode('INV');
 
   // Pre-validate payment math upfront before running transaction
-  const previewTracker = new Map<string, { lot: FifoLot; remaining: number; version: number }>();
+  const previewTracker = new Map<string, { lot: FifoLot; remaining: number }>();
   for (const lot of fifoLots) {
     if (lot.qtyRemaining > 0) {
-      previewTracker.set(lot.id, { lot, remaining: lot.qtyRemaining, version: Number(lot.version) || 0 });
+      previewTracker.set(lot.id, { lot, remaining: lot.qtyRemaining });
     }
   }
   const previewAlloc = buildSaleArtifactsFromLotMap({ cart, lotTracker: previewTracker, stockMethod });
@@ -1511,6 +1508,8 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     subtotal: number,
     totals: ReturnType<typeof normalizeSaleTotals>,
   ): Record<string, unknown> => {
+    const roundedSubtotal = Math.round(subtotal);
+    const roundedDiscount = Math.min(roundedSubtotal, Math.round(totals.safeOrderDiscount));
     const payload: Record<string, unknown> = {
       ownerId: storeId,
       invoiceNo,
@@ -1519,8 +1518,8 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       pricingTier,
       saleType: pricingTier,
       items,
-      subtotal: Math.round(subtotal),
-      discountAmount: Math.round(totals.safeOrderDiscount),
+      subtotal: roundedSubtotal,
+      discountAmount: roundedDiscount,
       taxAmount: totals.taxAmount,
       total: totals.total,
       totalCogs: totals.roundedCogs,
@@ -1530,8 +1529,6 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       cashReceived: totals.safeCash,
       changeGiven: totals.changeGiven,
       status: 'completed',
-      idempotencyKey: effectiveKey.slice(0, 120),
-      version: 1,
       saleDate: todayIsoDate(),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -1585,16 +1582,23 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     new Set(
       fifoLots
         .filter((l) => cartProductSet.has(l.productId) && l.qtyRemaining > 0)
-        .slice(0, 25)
+        .slice(0, 10)
         .map((l) => l.id),
     ),
   );
+
+  let failingPath = `stores/${storeId}/sales/${saleRef.id}`;
+  let failingOp: OperationType = OperationType.WRITE;
+  let txOps: string[] = [];
 
   try {
     const { value: committedSale, attempts } = await retryWithBackoff(
       () =>
         runTransaction(db, async (tx) => {
+          txOps = [];
           // 1. Idempotency guard: if this saleDocId already exists, return it without re-deducting stock
+          failingPath = `stores/${storeId}/sales/${saleRef.id}`;
+          failingOp = OperationType.GET;
           const existingSaleSnap = await tx.get(saleRef);
           if (existingSaleSnap.exists()) {
             runtimeMonitor.recordIdempotencyHit();
@@ -1604,24 +1608,27 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             };
           }
 
-          // 2. Read all products, candidate lots, and customer BEFORE any writes (optimistic locking)
-          const productSnaps = new Map<string, { stock: number; version: number; exists: boolean }>();
+          // 2. Read all products, candidate lots, and customer BEFORE any writes (native Firestore optimistic locking)
+          const productSnaps = new Map<string, { stock: number; exists: boolean }>();
           for (const pid of uniqueProductIds) {
+            failingPath = `stores/${storeId}/products/${pid}`;
+            failingOp = OperationType.GET;
             const pSnap = await tx.get(doc(subCol(storeId, 'products'), pid));
             if (pSnap.exists()) {
               const pData = pSnap.data();
               productSnaps.set(pid, {
                 stock: Math.max(0, Number(pData.stock) || 0),
-                version: Number(pData.version) || 0,
                 exists: true,
               });
             } else {
-              productSnaps.set(pid, { stock: 0, version: 0, exists: false });
+              productSnaps.set(pid, { stock: 0, exists: false });
             }
           }
 
-          const liveLotTracker = new Map<string, { lot: FifoLot; remaining: number; version: number }>();
+          const liveLotTracker = new Map<string, { lot: FifoLot; remaining: number }>();
           for (const lotId of candidateLotIds) {
+            failingPath = `stores/${storeId}/fifoLots/${lotId}`;
+            failingOp = OperationType.GET;
             const lSnap = await tx.get(doc(subCol(storeId, 'fifoLots'), lotId));
             if (lSnap.exists()) {
               const lData = lSnap.data() as FifoLot;
@@ -1630,14 +1637,15 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
                 liveLotTracker.set(lotId, {
                   lot: { ...lData, id: lotId, qtyRemaining: rem },
                   remaining: rem,
-                  version: Number(lData.version) || 0,
                 });
               }
             }
           }
 
-          let liveCustomer: { balance: number; totalSpent: number; points: number; version: number } | null = null;
+          let liveCustomer: { balance: number; totalSpent: number; points: number } | null = null;
           if (customer) {
+            failingPath = `stores/${storeId}/customers/${customer.id}`;
+            failingOp = OperationType.GET;
             const cSnap = await tx.get(doc(subCol(storeId, 'customers'), customer.id));
             if (cSnap.exists()) {
               const cData = cSnap.data();
@@ -1645,7 +1653,6 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
                 balance: Number(cData.balance) || 0,
                 totalSpent: Number(cData.totalSpent) || 0,
                 points: Number(cData.points) || 0,
-                version: Number(cData.version) || 0,
               };
             }
           }
@@ -1678,17 +1685,20 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           }
 
           // 5. Commit all writes atomically inside transaction
+          failingOp = OperationType.WRITE;
+          txOps.push(`sales/${saleRef.id}:create`);
           tx.set(saleRef, salePayload);
 
           for (const [pid, info] of qtyByProduct.entries()) {
             const liveProd = productSnaps.get(pid);
             if (liveProd?.exists) {
+              txOps.push(`products/${pid}:update`);
               tx.update(doc(subCol(storeId, 'products'), pid), {
                 stock: Math.max(0, liveProd.stock - info.qty),
-                version: liveProd.version + 1,
                 updatedAt: serverTimestamp(),
               });
             }
+            txOps.push('inventoryMovements:create');
             tx.set(doc(subCol(storeId, 'inventoryMovements')), {
               ownerId: storeId,
               productId: pid,
@@ -1706,9 +1716,9 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           for (const lotId of alloc.changedLots) {
             const entry = liveLotTracker.get(lotId);
             if (entry) {
+              txOps.push(`fifoLots/${lotId}:update`);
               tx.update(doc(subCol(storeId, 'fifoLots'), lotId), {
                 qtyRemaining: Math.max(0, entry.remaining),
-                version: entry.version + 1,
                 updatedAt: serverTimestamp(),
               });
             }
@@ -1716,11 +1726,11 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 
           if (customer && liveCustomer) {
             const earnedPoints = Math.floor(totals.total / 1000);
+            txOps.push(`customers/${customer.id}:update`);
             tx.update(doc(subCol(storeId, 'customers'), customer.id), {
               balance: liveCustomer.balance + totals.addedBalance,
               totalSpent: liveCustomer.totalSpent + totals.total,
               points: liveCustomer.points + earnedPoints,
-              version: liveCustomer.version + 1,
               updatedAt: serverTimestamp(),
             });
           }
@@ -1729,6 +1739,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             ? `SPLIT (${totals.normalizedSplit.map((p) => `${p.method.toUpperCase()} ${p.amount}`).join(' + ')})`
             : paymentMethod.toUpperCase();
 
+          txOps.push('auditLogs:create');
           tx.set(
             doc(subCol(storeId, 'auditLogs')),
             makeAuditPayload(
@@ -1741,6 +1752,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           );
 
           if (manualModeOverride) {
+            txOps.push('auditLogs:override');
             tx.set(
               doc(subCol(storeId, 'auditLogs')),
               makeAuditPayload(
@@ -1752,6 +1764,9 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               ),
             );
           }
+
+          failingPath = `stores/${storeId}/sales/${saleRef.id} [tx: ${txOps.join(', ')}]`;
+          failingOp = OperationType.WRITE;
 
           return {
             id: saleRef.id,
@@ -1783,7 +1798,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     if (isTransientError(error)) {
       return enqueueGracefulOfflineSale();
     }
-    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/sales/${saleRef.id}`);
+    handleFirestoreError(error, failingOp, failingPath);
   }
 }
 

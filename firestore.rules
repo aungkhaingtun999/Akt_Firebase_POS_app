@@ -347,8 +347,8 @@ service cloud.firestore {
         || (
           incoming().version is number
           && (
-            (!('version' in existing()) && incoming().version == 1)
-            || (('version' in existing()) && incoming().version == existing().version + 1)
+            ((!('version' in existing()) || existing().version == null) && incoming().version == 1)
+            || (('version' in existing()) && existing().version is number && incoming().version == existing().version + 1)
           )
         );
     }
