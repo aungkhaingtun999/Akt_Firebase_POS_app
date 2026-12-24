@@ -37,7 +37,7 @@ import {
 } from '../lib/resilience';
 import { isPlatformAdminEmail } from '../lib/saas';
 import { generateDocCode, todayIsoDate } from '../lib/format';
-import { isValidIsoDateString, normalizeDateInput } from '../lib/expiry';
+import { isValidIsoDateString, normalizeDateInput, sortLotsByMethod } from '../lib/expiry';
 import { buildSaleArtifactsFromLotMap } from '../lib/stock-allocation';
 import type {
   Category,
