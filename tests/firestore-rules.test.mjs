@@ -599,6 +599,13 @@ function posCashierDb() {
   }).firestore();
 }
 
+function posOwnerDb() {
+  return env.authenticatedContext("pos-owner-uid", {
+    email: POS_OWNER_EMAIL,
+    email_verified: true
+  }).firestore();
+}
+
 test("cashier cannot increase product or FIFO lot stock", async () => {
   await seedPosCheckoutScenario(2);
   const admin = adminDb();
@@ -797,6 +804,24 @@ async function commitTestCheckout(db, saleId, idempotencyKey) {
     return "created";
   });
 }
+
+test("verified store owner can complete an atomic POS sale with all five checkout writes", async () => {
+  await seedPosCheckoutScenario(1);
+  const db = posOwnerDb();
+  assert.equal(await commitTestCheckout(db, "pos_sale_owner_complete", "pos_idem_owner_complete"), "created");
+
+  const admin = adminDb();
+  const product = (await getDoc(doc(admin, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID))).data();
+  const lot = (await getDoc(doc(admin, "stores", POS_SHOP_ID, "fifoLots", "pos_lot_001"))).data();
+  const customer = (await getDoc(doc(admin, "stores", POS_SHOP_ID, "customers", POS_CUSTOMER_ID))).data();
+  assert.equal(product.stock, 0);
+  assert.equal(lot.qtyRemaining, 0);
+  assert.equal(customer.balance, 0);
+  assert.equal(customer.totalSpent, 100);
+  assert.equal((await getDocs(collection(admin, "stores", POS_SHOP_ID, "sales"))).size, 1);
+  assert.equal((await getDocs(collection(admin, "stores", POS_SHOP_ID, "inventoryMovements"))).size, 1);
+  assert.equal((await getDocs(collection(admin, "stores", POS_SHOP_ID, "auditLogs"))).size, 1);
+});
 
 test("POS checkout atomically updates sale, stock, FIFO, customer, movement and audit; concurrent and duplicate attempts stay consistent", async () => {
   await seedPosCheckoutScenario(1);
