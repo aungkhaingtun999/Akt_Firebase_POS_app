@@ -599,6 +599,22 @@ function posCashierDb() {
   }).firestore();
 }
 
+test("cashier cannot update stock on a product whose ownerId is outside the tenant", async () => {
+  await seedPosCheckoutScenario(1);
+  await env.withSecurityRulesDisabled(async (context) => {
+    await updateDoc(doc(context.firestore(), "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID), {
+      ownerId: "another_tenant"
+    });
+  });
+
+  const db = posCashierDb();
+  await assertFails(updateDoc(doc(db, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID), {
+    stock: 0,
+    version: 2,
+    updatedAt: serverTimestamp()
+  }));
+});
+
 // This mirrors the atomic write-set used by completeSale: sale, product,
 // FIFO lot, customer balance, inventory movement, and immutable audit log.
 async function commitTestCheckout(db, saleId, idempotencyKey) {
