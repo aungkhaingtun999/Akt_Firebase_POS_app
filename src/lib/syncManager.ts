@@ -207,6 +207,15 @@ class SyncManager {
     return this.browserOnline && !this.manualOffline && this.syncAuthorized;
   }
 
+  async awaitNetworkReady(): Promise<void> {
+    if (!this.networkController) return;
+    if (this.isEffectivelyOnline() && !this.networkEnabled) {
+      await this.queueNetworkToggle(true);
+      return;
+    }
+    await this.networkChain;
+  }
+
   reportCollectionMeta(collectionKey: string, hasPendingWrites: boolean, fromCache: boolean) {
     let changed = false;
     if (hasPendingWrites && !this.pendingCollections.has(collectionKey)) {

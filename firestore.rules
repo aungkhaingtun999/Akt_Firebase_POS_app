@@ -152,7 +152,7 @@ service cloud.firestore {
     }
 
     function optNum(data, field) {
-      return !(field in data) || (data[field] is number);
+      return !(field in data) || data[field] == null || (data[field] is number);
     }
 
     // Entity validation blueprints (ownerId must always equal parent storeId)
@@ -1031,17 +1031,16 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isValidProduct(incoming(), storeId)
-          && isValidId(productId)
+        allow update: if isValidId(productId)
           && isTenantSyncAuthorized(storeId)
           && isValidVersionBump()
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt']))
-            || (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt']))
-            || ((canManageStock(storeId) || canSell(storeId)) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']))
+            (isValidProduct(incoming(), storeId) && canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt']))
+            || (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000 && incoming().lastCost is number && incoming().lastCost >= 0 && incoming().lastCost <= 1000000000)
+            || ((canManageStock(storeId) || canSell(storeId)) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000)
           );
         allow delete: if isValidId(productId)
           && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
@@ -1057,16 +1056,17 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isValidFifoLot(incoming(), storeId)
-          && isValidId(lotId)
+        allow update: if isValidId(lotId)
           && (canManageStock(storeId) || canSell(storeId))
           && isTenantSyncAuthorized(storeId)
           && isValidVersionBump()
           && incoming().ownerId == existing().ownerId
           && incoming().productId == existing().productId
-          && incoming().qtyInitial == existing().qtyInitial
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && incoming().qtyRemaining is number
+          && incoming().qtyRemaining >= 0
+          && incoming().qtyRemaining <= 100000000
           && incoming().diff(existing()).affectedKeys().hasOnly(['qtyRemaining', 'version', 'updatedAt']);
         allow delete: if isValidId(lotId) && canPlatformAdminPurgeStore(storeId);
       }
@@ -1081,8 +1081,7 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isValidCustomer(incoming(), storeId)
-          && isValidId(customerId)
+        allow update: if isValidId(customerId)
           && canSell(storeId)
           && isTenantSyncAuthorized(storeId)
           && isValidVersionBump()
@@ -1090,9 +1089,9 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'address', 'tier', 'version', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalSpent', 'points', 'version', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'version', 'updatedAt'])
+            (isValidCustomer(incoming(), storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'address', 'tier', 'version', 'updatedAt']))
+            || (incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalSpent', 'points', 'version', 'updatedAt']) && incoming().balance is number && incoming().balance >= 0 && incoming().totalSpent is number && incoming().totalSpent >= 0 && incoming().points is number && incoming().points >= 0)
+            || (incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'version', 'updatedAt']) && incoming().balance is number && incoming().balance >= 0)
           );
         allow delete: if isValidId(customerId)
           && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
