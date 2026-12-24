@@ -2392,7 +2392,7 @@ export function PosView({
           )}
 
           {error && (
-            <div className="p-2.5 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg">
+            <div className="p-2.5 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg break-words max-h-48 overflow-y-auto">
               {error}
             </div>
           )}

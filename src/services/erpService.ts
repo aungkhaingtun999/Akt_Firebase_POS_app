@@ -1500,8 +1500,19 @@ async function diagnoseCheckoutPermission(params: {
   productIds: string[];
   lotIds: string[];
   txOps: string[];
+  salePayload?: Record<string, unknown> | null;
+  movementPayloads?: Record<string, unknown>[];
+  auditPayload?: Record<string, unknown> | null;
 }): Promise<string> {
-  const { storeId, productIds, lotIds, txOps } = params;
+  const {
+    storeId,
+    productIds,
+    lotIds,
+    txOps,
+    salePayload,
+    movementPayloads = [],
+    auditPayload,
+  } = params;
   const notes: string[] = [];
   const user = auth.currentUser;
   if (!user) return 'no-auth-user';
@@ -1509,6 +1520,86 @@ async function diagnoseCheckoutPermission(params: {
   if (!user.emailVerified) notes.push('emailVerified=false');
   if (!email) notes.push('email-missing');
 
+  // 1. Inspect ID token claims (what Firestore Rules actually reads)
+  try {
+    const tr = await user.getIdTokenResult(false);
+    const cEmail = typeof tr.claims.email === 'string' ? tr.claims.email : '';
+    const cVerified = tr.claims.email_verified;
+    if (cVerified !== true) notes.push(`token.email_verified=${String(cVerified)}`);
+    if (!cEmail) notes.push('token.email-missing');
+    else if (cEmail.toLowerCase() !== email) notes.push(`token.email=${cEmail}!=${email}`);
+  } catch (e) {
+    notes.push(`token.err=${extractErrorCode(e)}`);
+  }
+
+  // 2. Inspect exact payload keys against firestore.rules hasAll/hasOnly
+  const checkKeys = (
+    label: string,
+    obj: Record<string, unknown>,
+    hasAll: string[],
+    hasOnly: string[],
+  ) => {
+    const keys = Object.keys(obj);
+    const missing = hasAll.filter((k) => !(k in obj));
+    const extra = keys.filter((k) => !hasOnly.includes(k));
+    if (missing.length > 0) notes.push(`${label}.missing=[${missing.join(',')}]`);
+    if (extra.length > 0) notes.push(`${label}.extra=[${extra.join(',')}]`);
+    for (const k of keys) {
+      const v = obj[k];
+      if (v === undefined) notes.push(`${label}.${k}=undefined`);
+      else if (typeof v === 'number' && !Number.isFinite(v)) notes.push(`${label}.${k}=${String(v)}`);
+    }
+  };
+
+  if (salePayload) {
+    checkKeys(
+      'sale',
+      salePayload,
+      ['ownerId', 'invoiceNo', 'warehouseId', 'pricingTier', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'status', 'saleDate', 'createdAt', 'updatedAt'],
+      ['ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'pricingTier', 'saleType', 'manualModeOverride', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'splitPayments', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'idempotencyKey', 'version', 'saleDate', 'createdAt', 'updatedAt'],
+    );
+    if (typeof salePayload.saleDate === 'string' && !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(salePayload.saleDate)) {
+      notes.push(`sale.saleDate-bad=${salePayload.saleDate}`);
+    }
+    if (Number(salePayload.discountAmount) > Number(salePayload.subtotal)) {
+      notes.push('sale.discount>subtotal');
+    }
+    if (typeof salePayload.idempotencyKey === 'string' && salePayload.idempotencyKey.length > 120) {
+      notes.push(`sale.idem-len=${salePayload.idempotencyKey.length}`);
+    }
+    if (!Array.isArray(salePayload.items) || salePayload.items.length === 0 || salePayload.items.length > 50) {
+      notes.push(`sale.items-bad=${Array.isArray(salePayload.items) ? salePayload.items.length : typeof salePayload.items}`);
+    }
+  }
+
+  for (let i = 0; i < movementPayloads.length; i += 1) {
+    const mp = movementPayloads[i];
+    checkKeys(
+      `mov${i}`,
+      mp,
+      ['ownerId', 'productId', 'productName', 'warehouseId', 'type', 'qtyChange', 'unitCost', 'createdAt'],
+      ['ownerId', 'productId', 'productName', 'warehouseId', 'type', 'qtyChange', 'unitCost', 'refNo', 'note', 'actorEmail', 'actorName', 'balanceAfter', 'idempotencyKey', 'createdAt'],
+    );
+    if (mp.qtyChange === 0) notes.push(`mov${i}.qtyChange=0`);
+    if (typeof mp.actorName === 'string' && mp.actorName.length > 120) notes.push(`mov${i}.actorName-len`);
+    if (typeof mp.actorEmail === 'string' && mp.actorEmail.length > 120) notes.push(`mov${i}.actorEmail-len`);
+    if (typeof mp.idempotencyKey === 'string' && mp.idempotencyKey.length > 128) notes.push(`mov${i}.idem-len`);
+    if (typeof mp.note === 'string' && mp.note.length > 200) notes.push(`mov${i}.note-len=${mp.note.length}`);
+  }
+
+  if (auditPayload) {
+    checkKeys(
+      'audit',
+      auditPayload,
+      ['ownerId', 'action', 'entity', 'summary', 'createdAt'],
+      ['ownerId', 'action', 'entity', 'entityRef', 'summary', 'actorEmail', 'createdAt'],
+    );
+    if (typeof auditPayload.summary === 'string' && auditPayload.summary.length > 300) {
+      notes.push(`audit.summary-len=${auditPayload.summary.length}`);
+    }
+  }
+
+  // 3. Inspect live tenant license & role
   let licOwner = '';
   try {
     const licSnap = await getDoc(doc(db, 'tenantLicenses', storeId));
@@ -1523,7 +1614,8 @@ async function diagnoseCheckoutPermission(params: {
       if (syncEnabled !== true) notes.push(`license.syncEnabled=${String(syncEnabled)}`);
       if (status !== 'trial' && status !== 'active') notes.push(`license.status=${status}`);
       if (exp <= Date.now()) notes.push(`license.expired(${exp})`);
-      if (email && licOwner && licOwner !== email && user.uid !== storeId) {
+      if (!licOwner) notes.push('license.ownerEmail-missing');
+      else if (email && licOwner !== email && user.uid !== storeId) {
         notes.push(`license.ownerEmail=${licOwner}!=${email}`);
       }
       if (licOwner && licOwner !== licOwner.toLowerCase()) {
@@ -1552,6 +1644,12 @@ async function diagnoseCheckoutPermission(params: {
     }
   }
 
+  const tsKind = (v: unknown): string => {
+    if (v === null || v === undefined) return 'missing';
+    if (typeof v === 'object' && typeof (v as { toMillis?: unknown }).toMillis === 'function') return 'timestamp';
+    return typeof v;
+  };
+
   for (const pid of productIds.slice(0, 3)) {
     try {
       const pSnap = await getDoc(doc(subCol(storeId, 'products'), pid));
@@ -1560,13 +1658,14 @@ async function diagnoseCheckoutPermission(params: {
         continue;
       }
       const pd = pSnap.data() as Record<string, unknown>;
-      if (pd.ownerId !== storeId) notes.push(`prod/${pid}.ownerId-mismatch`);
-      if (!('createdAt' in pd) || pd.createdAt == null) notes.push(`prod/${pid}.createdAt-missing`);
+      if (pd.ownerId !== storeId) notes.push(`prod/${pid}.ownerId=${String(pd.ownerId)}`);
+      const cKind = tsKind(pd.createdAt);
+      if (cKind !== 'timestamp') notes.push(`prod/${pid}.createdAt=${cKind}`);
       if ('version' in pd && pd.version != null && typeof pd.version !== 'number') {
-        notes.push(`prod/${pid}.version-type=${typeof pd.version}`);
+        notes.push(`prod/${pid}.version=${typeof pd.version}:${String(pd.version)}`);
       }
       if (typeof pd.stock !== 'number' || !Number.isFinite(pd.stock)) {
-        notes.push(`prod/${pid}.stock-type=${typeof pd.stock}`);
+        notes.push(`prod/${pid}.stock=${typeof pd.stock}`);
       }
     } catch (e) {
       notes.push(`prod/${pid}.read-err=${extractErrorCode(e)}`);
@@ -1581,10 +1680,12 @@ async function diagnoseCheckoutPermission(params: {
         continue;
       }
       const ld = lSnap.data() as Record<string, unknown>;
-      if (ld.ownerId !== storeId) notes.push(`lot/${lid}.ownerId-mismatch`);
-      if (!('createdAt' in ld) || ld.createdAt == null) notes.push(`lot/${lid}.createdAt-missing`);
+      if (ld.ownerId !== storeId) notes.push(`lot/${lid}.ownerId=${String(ld.ownerId)}`);
+      if (!productIds.includes(String(ld.productId))) notes.push(`lot/${lid}.productId=${String(ld.productId)}`);
+      const cKind = tsKind(ld.createdAt);
+      if (cKind !== 'timestamp') notes.push(`lot/${lid}.createdAt=${cKind}`);
       if ('version' in ld && ld.version != null && typeof ld.version !== 'number') {
-        notes.push(`lot/${lid}.version-type=${typeof ld.version}`);
+        notes.push(`lot/${lid}.version=${typeof ld.version}:${String(ld.version)}`);
       }
       if (typeof ld.qtyRemaining !== 'number' || typeof ld.qtyInitial !== 'number') {
         notes.push(`lot/${lid}.qty-type-invalid`);
@@ -1595,7 +1696,9 @@ async function diagnoseCheckoutPermission(params: {
   }
 
   if (notes.length === 0) {
-    notes.push(`preconditions-ok(ops=${txOps.length};check-live-rules-for-inventoryMovements/sales/auditLogs)`);
+    notes.push(
+      `all-client-checks-passed(ops=${txOps.length};movKeys=${movementPayloads[0] ? Object.keys(movementPayloads[0]).length : 0};saleKeys=${salePayload ? Object.keys(salePayload).length : 0};auditKeys=${auditPayload ? Object.keys(auditPayload).length : 0};licOwner=${licOwner || 'none'})`,
+    );
   }
   return notes.join('; ');
 }
@@ -1781,6 +1884,10 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   let failingPath = `stores/${storeId}/sales/${saleRef.id}`;
   let failingOp: OperationType = OperationType.WRITE;
   let txOps: string[] = [];
+  let lastSalePayload: Record<string, unknown> | null = null;
+  let lastMovementPayloads: Record<string, unknown>[] = [];
+  let lastAuditPayload: Record<string, unknown> | null = null;
+  let tokenRefreshedOnce = false;
 
   // Wait for Firestore network enablement to settle before starting checkout.
   await syncManager.awaitNetworkReady();
@@ -1792,8 +1899,8 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     }
   }
 
-  try {
-    const { value: committedSale, attempts } = await retryWithBackoff(
+  const runCheckoutAttempt = () =>
+    retryWithBackoff(
       async () => {
         // Fetch current lot IDs per product before opening the transaction because
         // the Firestore Web JS SDK's tx.get() only accepts DocumentReference objects.
@@ -2034,6 +2141,9 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 
           // 5. Commit all writes atomically inside transaction
           failingOp = OperationType.WRITE;
+          txOps = [];
+          lastSalePayload = salePayload;
+          lastMovementPayloads = [];
           txOps.push(`sales/${saleRef.id}:create`);
           tx.set(saleRef, salePayload);
 
@@ -2052,7 +2162,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             }
             txOps.push('inventoryMovements:create');
             const liveProdAfter = productSnaps.get(pid);
-            tx.set(doc(subCol(storeId, 'inventoryMovements')), {
+            const movPayload: Record<string, unknown> = {
               ownerId: storeId,
               productId: pid,
               productName: info.name.slice(0, 140),
@@ -2067,7 +2177,9 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
                 idempotencyKey: `${effectiveKey}:${pid}`,
               }),
               createdAt: serverTimestamp(),
-            });
+            };
+            lastMovementPayloads.push(movPayload);
+            tx.set(doc(subCol(storeId, 'inventoryMovements')), movPayload);
           }
 
           for (const lotId of alloc.changedLots) {
@@ -2101,16 +2213,15 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             : paymentMethod.toUpperCase();
 
           txOps.push('auditLogs:create');
-          tx.set(
-            doc(subCol(storeId, 'auditLogs')),
-            makeAuditPayload(
-              storeId,
-              'SALE',
-              'sale',
-              `Completed ${invoiceNo} [${pricingTier.toUpperCase()}${manualModeOverride ? ' · MANUAL OVERRIDE' : ''}] · ${totals.total} via ${paymentSummary} (COGS: ${totals.roundedCogs})`.slice(0, 300),
-              invoiceNo,
-            ),
+          const auditPayload = makeAuditPayload(
+            storeId,
+            'SALE',
+            'sale',
+            `Completed ${invoiceNo} [${pricingTier.toUpperCase()}${manualModeOverride ? ' · MANUAL OVERRIDE' : ''}] · ${totals.total} via ${paymentSummary} (COGS: ${totals.roundedCogs})`.slice(0, 300),
+            invoiceNo,
           );
+          lastAuditPayload = auditPayload;
+          tx.set(doc(subCol(storeId, 'auditLogs')), auditPayload);
 
           if (manualModeOverride) {
             txOps.push('auditLogs:override');
@@ -2153,6 +2264,21 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       { maxAttempts: 4, baseDelayMs: 140, maxDelayMs: 2500, label: 'completeSale' },
     );
 
+  try {
+    let runResult: Awaited<ReturnType<typeof runCheckoutAttempt>>;
+    try {
+      runResult = await runCheckoutAttempt();
+    } catch (firstErr) {
+      if (extractErrorCode(firstErr) === 'permission-denied' && auth.currentUser && !tokenRefreshedOnce) {
+        tokenRefreshedOnce = true;
+        await auth.currentUser.getIdToken(true).catch(() => {});
+        runResult = await runCheckoutAttempt();
+      } else {
+        throw firstErr;
+      }
+    }
+    const { value: committedSale, attempts } = runResult;
+
     firestoreCircuitBreaker.recordSuccess();
     runtimeMonitor.recordOp({
       op: 'sale_checkout',
@@ -2183,6 +2309,9 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
         productIds: uniqueProductIds,
         lotIds: updatedLotIds,
         txOps,
+        salePayload: lastSalePayload,
+        movementPayloads: lastMovementPayloads,
+        auditPayload: lastAuditPayload,
       }).catch(() => '');
       if (diag) {
         failingPath = `${failingPath} | diag: ${diag}`;
