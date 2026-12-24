@@ -37,7 +37,7 @@ import {
 } from '../lib/resilience';
 import { isPlatformAdminEmail } from '../lib/saas';
 import { generateDocCode, todayIsoDate } from '../lib/format';
-import { normalizeDateInput, sortLotsByMethod } from '../lib/expiry';
+import { isValidIsoDateString, normalizeDateInput, sortLotsByMethod } from '../lib/expiry';
 import type {
   Category,
   Customer,
@@ -1664,11 +1664,13 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             isActive: boolean;
             name: string;
             sku: string;
+            ref: ReturnType<typeof doc>;
           }>();
           for (const pid of uniqueProductIds) {
             failingPath = `stores/${storeId}/products/${pid}`;
             failingOp = OperationType.GET;
-            const pSnap = await tx.get(doc(subCol(storeId, 'products'), pid));
+            const productRef = doc(subCol(storeId, 'products'), pid);
+            const pSnap = await tx.get(productRef);
             if (!pSnap.exists()) {
               throw new Error(`Product ${pid} no longer exists. Refresh the POS and try again.`);
             }
@@ -1689,6 +1691,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               isActive: pData.isActive !== false,
               name: String(pData.name ?? pid),
               sku: String(pData.sku ?? ''),
+              ref: productRef,
             });
           }
 
@@ -1702,10 +1705,13 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             failingPath = `stores/${storeId}/fifoLots [productId: ${pid}]`;
             failingOp = OperationType.GET;
             const lotQuery = query(subCol(storeId, 'fifoLots'), where('productId', '==', pid));
-            const lotSnaps = await tx.get(lotQuery);
+            const lotSnaps = await tx.get(lotQuery as unknown as ReturnType<typeof doc>);
             let aggregateLotStock = 0;
 
-            for (const lotSnap of lotSnaps.docs) {
+            for (const lotSnap of (lotSnaps as unknown as { docs: Array<{
+              id: string;
+              data: () => Record<string, unknown>;
+            }> }).docs) {
               const lotData = lotSnap.data() as FifoLot;
               const remaining = Number(lotData.qtyRemaining);
               const qtyInitial = Number(lotData.qtyInitial);
@@ -1833,7 +1839,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 
           for (const [pid, info] of qtyByProduct.entries()) {
             const liveProd = productSnaps.get(pid);
-            if (liveProd?.exists) {
+            if (liveProd) {
               txOps.push(`products/${pid}:update`);
               if (liveProd.stock < info.qty) {
                 throw new Error(`Insufficient product stock for ${liveProd.name}. Available ${liveProd.stock}, required ${info.qty}.`);
