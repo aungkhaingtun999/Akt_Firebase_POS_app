@@ -1,7 +1,6 @@
 name: Build Windows EXE
 
-# Windows EXE packaging is manual-only.
-# Do not run installer/portable packaging from pushes or pull requests.
+# Intentionally manual-only. Never build/package Windows EXE on push or pull request.
 on:
   workflow_dispatch:
 
