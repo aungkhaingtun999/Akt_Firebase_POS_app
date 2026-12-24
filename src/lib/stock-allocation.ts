@@ -1,4 +1,5 @@
 import { isValidIsoDateString, sortLotsByMethod } from './expiry';
+import { todayIsoDate } from './format';
 import type { FifoLot, Product, SaleItem, StockMethod } from '../types/erp';
 
 export interface CheckoutAllocationLine {
@@ -9,7 +10,7 @@ export interface CheckoutAllocationLine {
 }
 
 export function buildSaleArtifactsFromLotMap(params: {
-  cart: CheckoutCartLine[];
+  cart: CheckoutAllocationLine[];
   lotTracker: Map<string, { lot: FifoLot; remaining: number }>;
   stockMethod: StockMethod;
   warehouseId?: string;
