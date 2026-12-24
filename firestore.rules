@@ -222,7 +222,7 @@ service cloud.firestore {
       return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'warehouse']);
     }
 
-    function canUpdateSyncedStock(storeId) {
+    function canUpdateSyncedStock(storeId, quantityDecreased) {
       let verified = isVerified();
       let platformAdmin = isPlatformAdmin();
       let hasEmail = hasAuthEmail();
@@ -237,12 +237,17 @@ service cloud.firestore {
       let memberCanStock = !platformAdmin && hasMember
         && member.status == 'active'
         && member.role in ['admin', 'manager', 'warehouse', 'cashier'];
+      let memberCanIncreaseStock = !platformAdmin && hasMember
+        && member.status == 'active'
+        && member.role in ['admin', 'manager', 'warehouse'];
       let syncEnabled = hasLicense
         && ('syncEnabled' in license)
         && license.syncEnabled == true
         && license.status in ['trial', 'active']
         && license.expiresAtMs > request.time.toMillis();
-      return (owner || memberCanStock) && syncEnabled;
+      return (owner || memberCanStock)
+        && syncEnabled
+        && (owner || memberCanIncreaseStock || quantityDecreased);
     }
 
     function optStr(data, field, maxLen) {
@@ -1142,7 +1147,7 @@ service cloud.firestore {
               && incoming().stock is number
               && incoming().stock >= 0
               && incoming().stock <= 100000000
-              && canUpdateSyncedStock(storeId)
+              && canUpdateSyncedStock(storeId, incoming().stock <= existing().stock)
             )
             || (
               canManageStock(storeId)
@@ -1184,7 +1189,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && isValidVersionBump()
-          && canUpdateSyncedStock(storeId);
+          && canUpdateSyncedStock(storeId, incoming().qtyRemaining <= existing().qtyRemaining);
         allow delete: if isValidId(lotId) && canPlatformAdminPurgeStore(storeId);
       }
 
