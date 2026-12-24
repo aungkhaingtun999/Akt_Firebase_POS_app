@@ -66,7 +66,8 @@ test("allows a Platform Admin to create one license and its matching lock atomic
   batch.set(doc(db, "tenantLicenseEmailLocks", LOCK_ID), {
     ownerEmail: OWNER_EMAIL,
     storeId: "shop_one",
-    createdAt: serverTimestamp()
+    createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
   });
   batch.set(doc(db, "tenantLicenses", "shop_one"), license("shop_one"));
   await assertSucceeds(batch.commit());
@@ -76,6 +77,29 @@ test("denies Platform Admin license creation without an email lock", async () =>
   const db = adminDb();
   await assertFails(setDoc(doc(db, "tenantLicenses", "shop_without_lock"), license("shop_without_lock")));
 });
+
+test("denies canonical lock creation when a legacy email lock belongs to another tenant", async () => {
+  const db = adminDb();
+  await env.withSecurityRulesDisabled(async (context) => {
+    const disabledDb = context.firestore();
+    await setDoc(doc(disabledDb, "tenantEmails", "owner_example_com"), {
+      ownerEmail: OWNER_EMAIL,
+      storeId: "legacy_shop",
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+  const batch = writeBatch(db);
+  batch.set(doc(db, "tenantLicenseEmailLocks", LOCK_ID), {
+    ownerEmail: OWNER_EMAIL,
+    storeId: "new_shop",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  batch.set(doc(db, "tenantLicenses", "new_shop"), license("new_shop"));
+  await assertFails(batch.commit());
+});
+
 
 test("verified store owner cannot create a Trial license directly from the client", async () => {
   const ownerDb = env.authenticatedContext("new-trial-owner-uid", {
@@ -126,7 +150,8 @@ test("Platform Admin cannot change a tenant owner email but can edit other licen
   batch.set(doc(db, "tenantLicenseEmailLocks", LOCK_ID), {
     ownerEmail: OWNER_EMAIL,
     storeId: "shop_immutable_email",
-    createdAt: serverTimestamp()
+    createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
   });
   batch.set(doc(db, "tenantLicenses", "shop_immutable_email"), license("shop_immutable_email"));
   await assertSucceeds(batch.commit());
@@ -151,7 +176,8 @@ test("denies unrelated users from reading or creating email locks", async () => 
   await assertFails(setDoc(doc(db, "tenantLicenseEmailLocks", LOCK_ID), {
     ownerEmail: OWNER_EMAIL,
     storeId: "shop_one",
-    createdAt: serverTimestamp()
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
   }));
 });
 
@@ -161,7 +187,8 @@ test("email locks cannot be updated or deleted", async () => {
   batch.set(doc(db, "tenantLicenseEmailLocks", LOCK_ID), {
     ownerEmail: OWNER_EMAIL,
     storeId: "shop_one",
-    createdAt: serverTimestamp()
+    createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
   });
   batch.set(doc(db, "tenantLicenses", "shop_one"), license("shop_one"));
   await assertSucceeds(batch.commit());
@@ -181,7 +208,8 @@ test("concurrent approvals for the same normalized email cannot both commit", as
     batch.set(doc(storeId === "shop_a" ? db1 : db2, "tenantLicenseEmailLocks", LOCK_ID), {
       ownerEmail: OWNER_EMAIL,
       storeId,
-      createdAt: serverTimestamp()
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
     });
     batch.set(doc(storeId === "shop_a" ? db1 : db2, "tenantLicenses", storeId), license(storeId));
     return batch.commit();
