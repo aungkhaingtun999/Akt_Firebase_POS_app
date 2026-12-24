@@ -1503,6 +1503,7 @@ async function diagnoseCheckoutPermission(params: {
   salePayload?: Record<string, unknown> | null;
   movementPayloads?: Record<string, unknown>[];
   auditPayload?: Record<string, unknown> | null;
+  triedLegacyMov?: boolean;
 }): Promise<string> {
   const {
     storeId,
@@ -1512,6 +1513,7 @@ async function diagnoseCheckoutPermission(params: {
     salePayload,
     movementPayloads = [],
     auditPayload,
+    triedLegacyMov = false,
   } = params;
   const notes: string[] = [];
   const user = auth.currentUser;
@@ -1650,6 +1652,7 @@ async function diagnoseCheckoutPermission(params: {
     return typeof v;
   };
 
+  const prodInfo: string[] = [];
   for (const pid of productIds.slice(0, 3)) {
     try {
       const pSnap = await getDoc(doc(subCol(storeId, 'products'), pid));
@@ -1667,11 +1670,13 @@ async function diagnoseCheckoutPermission(params: {
       if (typeof pd.stock !== 'number' || !Number.isFinite(pd.stock)) {
         notes.push(`prod/${pid}.stock=${typeof pd.stock}`);
       }
+      prodInfo.push(`${pid}(s=${String(pd.stock)},v=${String(pd.version ?? 'none')})`);
     } catch (e) {
       notes.push(`prod/${pid}.read-err=${extractErrorCode(e)}`);
     }
   }
 
+  const lotInfo: string[] = [];
   for (const lid of lotIds.slice(0, 3)) {
     try {
       const lSnap = await getDoc(doc(subCol(storeId, 'fifoLots'), lid));
@@ -1690,14 +1695,25 @@ async function diagnoseCheckoutPermission(params: {
       if (typeof ld.qtyRemaining !== 'number' || typeof ld.qtyInitial !== 'number') {
         notes.push(`lot/${lid}.qty-type-invalid`);
       }
+      lotInfo.push(`${lid}(rem=${String(ld.qtyRemaining)}/${String(ld.qtyInitial)},v=${String(ld.version ?? 'none')})`);
     } catch (e) {
       notes.push(`lot/${lid}.read-err=${extractErrorCode(e)}`);
     }
   }
 
   if (notes.length === 0) {
+    const saleSnap = salePayload
+      ? `sale[tot=${String(salePayload.total)},sub=${String(salePayload.subtotal)},disc=${String(salePayload.discountAmount)},tax=${String(salePayload.taxAmount)},cogs=${String(salePayload.totalCogs)},gp=${String(salePayload.grossProfit)},pm=${String(salePayload.paymentMethod)},dt=${String(salePayload.saleDate)},wh=${String(salePayload.warehouseId)},idemLen=${typeof salePayload.idempotencyKey === 'string' ? salePayload.idempotencyKey.length : 0}]`
+      : 'sale[none]';
+    const mov0 = movementPayloads[0];
+    const movSnap = mov0
+      ? `mov[q=${String(mov0.qtyChange)},uc=${String(mov0.unitCost)},t=${String(mov0.type)},keys=${Object.keys(mov0).length}]`
+      : 'mov[none]';
+    const audSnap = auditPayload
+      ? `aud[a=${String(auditPayload.action)},len=${typeof auditPayload.summary === 'string' ? auditPayload.summary.length : 0},keys=${Object.keys(auditPayload).length}]`
+      : 'aud[none]';
     notes.push(
-      `all-client-checks-passed(ops=${txOps.length};movKeys=${movementPayloads[0] ? Object.keys(movementPayloads[0]).length : 0};saleKeys=${salePayload ? Object.keys(salePayload).length : 0};auditKeys=${auditPayload ? Object.keys(auditPayload).length : 0};licOwner=${licOwner || 'none'})`,
+      `all-client-checks-passed(ops=${txOps.length};legacyMov=${triedLegacyMov};licOwner=${licOwner || 'none'};${saleSnap};${movSnap};${audSnap};p=${prodInfo.join(',')};l=${lotInfo.join(',')})`,
     );
   }
   return notes.join('; ');
@@ -1888,6 +1904,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   let lastMovementPayloads: Record<string, unknown>[] = [];
   let lastAuditPayload: Record<string, unknown> | null = null;
   let tokenRefreshedOnce = false;
+  let triedLegacyMov = false;
 
   // Wait for Firestore network enablement to settle before starting checkout.
   await syncManager.awaitNetworkReady();
@@ -1899,7 +1916,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     }
   }
 
-  const runCheckoutAttempt = () =>
+  const runCheckoutAttempt = (includeExtendedMovementMeta: boolean) =>
     retryWithBackoff(
       async () => {
         // Fetch current lot IDs per product before opening the transaction because
@@ -2172,10 +2189,12 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               unitCost: info.unitCogs,
               refNo: invoiceNo,
               note: `POS sale (${pricingTier} · ${stockMethod})`,
-              ...makeMovementMeta({
-                balanceAfter: liveProdAfter ? Math.max(0, liveProdAfter.stock - info.qty) : undefined,
-                idempotencyKey: `${effectiveKey}:${pid}`,
-              }),
+              ...(includeExtendedMovementMeta
+                ? makeMovementMeta({
+                    balanceAfter: liveProdAfter ? Math.max(0, liveProdAfter.stock - info.qty) : undefined,
+                    idempotencyKey: `${effectiveKey}:${pid}`,
+                  })
+                : {}),
               createdAt: serverTimestamp(),
             };
             lastMovementPayloads.push(movPayload);
@@ -2267,12 +2286,26 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   try {
     let runResult: Awaited<ReturnType<typeof runCheckoutAttempt>>;
     try {
-      runResult = await runCheckoutAttempt();
+      runResult = await runCheckoutAttempt(true);
     } catch (firstErr) {
-      if (extractErrorCode(firstErr) === 'permission-denied' && auth.currentUser && !tokenRefreshedOnce) {
-        tokenRefreshedOnce = true;
-        await auth.currentUser.getIdToken(true).catch(() => {});
-        runResult = await runCheckoutAttempt();
+      if (extractErrorCode(firstErr) === 'permission-denied') {
+        if (auth.currentUser && !tokenRefreshedOnce) {
+          tokenRefreshedOnce = true;
+          await auth.currentUser.getIdToken(true).catch(() => {});
+        }
+        try {
+          runResult = await runCheckoutAttempt(true);
+        } catch (secondErr) {
+          if (extractErrorCode(secondErr) === 'permission-denied') {
+            triedLegacyMov = true;
+            runResult = await runCheckoutAttempt(false);
+            console.warn(
+              'Checkout succeeded with legacy 10-field inventoryMovements metadata; live Firestore ruleset may still be on the older schema without actorEmail/actorName/balanceAfter/idempotencyKey.',
+            );
+          } else {
+            throw secondErr;
+          }
+        }
       } else {
         throw firstErr;
       }
@@ -2312,6 +2345,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
         salePayload: lastSalePayload,
         movementPayloads: lastMovementPayloads,
         auditPayload: lastAuditPayload,
+        triedLegacyMov,
       }).catch(() => '');
       if (diag) {
         failingPath = `${failingPath} | diag: ${diag}`;
