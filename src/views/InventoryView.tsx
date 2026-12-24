@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   Camera,
   Clock,
+  RefreshCw,
   ScanBarcode,
   SlidersHorizontal,
   X,
@@ -27,7 +28,7 @@ import {
 import { formatMoney, formatNumber, formatTimestamp } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
 import { recordInlinePinApproval } from '../services/approvalService';
-import { adjustStock } from '../services/erpService';
+import { adjustStock, reconcileProductStock } from '../services/erpService';
 import type {
   ApprovalActor,
   ApprovalRequest,
@@ -89,6 +90,7 @@ export function InventoryView({
   const [expiryDate, setExpiryDate] = useState('');
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
+  const [reconcilingId, setReconcilingId] = useState<string | null>(null);
   const [scanOpen, setScanOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [adjustApprovalTarget, setAdjustApprovalTarget] = useState<{
@@ -133,6 +135,56 @@ export function InventoryView({
     () => sortLotsByMethod(fifoLots, stockMethod),
     [fifoLots, stockMethod],
   );
+
+  const stockMismatches = useMemo(() => {
+    const lotSumByProduct = new Map<string, number>();
+    for (const lot of fifoLots) {
+      const rem = Number(lot.qtyRemaining);
+      if (!Number.isFinite(rem) || rem <= 0) continue;
+      lotSumByProduct.set(lot.productId, (lotSumByProduct.get(lot.productId) ?? 0) + rem);
+    }
+    return products
+      .map((product) => {
+        const lotStock = lotSumByProduct.get(product.id) ?? 0;
+        const productStock = Number(product.stock) || 0;
+        const diff = Math.round((productStock - lotStock) * 1000000) / 1000000;
+        return { product, productStock, lotStock, diff };
+      })
+      .filter((row) => Math.abs(row.diff) > 0.000001);
+  }, [products, fifoLots]);
+
+  const handleReconcile = async (
+    product: Product,
+    target: 'match_product' | 'match_lots',
+  ) => {
+    if (readOnly || reconcilingId) return;
+    const defaultWhId =
+      warehouses.find((w) => w.isDefault)?.id ?? warehouses[0]?.id ?? 'wh_main';
+    setReconcilingId(`${product.id}:${target}`);
+    try {
+      const res = await reconcileProductStock({
+        storeId: store.id,
+        product,
+        fifoLots,
+        target,
+        stockMethod,
+        defaultWarehouseId: defaultWhId,
+      });
+      if (res.changed) {
+        setToast(
+          `Reconciled ${product.name}: Product ${res.afterProduct} · FIFO Lots ${res.afterLots}`,
+        );
+      } else {
+        setToast(`${product.name} is already balanced.`);
+      }
+    } catch (err) {
+      setToast(
+        err instanceof Error ? `Reconcile failed: ${err.message}` : 'Reconcile failed.',
+      );
+    } finally {
+      setReconcilingId(null);
+    }
+  };
 
   const prodName = (id: string) => products.find((p) => p.id === id)?.name ?? id;
 
@@ -363,6 +415,67 @@ export function InventoryView({
           </div>
         </div>
       </div>
+
+      {!readOnly && stockMismatches.length > 0 && (
+        <div className="bg-amber-50/90 border border-amber-200 rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs text-amber-900">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                <strong>{stockMismatches.length}</strong> product(s) have a mismatch between Product Stock and {stockMethod} Lots.
+              </span>
+            </div>
+            <span className="text-[11px] text-amber-800">
+              Choose which figure is accurate to sync both sides with an audit log.
+            </span>
+          </div>
+          <div className="divide-y divide-amber-200/70 bg-white/80 border border-amber-200/70 rounded-lg overflow-hidden">
+            {stockMismatches.map(({ product, productStock, lotStock, diff }) => {
+              const busyProduct = reconcilingId === `${product.id}:match_product`;
+              const busyLots = reconcilingId === `${product.id}:match_lots`;
+              return (
+                <div
+                  key={product.id}
+                  className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-900 truncate">
+                      {product.name}
+                    </div>
+                    <div className="text-[11px] text-slate-600 font-mono tabular-nums">
+                      Product: <strong>{formatNumber(productStock)}</strong> · {stockMethod} Lots:{' '}
+                      <strong>{formatNumber(lotStock)}</strong>{' '}
+                      <span className="text-amber-700">
+                        ({diff > 0 ? `+${diff}` : diff})
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={Boolean(reconcilingId)}
+                      onClick={() => handleReconcile(product, 'match_product')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-teal-700 text-white rounded hover:bg-teal-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${busyProduct ? 'animate-spin' : ''}`} />
+                      <span>Use Product ({formatNumber(productStock)})</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(reconcilingId)}
+                      onClick={() => handleReconcile(product, 'match_lots')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white text-slate-800 border border-slate-300 rounded hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${busyLots ? 'animate-spin' : ''}`} />
+                      <span>Use Lots ({formatNumber(lotStock)})</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-3 border-b border-slate-200 flex items-center gap-2">

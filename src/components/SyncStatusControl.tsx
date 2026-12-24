@@ -15,6 +15,7 @@ import {
   syncManager,
   type SyncState,
 } from '../lib/syncManager';
+import { offlineQueue } from '../lib/offlineQueue';
 import type { LanguageCode } from '../types/erp';
 
 interface SyncStatusControlProps {
@@ -34,8 +35,11 @@ export function SyncStatusControl({ lang = 'en', onSyncComplete, onCheckAuthoriz
   const [open, setOpen] = useState(false);
   const [checkingAuth, setCheckingAuth] = useState(false);
   const [authNote, setAuthNote] = useState('');
+  const [queueStats, setQueueStats] = useState(() => offlineQueue.getStats());
   const [, setTick] = useState(0);
   const panelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => offlineQueue.subscribe(() => setQueueStats(offlineQueue.getStats())), []);
 
   // Keep relative "Last synced" timestamp fresh when popover is open
   useEffect(() => {
@@ -102,6 +106,16 @@ export function SyncStatusControl({ lang = 'en', onSyncComplete, onCheckAuthoriz
         label: isMy ? 'Sync အမှား' : 'Sync issue',
         className: 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100/70',
         dotClass: 'bg-red-500',
+        Icon: AlertCircle,
+      };
+    }
+    if (queueStats.deadLetter > 0) {
+      return {
+        label: isMy
+          ? `Sync ပြန်ပို့ရန် ${queueStats.deadLetter}`
+          : `${queueStats.deadLetter} failed`,
+        className: 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100/70',
+        dotClass: 'bg-red-500 animate-pulse',
         Icon: AlertCircle,
       };
     }
@@ -192,10 +206,32 @@ export function SyncStatusControl({ lang = 'en', onSyncComplete, onCheckAuthoriz
                   {isMy ? 'ပို့ရန်ကျန်' : 'Pending Sync'}
                 </div>
                 <div className="font-mono font-semibold text-slate-900 mt-1 tabular-nums">
-                  {state.pendingCount} {state.pendingCount === 1 ? 'item' : 'items'}
+                  {state.pendingCount + queueStats.pending}{' '}
+                  {state.pendingCount + queueStats.pending === 1 ? 'item' : 'items'}
                 </div>
               </div>
             </div>
+
+            {queueStats.deadLetter > 0 && (
+              <div className="p-2.5 bg-red-50 border border-red-200 text-red-800 rounded-lg text-[11px] space-y-2">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                  <span>
+                    {isMy
+                      ? `Offline အရောင်း ${queueStats.deadLetter} ခု Sync မအောင်မြင်သေးပါ`
+                      : `${queueStats.deadLetter} queued offline sale(s) failed to sync`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => offlineQueue.retryDeadLetters()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-red-700 hover:bg-red-800 text-white rounded cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>{isMy ? 'ပြန်လည်ပို့မည် (Retry)' : 'Retry Failed Sales'}</span>
+                </button>
+              </div>
+            )}
 
             {!state.syncAuthorized && (
               <div className="p-2.5 bg-slate-50 border border-slate-200 text-slate-700 rounded-lg text-[11px] leading-relaxed space-y-1.5">

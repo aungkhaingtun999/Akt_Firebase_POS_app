@@ -100,6 +100,34 @@ function makeAuditPayload(
   return base;
 }
 
+function nextDocVersion(raw: unknown): number {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw + 1 : 1;
+}
+
+async function fetchProductLotIds(
+  storeId: string,
+  productId: string,
+  knownLots: FifoLot[] = [],
+): Promise<string[]> {
+  const ids = new Set<string>();
+  for (const lot of knownLots) {
+    if (lot.ownerId === storeId && lot.productId === productId && lot.id) {
+      ids.add(lot.id);
+    }
+  }
+  const lotQuery = query(subCol(storeId, 'fifoLots'), where('productId', '==', productId));
+  try {
+    const snap = await getDocsFromServer(lotQuery);
+    for (const d of snap.docs) ids.add(d.id);
+  } catch (err) {
+    const code = extractErrorCode(err);
+    if (code === 'permission-denied' || code === 'unauthenticated') throw err;
+    const snap = await getDocs(lotQuery);
+    for (const d of snap.docs) ids.add(d.id);
+  }
+  return Array.from(ids);
+}
+
 function readWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`Store read timed out after ${ms}ms`)), ms);
@@ -1684,6 +1712,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             qtyInitial: number;
             version: unknown;
           }>();
+          const driftWarnings: string[] = [];
           for (const pid of uniqueProductIds) {
             failingPath = `stores/${storeId}/fifoLots [productId: ${pid}]`;
             failingOp = OperationType.GET;
@@ -1731,8 +1760,11 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             if (!liveProduct) throw new Error(`Product ${pid} could not be loaded.`);
             const tolerance = 0.000001;
             if (Math.abs(aggregateLotStock - liveProduct.stock) > tolerance) {
-              throw new Error(
-                `Stock integrity mismatch for ${liveProduct.name}: Product stock ${liveProduct.stock}, FIFO lot stock ${aggregateLotStock}. Checkout was blocked for reconciliation.`,
+              // Historical drift (e.g., from earlier offline/legacy ops) must not permanently
+              // deadlock checkout when both product stock and warehouse lots cover the sale.
+              // Log the mismatch for manager reconciliation in Inventory & FIFO.
+              driftWarnings.push(
+                `${liveProduct.name}: product ${liveProduct.stock} vs lots ${aggregateLotStock}`,
               );
             }
 
@@ -1904,6 +1936,20 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             );
           }
 
+          if (driftWarnings.length > 0) {
+            txOps.push('auditLogs:stock_drift');
+            tx.set(
+              doc(subCol(storeId, 'auditLogs')),
+              makeAuditPayload(
+                storeId,
+                'STOCK_DRIFT_WARN',
+                'inventory',
+                `[WARNING] ${invoiceNo} completed with stock drift (${driftWarnings.join('; ')}). Reconcile in Inventory.`.slice(0, 300),
+                invoiceNo,
+              ),
+            );
+          }
+
           failingPath = `stores/${storeId}/sales/${saleRef.id} [tx: ${txOps.join(', ')}]`;
           failingOp = OperationType.WRITE;
 
@@ -2027,15 +2073,25 @@ export async function receivePurchase(params: ReceivePurchaseParams) {
     activeShift,
     note,
   } = params;
+  assertTenantScope(storeId);
   const poNumber = generateDocCode('PO');
   const grnNumber = generateDocCode('GRN');
   const poRef = doc(subCol(storeId, 'purchases'));
-  const batch = writeBatch(db);
   const nowMs = Date.now();
   const purchaseDate = todayIsoDate();
 
   let total = 0;
   const poItems: PurchaseItem[] = [];
+  const qtyByProduct = new Map<string, { qty: number; lastCost: number }>();
+  const lotLines: Array<{
+    productId: string;
+    productName: string;
+    qty: number;
+    unitCost: number;
+    cleanExp?: string;
+    cleanMfg?: string;
+    batchNo?: string;
+  }> = [];
 
   for (const line of items) {
     const qty = Math.max(1, Math.floor(line.qty));
@@ -2054,43 +2110,20 @@ export async function receivePurchase(params: ReceivePurchaseParams) {
       lineTotal,
     });
 
-    // Update product stock & last cost
-    batch.update(doc(subCol(storeId, 'products'), line.product.id), {
-      stock: line.product.stock + qty,
+    const prev = qtyByProduct.get(line.product.id);
+    qtyByProduct.set(line.product.id, {
+      qty: (prev?.qty ?? 0) + qty,
       lastCost: unitCost,
-      updatedAt: serverTimestamp(),
     });
 
-    // Create new FIFO/FEFO cost lot
-    const lotPayload: Record<string, unknown> = {
-      ownerId: storeId,
+    lotLines.push({
       productId: line.product.id,
-      warehouseId: warehouse.id,
-      sourceType: 'purchase',
-      sourceRef: poNumber,
+      productName: line.product.name,
+      qty,
       unitCost,
-      qtyInitial: qty,
-      qtyRemaining: qty,
-      receivedAtMs: nowMs,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    if (line.batchNo?.trim()) lotPayload.batchNo = line.batchNo.trim().slice(0, 64);
-    if (cleanMfg) lotPayload.mfgDate = cleanMfg;
-    if (cleanExp) lotPayload.expiryDate = cleanExp;
-    batch.set(doc(subCol(storeId, 'fifoLots')), lotPayload);
-
-    batch.set(doc(subCol(storeId, 'inventoryMovements')), {
-      ownerId: storeId,
-      productId: line.product.id,
-      productName: line.product.name.slice(0, 140),
-      warehouseId: warehouse.id,
-      type: 'purchase',
-      qtyChange: qty,
-      unitCost,
-      refNo: poNumber,
-      note: cleanExp ? `Received from ${supplier.name} (Exp: ${cleanExp})` : `Received from ${supplier.name}`,
-      createdAt: serverTimestamp(),
+      cleanExp,
+      cleanMfg,
+      batchNo: line.batchNo?.trim() ? line.batchNo.trim().slice(0, 64) : undefined,
     });
   }
 
@@ -2137,90 +2170,213 @@ export async function receivePurchase(params: ReceivePurchaseParams) {
   }
   if (note?.trim()) poPayload.note = note.trim().slice(0, 240);
 
-  batch.set(poRef, poPayload);
-
   const unpaid = Math.max(0, total - safePaid);
-  batch.update(doc(subCol(storeId, 'suppliers'), supplier.id), {
-    balance: supplier.balance + unpaid,
-    totalPurchased: supplier.totalPurchased + total,
-    updatedAt: serverTimestamp(),
-  });
+  const cashFromDrawer = paidMethod === 'cash' && resolvedSource === 'DRAWER' ? safePaid : 0;
+  const paymentNo = generateDocCode('SUPPAY');
+  const payRef = doc(subCol(storeId, 'supplierPayments'));
+  const supplierRef = doc(subCol(storeId, 'suppliers'), supplier.id);
+  const shiftRef = cashFromDrawer > 0 && activeShift ? doc(subCol(storeId, 'shifts'), activeShift.id) : null;
 
-  // Record initial payment in AP ledger & auto-create Drawer Pay Out if paid from POS cash drawer
-  if (safePaid > 0) {
-    const paymentNo = generateDocCode('SUPPAY');
-    const payRef = doc(subCol(storeId, 'supplierPayments'));
-    const cashFromDrawer = paidMethod === 'cash' && resolvedSource === 'DRAWER' ? safePaid : 0;
-    const payDoc: Record<string, unknown> = {
-      ownerId: storeId,
-      paymentNo,
-      supplierId: supplier.id,
-      supplierName: supplier.name.slice(0, 120),
-      paymentDate: purchaseDate,
-      totalAmount: safePaid,
-      cashFromDrawer,
-      creditNoteUsed: 0,
-      creditAdded: 0,
-      parts: [{ method: paidMethod, amount: safePaid, fundingSource: resolvedSource }],
-      allocations: [{ purchaseId: poRef.id, poNumber, amount: safePaid }],
-      status: 'posted',
-      idempotencyKey: `SUPPAY_PO_${poNumber}_${nowMs}`.slice(0, 120),
-      note: `Initial payment on ${poNumber} (${grnNumber})`.slice(0, 240),
-      createdAtMs: nowMs,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    if (cashFromDrawer > 0 && activeShift) payDoc.shiftId = activeShift.id;
-    if (auth.currentUser?.email) payDoc.createdByEmail = auth.currentUser.email.slice(0, 120);
-    batch.set(payRef, payDoc);
-
-    if (cashFromDrawer > 0 && activeShift) {
-      const nextPayOut = Math.round((Number(activeShift.payOutSupplierCash) || 0) + cashFromDrawer);
-      const nextExpected = Math.max(
-        0,
-        Math.round(
-          activeShift.openingCash +
-            activeShift.cashSalesTotal +
-            (Number(activeShift.payInTotal) || 0) -
-            nextPayOut -
-            (Number(activeShift.payOutExpensesCash) || 0) -
-            (Number(activeShift.payOutOtherCash) || 0),
-        ),
-      );
-      batch.update(doc(subCol(storeId, 'shifts'), activeShift.id), {
-        payOutSupplierCash: nextPayOut,
-        expectedCash: nextExpected,
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(subCol(storeId, 'cashDrawerTransactions')), {
+  const writeCommonDocs = (
+    writer: { set: (ref: ReturnType<typeof doc>, data: Record<string, unknown>) => unknown },
+  ) => {
+    for (const line of lotLines) {
+      const lotPayload: Record<string, unknown> = {
         ownerId: storeId,
-        shiftId: activeShift.id,
-        type: 'PAY_OUT_SUPPLIER',
-        direction: 'out',
-        amount: cashFromDrawer,
-        refNo: paymentNo,
-        supplierPaymentId: payRef.id,
-        note: `COD Purchase ${poNumber} — ${supplier.name.slice(0, 80)}`.slice(0, 240),
-        actorEmail: (auth.currentUser?.email || '').slice(0, 120),
-        createdAtMs: nowMs,
+        productId: line.productId,
+        warehouseId: warehouse.id,
+        sourceType: 'purchase',
+        sourceRef: poNumber,
+        unitCost: line.unitCost,
+        qtyInitial: line.qty,
+        qtyRemaining: line.qty,
+        receivedAtMs: nowMs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (line.batchNo) lotPayload.batchNo = line.batchNo;
+      if (line.cleanMfg) lotPayload.mfgDate = line.cleanMfg;
+      if (line.cleanExp) lotPayload.expiryDate = line.cleanExp;
+      writer.set(doc(subCol(storeId, 'fifoLots')), lotPayload);
+
+      writer.set(doc(subCol(storeId, 'inventoryMovements')), {
+        ownerId: storeId,
+        productId: line.productId,
+        productName: line.productName.slice(0, 140),
+        warehouseId: warehouse.id,
+        type: 'purchase',
+        qtyChange: line.qty,
+        unitCost: line.unitCost,
+        refNo: poNumber,
+        note: line.cleanExp ? `Received from ${supplier.name} (Exp: ${line.cleanExp})` : `Received from ${supplier.name}`,
         createdAt: serverTimestamp(),
       });
     }
-  }
 
-  batch.set(
-    doc(subCol(storeId, 'auditLogs')),
-    makeAuditPayload(
-      storeId,
-      'PURCHASE',
-      'purchase',
-      `Received ${poNumber} (${grnNumber}) from ${supplier.name} · Total ${total}, Paid ${safePaid}${unpaid > 0 ? ` (AP +${unpaid})` : ''}`,
-      poNumber,
-    ),
-  );
+    writer.set(poRef, poPayload);
+
+    if (safePaid > 0) {
+      const payDoc: Record<string, unknown> = {
+        ownerId: storeId,
+        paymentNo,
+        supplierId: supplier.id,
+        supplierName: supplier.name.slice(0, 120),
+        paymentDate: purchaseDate,
+        totalAmount: safePaid,
+        cashFromDrawer,
+        creditNoteUsed: 0,
+        creditAdded: 0,
+        parts: [{ method: paidMethod, amount: safePaid, fundingSource: resolvedSource }],
+        allocations: [{ purchaseId: poRef.id, poNumber, amount: safePaid }],
+        status: 'posted',
+        idempotencyKey: `SUPPAY_PO_${poNumber}_${nowMs}`.slice(0, 120),
+        note: `Initial payment on ${poNumber} (${grnNumber})`.slice(0, 240),
+        createdAtMs: nowMs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (cashFromDrawer > 0 && activeShift) payDoc.shiftId = activeShift.id;
+      if (auth.currentUser?.email) payDoc.createdByEmail = auth.currentUser.email.slice(0, 120);
+      writer.set(payRef, payDoc);
+
+      if (cashFromDrawer > 0 && activeShift) {
+        writer.set(doc(subCol(storeId, 'cashDrawerTransactions')), {
+          ownerId: storeId,
+          shiftId: activeShift.id,
+          type: 'PAY_OUT_SUPPLIER',
+          direction: 'out',
+          amount: cashFromDrawer,
+          refNo: paymentNo,
+          supplierPaymentId: payRef.id,
+          note: `COD Purchase ${poNumber} — ${supplier.name.slice(0, 80)}`.slice(0, 240),
+          actorEmail: (auth.currentUser?.email || '').slice(0, 120),
+          createdAtMs: nowMs,
+          createdAt: serverTimestamp(),
+        });
+      }
+    }
+
+    writer.set(
+      doc(subCol(storeId, 'auditLogs')),
+      makeAuditPayload(
+        storeId,
+        'PURCHASE',
+        'purchase',
+        `Received ${poNumber} (${grnNumber}) from ${supplier.name} · Total ${total}, Paid ${safePaid}${unpaid > 0 ? ` (AP +${unpaid})` : ''}`,
+        poNumber,
+      ),
+    );
+  };
 
   try {
-    await commitOfflineSafe(batch.commit(), `Purchase ${poNumber}`);
+    if (syncManager.isEffectivelyOnline()) {
+      await syncManager.awaitNetworkReady();
+      await retryWithBackoff(
+        () =>
+          runTransaction(db, async (tx) => {
+            const productEntries = Array.from(qtyByProduct.entries());
+            const productRefs = productEntries.map(([pid]) => doc(subCol(storeId, 'products'), pid));
+            const [productSnaps, supplierSnap, shiftSnap] = await Promise.all([
+              Promise.all(productRefs.map((r) => tx.get(r))),
+              tx.get(supplierRef),
+              shiftRef ? tx.get(shiftRef) : Promise.resolve(null),
+            ]);
+            if (!supplierSnap.exists()) {
+              throw new Error('Selected supplier no longer exists. Refresh and try again.');
+            }
+            const liveSupplier = supplierSnap.data();
+
+            for (let i = 0; i < productEntries.length; i += 1) {
+              const pSnap = productSnaps[i];
+              if (!pSnap.exists()) {
+                throw new Error(`Product ${productEntries[i][0]} no longer exists. Refresh and try again.`);
+              }
+              const pData = pSnap.data();
+              const info = productEntries[i][1];
+              const liveStock = Math.max(0, Number(pData.stock) || 0);
+              tx.update(productRefs[i], {
+                stock: liveStock + info.qty,
+                lastCost: info.lastCost,
+                version: nextDocVersion(pData.version),
+                updatedAt: serverTimestamp(),
+              });
+            }
+
+            tx.update(supplierRef, {
+              balance: Math.max(0, Number(liveSupplier.balance) || 0) + unpaid,
+              totalPurchased: Math.max(0, Number(liveSupplier.totalPurchased) || 0) + total,
+              updatedAt: serverTimestamp(),
+            });
+
+            if (shiftRef && shiftSnap) {
+              if (!shiftSnap.exists() || shiftSnap.data().status !== 'open') {
+                throw new Error('Cash register shift is no longer open.');
+              }
+              const sData = shiftSnap.data();
+              const nextPayOut = Math.round((Number(sData.payOutSupplierCash) || 0) + cashFromDrawer);
+              const nextExpected = Math.max(
+                0,
+                Math.round(
+                  (Number(sData.openingCash) || 0) +
+                    (Number(sData.cashSalesTotal) || 0) +
+                    (Number(sData.payInTotal) || 0) -
+                    nextPayOut -
+                    (Number(sData.payOutExpensesCash) || 0) -
+                    (Number(sData.payOutOtherCash) || 0),
+                ),
+              );
+              tx.update(shiftRef, {
+                payOutSupplierCash: nextPayOut,
+                expectedCash: nextExpected,
+                updatedAt: serverTimestamp(),
+              });
+            }
+
+            writeCommonDocs({
+              set: (ref, data) => tx.set(ref, data),
+            });
+          }),
+        { maxAttempts: 3, baseDelayMs: 120, label: 'receivePurchase' },
+      );
+    } else {
+      const batch = writeBatch(db);
+      for (const [pid, info] of qtyByProduct.entries()) {
+        const orig = items.find((it) => it.product.id === pid)?.product;
+        batch.update(doc(subCol(storeId, 'products'), pid), {
+          stock: Math.max(0, Number(orig?.stock) || 0) + info.qty,
+          lastCost: info.lastCost,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      batch.update(supplierRef, {
+        balance: supplier.balance + unpaid,
+        totalPurchased: supplier.totalPurchased + total,
+        updatedAt: serverTimestamp(),
+      });
+      if (shiftRef && activeShift) {
+        const nextPayOut = Math.round((Number(activeShift.payOutSupplierCash) || 0) + cashFromDrawer);
+        const nextExpected = Math.max(
+          0,
+          Math.round(
+            activeShift.openingCash +
+              activeShift.cashSalesTotal +
+              (Number(activeShift.payInTotal) || 0) -
+              nextPayOut -
+              (Number(activeShift.payOutExpensesCash) || 0) -
+              (Number(activeShift.payOutOtherCash) || 0),
+          ),
+        );
+        batch.update(shiftRef, {
+          payOutSupplierCash: nextPayOut,
+          expectedCash: nextExpected,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      writeCommonDocs({
+        set: (ref, data) => batch.set(ref, data),
+      });
+      await commitOfflineSafe(batch.commit(), `Purchase ${poNumber}`);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/purchases/${poRef.id}`);
   }
@@ -2256,18 +2412,12 @@ export async function adjustStock(params: {
     note,
   } = params;
   const amount = Math.max(1, Math.floor(qty));
-  const batch = writeBatch(db);
-  const newStock =
-    direction === 'in' ? product.stock + amount : Math.max(0, product.stock - amount);
+  assertTenantScope(storeId);
+  const productRef = doc(subCol(storeId, 'products'), product.id);
+  const cleanExp = normalizeDateInput(expiryDate);
+  const cleanMfg = normalizeDateInput(mfgDate);
 
-  batch.update(doc(subCol(storeId, 'products'), product.id), {
-    stock: newStock,
-    updatedAt: serverTimestamp(),
-  });
-
-  if (direction === 'in') {
-    const cleanExp = normalizeDateInput(expiryDate);
-    const cleanMfg = normalizeDateInput(mfgDate);
+  const buildInLotPayload = (): Record<string, unknown> => {
     const lotPayload: Record<string, unknown> = {
       ownerId: storeId,
       productId: product.id,
@@ -2284,50 +2434,363 @@ export async function adjustStock(params: {
     if (batchNo?.trim()) lotPayload.batchNo = batchNo.trim().slice(0, 64);
     if (cleanMfg) lotPayload.mfgDate = cleanMfg;
     if (cleanExp) lotPayload.expiryDate = cleanExp;
-    batch.set(doc(subCol(storeId, 'fifoLots')), lotPayload);
-  } else {
-    let need = amount;
-    const lots = sortLotsByMethod(
-      fifoLots.filter((l) => l.productId === product.id && l.qtyRemaining > 0),
-      stockMethod,
-    );
-    for (const lot of lots) {
-      if (need <= 0) break;
-      const take = Math.min(lot.qtyRemaining, need);
-      batch.update(doc(subCol(storeId, 'fifoLots'), lot.id), {
-        qtyRemaining: Math.max(0, lot.qtyRemaining - take),
-        updatedAt: serverTimestamp(),
-      });
-      need -= take;
-    }
-  }
-
-  batch.set(doc(subCol(storeId, 'inventoryMovements')), {
-    ownerId: storeId,
-    productId: product.id,
-    productName: product.name.slice(0, 140),
-    warehouseId,
-    type: direction === 'in' ? 'adjustment_in' : 'adjustment_out',
-    qtyChange: direction === 'in' ? amount : -amount,
-    unitCost: Math.max(0, unitCost),
-    refNo: direction === 'in' ? 'ADJ-IN' : 'ADJ-OUT',
-    note: note.trim().slice(0, 200) || 'Manual adjustment',
-    createdAt: serverTimestamp(),
-  });
-
-  batch.set(
-    doc(subCol(storeId, 'auditLogs')),
-    makeAuditPayload(
-      storeId,
-      'ADJUST_STOCK',
-      'inventory',
-      `${direction === 'in' ? '+' : '-'}${amount} ${product.name}: ${note}`,
-      product.sku,
-    ),
-  );
+    return lotPayload;
+  };
 
   try {
-    await commitOfflineSafe(batch.commit(), `Stock adjust: ${product.name}`);
+    if (syncManager.isEffectivelyOnline()) {
+      await syncManager.awaitNetworkReady();
+      const lotIds =
+        direction === 'out' ? await fetchProductLotIds(storeId, product.id, fifoLots) : [];
+
+      await retryWithBackoff(
+        () =>
+          runTransaction(db, async (tx) => {
+            const pSnap = await tx.get(productRef);
+            if (!pSnap.exists()) {
+              throw new Error(`Product ${product.name} no longer exists.`);
+            }
+            const pData = pSnap.data();
+            const liveStock = Math.max(0, Number(pData.stock) || 0);
+
+            if (direction === 'in') {
+              tx.update(productRef, {
+                stock: liveStock + amount,
+                version: nextDocVersion(pData.version),
+                updatedAt: serverTimestamp(),
+              });
+              tx.set(doc(subCol(storeId, 'fifoLots')), buildInLotPayload());
+            } else {
+              const lotSnaps = await Promise.all(
+                lotIds.map((id) => tx.get(doc(subCol(storeId, 'fifoLots'), id))),
+              );
+              const liveLots: Array<{
+                id: string;
+                data: FifoLot & { version?: unknown };
+                remaining: number;
+                qtyInitial: number;
+              }> = [];
+              let available = 0;
+              for (const ls of lotSnaps) {
+                if (!ls.exists()) continue;
+                const ld = ls.data() as unknown as FifoLot & { version?: unknown };
+                const rem = Math.max(0, Number(ld.qtyRemaining) || 0);
+                if (rem <= 0) continue;
+                const init = Math.max(rem, Number(ld.qtyInitial) || 0);
+                available += rem;
+                liveLots.push({
+                  id: ls.id,
+                  data: { ...ld, id: ls.id, qtyRemaining: rem },
+                  remaining: rem,
+                  qtyInitial: init,
+                });
+              }
+              if (available < amount) {
+                throw new Error(
+                  `Cannot deduct ${amount} units of ${product.name}: only ${available} units remain in open FIFO lots.`,
+                );
+              }
+
+              // Prefer deducting from the selected warehouse first, then remaining open lots
+              const sameWh = sortLotsByMethod(
+                liveLots.filter((l) => l.data.warehouseId === warehouseId).map((l) => l.data),
+                stockMethod,
+              );
+              const otherWh = sortLotsByMethod(
+                liveLots.filter((l) => l.data.warehouseId !== warehouseId).map((l) => l.data),
+                stockMethod,
+              );
+              let need = amount;
+              for (const lot of [...sameWh, ...otherWh]) {
+                if (need <= 0) break;
+                const entry = liveLots.find((l) => l.id === lot.id);
+                if (!entry || entry.remaining <= 0) continue;
+                const take = Math.min(entry.remaining, need);
+                tx.update(doc(subCol(storeId, 'fifoLots'), lot.id), {
+                  qtyRemaining: Math.min(entry.qtyInitial, Math.max(0, entry.remaining - take)),
+                  version: nextDocVersion(entry.data.version),
+                  updatedAt: serverTimestamp(),
+                });
+                need -= take;
+              }
+              tx.update(productRef, {
+                stock: Math.max(0, liveStock - amount),
+                version: nextDocVersion(pData.version),
+                updatedAt: serverTimestamp(),
+              });
+            }
+
+            tx.set(doc(subCol(storeId, 'inventoryMovements')), {
+              ownerId: storeId,
+              productId: product.id,
+              productName: String(pData.name ?? product.name).slice(0, 140),
+              warehouseId,
+              type: direction === 'in' ? 'adjustment_in' : 'adjustment_out',
+              qtyChange: direction === 'in' ? amount : -amount,
+              unitCost: Math.max(0, unitCost),
+              refNo: direction === 'in' ? 'ADJ-IN' : 'ADJ-OUT',
+              note: note.trim().slice(0, 200) || 'Manual adjustment',
+              createdAt: serverTimestamp(),
+            });
+
+            tx.set(
+              doc(subCol(storeId, 'auditLogs')),
+              makeAuditPayload(
+                storeId,
+                'ADJUST_STOCK',
+                'inventory',
+                `${direction === 'in' ? '+' : '-'}${amount} ${product.name}: ${note}`,
+                product.sku,
+              ),
+            );
+          }),
+        { maxAttempts: 3, baseDelayMs: 120, label: 'adjustStock' },
+      );
+    } else {
+      const batch = writeBatch(db);
+      const newStock =
+        direction === 'in' ? product.stock + amount : Math.max(0, product.stock - amount);
+      batch.update(productRef, {
+        stock: newStock,
+        updatedAt: serverTimestamp(),
+      });
+      if (direction === 'in') {
+        batch.set(doc(subCol(storeId, 'fifoLots')), buildInLotPayload());
+      } else {
+        let need = amount;
+        const lots = sortLotsByMethod(
+          fifoLots.filter((l) => l.productId === product.id && l.qtyRemaining > 0),
+          stockMethod,
+        );
+        for (const lot of lots) {
+          if (need <= 0) break;
+          const take = Math.min(lot.qtyRemaining, need);
+          batch.update(doc(subCol(storeId, 'fifoLots'), lot.id), {
+            qtyRemaining: Math.max(0, lot.qtyRemaining - take),
+            updatedAt: serverTimestamp(),
+          });
+          need -= take;
+        }
+      }
+      batch.set(doc(subCol(storeId, 'inventoryMovements')), {
+        ownerId: storeId,
+        productId: product.id,
+        productName: product.name.slice(0, 140),
+        warehouseId,
+        type: direction === 'in' ? 'adjustment_in' : 'adjustment_out',
+        qtyChange: direction === 'in' ? amount : -amount,
+        unitCost: Math.max(0, unitCost),
+        refNo: direction === 'in' ? 'ADJ-IN' : 'ADJ-OUT',
+        note: note.trim().slice(0, 200) || 'Manual adjustment',
+        createdAt: serverTimestamp(),
+      });
+      batch.set(
+        doc(subCol(storeId, 'auditLogs')),
+        makeAuditPayload(
+          storeId,
+          'ADJUST_STOCK',
+          'inventory',
+          `${direction === 'in' ? '+' : '-'}${amount} ${product.name}: ${note}`,
+          product.sku,
+        ),
+      );
+      await commitOfflineSafe(batch.commit(), `Stock adjust: ${product.name}`);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/products/${product.id}`);
+  }
+}
+
+export async function reconcileProductStock(params: {
+  storeId: string;
+  product: Product;
+  fifoLots: FifoLot[];
+  target: 'match_product' | 'match_lots';
+  stockMethod?: StockMethod;
+  defaultWarehouseId: string;
+}): Promise<{
+  changed: boolean;
+  beforeProduct: number;
+  beforeLots: number;
+  afterProduct: number;
+  afterLots: number;
+}> {
+  const {
+    storeId,
+    product,
+    fifoLots,
+    target,
+    stockMethod = 'FIFO',
+    defaultWarehouseId,
+  } = params;
+  assertTenantScope(storeId);
+  await syncManager.awaitNetworkReady();
+
+  const nextDocVersion = (raw: unknown): number =>
+    typeof raw === 'number' && Number.isFinite(raw) ? raw + 1 : 1;
+
+  const ids = new Set<string>();
+  for (const lot of fifoLots) {
+    if (lot.ownerId === storeId && lot.productId === product.id && lot.id) {
+      ids.add(lot.id);
+    }
+  }
+  const lotQuery = query(subCol(storeId, 'fifoLots'), where('productId', '==', product.id));
+  try {
+    const snap = await getDocsFromServer(lotQuery);
+    for (const d of snap.docs) ids.add(d.id);
+  } catch (err) {
+    const code = extractErrorCode(err);
+    if (code === 'permission-denied' || code === 'unauthenticated') throw err;
+    const snap = await getDocs(lotQuery);
+    for (const d of snap.docs) ids.add(d.id);
+  }
+  const lotIds = Array.from(ids);
+  const productRef = doc(subCol(storeId, 'products'), product.id);
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const pSnap = await tx.get(productRef);
+      if (!pSnap.exists()) {
+        throw new Error(`Product ${product.name} no longer exists.`);
+      }
+      const pData = pSnap.data();
+      const beforeProduct = Math.max(0, Number(pData.stock) || 0);
+      const lotSnaps = await Promise.all(
+        lotIds.map((id) => tx.get(doc(subCol(storeId, 'fifoLots'), id))),
+      );
+
+      const liveLots: Array<{
+        id: string;
+        data: FifoLot & { version?: unknown };
+        remaining: number;
+        qtyInitial: number;
+      }> = [];
+      let beforeLots = 0;
+      for (const ls of lotSnaps) {
+        if (!ls.exists()) continue;
+        const ld = ls.data() as unknown as FifoLot & { version?: unknown };
+        const rem = Math.max(0, Number(ld.qtyRemaining) || 0);
+        const init = Math.max(rem, Number(ld.qtyInitial) || 0);
+        beforeLots += rem;
+        if (rem > 0) {
+          liveLots.push({ id: ls.id, data: { ...ld, id: ls.id }, remaining: rem, qtyInitial: init });
+        }
+      }
+
+      const delta = Math.round((beforeProduct - beforeLots) * 1000000) / 1000000;
+      if (Math.abs(delta) < 0.000001) {
+        return {
+          changed: false,
+          beforeProduct,
+          beforeLots,
+          afterProduct: beforeProduct,
+          afterLots: beforeLots,
+        };
+      }
+
+      if (target === 'match_lots') {
+        tx.update(productRef, {
+          stock: Math.max(0, beforeLots),
+          version: nextDocVersion(pData.version),
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(doc(subCol(storeId, 'inventoryMovements')), {
+          ownerId: storeId,
+          productId: product.id,
+          productName: String(pData.name ?? product.name).slice(0, 140),
+          warehouseId: defaultWarehouseId,
+          type: beforeLots > beforeProduct ? 'adjustment_in' : 'adjustment_out',
+          qtyChange: beforeLots - beforeProduct,
+          unitCost: Math.max(0, Number(pData.lastCost) || 0),
+          refNo: 'RECONCILE',
+          note: `Reconciled product stock ${beforeProduct} → ${beforeLots} to match FIFO lots`,
+          createdAt: serverTimestamp(),
+        });
+        tx.set(
+          doc(subCol(storeId, 'auditLogs')),
+          makeAuditPayload(
+            storeId,
+            'RECONCILE_STOCK',
+            'inventory',
+            `Reconciled ${product.name}: product stock ${beforeProduct} → ${beforeLots} (matched FIFO lots)`.slice(0, 300),
+            product.sku,
+          ),
+        );
+        return {
+          changed: true,
+          beforeProduct,
+          beforeLots,
+          afterProduct: beforeLots,
+          afterLots: beforeLots,
+        };
+      }
+
+      // target === 'match_product'
+      if (delta > 0) {
+        tx.set(doc(subCol(storeId, 'fifoLots')), {
+          ownerId: storeId,
+          productId: product.id,
+          warehouseId: defaultWarehouseId,
+          sourceType: 'adjustment',
+          sourceRef: 'RECONCILE',
+          unitCost: Math.max(0, Number(pData.lastCost) || 0),
+          qtyInitial: delta,
+          qtyRemaining: delta,
+          receivedAtMs: Date.now(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        let need = Math.abs(delta);
+        const ordered = sortLotsByMethod(
+          liveLots.map((l) => l.data),
+          stockMethod,
+        );
+        for (const lot of ordered) {
+          if (need <= 0) break;
+          const entry = liveLots.find((l) => l.id === lot.id);
+          if (!entry || entry.remaining <= 0) continue;
+          const take = Math.min(entry.remaining, need);
+          tx.update(doc(subCol(storeId, 'fifoLots'), lot.id), {
+            qtyRemaining: Math.min(entry.qtyInitial, Math.max(0, entry.remaining - take)),
+            version: nextDocVersion(entry.data.version),
+            updatedAt: serverTimestamp(),
+          });
+          need -= take;
+        }
+      }
+
+      tx.set(doc(subCol(storeId, 'inventoryMovements')), {
+        ownerId: storeId,
+        productId: product.id,
+        productName: String(pData.name ?? product.name).slice(0, 140),
+        warehouseId: defaultWarehouseId,
+        type: delta > 0 ? 'adjustment_in' : 'adjustment_out',
+        qtyChange: delta,
+        unitCost: Math.max(0, Number(pData.lastCost) || 0),
+        refNo: 'RECONCILE',
+        note: `Reconciled FIFO lots ${beforeLots} → ${beforeProduct} to match product stock`,
+        createdAt: serverTimestamp(),
+      });
+      tx.set(
+        doc(subCol(storeId, 'auditLogs')),
+        makeAuditPayload(
+          storeId,
+          'RECONCILE_STOCK',
+          'inventory',
+          `Reconciled ${product.name}: FIFO lots ${beforeLots} → ${beforeProduct} (matched product stock)`.slice(0, 300),
+          product.sku,
+        ),
+      );
+      return {
+        changed: true,
+        beforeProduct,
+        beforeLots,
+        afterProduct: beforeProduct,
+        afterLots: beforeProduct,
+      };
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/products/${product.id}`);
   }
@@ -2345,80 +2808,146 @@ export async function processRefund(params: {
   const { storeId, sale, products, refundItems, restock, reason } = params;
   const totalRefund = Math.round(refundItems.reduce((acc, i) => acc + i.amount, 0));
   if (totalRefund <= 0) return;
+  assertTenantScope(storeId);
 
-  const newRefunded = Math.min(sale.total, sale.refundedAmount + totalRefund);
-  const newStatus = newRefunded >= sale.total ? 'refunded' : 'partial_refund';
-
-  const batch = writeBatch(db);
-  batch.set(doc(subCol(storeId, 'refunds')), {
-    ownerId: storeId,
-    saleId: sale.id,
-    invoiceNo: sale.invoiceNo,
-    items: refundItems,
-    refundAmount: totalRefund,
-    restock,
-    reason: reason.trim().slice(0, 240) || 'Customer return',
-    createdAt: serverTimestamp(),
-  });
-
-  batch.update(doc(subCol(storeId, 'sales'), sale.id), {
-    refundedAmount: newRefunded,
-    status: newStatus,
-    updatedAt: serverTimestamp(),
-  });
-
+  const saleRef = doc(subCol(storeId, 'sales'), sale.id);
+  const qtyByProduct = new Map<string, number>();
   if (restock) {
     for (const ri of refundItems) {
-      const prod = products.find((p) => p.id === ri.productId);
-      const origLine = sale.items.find((l) => l.productId === ri.productId);
-      const unitCost = origLine?.unitCogs ?? prod?.lastCost ?? 0;
-      if (prod) {
-        batch.update(doc(subCol(storeId, 'products'), prod.id), {
-          stock: prod.stock + ri.qty,
-          updatedAt: serverTimestamp(),
-        });
-      }
-      batch.set(doc(subCol(storeId, 'fifoLots')), {
-        ownerId: storeId,
-        productId: ri.productId,
-        warehouseId: sale.warehouseId,
-        sourceType: 'refund',
-        sourceRef: sale.invoiceNo,
-        unitCost,
-        qtyInitial: ri.qty,
-        qtyRemaining: ri.qty,
-        receivedAtMs: Date.now(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(subCol(storeId, 'inventoryMovements')), {
-        ownerId: storeId,
-        productId: ri.productId,
-        productName: ri.name.slice(0, 140),
-        warehouseId: sale.warehouseId,
-        type: 'refund',
-        qtyChange: ri.qty,
-        unitCost,
-        refNo: sale.invoiceNo,
-        note: `Refund restock: ${reason.trim().slice(0, 120)}`,
-        createdAt: serverTimestamp(),
-      });
+      qtyByProduct.set(ri.productId, (qtyByProduct.get(ri.productId) ?? 0) + Math.max(0, Math.floor(ri.qty)));
     }
   }
 
-  batch.set(
-    doc(subCol(storeId, 'auditLogs')),
-    makeAuditPayload(
-      storeId,
-      'REFUND',
-      'sale',
-      `Refunded ${totalRefund} on ${sale.invoiceNo} (restock: ${restock ? 'yes' : 'no'})`,
-      sale.invoiceNo,
-    ),
-  );
+  const writeRefundDocs = (
+    writer: { set: (ref: ReturnType<typeof doc>, data: Record<string, unknown>) => unknown },
+  ) => {
+    writer.set(doc(subCol(storeId, 'refunds')), {
+      ownerId: storeId,
+      saleId: sale.id,
+      invoiceNo: sale.invoiceNo,
+      items: refundItems,
+      refundAmount: totalRefund,
+      restock,
+      reason: reason.trim().slice(0, 240) || 'Customer return',
+      createdAt: serverTimestamp(),
+    });
+
+    if (restock) {
+      for (const ri of refundItems) {
+        const prod = products.find((p) => p.id === ri.productId);
+        const origLine = sale.items.find((l) => l.productId === ri.productId);
+        const unitCost = origLine?.unitCogs ?? prod?.lastCost ?? 0;
+        writer.set(doc(subCol(storeId, 'fifoLots')), {
+          ownerId: storeId,
+          productId: ri.productId,
+          warehouseId: sale.warehouseId,
+          sourceType: 'refund',
+          sourceRef: sale.invoiceNo,
+          unitCost,
+          qtyInitial: ri.qty,
+          qtyRemaining: ri.qty,
+          receivedAtMs: Date.now(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        writer.set(doc(subCol(storeId, 'inventoryMovements')), {
+          ownerId: storeId,
+          productId: ri.productId,
+          productName: ri.name.slice(0, 140),
+          warehouseId: sale.warehouseId,
+          type: 'refund',
+          qtyChange: ri.qty,
+          unitCost,
+          refNo: sale.invoiceNo,
+          note: `Refund restock: ${reason.trim().slice(0, 120)}`,
+          createdAt: serverTimestamp(),
+        });
+      }
+    }
+
+    writer.set(
+      doc(subCol(storeId, 'auditLogs')),
+      makeAuditPayload(
+        storeId,
+        'REFUND',
+        'sale',
+        `Refunded ${totalRefund} on ${sale.invoiceNo} (restock: ${restock ? 'yes' : 'no'})`,
+        sale.invoiceNo,
+      ),
+    );
+  };
 
   try {
-    await commitOfflineSafe(batch.commit(), `Refund ${sale.invoiceNo}`);
+    if (syncManager.isEffectivelyOnline()) {
+      await syncManager.awaitNetworkReady();
+      await retryWithBackoff(
+        () =>
+          runTransaction(db, async (tx) => {
+            const productEntries = Array.from(qtyByProduct.entries());
+            const productRefs = productEntries.map(([pid]) => doc(subCol(storeId, 'products'), pid));
+            const [saleSnap, productSnaps] = await Promise.all([
+              tx.get(saleRef),
+              Promise.all(productRefs.map((r) => tx.get(r))),
+            ]);
+            if (!saleSnap.exists()) {
+              throw new Error(`Sale ${sale.invoiceNo} no longer exists.`);
+            }
+            const liveSale = saleSnap.data();
+            if (liveSale.status === 'refunded' || liveSale.status === 'voided') {
+              throw new Error(`Sale ${sale.invoiceNo} has already been ${String(liveSale.status)}.`);
+            }
+            const liveTotal = Math.max(0, Number(liveSale.total) || sale.total);
+            const liveRefunded = Math.max(0, Number(liveSale.refundedAmount) || 0);
+            const newRefunded = Math.min(liveTotal, liveRefunded + totalRefund);
+            const newStatus = newRefunded >= liveTotal ? 'refunded' : 'partial_refund';
+
+            tx.update(saleRef, {
+              refundedAmount: newRefunded,
+              status: newStatus,
+              updatedAt: serverTimestamp(),
+            });
+
+            for (let i = 0; i < productEntries.length; i += 1) {
+              const pSnap = productSnaps[i];
+              if (!pSnap.exists()) continue;
+              const pData = pSnap.data();
+              const addQty = productEntries[i][1];
+              if (addQty <= 0) continue;
+              tx.update(productRefs[i], {
+                stock: Math.max(0, Number(pData.stock) || 0) + addQty,
+                version: nextDocVersion(pData.version),
+                updatedAt: serverTimestamp(),
+              });
+            }
+
+            writeRefundDocs({
+              set: (ref, data) => tx.set(ref, data),
+            });
+          }),
+        { maxAttempts: 3, baseDelayMs: 120, label: 'processRefund' },
+      );
+    } else {
+      const newRefunded = Math.min(sale.total, sale.refundedAmount + totalRefund);
+      const newStatus = newRefunded >= sale.total ? 'refunded' : 'partial_refund';
+      const batch = writeBatch(db);
+      batch.update(saleRef, {
+        refundedAmount: newRefunded,
+        status: newStatus,
+        updatedAt: serverTimestamp(),
+      });
+      for (const [pid, addQty] of qtyByProduct.entries()) {
+        const prod = products.find((p) => p.id === pid);
+        if (!prod || addQty <= 0) continue;
+        batch.update(doc(subCol(storeId, 'products'), prod.id), {
+          stock: Math.max(0, Number(prod.stock) || 0) + addQty,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      writeRefundDocs({
+        set: (ref, data) => batch.set(ref, data),
+      });
+      await commitOfflineSafe(batch.commit(), `Refund ${sale.invoiceNo}`);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/sales/${sale.id}`);
   }
