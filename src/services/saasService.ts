@@ -41,6 +41,10 @@ function licenseRef(storeId: string) {
   return doc(db, 'tenantLicenses', storeId);
 }
 
+function tenantEmailLockRef(email: string) {
+  return doc(db, 'tenantLicenseEmailLocks', tenantEmailLockId(email));
+}
+
 
 export function emailToLockKey(email: string): string {
   return email
