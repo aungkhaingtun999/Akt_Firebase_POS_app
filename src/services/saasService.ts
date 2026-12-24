@@ -24,7 +24,7 @@ import {
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
 import { SAAS_PLANS, SAAS_PLAN_ORDER, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
-import { tenantEmailLockId, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail.js';
+import { tenantEmailLockId, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
   SignupRequest,
