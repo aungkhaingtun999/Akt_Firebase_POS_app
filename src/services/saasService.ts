@@ -18,12 +18,13 @@ import {
 } from 'firebase/firestore';
 import {
   OperationType,
-  commitOfflineSafe,
   db,
   handleFirestoreError,
+  initializeTenantTrialLicenseCallable,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
 import { SAAS_PLANS, SAAS_PLAN_ORDER, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
+import { tenantEmailLockId, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail.js';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
   SignupRequest,
@@ -40,9 +41,10 @@ function licenseRef(storeId: string) {
   return doc(db, 'tenantLicenses', storeId);
 }
 
-function tenantEmailRef(email: string) {
-  return doc(db, 'tenantEmails', emailToLockKey(email));
+function tenantEmailLockRef(email: string) {
+  return doc(db, 'tenantLicenseEmailLocks', tenantEmailLockId(email));
 }
+
 
 export function emailToLockKey(email: string): string {
   return email
@@ -122,12 +124,13 @@ export async function ensureTenantTrialLicense(params: {
   const normalizedEmail = ownerEmail.trim().toLowerCase().slice(0, 120);
   const ref = licenseRef(storeId);
   try {
+    // Preserve cached license access for already-enrolled tenants while offline.
     let snap = null;
     if (!syncManager.isEffectivelyOnline()) {
       try {
         snap = await withTimeout(getDocFromCache(ref), 2500);
       } catch {
-        snap = null;
+        return null;
       }
     } else {
       try {
@@ -143,59 +146,24 @@ export async function ensureTenantTrialLicense(params: {
     if (snap && snap.exists()) {
       return { id: snap.id, ...(snap.data() as Omit<TenantLicense, 'id'>) };
     }
-    // Platform admin's own store doesn't need a restricting trial license
-    if (isPlatformAdminEmail(normalizedEmail)) {
-      return null;
-    }
-    // Check if the App Owner already pre-approved a license for this verified email
+    if (isPlatformAdminEmail(normalizedEmail)) return null;
+
+    // Pre-approved paid/starter licenses remain an App Owner-controlled path.
     const preApproved = await findPreApprovedLicenseByEmail(normalizedEmail);
-    if (preApproved) {
-      return preApproved;
-    }
-    // Honor App Owner's customized trial plan limits & duration if present
-    let trialMaxProducts = SAAS_PLANS.trial.maxProducts;
-    let trialMaxUsers = SAAS_PLANS.trial.maxUsers;
-    let trialDays = SAAS_PLANS.trial.durationDays ?? 14;
-    if (syncManager.isEffectivelyOnline()) {
-      try {
-        const planSnap = await withTimeout(getDoc(doc(db, 'saasPlans', 'trial')), 3000);
-        if (planSnap.exists()) {
-          const pd = planSnap.data() as Partial<SaasPlanConfig>;
-          if (typeof pd.maxProducts === 'number' && pd.maxProducts >= 1) trialMaxProducts = Math.round(pd.maxProducts);
-          if (typeof pd.maxUsers === 'number' && pd.maxUsers >= 1) trialMaxUsers = Math.round(pd.maxUsers);
-          if (typeof pd.durationDays === 'number' && pd.durationDays >= 1) trialDays = Math.round(pd.durationDays);
-        }
-      } catch {
-        // Fallback to built-in trial defaults
-      }
-    }
-    const trialExpiresAtMs = Date.now() + trialDays * DAY_MS;
-    const payload = {
-      storeId,
-      ownerEmail: normalizedEmail,
-      storeName: storeName.trim().slice(0, 120) || 'Akt_A_SS Store',
-      plan: 'trial' as const,
-      status: 'trial' as const,
-      monthlyFee: 0,
-      maxProducts: trialMaxProducts,
-      maxUsers: trialMaxUsers,
-      expiresAtMs: trialExpiresAtMs,
-      syncEnabled: false,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    const batch = writeBatch(db);
-    batch.set(ref, payload);
-    batch.set(tenantEmailRef(normalizedEmail), {
-      storeId,
-      ownerEmail: normalizedEmail,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await commitOfflineSafe(batch.commit(), 'Initialize trial license');
+    if (preApproved) return preApproved;
+
+    // A Trial can only be issued by the trusted, verified-Google Cloud Callable.
+    if (!syncManager.isEffectivelyOnline()) return null;
+    const result = await withTimeout(
+      initializeTenantTrialLicenseCallable(
+        storeName.trim().slice(0, 120) || 'Akt_A_SS Store',
+      ),
+      12000,
+    );
+    if (!result?.license || typeof result.license !== 'object') return null;
     return {
       id: storeId,
-      ...payload,
+      ...(result.license as Omit<TenantLicense, 'id'>),
     };
   } catch (error) {
     console.warn('Could not load/init tenant license:', error);
@@ -215,6 +183,7 @@ export async function fetchTenantLicense(storeId: string): Promise<TenantLicense
     return null;
   }
 }
+
 
 export interface SaveTenantLicenseInput {
   isEdit?: boolean;
@@ -236,10 +205,14 @@ export interface SaveTenantLicenseInput {
 export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<void> {
   const cleanStoreId = input.storeId.trim();
   const normalizedEmail = input.ownerEmail.trim().toLowerCase().slice(0, 120);
-  const prevEmail = input.previousOwnerEmail?.trim().toLowerCase().slice(0, 120);
   const ref = licenseRef(cleanStoreId);
 
-  // Enforce strict 1 email = 1 tenant license before writing
+  if (input.isEdit) {
+    // Owner identity changes require the separate reviewed recovery workflow.
+    assertTenantOwnerEmailUnchanged(input.previousOwnerEmail ?? '', normalizedEmail);
+  }
+
+  // Check known legacy and canonical licenses before attempting the atomic create.
   try {
     const dupQuery = query(
       collection(db, 'tenantLicenses'),
@@ -248,9 +221,7 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     );
     const dupSnap = await getDocs(dupQuery);
     const conflicting = dupSnap.docs.find((d) => d.id !== cleanStoreId);
-    if (conflicting) {
-      throw new DuplicateTenantEmailError(normalizedEmail);
-    }
+    if (conflicting) throw new DuplicateTenantEmailError(normalizedEmail);
   } catch (err) {
     if (err instanceof DuplicateTenantEmailError) throw err;
     console.warn('Could not verify duplicate tenant email via query:', err);
@@ -283,22 +254,16 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     const batch = writeBatch(db);
     if (input.isEdit) {
       batch.update(ref, base);
-      if (prevEmail && prevEmail !== normalizedEmail) {
-        batch.delete(tenantEmailRef(prevEmail));
-        batch.set(tenantEmailRef(normalizedEmail), {
-          storeId: cleanStoreId,
-          ownerEmail: normalizedEmail,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
     } else {
+      const ownerEmailLockId = tenantEmailLockId(normalizedEmail);
+      if (!ownerEmailLockId) throw new Error('A valid owner email is required for a tenant lock.');
       batch.set(ref, {
         storeId: cleanStoreId,
+        ownerEmailLockId,
         ...base,
         createdAt: serverTimestamp(),
       });
-      batch.set(tenantEmailRef(normalizedEmail), {
+      batch.set(tenantEmailLockRef(normalizedEmail), {
         storeId: cleanStoreId,
         ownerEmail: normalizedEmail,
         createdAt: serverTimestamp(),
@@ -308,6 +273,9 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     await batch.commit();
   } catch (error) {
     if (error instanceof DuplicateTenantEmailError) throw error;
+    if (error instanceof Error && error.message.includes('cannot be changed in a normal license edit')) {
+      throw error;
+    }
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
     if (msg.includes('permission') || msg.includes('already exists')) {
       throw new DuplicateTenantEmailError(normalizedEmail);
@@ -404,21 +372,13 @@ export async function setTenantSyncEnabled(
   }
 }
 
-export async function deleteTenantLicense(storeId: string, ownerEmail?: string): Promise<void> {
+export async function deleteTenantLicense(storeId: string, _ownerEmail?: string): Promise<void> {
   try {
-    const batch = writeBatch(db);
-    batch.delete(licenseRef(storeId));
-    if (ownerEmail?.trim()) {
-      batch.delete(tenantEmailRef(ownerEmail));
-    }
-    await batch.commit();
+    // Email authorization locks are permanent; deleting a license must not free
+    // an owner email for a second tenant or permit an accidental re-enrollment.
+    await deleteDoc(licenseRef(storeId));
   } catch (error) {
-    // Fallback if tenantEmails lock doc does not exist for a legacy tenant
-    try {
-      await deleteDoc(licenseRef(storeId));
-    } catch {
-      handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${storeId}`);
-    }
+    handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${storeId}`);
   }
 }
 
