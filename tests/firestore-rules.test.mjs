@@ -599,6 +599,82 @@ function posCashierDb() {
   }).firestore();
 }
 
+test("cashier cannot increase product or FIFO lot stock", async () => {
+  await seedPosCheckoutScenario(2);
+  const admin = adminDb();
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await updateDoc(doc(db, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID), {
+      stock: 1,
+      version: 2
+    });
+    await updateDoc(doc(db, "stores", POS_SHOP_ID, "fifoLots", "pos_lot_001"), {
+      qtyRemaining: 1,
+      version: 2
+    });
+  });
+
+  const cashier = posCashierDb();
+  await assertFails(updateDoc(doc(cashier, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID), {
+    stock: 2,
+    version: 3,
+    updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(doc(cashier, "stores", POS_SHOP_ID, "fifoLots", "pos_lot_001"), {
+    qtyRemaining: 2,
+    version: 3,
+    updatedAt: serverTimestamp()
+  }));
+
+  const product = (await getDoc(doc(admin, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID))).data();
+  const lot = (await getDoc(doc(admin, "stores", POS_SHOP_ID, "fifoLots", "pos_lot_001"))).data();
+  assert.equal(product.stock, 1);
+  assert.equal(lot.qtyRemaining, 1);
+});
+
+test("manager can increase stock through the authorized product and FIFO lot paths", async () => {
+  await seedPosCheckoutScenario(2);
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await updateDoc(doc(db, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID), {
+      stock: 1,
+      version: 2
+    });
+    await updateDoc(doc(db, "stores", POS_SHOP_ID, "fifoLots", "pos_lot_001"), {
+      qtyRemaining: 1,
+      version: 2
+    });
+    await setDoc(doc(db, "stores", POS_SHOP_ID, "members", "pos_manager_example_com"), {
+      ownerId: POS_SHOP_ID,
+      email: "pos-manager@example.com",
+      displayName: "POS Manager",
+      role: "manager",
+      status: "active",
+      permissions: {},
+      maxDiscountPct: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  const manager = env.authenticatedContext("pos-manager-uid", {
+    email: "pos-manager@example.com",
+    email_verified: true
+  }).firestore();
+  const batch = writeBatch(manager);
+  batch.update(doc(manager, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID), {
+    stock: 2,
+    version: 3,
+    updatedAt: serverTimestamp()
+  });
+  batch.update(doc(manager, "stores", POS_SHOP_ID, "fifoLots", "pos_lot_001"), {
+    qtyRemaining: 2,
+    version: 3,
+    updatedAt: serverTimestamp()
+  });
+  await assertSucceeds(batch.commit());
+});
+
 test("cashier cannot update stock on a product whose ownerId is outside the tenant", async () => {
   await seedPosCheckoutScenario(1);
   await env.withSecurityRulesDisabled(async (context) => {
