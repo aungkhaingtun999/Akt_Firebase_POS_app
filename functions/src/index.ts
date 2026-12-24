@@ -161,6 +161,7 @@ export const initializeTenantTrialLicense = onCall(
             ownerEmail: verifiedEmail,
             storeId: uid,
             createdAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           });
           return { created: false, license: asSafeLicense(uid, licenseSnapshot.data()!) };
         }
@@ -192,6 +193,7 @@ export const initializeTenantTrialLicense = onCall(
         ownerEmail: verifiedEmail,
         storeId: uid,
         createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       });
       transaction.create(licenseRef, license);
 
