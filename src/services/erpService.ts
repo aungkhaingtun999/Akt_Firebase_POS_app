@@ -4,7 +4,9 @@ import {
   doc,
   getDoc,
   getDocFromCache,
+  query,
   runTransaction,
+  where,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -35,7 +37,8 @@ import {
 } from '../lib/resilience';
 import { isPlatformAdminEmail } from '../lib/saas';
 import { generateDocCode, todayIsoDate } from '../lib/format';
-import { normalizeDateInput, sortLotsByMethod } from '../lib/expiry';
+import { isValidIsoDateString, normalizeDateInput, sortLotsByMethod } from '../lib/expiry';
+import { buildSaleArtifactsFromLotMap } from '../lib/stock-allocation';
 import type {
   Category,
   Customer,
@@ -1009,14 +1012,6 @@ export async function saveProduct(storeId: string, input: SaveProductInput): Pro
       if (input.description !== undefined) payload.description = input.description.trim().slice(0, 300);
 
       if (syncManager.isEffectivelyOnline() && firestoreCircuitBreaker.canExecute()) {
-        await syncManager.awaitNetworkReady();
-        if (auth.currentUser) {
-          try {
-            await auth.currentUser.getIdToken(false);
-          } catch {
-            // proceed with cached token
-          }
-        }
         const { attempts } = await retryWithBackoff(
           () =>
             runTransaction(db, async (tx) => {
@@ -1390,61 +1385,6 @@ function normalizeSaleTotals(params: {
   };
 }
 
-function buildSaleArtifactsFromLotMap(params: {
-  cart: CheckoutCartLine[];
-  lotTracker: Map<string, { lot: FifoLot; remaining: number }>;
-  stockMethod: StockMethod;
-}) {
-  let subtotal = 0;
-  let totalCogs = 0;
-  const saleItems: SaleItem[] = [];
-  const changedLots = new Set<string>();
-
-  for (const line of params.cart) {
-    const qty = Math.max(1, Math.floor(line.qty));
-    const lineGross = Math.max(0, line.unitPrice * qty - Math.max(0, line.discount));
-    subtotal += lineGross;
-
-    const candidateLots = Array.from(params.lotTracker.values())
-      .filter((entry) => entry.lot.productId === line.product.id && entry.remaining > 0)
-      .map((entry) => entry.lot);
-    const orderedLots = sortLotsByMethod(candidateLots, params.stockMethod);
-
-    let need = qty;
-    let lineCogs = 0;
-    for (const ordered of orderedLots) {
-      if (need <= 0) break;
-      const entry = params.lotTracker.get(ordered.id);
-      if (!entry || entry.remaining <= 0) continue;
-      const take = Math.min(entry.remaining, need);
-      lineCogs += take * entry.lot.unitCost;
-      entry.remaining -= take;
-      need -= take;
-      changedLots.add(entry.lot.id);
-    }
-    if (need > 0) {
-      lineCogs += need * line.product.lastCost;
-    }
-
-    const unitCogs = qty > 0 ? Math.round((lineCogs / qty) * 100) / 100 : 0;
-    totalCogs += lineCogs;
-
-    saleItems.push({
-      productId: line.product.id,
-      sku: line.product.sku,
-      name: line.product.name,
-      qty,
-      unitPrice: line.unitPrice,
-      discount: Math.max(0, line.discount),
-      lineTotal: lineGross,
-      unitCogs,
-      lineCogs: Math.round(lineCogs),
-    });
-  }
-
-  return { subtotal, totalCogs, saleItems, changedLots };
-}
-
 export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   const {
     storeId,
@@ -1466,6 +1406,9 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     modeOverrideReason,
     idempotencyKey,
   } = params;
+
+  const nextDocVersion = (raw: unknown): number =>
+    typeof raw === 'number' && Number.isFinite(raw) ? raw + 1 : 1;
 
   const startMs = Date.now();
   assertTenantScope(storeId);
@@ -1495,11 +1438,23 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   // Pre-validate payment math upfront before running transaction
   const previewTracker = new Map<string, { lot: FifoLot; remaining: number }>();
   for (const lot of fifoLots) {
-    if (lot.qtyRemaining > 0) {
-      previewTracker.set(lot.id, { lot, remaining: lot.qtyRemaining });
+    const qtyRemaining = Number(lot.qtyRemaining);
+    if (
+      lot.ownerId === storeId &&
+      lot.warehouseId === warehouse.id &&
+      Number.isFinite(qtyRemaining) &&
+      qtyRemaining > 0
+    ) {
+      previewTracker.set(lot.id, { lot, remaining: qtyRemaining });
     }
   }
-  const previewAlloc = buildSaleArtifactsFromLotMap({ cart, lotTracker: previewTracker, stockMethod });
+  const previewAlloc = buildSaleArtifactsFromLotMap({
+    cart,
+    lotTracker: previewTracker,
+    stockMethod,
+    warehouseId: warehouse.id,
+    allowEstimatedCogs: true,
+  });
   const previewTotals = normalizeSaleTotals({
     subtotal: previewAlloc.subtotal,
     orderDiscount,
@@ -1516,9 +1471,9 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     subtotal: number,
     totals: ReturnType<typeof normalizeSaleTotals>,
   ): Record<string, unknown> => {
-    const safeNum = (v: unknown, fallback = 0): number => {
-      const n = Number(v);
-      return Number.isFinite(n) ? n : fallback;
+    const safeNum = (value: unknown, fallback = 0): number => {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? parsed : fallback;
     };
     const roundedSubtotal = Math.max(0, Math.round(safeNum(subtotal)));
     const roundedDiscount = Math.max(0, Math.min(roundedSubtotal, Math.round(safeNum(totals.safeOrderDiscount))));
@@ -1526,22 +1481,23 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     const safeTotal = Math.max(0, Math.round(safeNum(totals.total)));
     const safeCogs = Math.max(0, Math.round(safeNum(totals.roundedCogs)));
     const safeGrossProfit = Math.round(safeNum(totals.grossProfit));
-    const safeCashVal = Math.max(0, Math.round(safeNum(totals.safeCash)));
-    const safeChangeVal = Math.max(0, Math.round(safeNum(totals.changeGiven)));
-    const cleanItems: SaleItem[] = items.map((it) => ({
-      ...it,
-      sku: String(it.sku || 'SKU').slice(0, 64),
-      name: String(it.name || 'Item').slice(0, 140),
-      qty: Math.max(1, Math.floor(safeNum(it.qty, 1))),
-      unitPrice: Math.max(0, safeNum(it.unitPrice)),
-      discount: Math.max(0, safeNum(it.discount)),
-      lineTotal: Math.max(0, safeNum(it.lineTotal)),
-      unitCogs: Math.max(0, safeNum(it.unitCogs)),
-      lineCogs: Math.max(0, Math.round(safeNum(it.lineCogs))),
+    const safeCash = Math.max(0, Math.round(safeNum(totals.safeCash)));
+    const safeChange = Math.max(0, Math.round(safeNum(totals.changeGiven)));
+    const cleanItems: SaleItem[] = items.map((item) => ({
+      ...item,
+      sku: String(item.sku || 'SKU').slice(0, 64),
+      name: String(item.name || 'Item').slice(0, 140),
+      qty: Math.max(1, Math.floor(safeNum(item.qty, 1))),
+      unitPrice: Math.max(0, safeNum(item.unitPrice)),
+      discount: Math.max(0, safeNum(item.discount)),
+      lineTotal: Math.max(0, safeNum(item.lineTotal)),
+      unitCogs: Math.max(0, safeNum(item.unitCogs)),
+      lineCogs: Math.max(0, Math.round(safeNum(item.lineCogs))),
     }));
     const payload: Record<string, unknown> = {
       ownerId: storeId,
       invoiceNo,
+      idempotencyKey: effectiveKey,
       warehouseId: warehouse.id,
       customerName: customer ? customer.name.slice(0, 120) : 'Walk-in Customer',
       pricingTier,
@@ -1555,8 +1511,8 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       grossProfit: safeGrossProfit,
       refundedAmount: 0,
       paymentMethod,
-      cashReceived: safeCashVal,
-      changeGiven: safeChangeVal,
+      cashReceived: safeCash,
+      changeGiven: safeChange,
       status: 'completed',
       saleDate: todayIsoDate(),
       createdAt: serverTimestamp(),
@@ -1604,29 +1560,20 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     return enqueueGracefulOfflineSale();
   }
 
-  // Unique product IDs and capped candidate FIFO lots belonging to cart items
-  const uniqueProductIds = Array.from(new Set(cart.map((l) => l.product.id)));
-  const cartProductSet = new Set(uniqueProductIds);
-  const candidateLotIds = Array.from(
-    new Set(
-      fifoLots
-        .filter((l) => cartProductSet.has(l.productId) && l.qtyRemaining > 0)
-        .slice(0, 10)
-        .map((l) => l.id),
-    ),
-  );
+  // Use fresh product/warehouse-scoped lot queries inside the transaction.
+  const uniqueProductIds = Array.from(new Set(cart.map((line) => line.product.id)));
 
   let failingPath = `stores/${storeId}/sales/${saleRef.id}`;
   let failingOp: OperationType = OperationType.WRITE;
   let txOps: string[] = [];
 
-  // Wait for Go Live -> enableNetwork() transition and ensure a valid Firebase Auth token before transacting
+  // Wait for Firestore network enablement to settle before starting checkout.
   await syncManager.awaitNetworkReady();
   if (auth.currentUser) {
     try {
       await auth.currentUser.getIdToken(false);
     } catch {
-      // proceed with existing token
+      // Continue with the existing token; Firestore Rules remain authoritative.
     }
   }
 
@@ -1640,64 +1587,180 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           failingOp = OperationType.GET;
           const existingSaleSnap = await tx.get(saleRef);
           if (existingSaleSnap.exists()) {
+            const existingData = existingSaleSnap.data();
+            if (existingData.idempotencyKey !== effectiveKey) {
+              throw new Error('Idempotency key conflict: the sale document belongs to a different checkout request.');
+            }
             runtimeMonitor.recordIdempotencyHit();
             return {
               id: existingSaleSnap.id,
-              ...(existingSaleSnap.data() as Omit<Sale, 'id'>),
+              ...(existingData as Omit<Sale, 'id'>),
             };
           }
 
-          // 2. Read all products, candidate lots, and customer BEFORE any writes (native Firestore optimistic locking)
-          const productSnaps = new Map<string, { stock: number; exists: boolean }>();
+          // 2. Read authoritative product, warehouse, lot, and customer state before any writes.
+          const warehouseRef = doc(subCol(storeId, 'warehouses'), warehouse.id);
+          failingPath = `stores/${storeId}/warehouses/${warehouse.id}`;
+          failingOp = OperationType.GET;
+          const warehouseSnap = await tx.get(warehouseRef);
+          if (!warehouseSnap.exists()) {
+            throw new Error('Selected warehouse no longer exists. Refresh the POS and try again.');
+          }
+          const liveWarehouse = warehouseSnap.data();
+          if (liveWarehouse.ownerId !== storeId) {
+            throw new Error('Selected warehouse does not belong to this store.');
+          }
+
+          const productSnaps = new Map<string, {
+            stock: number;
+            version: unknown;
+            ownerId: unknown;
+            isActive: boolean;
+            name: string;
+            sku: string;
+            ref: ReturnType<typeof doc>;
+          }>();
           for (const pid of uniqueProductIds) {
             failingPath = `stores/${storeId}/products/${pid}`;
             failingOp = OperationType.GET;
-            const pSnap = await tx.get(doc(subCol(storeId, 'products'), pid));
-            if (pSnap.exists()) {
-              const pData = pSnap.data();
-              productSnaps.set(pid, {
-                stock: Math.max(0, Number(pData.stock) || 0),
-                exists: true,
-              });
-            } else {
-              productSnaps.set(pid, { stock: 0, exists: false });
+            const productRef = doc(subCol(storeId, 'products'), pid);
+            const pSnap = await tx.get(productRef);
+            if (!pSnap.exists()) {
+              throw new Error(`Product ${pid} no longer exists. Refresh the POS and try again.`);
             }
+            const pData = pSnap.data();
+            const stock = Number(pData.stock);
+            if (
+              pData.ownerId !== storeId ||
+              !Number.isFinite(stock) ||
+              stock < 0 ||
+              pData.isActive === false
+            ) {
+              throw new Error(`Product ${String(pData.name ?? pid)} has invalid ownership, status, or stock data.`);
+            }
+            productSnaps.set(pid, {
+              stock,
+              version: pData.version,
+              ownerId: pData.ownerId,
+              isActive: pData.isActive !== false,
+              name: String(pData.name ?? pid),
+              sku: String(pData.sku ?? ''),
+              ref: productRef,
+            });
           }
 
-          const liveLotTracker = new Map<string, { lot: FifoLot; remaining: number }>();
-          for (const lotId of candidateLotIds) {
-            failingPath = `stores/${storeId}/fifoLots/${lotId}`;
+          const liveLotTracker = new Map<string, {
+            lot: FifoLot & { version?: unknown };
+            remaining: number;
+            qtyInitial: number;
+            version: unknown;
+          }>();
+          for (const pid of uniqueProductIds) {
+            failingPath = `stores/${storeId}/fifoLots [productId: ${pid}]`;
             failingOp = OperationType.GET;
-            const lSnap = await tx.get(doc(subCol(storeId, 'fifoLots'), lotId));
-            if (lSnap.exists()) {
-              const lData = lSnap.data() as FifoLot;
-              const rem = Math.max(0, Number(lData.qtyRemaining) || 0);
-              if (rem > 0) {
-                liveLotTracker.set(lotId, {
-                  lot: { ...lData, id: lotId, qtyRemaining: rem },
-                  remaining: rem,
-                });
+            const lotQuery = query(subCol(storeId, 'fifoLots'), where('productId', '==', pid));
+            const lotSnaps = await tx.get(lotQuery as unknown as ReturnType<typeof doc>);
+            let aggregateLotStock = 0;
+
+            for (const lotSnap of (lotSnaps as unknown as { docs: Array<{
+              id: string;
+              data: () => Record<string, unknown>;
+            }> }).docs) {
+              const lotData = lotSnap.data() as unknown as FifoLot;
+              const remaining = Number(lotData.qtyRemaining);
+              const qtyInitial = Number(lotData.qtyInitial);
+              const unitCost = Number(lotData.unitCost);
+              const receivedAtMs = Number(lotData.receivedAtMs);
+
+              if (
+                lotData.ownerId !== storeId ||
+                lotData.productId !== pid ||
+                typeof lotData.warehouseId !== 'string' ||
+                !Number.isFinite(remaining) ||
+                !Number.isFinite(qtyInitial) ||
+                !Number.isFinite(unitCost) ||
+                !Number.isFinite(receivedAtMs) ||
+                remaining < 0 ||
+                qtyInitial < 0 ||
+                remaining > qtyInitial ||
+                unitCost < 0
+              ) {
+                throw new Error(`FIFO lot ${lotSnap.id} has invalid ownership or quantity/cost data. Stock dispatch was stopped.`);
               }
+
+              aggregateLotStock += remaining;
+              if (remaining <= 0) continue;
+              liveLotTracker.set(lotSnap.id, {
+                lot: { ...lotData, id: lotSnap.id, qtyRemaining: remaining },
+                remaining,
+                qtyInitial,
+                version: lotData.version,
+              });
+            }
+
+            const liveProduct = productSnaps.get(pid);
+            if (!liveProduct) throw new Error(`Product ${pid} could not be loaded.`);
+            const tolerance = 0.000001;
+            if (Math.abs(aggregateLotStock - liveProduct.stock) > tolerance) {
+              throw new Error(
+                `Stock integrity mismatch for ${liveProduct.name}: Product stock ${liveProduct.stock}, FIFO lot stock ${aggregateLotStock}. Checkout was blocked for reconciliation.`,
+              );
+            }
+
+            const selectedWarehouseStock = Array.from(liveLotTracker.values())
+              .filter((entry) => entry.lot.productId === pid && entry.lot.warehouseId === warehouse.id)
+              .reduce((sum, entry) => sum + entry.remaining, 0);
+            const requiredQty = cart
+              .filter((line) => line.product.id === pid)
+              .reduce((sum, line) => sum + Math.floor(Number(line.qty)), 0);
+            if (selectedWarehouseStock + tolerance < requiredQty) {
+              throw new Error(
+                `Insufficient stock in the selected warehouse for ${liveProduct.name}. Available ${selectedWarehouseStock}, required ${requiredQty}.`,
+              );
             }
           }
 
-          let liveCustomer: { balance: number; totalSpent: number; points: number } | null = null;
+          let liveCustomer: {
+            balance: number;
+            totalSpent: number;
+            points: number;
+            version: unknown;
+          } | null = null;
           if (customer) {
             failingPath = `stores/${storeId}/customers/${customer.id}`;
             failingOp = OperationType.GET;
-            const cSnap = await tx.get(doc(subCol(storeId, 'customers'), customer.id));
-            if (cSnap.exists()) {
-              const cData = cSnap.data();
-              liveCustomer = {
-                balance: Number(cData.balance) || 0,
-                totalSpent: Number(cData.totalSpent) || 0,
-                points: Number(cData.points) || 0,
-              };
+            const customerSnap = await tx.get(doc(subCol(storeId, 'customers'), customer.id));
+            if (!customerSnap.exists()) {
+              throw new Error('Selected customer no longer exists. Refresh the POS and try again.');
             }
+            const customerData = customerSnap.data();
+            const balance = Number(customerData.balance ?? 0);
+            const totalSpent = Number(customerData.totalSpent ?? 0);
+            const points = Number(customerData.points ?? 0);
+            if (
+              customerData.ownerId !== storeId ||
+              !Number.isFinite(balance) ||
+              !Number.isFinite(totalSpent) ||
+              !Number.isFinite(points)
+            ) {
+              throw new Error('Selected customer has invalid ownership or balance data.');
+            }
+            liveCustomer = {
+              balance,
+              totalSpent,
+              points,
+              version: customerData.version,
+            };
           }
 
           // 3. Recompute FIFO/FEFO COGS and totals from live transactional state
-          const alloc = buildSaleArtifactsFromLotMap({ cart, lotTracker: liveLotTracker, stockMethod });
+          const alloc = buildSaleArtifactsFromLotMap({
+            cart,
+            lotTracker: liveLotTracker,
+            stockMethod,
+            warehouseId: warehouse.id,
+            allowEstimatedCogs: false,
+          });
           const totals = normalizeSaleTotals({
             subtotal: alloc.subtotal,
             orderDiscount,
@@ -1730,10 +1793,14 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 
           for (const [pid, info] of qtyByProduct.entries()) {
             const liveProd = productSnaps.get(pid);
-            if (liveProd?.exists) {
+            if (liveProd) {
               txOps.push(`products/${pid}:update`);
+              if (liveProd.stock < info.qty) {
+                throw new Error(`Insufficient product stock for ${liveProd.name}. Available ${liveProd.stock}, required ${info.qty}.`);
+              }
               tx.update(doc(subCol(storeId, 'products'), pid), {
-                stock: Math.max(0, liveProd.stock - info.qty),
+                stock: liveProd.stock - info.qty,
+                version: nextDocVersion(liveProd.version),
                 updatedAt: serverTimestamp(),
               });
             }
@@ -1757,19 +1824,23 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             if (entry) {
               txOps.push(`fifoLots/${lotId}:update`);
               tx.update(doc(subCol(storeId, 'fifoLots'), lotId), {
-                qtyRemaining: Math.max(0, entry.remaining),
+                qtyRemaining: Math.min(entry.qtyInitial, Math.max(0, entry.remaining)),
+                version: nextDocVersion(entry.version),
                 updatedAt: serverTimestamp(),
               });
             }
           }
 
-          if (customer && liveCustomer) {
+          if (customer) {
+            if (!liveCustomer) throw new Error('Customer balance could not be validated. Sale was blocked.');
+
             const earnedPoints = Math.floor(totals.total / 1000);
             txOps.push(`customers/${customer.id}:update`);
             tx.update(doc(subCol(storeId, 'customers'), customer.id), {
               balance: liveCustomer.balance + totals.addedBalance,
               totalSpent: liveCustomer.totalSpent + totals.total,
               points: liveCustomer.points + earnedPoints,
+              version: nextDocVersion(liveCustomer.version),
               updatedAt: serverTimestamp(),
             });
           }
@@ -1785,7 +1856,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               storeId,
               'SALE',
               'sale',
-              `Completed ${invoiceNo} [${pricingTier.toUpperCase()}${manualModeOverride ? ' · MANUAL OVERRIDE' : ''}] · ${totals.total} via ${paymentSummary} (COGS: ${totals.roundedCogs})`,
+              `Completed ${invoiceNo} [${pricingTier.toUpperCase()}${manualModeOverride ? ' · MANUAL OVERRIDE' : ''}] · ${totals.total} via ${paymentSummary} (COGS: ${totals.roundedCogs})`.slice(0, 300),
               invoiceNo,
             ),
           );
@@ -1798,7 +1869,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
                 storeId,
                 'POS_MODE_OVERRIDE',
                 'sale',
-                `[WARNING] ${invoiceNo} completed with manual ${pricingTier.toUpperCase()} override (${customer ? customer.name : 'Walk-in'})${modeOverrideReason ? ` · ${modeOverrideReason.slice(0, 100)}` : ''}`,
+                `[WARNING] ${invoiceNo} completed with manual ${pricingTier.toUpperCase()} override (${customer ? customer.name : 'Walk-in'})${modeOverrideReason ? ` · ${modeOverrideReason.slice(0, 100)}` : ''}`.slice(0, 300),
                 invoiceNo,
               ),
             );
@@ -1825,172 +1896,6 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     });
     return committedSale;
   } catch (error) {
-    const errCode = extractErrorCode(error);
-    // Recover from intermittent Go Live token-sync or Firestore 13.5.1 runTransaction permission-denied glitches
-    if (errCode === 'permission-denied' && syncManager.isEffectivelyOnline()) {
-      try {
-        await syncManager.awaitNetworkReady();
-        if (auth.currentUser) {
-          await auth.currentUser.getIdToken(true);
-        }
-        // Idempotency check before fallback batch commit
-        const existingSnap = await getDoc(saleRef);
-        if (existingSnap.exists()) {
-          runtimeMonitor.recordIdempotencyHit();
-          return {
-            id: existingSnap.id,
-            ...(existingSnap.data() as Omit<Sale, 'id'>),
-          };
-        }
-
-        const freshProds = new Map<string, { stock: number; exists: boolean }>();
-        await Promise.all(
-          uniqueProductIds.map(async (pid) => {
-            const pSnap = await getDoc(doc(subCol(storeId, 'products'), pid));
-            if (pSnap.exists()) {
-              freshProds.set(pid, { stock: Math.max(0, Number(pSnap.data().stock) || 0), exists: true });
-            } else {
-              freshProds.set(pid, { stock: 0, exists: false });
-            }
-          }),
-        );
-
-        const freshLots = new Map<string, { lot: FifoLot; remaining: number }>();
-        await Promise.all(
-          candidateLotIds.map(async (lotId) => {
-            const lSnap = await getDoc(doc(subCol(storeId, 'fifoLots'), lotId));
-            if (lSnap.exists()) {
-              const lData = lSnap.data() as FifoLot;
-              const rem = Math.max(0, Number(lData.qtyRemaining) || 0);
-              if (rem > 0) {
-                freshLots.set(lotId, { lot: { ...lData, id: lotId, qtyRemaining: rem }, remaining: rem });
-              }
-            }
-          }),
-        );
-
-        let freshCust: { balance: number; totalSpent: number; points: number } | null = null;
-        if (customer) {
-          const cSnap = await getDoc(doc(subCol(storeId, 'customers'), customer.id));
-          if (cSnap.exists()) {
-            const cData = cSnap.data();
-            freshCust = {
-              balance: Number(cData.balance) || 0,
-              totalSpent: Number(cData.totalSpent) || 0,
-              points: Number(cData.points) || 0,
-            };
-          }
-        }
-
-        const alloc = buildSaleArtifactsFromLotMap({ cart, lotTracker: freshLots, stockMethod });
-        const totals = normalizeSaleTotals({
-          subtotal: alloc.subtotal,
-          orderDiscount,
-          taxRate,
-          totalCogs: alloc.totalCogs,
-          paymentMethod,
-          splitPayments,
-          cashReceived,
-          customer,
-        });
-        const salePayload = buildOptimisticSalePayload(alloc.saleItems, alloc.subtotal, totals);
-
-        const qtyByProduct = new Map<string, { qty: number; name: string; unitCogs: number }>();
-        for (const item of alloc.saleItems) {
-          const prev = qtyByProduct.get(item.productId);
-          if (prev) {
-            prev.qty += item.qty;
-            prev.unitCogs = item.unitCogs;
-          } else {
-            qtyByProduct.set(item.productId, { qty: item.qty, name: item.name, unitCogs: item.unitCogs });
-          }
-        }
-
-        const batch = writeBatch(db);
-        batch.set(saleRef, salePayload);
-        for (const [pid, info] of qtyByProduct.entries()) {
-          const liveProd = freshProds.get(pid);
-          if (liveProd?.exists) {
-            batch.update(doc(subCol(storeId, 'products'), pid), {
-              stock: Math.max(0, liveProd.stock - info.qty),
-              updatedAt: serverTimestamp(),
-            });
-          }
-          batch.set(doc(subCol(storeId, 'inventoryMovements')), {
-            ownerId: storeId,
-            productId: pid,
-            productName: info.name.slice(0, 140),
-            warehouseId: warehouse.id,
-            type: 'sale',
-            qtyChange: -info.qty,
-            unitCost: Math.max(0, Number.isFinite(info.unitCogs) ? info.unitCogs : 0),
-            refNo: invoiceNo,
-            note: `POS sale (${pricingTier} · ${stockMethod})`,
-            createdAt: serverTimestamp(),
-          });
-        }
-        for (const lotId of alloc.changedLots) {
-          const entry = freshLots.get(lotId);
-          if (entry) {
-            batch.update(doc(subCol(storeId, 'fifoLots'), lotId), {
-              qtyRemaining: Math.max(0, entry.remaining),
-              updatedAt: serverTimestamp(),
-            });
-          }
-        }
-        if (customer && freshCust) {
-          const earnedPoints = Math.floor(totals.total / 1000);
-          batch.update(doc(subCol(storeId, 'customers'), customer.id), {
-            balance: freshCust.balance + totals.addedBalance,
-            totalSpent: freshCust.totalSpent + totals.total,
-            points: freshCust.points + earnedPoints,
-            updatedAt: serverTimestamp(),
-          });
-        }
-        const paymentSummary = totals.normalizedSplit
-          ? `SPLIT (${totals.normalizedSplit.map((p) => `${p.method.toUpperCase()} ${p.amount}`).join(' + ')})`
-          : paymentMethod.toUpperCase();
-        batch.set(
-          doc(subCol(storeId, 'auditLogs')),
-          makeAuditPayload(
-            storeId,
-            'SALE',
-            'sale',
-            `Completed ${invoiceNo} [${pricingTier.toUpperCase()}${manualModeOverride ? ' · MANUAL OVERRIDE' : ''}] · ${totals.total} via ${paymentSummary} (COGS: ${totals.roundedCogs})`,
-            invoiceNo,
-          ),
-        );
-        if (manualModeOverride) {
-          batch.set(
-            doc(subCol(storeId, 'auditLogs')),
-            makeAuditPayload(
-              storeId,
-              'POS_MODE_OVERRIDE',
-              'sale',
-              `[WARNING] ${invoiceNo} completed with manual ${pricingTier.toUpperCase()} override (${customer ? customer.name : 'Walk-in'})${modeOverrideReason ? ` · ${modeOverrideReason.slice(0, 100)}` : ''}`,
-              invoiceNo,
-            ),
-          );
-        }
-
-        await batch.commit();
-        firestoreCircuitBreaker.recordSuccess();
-        runtimeMonitor.recordOp({
-          op: 'sale_checkout_batch_recovered',
-          durationMs: Date.now() - startMs,
-          ok: true,
-          retries: 1,
-        });
-        return {
-          id: saleRef.id,
-          ...(salePayload as unknown as Omit<Sale, 'id'>),
-          createdAt: { seconds: Math.floor(Date.now() / 1000), nanoseconds: 0 },
-        };
-      } catch (fallbackErr) {
-        error = fallbackErr;
-      }
-    }
-
     firestoreCircuitBreaker.recordFailure(error);
     runtimeMonitor.recordOp({
       op: 'sale_checkout',

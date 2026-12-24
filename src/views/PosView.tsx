@@ -75,6 +75,7 @@ import {
   type PhoneScannerSession,
 } from '../lib/phoneScanner';
 import { useLocalProductImages } from '../lib/localMediaStore';
+import { generateIdempotencyKey } from '../lib/resilience';
 import { evaluateProductPrice } from '../lib/pricingEngine';
 import { useReadOnly } from '../lib/readOnly';
 import { recordInlinePinApproval } from '../services/approvalService';
@@ -227,6 +228,8 @@ export function PosView({
     status: 'ok' | 'warn';
   } | null>(null);
   const lastHandledLanScanIdRef = useRef<string>('');
+  const checkoutInFlightRef = useRef(false);
+  const checkoutIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
   const handleRemoteScanRef = useRef<(scan: IncomingPhoneScan) => void>(() => {});
   const completedHoldUntilRef = useRef<number>(0);
   const idleResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -714,7 +717,8 @@ export function PosView({
   };
 
   const executeCheckout = async (approvalRequestId?: string) => {
-    if (!activeWarehouse) return;
+    if (!activeWarehouse || checkoutInFlightRef.current) return;
+    checkoutInFlightRef.current = true;
     setSubmitting(true);
     try {
       const checkoutLines: CheckoutCartLine[] = evaluatedCart.map((l) => ({
@@ -723,6 +727,37 @@ export function PosView({
         unitPrice: l.effectiveUnitPrice,
         discount: l.totalLineDiscount,
       }));
+      const checkoutSignature = JSON.stringify({
+        storeId: store.id,
+        warehouseId: activeWarehouse.id,
+        customerId: activeCustomer?.id ?? null,
+        pricingTier,
+        lines: checkoutLines.map((line) => ({
+          productId: line.product.id,
+          qty: line.qty,
+          unitPrice: line.unitPrice,
+          discount: line.discount,
+        })),
+        orderDiscount: safeDiscount,
+        taxRate: store.taxRate,
+        paymentMethod,
+        splitPayments: paymentMethod === 'split' ? parsedSplitParts : null,
+        paymentRef: paymentMethod === 'split' ? null : paymentRef.trim(),
+        cashReceived:
+          paymentMethod === 'cash'
+            ? parsedCash
+            : paymentMethod === 'split'
+              ? splitPaidTotal
+              : grandTotal,
+        approvalRequestId: approvalRequestId ?? null,
+      });
+      if (checkoutIdempotencyRef.current?.signature !== checkoutSignature) {
+        checkoutIdempotencyRef.current = {
+          signature: checkoutSignature,
+          key: generateIdempotencyKey('pos_sale'),
+        };
+      }
+      const checkoutIdempotencyKey = checkoutIdempotencyRef.current.key;
       const isOverride =
         manualModeOverride ||
         (pricingTier === 'wholesale' && activeCustomer?.tier !== 'wholesale') ||
@@ -828,6 +863,7 @@ export function PosView({
         };
       } else {
         sale = await completeSale({
+          idempotencyKey: checkoutIdempotencyKey,
           storeId: store.id,
           warehouse: activeWarehouse,
           customer: activeCustomer,
@@ -932,6 +968,7 @@ export function PosView({
           );
         }
       }, 9100);
+      checkoutIdempotencyRef.current = null;
       setCart([]);
       setOrderDiscount(0);
       setCashReceivedInput('');
@@ -950,6 +987,7 @@ export function PosView({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Checkout failed.');
     } finally {
+      checkoutInFlightRef.current = false;
       setSubmitting(false);
     }
   };
