@@ -60,7 +60,37 @@ service cloud.firestore {
       return lockId is string
         && lockId.size() >= 1
         && lockId.size() <= 240
-        && lockId.matches('^[a-f0-9]+
+        && lockId.matches('^[a-f0-9]+$');
+    }
+
+    function isValidTenantEmailLock(data) {
+      return data.keys().hasAll(['storeId', 'ownerEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'ownerEmail', 'createdAt', 'updatedAt'])
+        && isValidId(data.storeId)
+        && data.ownerEmail is string
+        && data.ownerEmail.size() >= 5
+        && data.ownerEmail.size() <= 120
+        && data.ownerEmail.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function hasMatchingTenantEmailLock(data, storeId) {
+      let lockPath = tenantLicenseEmailLockPath(data.ownerEmailLockId);
+      let legacyPath = legacyTenantEmailPath(data.ownerEmail);
+      return isValidTenantEmailLockId(data.ownerEmailLockId)
+        && existsAfter(lockPath)
+        && getAfter(lockPath).data.storeId == storeId
+        && getAfter(lockPath).data.ownerEmail == data.ownerEmail
+        && (
+          !exists(legacyPath)
+          || (
+            get(legacyPath).data.storeId == storeId
+            && get(legacyPath).data.ownerEmail.lower() == data.ownerEmail.lower()
+          )
+        );
+    }
+
     function trialPlanPath() {
       return /databases/$(database)/documents/saasPlans/trial;
     }
