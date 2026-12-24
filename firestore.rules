@@ -222,6 +222,29 @@ service cloud.firestore {
       return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'warehouse']);
     }
 
+    function canUpdateSyncedStock(storeId) {
+      let verified = isVerified();
+      let platformAdmin = isPlatformAdmin();
+      let hasEmail = hasAuthEmail();
+      let hasLicense = exists(licensePath(storeId));
+      let license = hasLicense ? get(licensePath(storeId)).data : {};
+      let hasMember = hasEmail && exists(memberPath(storeId));
+      let member = hasMember ? get(memberPath(storeId)).data : {};
+      let owner = verified && !platformAdmin && (
+        request.auth.uid == storeId
+        || (hasEmail && hasLicense && license.ownerEmail == authEmailLower())
+      );
+      let memberCanStock = !platformAdmin && hasMember
+        && member.status == 'active'
+        && member.role in ['admin', 'manager', 'warehouse', 'cashier'];
+      let syncEnabled = hasLicense
+        && ('syncEnabled' in license)
+        && license.syncEnabled == true
+        && license.status in ['trial', 'active']
+        && license.expiresAtMs > request.time.toMillis();
+      return (owner || memberCanStock) && syncEnabled;
+    }
+
     function optStr(data, field, maxLen) {
       return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
     }
@@ -1107,23 +1130,27 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(productId)
-          && isTenantSyncAuthorized(storeId)
           && isValidVersionBump()
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            (canManageStock(storeId)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt'])
+              && incoming().stock is number
+              && incoming().stock >= 0
+              && incoming().stock <= 100000000
+              && canUpdateSyncedStock(storeId)
+            )
+            || (
+              canManageStock(storeId)
+              && isTenantSyncAuthorized(storeId)
               && isValidProduct(incoming(), storeId)
               && (
                 incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt'])
                 || incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt'])
-              ))
-            || ((canManageStock(storeId) || canSell(storeId))
-              && incoming().stock is number
-              && incoming().stock >= 0
-              && incoming().stock <= 100000000
-              && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']))
+              )
+            )
           );
         allow delete: if isValidId(productId)
           && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
