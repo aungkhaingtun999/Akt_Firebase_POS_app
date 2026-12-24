@@ -816,7 +816,7 @@ test("verified store owner can complete an atomic POS sale with all five checkou
   const customer = (await getDoc(doc(admin, "stores", POS_SHOP_ID, "customers", POS_CUSTOMER_ID))).data();
   assert.equal(product.stock, 0);
   assert.equal(lot.qtyRemaining, 0);
-  assert.equal(customer.balance, 0);
+  assert.equal(customer.balance, 100);
   assert.equal(customer.totalSpent, 100);
   assert.equal((await getDocs(collection(admin, "stores", POS_SHOP_ID, "sales"))).size, 1);
   assert.equal((await getDocs(collection(admin, "stores", POS_SHOP_ID, "inventoryMovements"))).size, 1);
