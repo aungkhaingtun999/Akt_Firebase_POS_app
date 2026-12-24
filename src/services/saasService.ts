@@ -41,9 +41,6 @@ function licenseRef(storeId: string) {
   return doc(db, 'tenantLicenses', storeId);
 }
 
-function tenantEmailLockRef(email: string) {
-  return doc(db, 'tenantLicenseEmailLocks', tenantEmailLockId(email));
-}
 
 export function emailToLockKey(email: string): string {
   return email
@@ -371,21 +368,13 @@ export async function setTenantSyncEnabled(
   }
 }
 
-export async function deleteTenantLicense(storeId: string, ownerEmail?: string): Promise<void> {
+export async function deleteTenantLicense(storeId: string, _ownerEmail?: string): Promise<void> {
   try {
-    const batch = writeBatch(db);
-    batch.delete(licenseRef(storeId));
-    if (ownerEmail?.trim()) {
-      batch.delete(tenantEmailRef(ownerEmail));
-    }
-    await batch.commit();
+    // Email authorization locks are permanent; deleting a license must not free
+    // an owner email for a second tenant or permit an accidental re-enrollment.
+    await deleteDoc(licenseRef(storeId));
   } catch (error) {
-    // Fallback if tenantEmails lock doc does not exist for a legacy tenant
-    try {
-      await deleteDoc(licenseRef(storeId));
-    } catch {
-      handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${storeId}`);
-    }
+    handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${storeId}`);
   }
 }
 
