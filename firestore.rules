@@ -343,9 +343,12 @@ service cloud.firestore {
     }
 
     function isValidVersionBump() {
-      return !('version' in incoming())
+      // request.resource.data is the complete post-update document, not only patched fields.
+      // Enforce a bump only when this update actually changes the version field.
+      return !incoming().diff(existing()).affectedKeys().hasAny(['version'])
         || (
-          incoming().version is number
+          ('version' in incoming())
+          && incoming().version is number
           && (
             ((!('version' in existing()) || existing().version == null) && incoming().version == 1)
             || (('version' in existing()) && existing().version is number && incoming().version == existing().version + 1)
