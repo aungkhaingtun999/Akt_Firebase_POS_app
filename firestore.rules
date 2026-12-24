@@ -838,6 +838,7 @@ service cloud.firestore {
       allow create: if isValidTenantEmailLockId(lockId)
         && isValidTenantEmailLock(incoming())
         && isPlatformAdmin()
+        && !exists(/databases/$(database)/documents/tenantLicenseEmailLocks/$(lockId))
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update, delete: if false;
