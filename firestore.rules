@@ -1046,9 +1046,11 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            (isValidProduct(incoming(), storeId) && canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt']))
+            // Fast path for atomic POS stock deductions: keep the common checkout predicate
+            // ahead of full product validation to avoid Firestore's 1,000-expression cap.
+            ((canManageStock(storeId) || canSell(storeId)) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000)
             || (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000 && incoming().lastCost is number && incoming().lastCost >= 0 && incoming().lastCost <= 1000000000)
-            || ((canManageStock(storeId) || canSell(storeId)) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000)
+            || (isValidProduct(incoming(), storeId) && canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt']))
           );
         allow delete: if isValidId(productId)
           && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
