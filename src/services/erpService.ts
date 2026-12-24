@@ -1416,7 +1416,12 @@ function buildSaleArtifactsFromLotMap(params: {
         if (entry.lot.productId !== line.product.id || entry.remaining <= 0) return false;
         if (params.warehouseId && entry.lot.warehouseId !== params.warehouseId) return false;
         const expiryDate = entry.lot.expiryDate?.trim();
-        if (expiryDate && isValidIsoDateString(expiryDate) && expiryDate < todayIso) return false;
+        if (expiryDate) {
+          if (!isValidIsoDateString(expiryDate)) {
+            throw new Error(`FIFO lot ${entry.lot.id} has an invalid expiry date. Checkout was blocked for correction.`);
+          }
+          if (expiryDate < todayIso) return false;
+        }
         return true;
       })
       .map((entry) => entry.lot);
