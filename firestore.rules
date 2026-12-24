@@ -2309,26 +2309,22 @@ service cloud.firestore {
       allow list: if isPlatformAdmin() || (hasAuthEmail() && existing().ownerEmail == authEmailLower());
       allow create: if isValidId(storeId)
         && isValidTenantLicense(incoming(), storeId)
+        && isPlatformAdmin()
+        && hasMatchingTenantEmailLock(incoming(), storeId)
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            isStoreOwner(storeId)
-            && incoming().plan == 'trial'
-            && incoming().status == 'trial'
-            && incoming().monthlyFee == 0
-            && (!('syncEnabled' in incoming()) || incoming().syncEnabled == false)
-            && isWithinTrialLimits(incoming())
-          )
-        );
+        && incoming().updatedAt == request.time;
       allow update: if isValidTenantLicense(incoming(), storeId)
         && isValidId(storeId)
         && isPlatformAdmin()
         && incoming().storeId == existing().storeId
+        && incoming().ownerEmail == existing().ownerEmail
+        && (
+          (!('ownerEmailLockId' in existing()) && !('ownerEmailLockId' in incoming()))
+          || incoming().ownerEmailLockId == existing().ownerEmailLockId
+        )
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
       allow delete: if isValidId(storeId) && isPlatformAdmin();
     }
 
@@ -2336,21 +2332,7 @@ service cloud.firestore {
     match /tenantEmails/{emailKey} {
       allow get: if isValidId(emailKey) && (isPlatformAdmin() || (hasAuthEmail() && emailKey == authEmailKey()));
       allow list: if isPlatformAdmin();
-      allow create: if isValidId(emailKey)
-        && isValidTenantEmail(incoming())
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            hasAuthEmail()
-            && emailKey == authEmailKey()
-            && incoming().ownerEmail == authEmailLower()
-            && incoming().storeId == request.auth.uid
-          )
-        );
-      allow update: if false;
-      allow delete: if isValidId(emailKey) && isPlatformAdmin();
+      allow create, update, delete: if false;
     }
 
     // Immutable SaaS Rental Payment Ledger
@@ -2708,9 +2690,7 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(saleId)
           && isValidSale(incoming(), storeId)
-          && canSell(storeId)
-          && isTenantOperational(storeId)
-          && isTenantSyncAuthorized(storeId)
+          && canCreateSyncedSale(storeId)
           && incoming().status == 'completed'
           && incoming().refundedAmount == 0
           && incoming().createdAt == request.time
@@ -3823,26 +3803,22 @@ service cloud.firestore {
       allow list: if isPlatformAdmin() || (hasAuthEmail() && existing().ownerEmail == authEmailLower());
       allow create: if isValidId(storeId)
         && isValidTenantLicense(incoming(), storeId)
+        && isPlatformAdmin()
+        && hasMatchingTenantEmailLock(incoming(), storeId)
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            isStoreOwner(storeId)
-            && incoming().plan == 'trial'
-            && incoming().status == 'trial'
-            && incoming().monthlyFee == 0
-            && (!('syncEnabled' in incoming()) || incoming().syncEnabled == false)
-            && isWithinTrialLimits(incoming())
-          )
-        );
+        && incoming().updatedAt == request.time;
       allow update: if isValidTenantLicense(incoming(), storeId)
         && isValidId(storeId)
         && isPlatformAdmin()
         && incoming().storeId == existing().storeId
+        && incoming().ownerEmail == existing().ownerEmail
+        && (
+          (!('ownerEmailLockId' in existing()) && !('ownerEmailLockId' in incoming()))
+          || incoming().ownerEmailLockId == existing().ownerEmailLockId
+        )
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
       allow delete: if isValidId(storeId) && isPlatformAdmin();
     }
 
@@ -3850,21 +3826,7 @@ service cloud.firestore {
     match /tenantEmails/{emailKey} {
       allow get: if isValidId(emailKey) && (isPlatformAdmin() || (hasAuthEmail() && emailKey == authEmailKey()));
       allow list: if isPlatformAdmin();
-      allow create: if isValidId(emailKey)
-        && isValidTenantEmail(incoming())
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            hasAuthEmail()
-            && emailKey == authEmailKey()
-            && incoming().ownerEmail == authEmailLower()
-            && incoming().storeId == request.auth.uid
-          )
-        );
-      allow update: if false;
-      allow delete: if isValidId(emailKey) && isPlatformAdmin();
+      allow create, update, delete: if false;
     }
 
     // Immutable SaaS Rental Payment Ledger
@@ -4222,9 +4184,7 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(saleId)
           && isValidSale(incoming(), storeId)
-          && canSell(storeId)
-          && isTenantOperational(storeId)
-          && isTenantSyncAuthorized(storeId)
+          && canCreateSyncedSale(storeId)
           && incoming().status == 'completed'
           && incoming().refundedAmount == 0
           && incoming().createdAt == request.time
