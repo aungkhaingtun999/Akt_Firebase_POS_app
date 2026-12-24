@@ -143,6 +143,27 @@ service cloud.firestore {
       return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'cashier']);
     }
 
+    // Compact authorization for the atomic POS sale write. Combining the
+    // owner/member and live-license checks avoids repeatedly expanding the
+    // general-purpose role and tenant helpers in one multi-document commit.
+    function canCreatePosSale(storeId) {
+      return hasAuthEmail()
+        && authEmailLower() != 'aungkhaingtun.999@gmail.com'
+        && exists(licensePath(storeId))
+        && get(licensePath(storeId)).data.syncEnabled == true
+        && get(licensePath(storeId)).data.status in ['trial', 'active']
+        && get(licensePath(storeId)).data.expiresAtMs > request.time.toMillis()
+        && (
+          request.auth.uid == storeId
+          || get(licensePath(storeId)).data.ownerEmail == authEmailLower()
+          || (
+            exists(memberPath(storeId))
+            && get(memberPath(storeId)).data.status == 'active'
+            && get(memberPath(storeId)).data.role in ['admin', 'manager', 'cashier']
+          )
+        );
+    }
+
     function canManageStock(storeId) {
       return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'warehouse']);
     }
@@ -1141,9 +1162,7 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(saleId)
           && isValidSale(incoming(), storeId)
-          && canSell(storeId)
-          && isTenantOperational(storeId)
-          && isTenantSyncAuthorized(storeId)
+          && canCreatePosSale(storeId)
           && incoming().status == 'completed'
           && incoming().refundedAmount == 0
           && incoming().createdAt == request.time
