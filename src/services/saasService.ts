@@ -204,10 +204,14 @@ export interface SaveTenantLicenseInput {
 export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<void> {
   const cleanStoreId = input.storeId.trim();
   const normalizedEmail = input.ownerEmail.trim().toLowerCase().slice(0, 120);
-  const prevEmail = input.previousOwnerEmail?.trim().toLowerCase().slice(0, 120);
   const ref = licenseRef(cleanStoreId);
 
-  // Enforce strict 1 email = 1 tenant license before writing
+  if (input.isEdit) {
+    // Owner identity changes require the separate reviewed recovery workflow.
+    assertTenantOwnerEmailUnchanged(input.previousOwnerEmail ?? '', normalizedEmail);
+  }
+
+  // Check known legacy and canonical licenses before attempting the atomic create.
   try {
     const dupQuery = query(
       collection(db, 'tenantLicenses'),
@@ -216,9 +220,7 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     );
     const dupSnap = await getDocs(dupQuery);
     const conflicting = dupSnap.docs.find((d) => d.id !== cleanStoreId);
-    if (conflicting) {
-      throw new DuplicateTenantEmailError(normalizedEmail);
-    }
+    if (conflicting) throw new DuplicateTenantEmailError(normalizedEmail);
   } catch (err) {
     if (err instanceof DuplicateTenantEmailError) throw err;
     console.warn('Could not verify duplicate tenant email via query:', err);
@@ -251,22 +253,16 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     const batch = writeBatch(db);
     if (input.isEdit) {
       batch.update(ref, base);
-      if (prevEmail && prevEmail !== normalizedEmail) {
-        batch.delete(tenantEmailRef(prevEmail));
-        batch.set(tenantEmailRef(normalizedEmail), {
-          storeId: cleanStoreId,
-          ownerEmail: normalizedEmail,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
     } else {
+      const ownerEmailLockId = tenantEmailLockId(normalizedEmail);
+      if (!ownerEmailLockId) throw new Error('A valid owner email is required for a tenant lock.');
       batch.set(ref, {
         storeId: cleanStoreId,
+        ownerEmailLockId,
         ...base,
         createdAt: serverTimestamp(),
       });
-      batch.set(tenantEmailRef(normalizedEmail), {
+      batch.set(tenantEmailLockRef(normalizedEmail), {
         storeId: cleanStoreId,
         ownerEmail: normalizedEmail,
         createdAt: serverTimestamp(),
@@ -276,6 +272,9 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     await batch.commit();
   } catch (error) {
     if (error instanceof DuplicateTenantEmailError) throw error;
+    if (error instanceof Error && error.message.includes('cannot be changed in a normal license edit')) {
+      throw error;
+    }
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
     if (msg.includes('permission') || msg.includes('already exists')) {
       throw new DuplicateTenantEmailError(normalizedEmail);
