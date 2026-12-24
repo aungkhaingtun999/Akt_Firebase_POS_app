@@ -1166,17 +1166,23 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isValidFifoLot(incoming(), storeId)
-          && isValidId(lotId)
-          && (canManageStock(storeId) || canSell(storeId))
-          && isTenantSyncAuthorized(storeId)
-          && isValidVersionBump()
+        allow update: if isValidId(lotId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['qtyRemaining', 'version', 'updatedAt'])
+          && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
           && incoming().productId == existing().productId
+          && incoming().warehouseId == existing().warehouseId
+          && incoming().sourceType == existing().sourceType
+          && incoming().unitCost == existing().unitCost
           && incoming().qtyInitial == existing().qtyInitial
+          && incoming().qtyRemaining is number
+          && incoming().qtyRemaining >= 0
+          && incoming().qtyRemaining <= incoming().qtyInitial
+          && incoming().receivedAtMs == existing().receivedAtMs
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['qtyRemaining', 'version', 'updatedAt']);
+          && isValidVersionBump()
+          && canUpdateSyncedStock(storeId);
         allow delete: if isValidId(lotId) && canPlatformAdminPurgeStore(storeId);
       }
 
