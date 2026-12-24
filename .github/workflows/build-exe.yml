@@ -1,14 +1,8 @@
 name: Build Windows EXE
 
+# Windows EXE packaging is manual-only.
+# Do not run installer/portable packaging from pushes or pull requests.
 on:
-  push:
-    branches:
-      - main
-      - fix/firestore-rules-deduplicate-email-lock-20261219
-  pull_request:
-    branches:
-      - main
-      - fix/firestore-rules-deduplicate-email-lock-20261219
   workflow_dispatch:
 
 permissions:
