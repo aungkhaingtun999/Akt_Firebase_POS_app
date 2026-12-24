@@ -1132,6 +1132,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow update: if isValidId(productId)
           && isValidVersionBump()
+          && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
