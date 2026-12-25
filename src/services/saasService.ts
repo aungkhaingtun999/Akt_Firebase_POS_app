@@ -42,7 +42,7 @@ function licenseRef(storeId: string) {
 }
 
 function tenantEmailLockRef(email: string) {
-  return doc(db, 'tenantLicenseEmailLocks', tenantEmailLockId(email));
+  return doc(db, 'tenantEmails', tenantEmailLockId(email));
 }
 
 
