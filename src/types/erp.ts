@@ -277,6 +277,8 @@ export interface Sale {
   voidedAtMs?: number;
   approvalRequestId?: string;
   idempotencyKey?: string;
+  /** Ephemeral client-side delivery state; never persisted as a completed server sale. */
+  syncStatus?: 'queued_offline';
   version?: number;
   saleDate: string;
   createdAt?: { seconds: number; nanoseconds: number } | unknown;
