@@ -366,6 +366,46 @@ export interface AuditLog {
   createdAt?: { seconds: number; nanoseconds: number } | unknown;
 }
 
+export type SyncConflictStatus = 'open' | 'resolved';
+export type SyncConflictResolution = 'void' | 'fulfill_from_stock' | 'partial_refund';
+
+export interface SyncConflictItem {
+  productId: string;
+  sku: string;
+  name: string;
+  qty: number;
+  unitPrice: number;
+  discount: number;
+}
+
+export interface SyncConflict {
+  id: string;
+  ownerId: string;
+  idempotencyKey: string;
+  invoiceNo: string;
+  warehouseId: string;
+  customerId?: string;
+  customerName?: string;
+  pricingTier: PricingTier;
+  paymentMethod: PaymentMethod;
+  total: number;
+  items: SyncConflictItem[];
+  reasonCode: string;
+  errorMessage: string;
+  status: SyncConflictStatus;
+  resolution?: SyncConflictResolution;
+  refundAmount?: number;
+  resolutionNote?: string;
+  resolvedByEmail?: string;
+  resolvedSaleId?: string;
+  salePayloadJson: string;
+  createdAtMs: number;
+  resolvedAtMs?: number;
+  localOnly?: boolean;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+  updatedAt?: unknown;
+}
+
 export type PricingRuleType = 'volume' | 'promo' | 'tier';
 export type PricingRuleScope = 'all' | 'category' | 'product';
 export type PricingDiscountType = 'percent' | 'fixed';
