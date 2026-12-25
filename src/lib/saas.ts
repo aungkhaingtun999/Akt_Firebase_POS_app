@@ -1,6 +1,6 @@
 import type { SubscriptionPlan, SubscriptionStatus, TenantLicense } from '../types/erp';
 
-export const PLATFORM_ADMIN_EMAIL = 'aungkhaingtun.999@gmail.com';
+export const PLATFORM_ADMIN_EMAIL = 'aungkhaingtun999@gmail.com';
 
 export function isPlatformAdminEmail(email?: string | null): boolean {
   return Boolean(email && email.trim().toLowerCase() === PLATFORM_ADMIN_EMAIL);
