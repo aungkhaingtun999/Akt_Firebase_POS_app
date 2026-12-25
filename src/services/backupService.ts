@@ -804,14 +804,17 @@ function buildSanitizedDoc(
     payload.refundedAmount = 0;
 
     if (origStatus === 'partial_refund' || origStatus === 'refunded' || origRefunded > 0) {
-      return {
-        payload,
-        followUpUpdate: {
-          status: origStatus === 'completed' ? 'partial_refund' : origStatus,
-          refundedAmount: Math.min(total, origRefunded),
-          updatedAt: serverTimestamp(),
-        },
-      };
+      const clampedRefunded = Math.min(total, origRefunded);
+      if (clampedRefunded > 0) {
+        return {
+          payload,
+          followUpUpdate: {
+            status: clampedRefunded >= total ? 'refunded' : 'partial_refund',
+            refundedAmount: clampedRefunded,
+            updatedAt: serverTimestamp(),
+          },
+        };
+      }
     }
   }
 

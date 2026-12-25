@@ -1,10 +1,14 @@
 import {
   collection,
   doc,
+  getDocs,
+  getDocsFromServer,
+  query,
   runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import {
@@ -31,6 +35,7 @@ import { generateDocCode, todayIsoDate } from '../lib/format';
 import { sortLotsByMethod } from '../lib/expiry';
 import { normalizeDateInput } from '../lib/expiry';
 import { assertTenantScope } from '../lib/resilience';
+import { computeRemainingRestockLines } from '../lib/refund';
 import {
   batchImportCustomers,
   batchImportProducts,
@@ -51,6 +56,7 @@ import type {
   Product,
   PurchaseItem,
   PurchasePaymentStatus,
+  Refund,
   Sale,
   Shift,
   StockMethod,
@@ -604,13 +610,32 @@ async function executeVoidInTx(
     );
   }
 
-  // Pre-read all product docs & optional customer doc BEFORE issuing any writes (Firestore tx rule)
-  const productRefs = snap.restock
-    ? sale.items.map((item) => ({
-        item,
-        ref: doc(subCol(storeId, 'products'), item.productId),
-      }))
+  const remaining = Math.max(0, sale.total - sale.refundedAmount);
+
+  // Pre-read prior refunds for this sale so partially refunded items are never double-restocked
+  let priorRefunds: Refund[] = [];
+  if (snap.restock) {
+    const refQuery = query(subCol(storeId, 'refunds'), where('saleId', '==', snap.saleId));
+    let refSnap;
+    try {
+      refSnap = await getDocsFromServer(refQuery);
+    } catch {
+      refSnap = await getDocs(refQuery);
+    }
+    priorRefunds = refSnap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<Refund, 'id'>) }))
+      .filter((r) => r.ownerId === storeId && r.saleId === snap.saleId);
+  }
+
+  const restockLines = snap.restock
+    ? computeRemainingRestockLines({ ...sale, id: snap.saleId }, priorRefunds)
     : [];
+
+  // Pre-read all unique product docs & optional customer doc BEFORE issuing any writes (Firestore tx rule)
+  const productRefs = restockLines.map((item) => ({
+    item,
+    ref: doc(subCol(storeId, 'products'), item.productId),
+  }));
   const productSnaps = await Promise.all(productRefs.map((p) => tx.get(p.ref)));
 
   let customerRef = null;
@@ -644,7 +669,7 @@ async function executeVoidInTx(
           updatedAt: serverTimestamp(),
         });
       }
-      const unitCost = item.unitCogs || 0;
+      const unitCost = item.unitCost || 0;
       tx.set(doc(subCol(storeId, 'fifoLots')), {
         ownerId: storeId,
         productId: item.productId,
@@ -674,7 +699,6 @@ async function executeVoidInTx(
   }
 
   if (customerRef && customerData) {
-    const remaining = Math.max(0, sale.total - sale.refundedAmount);
     const creditPortion =
       sale.paymentMethod === 'credit'
         ? remaining
@@ -687,10 +711,10 @@ async function executeVoidInTx(
             )
           : 0;
     const deductBalance = Math.max(0, creditPortion);
-    const deductPoints = Math.floor(sale.total / 1000);
+    const deductPoints = Math.floor(remaining / 1000);
     tx.update(customerRef, {
       balance: Math.max(0, (Number(customerData.balance) || 0) - deductBalance),
-      totalSpent: Math.max(0, (Number(customerData.totalSpent) || 0) - sale.total),
+      totalSpent: Math.max(0, (Number(customerData.totalSpent) || 0) - remaining),
       points: Math.max(0, (Number(customerData.points) || 0) - deductPoints),
       updatedAt: serverTimestamp(),
     });

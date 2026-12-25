@@ -1274,8 +1274,18 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            (canSell(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'updatedAt']))
-            || (isManagerUp(storeId) && incoming().status == 'voided' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'updatedAt']))
+            (canSell(storeId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'updatedAt'])
+              && incoming().refundedAmount > existing().refundedAmount
+              && incoming().refundedAmount <= existing().total
+              && (incoming().refundedAmount >= existing().total
+                ? incoming().status == 'refunded'
+                : incoming().status == 'partial_refund'))
+            || (isManagerUp(storeId)
+              && incoming().status == 'voided'
+              && incoming().refundedAmount >= existing().refundedAmount
+              && incoming().refundedAmount <= existing().total
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'updatedAt']))
           );
         allow delete: if isValidId(saleId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
