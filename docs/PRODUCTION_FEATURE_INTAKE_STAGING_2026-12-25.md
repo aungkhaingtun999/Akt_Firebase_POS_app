@@ -51,3 +51,18 @@ Date: 2026-12-25
 - Production's Firestore Rules are materially different and must not be copied without rule-by-rule emulator validation.
 - The presence of a feature in Production does not by itself prove it is safe or compatible with the Staging branch.
 - No feature is considered ported or verified merely because its source file exists on this branch.
+
+## Detailed checkout-path comparison
+
+A focused read of the Production `main` and existing Staging Complete Sale branch confirms:
+
+- Production adds `offlineStockCache.reserveOfflineSale()` before queueing an offline/transient sale. It reserves product and lot quantities locally, returns the reservation if durable queue insertion fails, and later releases reservations during replay/conflict resolution.
+- Production adds local/cloud sync-conflict recording and manager/owner resolution functions in `erpService.ts`, plus `SyncConflictsPanel` and Sales UI wiring.
+- Production App wiring subscribes to stock-cache/conflict-store changes, saves server snapshots, overlays pending reservations, and merges local/cloud conflicts.
+- The current Staging Complete Sale branch does not yet contain these new modules or symbols.
+- Staging's checkout implementation is not simply an older copy to replace: it contains the existing detailed permission-diagnostic path and the emulator-isolation work. Keep this Staging checkout implementation as the base and port only the missing offline reservation/conflict behavior around it.
+- Production's checkout path has additional offline queue behavior, but the complete function must not be copied wholesale because it could discard Staging's permission-diagnostic and compatibility safeguards.
+
+## Immediate integration gate
+
+Before modifying the checkout service, map every new Production dependency and the exact replay lifecycle. In particular verify that reservation creation, durable queue failure rollback, successful replay release, terminal conflict handling, duplicate idempotency replay, and cache overlay cannot double-deduct or lose stock. Keep all Firestore Rules changes separate until the client-side data contract and emulator authorization tests are ready.
