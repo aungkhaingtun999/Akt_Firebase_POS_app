@@ -16,6 +16,7 @@ import {
 } from '../lib/firebase';
 import { sanitizeId } from '../lib/format';
 import { normalizeDateInput } from '../lib/expiry';
+import { assertTenantScope } from '../lib/resilience';
 import type {
   Category,
   Customer,
@@ -32,7 +33,7 @@ import type {
 } from '../types/erp';
 
 function subCol(storeId: string, name: string) {
-  return collection(db, 'stores', storeId, name);
+  return collection(db, 'stores', assertTenantScope(storeId), name);
 }
 
 function makeAudit(storeId: string, action: string, entity: string, summary: string, entityRef?: string) {

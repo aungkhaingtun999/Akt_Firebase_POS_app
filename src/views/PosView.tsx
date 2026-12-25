@@ -131,6 +131,8 @@ interface PosViewProps {
   hotkeyHandlersRef?: React.MutableRefObject<HotkeyHandlerMap>;
   onOpenShortcutsHelp?: () => void;
   onNavigateSales?: () => void;
+  openConflictCount?: number;
+  onOpenSyncConflicts?: () => void;
   onSaleCompleted: (sale: Sale) => void;
 }
 
@@ -184,6 +186,8 @@ export function PosView({
   hotkeyHandlersRef,
   onOpenShortcutsHelp,
   onNavigateSales,
+  openConflictCount = 0,
+  onOpenSyncConflicts,
   onSaleCompleted,
 }: PosViewProps) {
   const confirmAction = useCriticalAction();
@@ -2440,6 +2444,26 @@ export function PosView({
                   </div>
                 )}
               </div>
+            </div>
+          )}
+
+          {openConflictCount > 0 && (
+            <div className="p-2 text-[11px] rounded-lg border border-amber-300 bg-amber-50 text-amber-900 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 min-w-0 font-medium">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                <span className="truncate">
+                  {openConflictCount} offline sale conflict{openConflictCount === 1 ? '' : 's'} need review
+                </span>
+              </span>
+              {onOpenSyncConflicts && (
+                <button
+                  type="button"
+                  onClick={onOpenSyncConflicts}
+                  className="px-2 py-0.5 text-[10px] font-semibold bg-amber-600 text-white rounded-md hover:bg-amber-700 shrink-0 cursor-pointer"
+                >
+                  Review
+                </button>
+              )}
             </div>
           )}
 

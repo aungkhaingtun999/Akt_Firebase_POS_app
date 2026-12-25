@@ -37,11 +37,20 @@ export interface OfflineQueueStats {
 
 class DurableOfflineQueue {
   private items: DurableQueuedOp[] = [];
+  private activeStoreId: string | null = null;
   private handlers = new Map<string, QueueReplayHandler>();
   private batchHandlers = new Map<string, QueueBatchReplayHandler>();
   private replaying = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private listeners = new Set<() => void>();
+
+  setActiveStore(storeId: string | null): void {
+    this.activeStoreId = storeId && storeId.trim() ? storeId.trim() : null;
+  }
+
+  getActiveStore(): string | null {
+    return this.activeStoreId;
+  }
 
   constructor() {
     this.load();
@@ -139,6 +148,12 @@ class DurableOfflineQueue {
     label: string;
     payload: Record<string, unknown>;
   }): { enqueued: boolean; duplicate: boolean; size: number } {
+    if (!input.storeId || !/^[a-zA-Z0-9_-]{1,128}$/.test(input.storeId)) {
+      throw new Error('Cannot enqueue offline operation without a valid tenant storeId.');
+    }
+    if (this.activeStoreId && input.storeId !== this.activeStoreId) {
+      throw new Error('Cross-tenant offline enqueue blocked: storeId does not match active workspace.');
+    }
     const exists = this.items.some((i) => i.idempotencyKey === input.idempotencyKey);
     if (exists) {
       runtimeMonitor.recordIdempotencyHit();
@@ -195,9 +210,10 @@ class DurableOfflineQueue {
   }
 
   retryDeadLetters(storeId?: string): void {
+    const scopeStoreId = storeId ?? this.activeStoreId ?? undefined;
     let changed = false;
     for (const item of this.items) {
-      if (item.status === 'dead_letter' && (!storeId || item.storeId === storeId)) {
+      if (item.status === 'dead_letter' && (!scopeStoreId || item.storeId === scopeStoreId)) {
         item.status = 'pending';
         item.attempts = 0;
         item.nextRetryAtMs = Date.now();
@@ -249,6 +265,7 @@ class DurableOfflineQueue {
       const due = this.items.filter(
         (item) =>
           item.status !== 'dead_letter' &&
+          (!this.activeStoreId || item.storeId === this.activeStoreId) &&
           (opts?.force || item.nextRetryAtMs <= now),
       );
       if (due.length === 0) {

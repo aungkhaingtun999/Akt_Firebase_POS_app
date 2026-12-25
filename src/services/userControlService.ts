@@ -19,6 +19,7 @@ import {
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
 import { buildInviteId, emailToMemberKey } from '../lib/rbac';
+import { assertTenantScope } from '../lib/resilience';
 import type {
   MemberStatus,
   RolePermissions,
@@ -28,16 +29,17 @@ import type {
 } from '../types/erp';
 
 function memberDocRef(storeId: string, memberId: string) {
-  return doc(db, 'stores', storeId, 'members', memberId);
+  return doc(db, 'stores', assertTenantScope(storeId), 'members', memberId);
 }
 
 function inviteDocRef(storeId: string, memberId: string) {
-  return doc(db, 'storeInvites', buildInviteId(storeId, memberId));
+  return doc(db, 'storeInvites', buildInviteId(assertTenantScope(storeId), memberId));
 }
 
 function makeAudit(storeId: string, action: string, summary: string, entityRef?: string) {
+  const safeStoreId = assertTenantScope(storeId);
   const payload: Record<string, unknown> = {
-    ownerId: storeId,
+    ownerId: safeStoreId,
     action: action.slice(0, 64),
     entity: 'member',
     summary: summary.slice(0, 300),

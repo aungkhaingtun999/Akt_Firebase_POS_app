@@ -163,11 +163,42 @@ export function isValidEntityId(id: unknown): id is string {
   return typeof id === 'string' && VALID_ID_RE.test(id);
 }
 
+let activeTenantScopeId: string | null = null;
+
+/**
+ * Binds the currently authenticated tenant workspace ID for runtime cross-tenant isolation checks.
+ * Call with null on sign-out to clear the bound context.
+ */
+export function setActiveTenantScope(storeId: string | null): void {
+  if (storeId === null || storeId === '') {
+    activeTenantScopeId = null;
+    return;
+  }
+  if (!isValidEntityId(storeId)) {
+    throw new Error('Invalid tenant store scope.');
+  }
+  activeTenantScopeId = storeId;
+}
+
+export function getActiveTenantScope(): string | null {
+  return activeTenantScopeId;
+}
+
 export function assertTenantScope(storeId: unknown): string {
   if (!isValidEntityId(storeId)) {
     throw new Error('Invalid or missing tenant store scope.');
   }
+  if (activeTenantScopeId && storeId !== activeTenantScopeId) {
+    throw new Error('Cross-tenant access blocked: requested store does not match the active workspace.');
+  }
   return storeId;
+}
+
+export function filterSameTenantDocs<T extends { ownerId?: unknown }>(
+  storeId: string,
+  docs: readonly T[],
+): T[] {
+  return docs.filter((item) => item && item.ownerId === storeId);
 }
 
 export function stripDangerousKeys<T extends Record<string, unknown>>(obj: T): T {

@@ -16,6 +16,7 @@ import {
   generateApprovalIdempotencyKey,
   isSelfApproval,
 } from '../lib/approvalPolicy';
+import { assertTenantScope } from '../lib/resilience';
 import type {
   ApprovalActor,
   CashDrawerTxType,
@@ -48,7 +49,7 @@ export const CASH_FUNDING_LABELS: Record<CashFundingSource, string> = {
 };
 
 function subCol(storeId: string, name: string) {
-  return collection(db, 'stores', storeId, name);
+  return collection(db, 'stores', assertTenantScope(storeId), name);
 }
 
 function makeAudit(

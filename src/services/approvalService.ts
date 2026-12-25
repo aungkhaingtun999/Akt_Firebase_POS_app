@@ -30,6 +30,7 @@ import {
 import { generateDocCode, todayIsoDate } from '../lib/format';
 import { sortLotsByMethod } from '../lib/expiry';
 import { normalizeDateInput } from '../lib/expiry';
+import { assertTenantScope } from '../lib/resilience';
 import {
   batchImportCustomers,
   batchImportProducts,
@@ -59,7 +60,7 @@ import type {
 } from '../types/erp';
 
 function subCol(storeId: string, name: string) {
-  return collection(db, 'stores', storeId, name);
+  return collection(db, 'stores', assertTenantScope(storeId), name);
 }
 
 function makeAudit(
@@ -70,8 +71,9 @@ function makeAudit(
   entityRef?: string,
   actorEmail?: string,
 ) {
+  const safeStoreId = assertTenantScope(storeId);
   const payload: Record<string, unknown> = {
-    ownerId: storeId,
+    ownerId: safeStoreId,
     action: action.slice(0, 64),
     entity: entity.slice(0, 64),
     summary: summary.slice(0, 300),

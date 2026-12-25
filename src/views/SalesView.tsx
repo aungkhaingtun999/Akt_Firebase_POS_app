@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react';
-import { Ban, Clock, Download, Printer, RotateCcw, Search, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Ban, Clock, Download, Printer, RotateCcw, Search, X } from 'lucide-react';
 import { ApprovalPinModal } from '../components/ApprovalPinModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import { SyncConflictsPanel } from '../components/SyncConflictsPanel';
 import {
   buildApprovalDiffRows,
   buildVoidPayloadSnapshot,
@@ -20,12 +21,15 @@ import { processRefund } from '../services/erpService';
 import type {
   ApprovalActor,
   ApprovalRequest,
+  FifoLot,
   Product,
   Refund,
   RefundItem,
   Sale,
   StoreMember,
   StoreSettings,
+  SyncConflict,
+  Warehouse,
 } from '../types/erp';
 
 interface SalesViewProps {
@@ -33,6 +37,12 @@ interface SalesViewProps {
   sales: Sale[];
   refunds: Refund[];
   products: Product[];
+  fifoLots?: FifoLot[];
+  warehouses?: Warehouse[];
+  syncConflicts?: SyncConflict[];
+  canResolveConflicts?: boolean;
+  actorEmail?: string;
+  initialTab?: 'history' | 'conflicts';
   approvalRequests?: ApprovalRequest[];
   members?: StoreMember[];
   maker?: ApprovalActor;
@@ -45,6 +55,12 @@ export function SalesView({
   sales,
   refunds,
   products,
+  fifoLots = [],
+  warehouses = [],
+  syncConflicts = [],
+  canResolveConflicts = false,
+  actorEmail,
+  initialTab = 'history',
   approvalRequests = [],
   members = [],
   maker,
@@ -53,7 +69,15 @@ export function SalesView({
 }: SalesViewProps) {
   const confirmAction = useCriticalAction();
   const readOnly = useReadOnly();
+  const [activeTab, setActiveTab] = useState<'history' | 'conflicts'>(initialTab);
   const [search, setSearch] = useState('');
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
+  const openConflictCount = useMemo(
+    () => syncConflicts.filter((c) => c.status === 'open').length,
+    [syncConflicts],
+  );
   const [statusFilter, setStatusFilter] = useState<
     'all' | 'completed' | 'partial_refund' | 'refunded' | 'voided'
   >('all');
@@ -169,6 +193,38 @@ export function SalesView({
 
   return (
     <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
+        <button
+          type="button"
+          onClick={() => setActiveTab('history')}
+          className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition cursor-pointer ${
+            activeTab === 'history'
+              ? 'bg-slate-900 text-white'
+              : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+          }`}
+        >
+          Sales History ({sales.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('conflicts')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg transition cursor-pointer ${
+            activeTab === 'conflicts'
+              ? 'bg-amber-600 text-white'
+              : openConflictCount > 0
+                ? 'bg-amber-50 border border-amber-300 text-amber-900 hover:bg-amber-100'
+                : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+          }`}
+        >
+          {openConflictCount > 0 && <AlertTriangle className="w-3.5 h-3.5" />}
+          Sync Conflicts
+          {openConflictCount > 0 && (
+            <span className="rounded-md bg-black/15 px-1.5 py-0.5 text-[10px] font-bold">
+              {openConflictCount}
+            </span>
+          )}
+        </button>
+      </div>
       {toast && (
         <div className="px-4 py-2.5 text-xs bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl flex items-center justify-between gap-2">
           <span>{toast}</span>
@@ -181,6 +237,21 @@ export function SalesView({
           </button>
         </div>
       )}
+      {activeTab === 'conflicts' ? (
+        <SyncConflictsPanel
+          storeId={store.id}
+          conflicts={syncConflicts}
+          currency={store.currency}
+          canResolve={canResolveConflicts && !readOnly}
+          actorEmail={actorEmail}
+          warehouses={warehouses}
+          products={products}
+          fifoLots={fifoLots}
+          stockMethod={store.stockMethod || 'FIFO'}
+          onNotice={(msg) => setToast(msg)}
+        />
+      ) : (
+        <>
       {pendingVoidSaleIds.size > 0 && (
         <div className="px-4 py-2.5 text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded-xl flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -652,6 +723,8 @@ export function SalesView({
           }}
           onClose={() => setVoidApprovalTarget(null)}
         />
+      )}
+        </>
       )}
     </div>
   );
