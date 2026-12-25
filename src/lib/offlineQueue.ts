@@ -121,12 +121,17 @@ class DurableOfflineQueue {
       runtimeMonitor.recordIdempotencyHit();
       return { enqueued: false, duplicate: true, size: this.items.length };
     }
+    // Keep a full rollback snapshot: enqueue may evict a dead-letter item
+    // to make room, but if persistence fails neither record may be lost.
+    const previousItems = this.items;
+    this.items = [...previousItems];
     if (this.items.length >= MAX_QUEUE_SIZE) {
       // Drop oldest dead-letter item first to keep live sales safe
       const dlIdx = this.items.findIndex((i) => i.status === 'dead_letter');
       if (dlIdx >= 0) {
         this.items.splice(dlIdx, 1);
       } else {
+        this.items = previousItems;
         throw new Error('Offline queue is full (200 operations). Please reconnect to sync.');
       }
     }
@@ -146,7 +151,7 @@ class DurableOfflineQueue {
       // actually persisted. Roll back the in-memory insertion on storage error.
       this.persistOrThrow();
     } catch (error) {
-      this.items.pop();
+      this.items = previousItems;
       throw error;
     }
     this.emit();
