@@ -180,7 +180,8 @@ function checkoutParams(scenario, options) {
     stockMethod: options.stockMethod ?? 'FIFO',
     orderDiscount: 0,
     taxRate: 0,
-    paymentMethod: 'cash',
+    paymentMethod: options.paymentMethod ?? 'cash',
+    ...(options.splitPayments ? { splitPayments: options.splitPayments } : {}),
     cashReceived: options.cashReceived ?? options.qty * 100,
     idempotencyKey: options.idempotencyKey,
   };
@@ -302,6 +303,65 @@ test('production completeSale() denied product update leaves the entire transact
   assert.equal(afterState.customer?.totalSpent, before.customer?.totalSpent);
   assert.equal(afterState.movements.length, 0);
   assert.equal(afterState.audits.length, 0);
+});
+
+test('production completeSale() allocates mixed split tender and adds only the credit portion to customer balance', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('cs_split_credit', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 3, qtyRemaining: 3, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_split_credit_key',
+    qty: 2,
+    paymentMethod: 'split',
+    splitPayments: [
+      { method: 'cash', amount: 80 },
+      { method: 'kbzpay', amount: 70, ref: 'KBZ-TEST-001' },
+      { method: 'credit', amount: 50 },
+    ],
+  }));
+  const state = await readState(scenario.storeId);
+
+  assert.equal(sale.total, 200);
+  assert.equal(state.sales.length, 1);
+  assert.equal(state.sales[0].paymentMethod, 'split');
+  assert.deepEqual(state.sales[0].splitPayments, [
+    { method: 'cash', amount: 80 },
+    { method: 'kbzpay', amount: 70, ref: 'KBZ-TEST-001' },
+    { method: 'credit', amount: 50 },
+  ]);
+  assert.equal(state.sales[0].cashReceived, 200);
+  assert.equal(state.sales[0].changeGiven, 0);
+  assert.equal(state.customer.balance, 50);
+  assert.equal(state.customer.totalSpent, 200);
+  assert.equal(state.product.stock, 1);
+  assert.equal(state.lots[0].qtyRemaining, 1);
+  assert.equal(state.movements.length, 1);
+  assert.equal(state.audits.length, 1);
+});
+
+test('production completeSale() posts a full-credit sale to customer balance without reducing tendered cash', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('cs_full_credit', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 3, qtyRemaining: 3, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_full_credit_key',
+    qty: 2,
+    paymentMethod: 'credit',
+  }));
+  const state = await readState(scenario.storeId);
+
+  assert.equal(sale.total, 200);
+  assert.equal(state.sales.length, 1);
+  assert.equal(state.sales[0].paymentMethod, 'credit');
+  assert.equal(state.sales[0].splitPayments, undefined);
+  assert.equal(state.customer.balance, 200);
+  assert.equal(state.customer.totalSpent, 200);
+  assert.equal(state.product.stock, 1);
+  assert.equal(state.lots[0].qtyRemaining, 1);
+  assert.equal(state.movements.length, 1);
+  assert.equal(state.audits.length, 1);
 });
 
 test('production completeSale() uses FEFO expiry ordering for the actual transaction allocation', async () => {
