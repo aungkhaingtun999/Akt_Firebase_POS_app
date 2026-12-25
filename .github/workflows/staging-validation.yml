@@ -7,6 +7,8 @@ on:
   pull_request:
     branches:
       - fix/complete-sale-rules-expression-budget-20261225
+      - staging/firebase-isolation-20261225
+      - fix/complete-sale-emulator-project-isolation-20261225
 
 permissions:
   contents: read
