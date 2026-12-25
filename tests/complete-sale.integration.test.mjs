@@ -291,7 +291,7 @@ test('production completeSale() denied product update leaves the entire transact
 
   await assert.rejects(
     runCompleteSale(checkoutParams(scenario, { idempotencyKey: 'cs_atomic_failure_key', qty: 1 })),
-    /permission-denied|Firestore Error|completeSale/i,
+    /permission[-_]denied|firestore error|completesale/i,
   );
 
   const afterState = await readState(scenario.storeId);
