@@ -40,6 +40,7 @@ jobs:
         run: npx tsx --test tests/fifo-allocation.test.ts
       - name: Run offline queue integrity tests
         run: npx tsx --test tests/offline-queue.integrity.test.mjs
+      # Includes durable persistence, browser restart, reconnect, retry/backoff and dead-letter recovery checks.
       - name: Run Firestore Rules Emulator tests
         run: npx firebase emulators:exec --only firestore --project demo-nexora-email-lock --config firebase.rules-test.json "node --test tests/firestore-rules.test.mjs"
       - name: Run production completeSale integration tests against named Firestore database
