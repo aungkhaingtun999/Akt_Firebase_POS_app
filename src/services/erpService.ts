@@ -1420,6 +1420,8 @@ export interface CompleteSaleParams {
   manualModeOverride?: boolean;
   modeOverrideReason?: string;
   idempotencyKey?: string;
+  /** Internal flag: replay must throw on transient failures instead of re-enqueueing as success. */
+  __replayAttempt?: boolean;
 }
 
 function normalizeSaleTotals(params: {
@@ -1862,6 +1864,12 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   };
 
   const enqueueGracefulOfflineSale = async (): Promise<Sale> => {
+    // A replay handler may only resolve after the server has committed the sale
+    // (or the idempotency lookup proves it already exists). Returning an
+    // optimistic Sale here would cause the queue to delete an uncommitted item.
+    if (params.__replayAttempt) {
+      throw new Error('Sale replay has not been confirmed by the server; keep it queued and retry.');
+    }
     const fallbackPayload = buildOptimisticSalePayload(
       previewAlloc.saleItems,
       previewAlloc.subtotal,
@@ -2358,7 +2366,13 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 // Register durable offline replay handler for queued POS sales (idempotent via saleDocId)
 offlineQueue.registerHandler('pos_sale', async (op) => {
   const payload = op.payload as unknown as CompleteSaleParams;
-  await completeSale({ ...payload, idempotencyKey: op.idempotencyKey });
+  // Replay mode disables optimistic offline success. The queue may remove this
+  // operation only after completeSale returns a server-confirmed/idempotent sale.
+  await completeSale({
+    ...payload,
+    idempotencyKey: op.idempotencyKey,
+    __replayAttempt: true,
+  });
 });
 
 export async function logPosModeSwitchAudit(params: {
