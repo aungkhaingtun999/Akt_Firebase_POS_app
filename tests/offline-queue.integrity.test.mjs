@@ -136,3 +136,65 @@ test('duplicate idempotency key is not inserted twice', () => {
   assert.equal(second.duplicate, true);
   assert.equal(queue.getStats().total, 1);
 });
+
+test('transient replay failure stays pending with backoff and can succeed on a later retry', async () => {
+  values.clear();
+  await syncManager.setManualOffline(false);
+  const queue = new DurableOfflineQueue();
+  queue.enqueue(operation('transient-retry-sale'));
+  let calls = 0;
+  let recover = false;
+
+  queue.registerHandler('test_sale', async () => {
+    calls += 1;
+    if (!recover) {
+      await syncManager.setManualOffline(true);
+      const error = new Error('temporary Firestore outage');
+      error.code = 'unavailable';
+      throw error;
+    }
+  });
+
+  const firstAttempt = await queue.flush();
+  assert.equal(firstAttempt.failed, 1);
+  assert.equal(calls, 3, 'transient handler is retried within the bounded attempt policy');
+  assert.equal(queue.getStats().pending, 1);
+  assert.equal(queue.getStats().deadLetter, 0);
+
+  recover = true;
+  const pending = queue.getAll()[0];
+  pending.nextRetryAtMs = 0;
+  await syncManager.setManualOffline(false);
+  const retry = await queue.flush();
+  assert.equal(retry.replayed, 1);
+  assert.equal(queue.getStats().total, 0);
+});
+
+test('permanent replay failure becomes dead letter and can be manually retried', async () => {
+  values.clear();
+  await syncManager.setManualOffline(false);
+  const queue = new DurableOfflineQueue();
+  queue.enqueue(operation('dead-letter-sale'));
+  let rejectPermanently = true;
+
+  queue.registerHandler('test_sale', async () => {
+    if (rejectPermanently) {
+      const error = new Error('permission denied');
+      error.code = 'permission-denied';
+      throw error;
+    }
+  });
+
+  const failed = await queue.flush();
+  assert.equal(failed.failed, 1);
+  assert.equal(queue.getStats().deadLetter, 1);
+
+  rejectPermanently = false;
+  await syncManager.setManualOffline(true);
+  queue.retryDeadLetters();
+  assert.equal(queue.getStats().pending, 1);
+  await syncManager.setManualOffline(false);
+  const retried = await queue.flush();
+  assert.equal(retried.replayed, 1);
+  assert.equal(queue.getStats().total, 0);
+});
