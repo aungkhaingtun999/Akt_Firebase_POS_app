@@ -1,7 +1,6 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  connectAuthEmulator,
   createUserWithEmailAndPassword,
   deleteUser,
   applyActionCode,
@@ -9,9 +8,6 @@ import {
   sendEmailVerification,
   signOut,
 } from 'firebase/auth';
-import {
-  connectFirestoreEmulator,
-} from 'firebase/firestore';
 import { initializeApp as initializeAdminApp } from 'firebase-admin/app';
 import { getFirestore as getAdminFirestore, Timestamp } from 'firebase-admin/firestore';
 
@@ -23,6 +19,8 @@ process.env.AKT_FIREBASE_EMULATOR_PROJECT_ID = PROJECT_ID;
 const FIRESTORE_HOST = '127.0.0.1';
 const FIRESTORE_PORT = 8085;
 const AUTH_URL = 'http://127.0.0.1:9099';
+process.env.AKT_FIREBASE_EMULATOR_FIRESTORE_HOST = `${FIRESTORE_HOST}:${FIRESTORE_PORT}`;
+process.env.AKT_FIREBASE_EMULATOR_AUTH_URL = AUTH_URL;
 const OWNER_EMAIL = 'complete-sale-emulator-owner@example.com';
 const OWNER_PASSWORD = 'EmulatorOnly-Checkout-2026!';
 
@@ -51,8 +49,7 @@ before(async () => {
   const serviceFirebase = await import('../src/lib/firebase.ts');
   db = serviceFirebase.db;
   auth = serviceFirebase.auth;
-  connectFirestoreEmulator(db, FIRESTORE_HOST, FIRESTORE_PORT);
-  connectAuthEmulator(auth, AUTH_URL, { disableWarnings: true });
+  // firebase.ts routes both SDK singletons to the emulators before registering listeners.
 
   // Use Admin SDK only for fixture setup/readback in the isolated default emulator database.
   // Production completeSale() still runs through the authenticated application singleton and Rules.
