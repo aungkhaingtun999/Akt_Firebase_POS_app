@@ -23,14 +23,12 @@ import {
 const PROJECT_ID = "demo-nexora-email-lock";
 const ADMIN_EMAIL = "aungkhaingtun.999@gmail.com";
 const OWNER_EMAIL = "owner@example.com";
-const LOCK_ID = "6f776e6572406578616d706c652e636f6d";
 let env;
 
-function license(storeId, lockId = LOCK_ID) {
+function license(storeId) {
   return {
     storeId,
     ownerEmail: OWNER_EMAIL,
-    ownerEmailLockId: lockId,
     storeName: "Rules Test Shop",
     plan: "starter",
     status: "active",
@@ -175,14 +173,13 @@ test("Platform Admin cannot change a tenant owner email but can edit other licen
 const SHOP_ID = "existing_starter_shop";
 const OWNER_UID = "google-owner-auth-uid";
 const STAFF_UID = "cashier-auth-uid";
-const OWNER_EMAIL_LOCK_ID = LOCK_ID;
 
 async function seedExistingShop() {
   await env.withSecurityRulesDisabled(async (context) => {
     const db = context.firestore();
     const now = Timestamp.now();
     await setDoc(doc(db, "tenantLicenses", SHOP_ID), {
-      ...license(SHOP_ID, OWNER_EMAIL_LOCK_ID),
+      ...license(SHOP_ID),
       ownerEmail: OWNER_EMAIL,
       createdAt: now,
       updatedAt: now
@@ -296,7 +293,6 @@ test("licensed Starter owner can read the existing store and transaction history
     await setDoc(doc(db, "tenantLicenses", storeId), {
       storeId,
       ownerEmail: OWNER_EMAIL,
-      ownerEmailLockId: LOCK_ID,
       storeName: "Existing Starter Shop",
       plan: "starter",
       status: "active",
@@ -335,7 +331,6 @@ for (const plan of ["business", "enterprise"]) {
       await setDoc(doc(db, "tenantLicenses", storeId), {
         storeId,
         ownerEmail: OWNER_EMAIL,
-        ownerEmailLockId: LOCK_ID,
         storeName: `Existing ${plan} Shop`,
         plan,
         status: "active",
@@ -363,7 +358,6 @@ test("verified Trial owner can read existing store while Trial is valid", async 
     await setDoc(doc(db, "tenantLicenses", storeId), {
       storeId,
       ownerEmail: OWNER_EMAIL,
-      ownerEmailLockId: LOCK_ID,
       storeName: "Existing Trial Shop",
       plan: "trial",
       status: "trial",
@@ -387,7 +381,6 @@ test("verified non-owner cannot read another tenant store or transaction history
     await setDoc(doc(db, "tenantLicenses", storeId), {
       storeId,
       ownerEmail: OWNER_EMAIL,
-      ownerEmailLockId: LOCK_ID,
       storeName: "Existing Starter Shop",
       plan: "starter",
       status: "active",
