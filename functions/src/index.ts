@@ -4,8 +4,15 @@ import { HttpsError, onCall } from "firebase-functions/v2/https";
 
 const adminApp = initializeApp();
 // Match the named Firestore database used by the existing browser client.
-const firestoreDatabaseId =
-  process.env.FIRESTORE_DATABASE_ID || "ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa";
+const deployedProjectId = process.env.GCLOUD_PROJECT || process.env.GCP_PROJECT || "";
+const isStagingProject = deployedProjectId === "akt-firebase-pos-staging";
+const configuredDatabaseId = process.env.FIRESTORE_DATABASE_ID;
+const firestoreDatabaseId = configuredDatabaseId || (
+  isStagingProject ? "(default)" : "ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa"
+);
+if (isStagingProject && firestoreDatabaseId !== "(default)") {
+  throw new Error("Staging Functions must use the (default) Firestore database.");
+}
 const firestore = getFirestore(adminApp, firestoreDatabaseId);
 
 const TRIAL_DAYS = 14;
