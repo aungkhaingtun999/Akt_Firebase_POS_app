@@ -40,6 +40,18 @@ let db;
 let runCompleteSale;
 
 before(async () => {
+  // Node 24 exposes navigator but does not provide browser connectivity state.
+  // Mark this isolated emulator process online BEFORE importing SyncManager,
+  // otherwise production completeSale() correctly selects its offline queue path.
+  if (typeof globalThis.navigator !== 'undefined') {
+    Object.defineProperty(globalThis.navigator, 'onLine', { configurable: true, value: true });
+  } else {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { onLine: true },
+    });
+  }
+
   // Initialize the same default Firebase app and named database used by production code.
   // Connect both SDK clients to emulators BEFORE importing erpService.ts, whose module setup
   // registers Firestore listeners and must never initialize a production network connection.
@@ -61,6 +73,8 @@ before(async () => {
   const serviceFirebase = await import('../src/lib/firebase.ts');
   assert.equal(serviceFirebase.db, db, 'Test must exercise the exact Firestore singleton used by production code.');
   assert.equal(serviceFirebase.auth, auth, 'Test must exercise the exact Auth singleton used by production code.');
+  const { syncManager } = await import('../src/lib/syncManager.ts');
+  assert.equal(syncManager.isEffectivelyOnline(), true, 'Integration tests must execute the online Firestore transaction path, not the offline queue.');
   const service = await import('../src/services/erpService.ts');
   runCompleteSale = service.completeSale;
 
@@ -214,7 +228,8 @@ function checkoutParams(scenario, options) {
 }
 
 async function readState(storeId) {
-  return testEnv.withSecurityRulesDisabled(async (context) => {
+  let state;
+  await testEnv.withSecurityRulesDisabled(async (context) => {
     const adminDb = context.firestore(DATABASE_ID);
     const root = `stores/${storeId}`;
     const [productSnap, customerSnap, lotSnaps, sales, movements, audits] = await Promise.all([
@@ -225,7 +240,7 @@ async function readState(storeId) {
       getDocs(collection(adminDb, root, 'inventoryMovements')),
       getDocs(collection(adminDb, root, 'auditLogs')),
     ]);
-    return {
+    state = {
       product: productSnap.data(),
       customer: customerSnap.data(),
       lots: lotSnaps.docs.map((snapshot) => ({ id: snapshot.id, ...snapshot.data() })),
@@ -234,6 +249,8 @@ async function readState(storeId) {
       audits: audits.docs.map((snapshot) => snapshot.data()),
     };
   });
+  assert.ok(state, 'Admin read helper must capture state from the rules-disabled callback.');
+  return state;
 }
 
 test('production completeSale() commits one FIFO sale with matching payment, stock, COGS, customer, movement and audit', async () => {
