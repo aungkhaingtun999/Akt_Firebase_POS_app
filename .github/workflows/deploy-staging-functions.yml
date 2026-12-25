@@ -1,4 +1,4 @@
-name: Deploy Trial Callable to Firebase Staging
+name: Validate Firebase Functions for Spark Free Plan (No Deployment)
 
 on:
   workflow_dispatch:
@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  validate-and-deploy:
+  validate-only:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -60,34 +60,3 @@ jobs:
           }
           console.log('PASS: Functions-only Firebase config and compiled entry point verified.');
           NODE
-
-      - name: Validate dedicated Staging Functions service account
-        env:
-          FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT }}
-        run: |
-          node --input-type=module <<'NODE'
-          const raw = process.env.FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT;
-          if (!raw) throw new Error('Missing FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT repository secret.');
-          let key;
-          try { key = JSON.parse(raw); } catch { throw new Error('Staging Functions service-account secret is not valid JSON.'); }
-          if (key.project_id !== 'akt-firebase-pos-staging') {
-            throw new Error('Refusing deployment: service-account project_id is not akt-firebase-pos-staging.');
-          }
-          if (!key.client_email?.endsWith('@akt-firebase-pos-staging.iam.gserviceaccount.com')) {
-            throw new Error('Refusing deployment: service account email is not from the Staging project.');
-          }
-          if (!key.private_key || !key.client_email) throw new Error('Service-account JSON is missing required fields.');
-          console.log('PASS: Dedicated Staging service-account identity verified.');
-          NODE
-
-      - name: Deploy only the Trial Callable to Staging
-        env:
-          FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT }}
-        run: |
-          set -euo pipefail
-          CREDENTIALS_FILE="$RUNNER_TEMP/firebase-staging-functions-service-account.json"
-          printf '%s' "$FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT" > "$CREDENTIALS_FILE"
-          chmod 600 "$CREDENTIALS_FILE"
-          trap 'rm -f "$CREDENTIALS_FILE"' EXIT
-          export GOOGLE_APPLICATION_CREDENTIALS="$CREDENTIALS_FILE"
-          npx --yes firebase-tools@latest deploy --only functions:initializeTenantTrialLicense --config firebase.functions.staging.json --project akt-firebase-pos-staging --non-interactive
