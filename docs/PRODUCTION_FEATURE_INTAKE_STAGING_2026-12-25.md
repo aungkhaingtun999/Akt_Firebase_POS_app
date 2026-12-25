@@ -66,3 +66,24 @@ A focused read of the Production `main` and existing Staging Complete Sale branc
 ## Immediate integration gate
 
 Before modifying the checkout service, map every new Production dependency and the exact replay lifecycle. In particular verify that reservation creation, durable queue failure rollback, successful replay release, terminal conflict handling, duplicate idempotency replay, and cache overlay cannot double-deduct or lose stock. Keep all Firestore Rules changes separate until the client-side data contract and emulator authorization tests are ready.
+
+
+## 2026-12-25 — First isolated code port (core modules only)
+
+Ported from Production `main` into this Staging integration branch:
+- `src/lib/offlineStockCache.ts`
+- `src/lib/syncConflicts.ts`
+- `SyncConflictStatus`, `SyncConflictResolution`, `SyncConflictItem`, and `SyncConflict` types in `src/types/erp.ts`
+- `tests/offline-stock-and-conflicts.test.ts`
+
+This is deliberately a core-only port. It is not yet wired into checkout replay, the App stock overlay/subscriptions, or the Sales conflict panel. No checkout behavior has been changed by this step.
+
+### Compatibility findings / required follow-up
+- Production's offline reservation path reserves stock before enqueue and releases it on enqueue failure; it overlays reservations on stock snapshots.
+- Production's replay handler differentiates transient/permission failures from deterministic stock/data conflicts, creates a conflict record for deterministic failures, and releases reservations only after confirmed commit or conflict recording.
+- Staging's current checkout/replay contract is different: it uses the internal `__replayAttempt` flag and currently has no reservation release/conflict classification path. Production's `replayMode` handler must not be copied verbatim.
+- Production's `App.tsx` and `SalesView.tsx` wiring depends on additional props/components and cloud conflict subscription logic. Those are not ported in this step.
+- The Production tests were copied as regression candidates, but they have not yet been executed against this branch. GitHub Actions did not return a push workflow run for the current branch head when checked; therefore no test/build pass is claimed.
+
+### Safety gate
+Do not treat this commit as a complete feature or deployable checkout change. Next code step must adapt Staging's own `completeSale` and queue semantics (not replace them), add tests for reservation rollback, duplicate idempotency, tenant isolation, replay success, transient/permission retry, and deterministic conflict release, then require CI and emulator regression before any Staging deployment. Production remains read-only.
