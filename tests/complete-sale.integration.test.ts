@@ -1,10 +1,12 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { initializeApp } from 'firebase/app';
 import {
   connectAuthEmulator,
   createUserWithEmailAndPassword,
   deleteUser,
+  getAuth,
   reload,
   signOut,
 } from 'firebase/auth';
@@ -14,13 +16,16 @@ import {
   doc,
   getDoc,
   getDocs,
+  initializeFirestore,
+  memoryLocalCache,
+  setDoc,
   Timestamp,
   type Firestore,
 } from 'firebase/firestore';
 import { initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
 import firebaseConfig from '../firebase-applet-config.json';
-import { auth, db } from '../src/lib/firebase';
-import { completeSale, type CompleteSaleParams } from '../src/services/erpService';
+import type { CompleteSaleParams } from '../src/services/erpService';
+import type { Sale } from '../src/types/erp';
 import type { Customer, FifoLot, Product, Warehouse } from '../src/types/erp';
 
 const PROJECT_ID = 'gen-lang-client-0297552690';
@@ -31,6 +36,9 @@ const AUTH_URL = 'http://127.0.0.1:9099';
 const OWNER_EMAIL = 'complete-sale-emulator-owner@example.com';
 const OWNER_PASSWORD = 'EmulatorOnly-Checkout-2026!';
 let testEnv: RulesTestEnvironment;
+let auth: ReturnType<typeof getAuth>;
+let db: Firestore;
+let runCompleteSale: (params: CompleteSaleParams) => Promise<Sale>;
 
 type LotSeed = Pick<FifoLot, 'id' | 'unitCost' | 'qtyInitial' | 'qtyRemaining' | 'receivedAtMs'> &
   Partial<Pick<FifoLot, 'expiryDate'>>;
@@ -44,8 +52,12 @@ interface Scenario {
 }
 
 before(async () => {
-  // These are the app's real singleton instances imported by production completeSale().
-  // They are pointed only at local emulators; no production endpoint is used.
+  // Initialize the same default Firebase app and named database used by the production module.
+  // Connect both SDK clients to emulators BEFORE importing erpService.ts, whose module setup
+  // registers Firestore listeners and must never initialize a production network connection.
+  const app = initializeApp(firebaseConfig);
+  db = initializeFirestore(app, { localCache: memoryLocalCache() }, DATABASE_ID);
+  auth = getAuth(app);
   connectFirestoreEmulator(db, FIRESTORE_HOST, FIRESTORE_PORT);
   connectAuthEmulator(auth, AUTH_URL, { disableWarnings: true });
 
@@ -57,6 +69,12 @@ before(async () => {
       rules: fs.readFileSync('firestore.rules', 'utf8'),
     },
   });
+
+  const serviceFirebase = await import('../src/lib/firebase');
+  assert.equal(serviceFirebase.db, db, 'Test must exercise the exact Firestore singleton used by production code.');
+  assert.equal(serviceFirebase.auth, auth, 'Test must exercise the exact Auth singleton used by production code.');
+  const service = await import('../src/services/erpService');
+  runCompleteSale = service.completeSale;
 
   const credential = await createUserWithEmailAndPassword(auth, OWNER_EMAIL, OWNER_PASSWORD);
   const idToken = await credential.user.getIdToken();
@@ -77,7 +95,7 @@ before(async () => {
 
 after(async () => {
   if (testEnv) await testEnv.cleanup();
-  if (auth.currentUser) {
+  if (auth?.currentUser) {
     await deleteUser(auth.currentUser).catch(() => undefined);
     await signOut(auth).catch(() => undefined);
   }
@@ -156,13 +174,9 @@ async function seedScenario(
           createdAt: now,
           updatedAt: now,
         };
-        await (await import('firebase/firestore')).setDoc(
-          doc(adminDb, 'tenantLicenses', storeId),
-          license,
-        );
+        await setDoc(doc(adminDb, 'tenantLicenses', storeId), license);
       })(),
       (async () => {
-        const { setDoc } = await import('firebase/firestore');
         await setDoc(doc(adminDb, 'stores', storeId), {
           ownerId: storeId,
           name: `Emulator ${storeId}`,
@@ -252,7 +266,7 @@ async function readState(storeId: string) {
   });
 }
 
-test('production completeSale() commits one FIFO sale with matching payment, stock, COGS, customer, movement and audit', async () => {
+test('production runCompleteSale() commits one FIFO sale with matching payment, stock, COGS, customer, movement and audit', async () => {
   const now = Date.now();
   const scenario = await seedScenario('cs_fifo_happy', [
     { id: 'lot_old', unitCost: 10, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: now - 2000 },
