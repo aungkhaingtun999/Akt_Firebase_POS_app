@@ -982,7 +982,11 @@ export function PosView({
       setPaymentMethod('cash');
       // ALWAYS reset to Retail mode after every completed checkout
       resetToRetailMode();
-      setNotice('Sale completed. POS automatically reset to RETAIL mode.');
+      setNotice(
+        sale.syncStatus === 'queued_offline'
+          ? 'Sale saved on this device and waiting for internet sync. It is not yet confirmed on the server.'
+          : 'Sale completed. POS automatically reset to RETAIL mode.',
+      );
       onSaleCompleted(sale);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Checkout failed.');

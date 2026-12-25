@@ -4,6 +4,7 @@ import {
   retryWithBackoff,
   runtimeMonitor,
 } from './resilience';
+import { syncManager } from './syncManager';
 
 const STORAGE_KEY = 'akt_ass_durable_offline_queue_v1';
 const MAX_QUEUE_SIZE = 200;
@@ -26,10 +27,11 @@ export interface DurableQueuedOp {
 
 export type QueueReplayHandler = (op: DurableQueuedOp) => Promise<void>;
 
-class DurableOfflineQueue {
+export class DurableOfflineQueue {
   private items: DurableQueuedOp[] = [];
   private handlers = new Map<string, QueueReplayHandler>();
   private replaying = false;
+  private retryTimer: number | null = null;
   private listeners = new Set<() => void>();
 
   constructor() {
@@ -57,11 +59,25 @@ class DurableOfflineQueue {
     }
   }
 
-  private save(): void {
+  private persistOrThrow(): void {
+    if (typeof localStorage === 'undefined') {
+      throw new Error('Offline sale cannot be safely queued: local storage is unavailable. Reconnect before retrying checkout.');
+    }
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(this.items.slice(0, MAX_QUEUE_SIZE)));
-    } catch {
-      // ignore storage quota errors gracefully
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Storage write failed';
+      throw new Error(`Offline sale cannot be safely queued: ${detail}. Free device storage or reconnect before retrying checkout.`);
+    }
+  }
+
+  private save(): void {
+    try {
+      this.persistOrThrow();
+    } catch (error) {
+      // A failed background status update must not crash sync. The original
+      // pending record remains durable; enqueue() itself uses persistOrThrow().
+      console.error('Offline queue state could not be persisted:', error);
     }
   }
 
@@ -77,6 +93,17 @@ class DurableOfflineQueue {
 
   registerHandler(kind: string, handler: QueueReplayHandler): void {
     this.handlers.set(kind, handler);
+    // A queue may have been restored from storage while the browser was
+    // already online, so do not rely only on a future "online" event.
+    if (syncManager.isEffectivelyOnline()) void this.flush();
+  }
+
+  private scheduleRetry(delayMs: number): void {
+    if (typeof window === 'undefined' || this.retryTimer) return;
+    this.retryTimer = window.setTimeout(() => {
+      this.retryTimer = null;
+      void this.flush();
+    }, Math.max(250, delayMs));
   }
 
   /**
@@ -94,12 +121,17 @@ class DurableOfflineQueue {
       runtimeMonitor.recordIdempotencyHit();
       return { enqueued: false, duplicate: true, size: this.items.length };
     }
+    // Keep a full rollback snapshot: enqueue may evict a dead-letter item
+    // to make room, but if persistence fails neither record may be lost.
+    const previousItems = this.items;
+    this.items = [...previousItems];
     if (this.items.length >= MAX_QUEUE_SIZE) {
       // Drop oldest dead-letter item first to keep live sales safe
       const dlIdx = this.items.findIndex((i) => i.status === 'dead_letter');
       if (dlIdx >= 0) {
         this.items.splice(dlIdx, 1);
       } else {
+        this.items = previousItems;
         throw new Error('Offline queue is full (200 operations). Please reconnect to sync.');
       }
     }
@@ -114,7 +146,14 @@ class DurableOfflineQueue {
       nextRetryAtMs: Date.now(),
       status: 'pending',
     });
-    this.save();
+    try {
+      // Do not report a queued sale as successful until its replay record is
+      // actually persisted. Roll back the in-memory insertion on storage error.
+      this.persistOrThrow();
+    } catch (error) {
+      this.items = previousItems;
+      throw error;
+    }
     this.emit();
     return { enqueued: true, duplicate: false, size: this.items.length };
   }
@@ -161,7 +200,14 @@ class DurableOfflineQueue {
 
   async flush(): Promise<{ replayed: number; failed: number; remaining: number }> {
     if (this.replaying) return { replayed: 0, failed: 0, remaining: this.items.length };
+    // Never invoke a replay handler while effectively offline: completeSale()
+    // intentionally re-enqueues offline work, which must not be mistaken for
+    // a successful server replay and then removed from this queue.
+    if (!syncManager.isEffectivelyOnline()) {
+      return { replayed: 0, failed: 0, remaining: this.items.length };
+    }
     if (!firestoreCircuitBreaker.canExecute()) {
+      this.scheduleRetry(16000);
       return { replayed: 0, failed: 0, remaining: this.items.length };
     }
     this.replaying = true;
@@ -204,6 +250,18 @@ class DurableOfflineQueue {
       this.emit();
     } finally {
       this.replaying = false;
+      if (syncManager.isEffectivelyOnline()) {
+        if (!firestoreCircuitBreaker.canExecute()) {
+          this.scheduleRetry(16000);
+        } else {
+          const nextDue = this.items
+            .filter((item) => item.status === 'pending')
+            .reduce((next, item) => Math.min(next, item.nextRetryAtMs), Number.POSITIVE_INFINITY);
+          if (Number.isFinite(nextDue)) {
+            this.scheduleRetry(Math.max(250, nextDue - Date.now()));
+          }
+        }
+      }
     }
     return { replayed, failed, remaining: this.items.length };
   }
