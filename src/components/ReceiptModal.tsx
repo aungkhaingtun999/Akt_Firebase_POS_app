@@ -71,6 +71,14 @@ export function ReceiptModal({ sale, store, onClose }: ReceiptModalProps) {
             </div>
 
             <div className="py-2.5 border-b border-dashed border-slate-300 space-y-0.5 text-[10px]">
+              {sale.syncStatus === 'queued_offline' && (
+                <div className="mb-2 border-2 border-amber-500 bg-amber-50 px-2 py-2 text-center font-sans text-[10px] font-bold uppercase tracking-wide text-amber-900">
+                  Offline — Pending Server Sync
+                  <div className="mt-1 normal-case font-normal tracking-normal">
+                    Saved on this device. Not yet confirmed by the server.
+                  </div>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span className="text-slate-500">Invoice</span>
                 <span className="font-semibold">{sale.invoiceNo}</span>
