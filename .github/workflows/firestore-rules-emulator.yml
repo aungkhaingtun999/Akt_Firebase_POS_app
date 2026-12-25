@@ -41,4 +41,4 @@ jobs:
       - name: Run Firestore Rules Emulator tests
         run: npx firebase emulators:exec --only firestore --project demo-nexora-email-lock --config firebase.rules-test.json "node --test tests/firestore-rules.test.mjs"
       - name: Run production completeSale integration tests against named Firestore database
-        run: npx firebase emulators:exec --only firestore,auth --project gen-lang-client-0297552690 --config firebase.json "npx tsx --test tests/complete-sale.integration.test.ts"
+        run: npx firebase emulators:exec --only firestore,auth --project gen-lang-client-0297552690 --config firebase.json "npx tsx --test tests/complete-sale.integration.test.mjs"
