@@ -154,13 +154,11 @@ test("Platform Admin can approve the Staging 14-day tenant trial with Cloud Sync
   const storeId = "store_lzb8ny_yqg0i2";
   const ownerEmail = "aungkhaingtun.agdb@gmail.com";
   const ownerEmailLockId = ownerEmail.replace(/[^a-z0-9]/g, "_");
-  const now = serverTimestamp();
   const batch = writeBatch(db);
 
   batch.set(doc(db, "tenantLicenses", storeId), {
     storeId,
     ownerEmail,
-    ownerEmailLockId,
     storeName: "Staging Verification Tenant",
     plan: "trial",
     status: "trial",
@@ -171,14 +169,14 @@ test("Platform Admin can approve the Staging 14-day tenant trial with Cloud Sync
     syncEnabled: true,
     contactPhone: "",
     note: "",
-    createdAt: now,
-    updatedAt: now
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
   });
   batch.set(doc(db, "tenantEmails", ownerEmailLockId), {
     storeId,
     ownerEmail,
-    createdAt: now,
-    updatedAt: now
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
   });
 
   await assertSucceeds(batch.commit());
