@@ -127,9 +127,34 @@ test("tenant email locks are immutable and cannot be overwritten", async () => {
   }));
 });
 
-test("Platform Admin can create a valid tenant license without obsolete lock fields", async () => {
+test("Platform Admin can create a valid tenant license without optional lock metadata", async () => {
   const db = adminDb();
   await assertSucceeds(setDoc(doc(db, "tenantLicenses", "shop_one"), license("shop_one")));
+});
+
+test("Platform Admin can atomically create a tenant license with its canonical email lock", async () => {
+  const db = adminDb();
+  const batch = writeBatch(db);
+  batch.set(doc(db, "tenantLicenses", "shop_with_email_lock"), {
+    ...license("shop_with_email_lock"),
+    ownerEmailLockId: "owner_example_com"
+  });
+  batch.set(doc(db, "tenantEmails", "owner_example_com"), {
+    ownerEmail: OWNER_EMAIL,
+    storeId: "shop_with_email_lock",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+
+  await assertSucceeds(batch.commit());
+});
+
+test("Platform Admin cannot attach a tenant license to a mismatched email lock", async () => {
+  const db = adminDb();
+  await assertFails(setDoc(doc(db, "tenantLicenses", "shop_bad_email_lock"), {
+    ...license("shop_bad_email_lock"),
+    ownerEmailLockId: "someone_else_example_com"
+  }));
 });
 
 test("verified store owner can create a Trial license only within configured trial limits", async () => {

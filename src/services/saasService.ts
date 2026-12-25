@@ -212,19 +212,31 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     assertTenantOwnerEmailUnchanged(input.previousOwnerEmail ?? '', normalizedEmail);
   }
 
-  // Check known legacy and canonical licenses before attempting the atomic create.
+  // Verify the canonical lock and existing licenses before attempting the atomic create.
+  if (!input.isEdit) {
+    const ownerEmailLockId = tenantEmailLockId(normalizedEmail);
+    if (!ownerEmailLockId) throw new Error('A valid owner email is required for a tenant lock.');
+    try {
+      const lockSnap = await getDocFromServer(tenantEmailLockRef(normalizedEmail));
+      if (lockSnap.exists()) throw new DuplicateTenantEmailError(normalizedEmail);
+    } catch (error) {
+      if (error instanceof DuplicateTenantEmailError) throw error;
+      handleFirestoreError(error, OperationType.GET, `tenantEmails/${ownerEmailLockId}`);
+    }
+  }
+
   try {
     const dupQuery = query(
       collection(db, 'tenantLicenses'),
       where('ownerEmail', '==', normalizedEmail),
       limit(5),
     );
-    const dupSnap = await getDocs(dupQuery);
+    const dupSnap = await getDocsFromServer(dupQuery);
     const conflicting = dupSnap.docs.find((d) => d.id !== cleanStoreId);
     if (conflicting) throw new DuplicateTenantEmailError(normalizedEmail);
   } catch (err) {
     if (err instanceof DuplicateTenantEmailError) throw err;
-    console.warn('Could not verify duplicate tenant email via query:', err);
+    handleFirestoreError(err, OperationType.LIST, 'tenantLicenses');
   }
 
   try {
@@ -277,7 +289,7 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       throw error;
     }
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    if (msg.includes('permission') || msg.includes('already exists')) {
+    if (msg.includes('already exists') || msg.includes('duplicate')) {
       throw new DuplicateTenantEmailError(normalizedEmail);
     }
     handleFirestoreError(
