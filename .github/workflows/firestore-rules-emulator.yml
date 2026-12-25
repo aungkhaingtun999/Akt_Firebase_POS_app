@@ -6,10 +6,12 @@ on:
       - main
       - fix/firestore-rules-deduplicate-email-lock-20261219
       - fix/complete-sale-rules-expression-budget-20261225
+      - staging/firebase-isolation-20261225
   push:
     branches:
       - fix/firestore-rules-deduplicate-email-lock-20261219
       - staging/firebase-isolation-20261225
+      - fix/complete-sale-emulator-project-isolation-20261225
   workflow_dispatch:
 
 permissions:
@@ -48,4 +50,4 @@ jobs:
         run: npx firebase emulators:exec --only firestore --project demo-nexora-email-lock --config firebase.rules-test.json "node --test tests/firestore-rules.test.mjs"
       - name: Run production completeSale integration tests against named Firestore database
         if: always()
-        run: npx firebase emulators:exec --only firestore,auth --project gen-lang-client-0297552690 --config firebase.json "npx tsx --test tests/complete-sale.integration.test.mjs"
+        run: npx firebase emulators:exec --only firestore,auth --project demo-akt-pos-complete-sale --config firebase.rules-test.json "npx tsx --test tests/complete-sale.integration.test.mjs"
