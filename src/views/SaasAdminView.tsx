@@ -477,6 +477,12 @@ export function SaasAdminView({
       await saveTenantLicense({
         isEdit: Boolean(editing),
         previousOwnerEmail: editing?.ownerEmail,
+        approvalRequest: approvingRequest
+          ? {
+              requestId: approvingRequest.id,
+              note: note.trim() || `Assigned ${activePlans[plan].label}`,
+            }
+          : undefined,
         storeId,
         ownerEmail: normalizedEmail,
         storeName,
@@ -490,15 +496,6 @@ export function SaasAdminView({
         contactPhone,
         note,
       });
-      if (approvingRequest) {
-        await updateSignupRequestStatus({
-          requestId: approvingRequest.id,
-          status: 'approved',
-          assignedPlan: plan,
-          assignedStoreId: storeId.trim(),
-          note: note.trim() || `Assigned ${activePlans[plan].label}`,
-        });
-      }
       setFormOpen(false);
       const wasApproving = Boolean(approvingRequest);
       setApprovingRequest(null);
@@ -524,7 +521,8 @@ export function SaasAdminView({
             detail = err.message.slice(0, 180);
           }
         }
-        setErrorMsg(detail ? `Failed to save tenant license: ${detail}` : 'Failed to save tenant license. Check the connection and Firestore permissions.');
+        const action = approvingRequest ? 'approve the sign-up request' : 'save the tenant license';
+        setErrorMsg(detail ? `Failed to ${action}: ${detail}` : `Failed to ${action}. Check the connection and Firestore permissions.`);
       }
     } finally {
       setSaving(false);

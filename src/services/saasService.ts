@@ -188,6 +188,7 @@ export async function fetchTenantLicense(storeId: string): Promise<TenantLicense
 export interface SaveTenantLicenseInput {
   isEdit?: boolean;
   previousOwnerEmail?: string;
+  approvalRequest?: { requestId: string; note: string };
   storeId: string;
   ownerEmail: string;
   storeName: string;
@@ -278,6 +279,18 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
         storeId: cleanStoreId,
         ownerEmail: normalizedEmail,
         createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (input.approvalRequest) {
+      if (input.isEdit) {
+        throw new Error('A sign-up request can only be approved while creating its tenant license.');
+      }
+      batch.update(doc(db, 'signupRequests', input.approvalRequest.requestId), {
+        status: 'approved',
+        assignedPlan: input.plan,
+        assignedStoreId: cleanStoreId,
+        note: input.approvalRequest.note.trim().slice(0, 240),
         updatedAt: serverTimestamp(),
       });
     }
