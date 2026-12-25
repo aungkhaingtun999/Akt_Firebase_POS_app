@@ -288,10 +288,6 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     if (error instanceof Error && error.message.includes('cannot be changed in a normal license edit')) {
       throw error;
     }
-    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    if (msg.includes('already exists') || msg.includes('duplicate')) {
-      throw new DuplicateTenantEmailError(normalizedEmail);
-    }
     handleFirestoreError(
       error,
       input.isEdit ? OperationType.UPDATE : OperationType.CREATE,

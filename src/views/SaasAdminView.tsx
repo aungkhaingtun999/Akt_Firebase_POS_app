@@ -513,7 +513,18 @@ export function SaasAdminView({
       if (err instanceof DuplicateTenantEmailError) {
         setErrorMsg(err.message);
       } else {
-        setErrorMsg('Failed to save tenant license. Verify Store ID format (alphanumeric/underscore/dash).');
+        let detail = '';
+        if (err instanceof Error) {
+          try {
+            const info = JSON.parse(err.message) as { error?: unknown };
+            if (typeof info.error === 'string') {
+              detail = info.error.replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, '[email]').slice(0, 180);
+            }
+          } catch {
+            detail = err.message.slice(0, 180);
+          }
+        }
+        setErrorMsg(detail ? `Failed to save tenant license: ${detail}` : 'Failed to save tenant license. Check the connection and Firestore permissions.');
       }
     } finally {
       setSaving(false);
