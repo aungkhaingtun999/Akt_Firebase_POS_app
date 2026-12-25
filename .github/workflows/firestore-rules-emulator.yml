@@ -5,9 +5,11 @@ on:
     branches:
       - main
       - fix/firestore-rules-deduplicate-email-lock-20261219
+      - fix/complete-sale-rules-expression-budget-20261225
   push:
     branches:
       - fix/firestore-rules-deduplicate-email-lock-20261219
+      - staging/firebase-isolation-20261225
   workflow_dispatch:
 
 permissions:
