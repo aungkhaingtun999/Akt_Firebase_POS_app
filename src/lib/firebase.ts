@@ -22,17 +22,18 @@ import {
 } from 'firebase/firestore';
 import appletConfig from '../../firebase-applet-config.json';
 
-const stagingTarget = import.meta.env.VITE_FIREBASE_TARGET === 'staging';
+const viteEnv = import.meta.env ?? ({} as ImportMetaEnv);
+const stagingTarget = viteEnv.VITE_FIREBASE_TARGET === 'staging';
 const firebaseConfig = stagingTarget
   ? {
-      apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
-      authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
-      projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
-      appId: import.meta.env.VITE_FIREBASE_APP_ID,
-      storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
-      messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+      apiKey: viteEnv.VITE_FIREBASE_API_KEY,
+      authDomain: viteEnv.VITE_FIREBASE_AUTH_DOMAIN,
+      projectId: viteEnv.VITE_FIREBASE_PROJECT_ID,
+      appId: viteEnv.VITE_FIREBASE_APP_ID,
+      storageBucket: viteEnv.VITE_FIREBASE_STORAGE_BUCKET,
+      messagingSenderId: viteEnv.VITE_FIREBASE_MESSAGING_SENDER_ID,
       measurementId: '',
-      firestoreDatabaseId: import.meta.env.VITE_FIRESTORE_DATABASE_ID || '(default)',
+      firestoreDatabaseId: viteEnv.VITE_FIRESTORE_DATABASE_ID || '(default)',
     }
   : appletConfig;
 
