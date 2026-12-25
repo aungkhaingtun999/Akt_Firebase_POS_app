@@ -139,7 +139,7 @@ test('duplicate idempotency key is not inserted twice', () => {
 
 test('transient replay failure stays pending with backoff and can succeed on a later retry', async () => {
   values.clear();
-  await syncManager.setManualOffline(false);
+  await syncManager.setManualOffline(true);
   const queue = new DurableOfflineQueue();
   queue.enqueue(operation('transient-retry-sale'));
   let calls = 0;
@@ -155,6 +155,7 @@ test('transient replay failure stays pending with backoff and can succeed on a l
     }
   });
 
+  await syncManager.setManualOffline(false);
   const firstAttempt = await queue.flush();
   assert.equal(firstAttempt.failed, 1);
   assert.equal(calls, 3, 'transient handler is retried within the bounded attempt policy');
@@ -172,7 +173,7 @@ test('transient replay failure stays pending with backoff and can succeed on a l
 
 test('permanent replay failure becomes dead letter and can be manually retried', async () => {
   values.clear();
-  await syncManager.setManualOffline(false);
+  await syncManager.setManualOffline(true);
   const queue = new DurableOfflineQueue();
   queue.enqueue(operation('dead-letter-sale'));
   let rejectPermanently = true;
@@ -185,6 +186,7 @@ test('permanent replay failure becomes dead letter and can be manually retried',
     }
   });
 
+  await syncManager.setManualOffline(false);
   const failed = await queue.flush();
   assert.equal(failed.failed, 1);
   assert.equal(queue.getStats().deadLetter, 1);
