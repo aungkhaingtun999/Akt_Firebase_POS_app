@@ -57,11 +57,25 @@ class DurableOfflineQueue {
     }
   }
 
-  private save(): void {
+  private persistOrThrow(): void {
+    if (typeof localStorage === 'undefined') {
+      throw new Error('Offline sale cannot be safely queued: local storage is unavailable. Reconnect before retrying checkout.');
+    }
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(this.items.slice(0, MAX_QUEUE_SIZE)));
-    } catch {
-      // ignore storage quota errors gracefully
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Storage write failed';
+      throw new Error(`Offline sale cannot be safely queued: ${detail}. Free device storage or reconnect before retrying checkout.`);
+    }
+  }
+
+  private save(): void {
+    try {
+      this.persistOrThrow();
+    } catch (error) {
+      // A failed background status update must not crash sync. The original
+      // pending record remains durable; enqueue() itself uses persistOrThrow().
+      console.error('Offline queue state could not be persisted:', error);
     }
   }
 
@@ -114,7 +128,14 @@ class DurableOfflineQueue {
       nextRetryAtMs: Date.now(),
       status: 'pending',
     });
-    this.save();
+    try {
+      // Do not report a queued sale as successful until its replay record is
+      // actually persisted. Roll back the in-memory insertion on storage error.
+      this.persistOrThrow();
+    } catch (error) {
+      this.items.pop();
+      throw error;
+    }
     this.emit();
     return { enqueued: true, duplicate: false, size: this.items.length };
   }
