@@ -13,17 +13,12 @@ import {
   signOut,
 } from 'firebase/auth';
 import {
-  collection,
   connectFirestoreEmulator,
-  doc,
-  getDoc,
-  getDocs,
   initializeFirestore,
   memoryLocalCache,
-  setDoc,
-  Timestamp,
 } from 'firebase/firestore';
-import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
+import { initializeApp as initializeAdminApp } from 'firebase-admin/app';
+import { getFirestore as getAdminFirestore, Timestamp } from 'firebase-admin/firestore';
 
 const firebaseConfig = JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8'));
 const PROJECT_ID = 'gen-lang-client-0297552690';
@@ -34,7 +29,8 @@ const AUTH_URL = 'http://127.0.0.1:9099';
 const OWNER_EMAIL = 'complete-sale-emulator-owner@example.com';
 const OWNER_PASSWORD = 'EmulatorOnly-Checkout-2026!';
 
-let testEnv;
+let adminApp;
+let adminDb;
 let auth;
 let db;
 let runCompleteSale;
@@ -61,14 +57,11 @@ before(async () => {
   connectFirestoreEmulator(db, FIRESTORE_HOST, FIRESTORE_PORT);
   connectAuthEmulator(auth, AUTH_URL, { disableWarnings: true });
 
-  testEnv = await initializeTestEnvironment({
-    projectId: PROJECT_ID,
-    firestore: {
-      host: FIRESTORE_HOST,
-      port: FIRESTORE_PORT,
-      rules: fs.readFileSync('firestore.rules', 'utf8'),
-    },
-  });
+  // Use Admin SDK only for fixture setup/readback in the exact named emulator DB.
+  // RulesTestContext.firestore() takes Firestore settings, not a database ID.
+  // Production completeSale() still runs through the authenticated client SDK and Rules.
+  adminApp = initializeAdminApp({ projectId: PROJECT_ID }, `complete-sale-test-${process.pid}`);
+  adminDb = getAdminFirestore(adminApp, DATABASE_ID);
 
   const serviceFirebase = await import('../src/lib/firebase.ts');
   assert.equal(serviceFirebase.db, db, 'Test must exercise the exact Firestore singleton used by production code.');
@@ -97,11 +90,11 @@ before(async () => {
 });
 
 after(async () => {
-  if (testEnv) await testEnv.cleanup();
   if (auth?.currentUser) {
     await deleteUser(auth.currentUser).catch(() => undefined);
     await signOut(auth).catch(() => undefined);
   }
+  if (adminApp) await adminApp.delete();
 });
 
 async function seedScenario(storeId, lotSeeds, options = {}) {
@@ -154,58 +147,24 @@ async function seedScenario(storeId, lotSeeds, options = {}) {
     version: 1,
   }));
 
-  await testEnv.withSecurityRulesDisabled(async (context) => {
-    const adminDb = context.firestore(DATABASE_ID);
-    const license = {
-      storeId,
-      ownerEmail: OWNER_EMAIL,
-      storeName: `Emulator ${storeId}`,
-      plan: 'starter',
-      status: 'active',
-      monthlyFee: 0,
-      maxProducts: 1000,
-      maxUsers: 5,
-      expiresAtMs: Date.now() + 86400000,
-      syncEnabled: true,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await Promise.all([
-      setDoc(doc(adminDb, 'tenantLicenses', storeId), license),
-      setDoc(doc(adminDb, 'stores', storeId), {
-        ownerId: storeId,
-        name: `Emulator ${storeId}`,
-        currency: 'MMK',
-        taxRate: 0,
-        lowStockThreshold: 0,
-        sampleSeeded: false,
-        createdAt: now,
-        updatedAt: now,
-      }),
-      setDoc(doc(adminDb, 'stores', storeId, 'warehouses', warehouse.id), {
-        ...warehouse,
-        createdAt: now,
-        updatedAt: now,
-      }),
-      setDoc(doc(adminDb, 'stores', storeId, 'products', product.id), {
-        ...product,
-        createdAt: now,
-        updatedAt: now,
-      }),
-      setDoc(doc(adminDb, 'stores', storeId, 'customers', customer.id), {
-        ...customer,
-        createdAt: now,
-        updatedAt: now,
-      }),
-      ...lots.map((lot) =>
-        setDoc(doc(adminDb, 'stores', storeId, 'fifoLots', lot.id), {
-          ...lot,
-          createdAt: now,
-          updatedAt: now,
-        }),
-      ),
-    ]);
-  });
+  const license = {
+    storeId, ownerEmail: OWNER_EMAIL, storeName: `Emulator ${storeId}`,
+    plan: 'starter', status: 'active', monthlyFee: 0, maxProducts: 1000,
+    maxUsers: 5, expiresAtMs: Date.now() + 86400000, syncEnabled: true,
+    createdAt: now, updatedAt: now,
+  };
+  await Promise.all([
+    adminDb.doc(`tenantLicenses/${storeId}`).set(license),
+    adminDb.doc(`stores/${storeId}`).set({
+      ownerId: storeId, name: `Emulator ${storeId}`, currency: 'MMK',
+      taxRate: 0, lowStockThreshold: 0, sampleSeeded: false,
+      createdAt: now, updatedAt: now,
+    }),
+    adminDb.doc(`stores/${storeId}/warehouses/${warehouse.id}`).set({...warehouse, createdAt: now, updatedAt: now}),
+    adminDb.doc(`stores/${storeId}/products/${product.id}`).set({...product, createdAt: now, updatedAt: now}),
+    adminDb.doc(`stores/${storeId}/customers/${customer.id}`).set({...customer, createdAt: now, updatedAt: now}),
+    ...lots.map((lot) => adminDb.doc(`stores/${storeId}/fifoLots/${lot.id}`).set({...lot, createdAt: now, updatedAt: now})),
+  ]);
 
   return { storeId, warehouse, product, customer, lots };
 }
@@ -228,29 +187,22 @@ function checkoutParams(scenario, options) {
 }
 
 async function readState(storeId) {
-  let state;
-  await testEnv.withSecurityRulesDisabled(async (context) => {
-    const adminDb = context.firestore(DATABASE_ID);
-    const root = `stores/${storeId}`;
-    const [productSnap, customerSnap, lotSnaps, sales, movements, audits] = await Promise.all([
-      getDoc(doc(adminDb, root, 'products', 'tea_001')),
-      getDoc(doc(adminDb, root, 'customers', 'customer_001')),
-      getDocs(collection(adminDb, root, 'fifoLots')),
-      getDocs(collection(adminDb, root, 'sales')),
-      getDocs(collection(adminDb, root, 'inventoryMovements')),
-      getDocs(collection(adminDb, root, 'auditLogs')),
-    ]);
-    state = {
-      product: productSnap.data(),
-      customer: customerSnap.data(),
-      lots: lotSnaps.docs.map((snapshot) => ({ id: snapshot.id, ...snapshot.data() })),
-      sales: sales.docs.map((snapshot) => ({ id: snapshot.id, ...snapshot.data() })),
-      movements: movements.docs.map((snapshot) => snapshot.data()),
-      audits: audits.docs.map((snapshot) => snapshot.data()),
-    };
-  });
-  assert.ok(state, 'Admin read helper must capture state from the rules-disabled callback.');
-  return state;
+  const root = `stores/${storeId}`;
+  const [productSnap, customerSnap, lotSnaps, sales, movements, audits] = await Promise.all([
+    adminDb.doc(`${root}/products/tea_001`).get(),
+    adminDb.doc(`${root}/customers/customer_001`).get(),
+    adminDb.collection(`${root}/fifoLots`).get(),
+    adminDb.collection(`${root}/sales`).get(),
+    adminDb.collection(`${root}/inventoryMovements`).get(),
+    adminDb.collection(`${root}/auditLogs`).get(),
+  ]);
+  return {
+    product: productSnap.data(), customer: customerSnap.data(),
+    lots: lotSnaps.docs.map((snapshot) => ({ id: snapshot.id, ...snapshot.data() })),
+    sales: sales.docs.map((snapshot) => ({ id: snapshot.id, ...snapshot.data() })),
+    movements: movements.docs.map((snapshot) => snapshot.data()),
+    audits: audits.docs.map((snapshot) => snapshot.data()),
+  };
 }
 
 test('production completeSale() commits one FIFO sale with matching payment, stock, COGS, customer, movement and audit', async () => {
