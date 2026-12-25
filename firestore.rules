@@ -1061,7 +1061,8 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(productId)
-          // Reject cashier stock increases before evaluating the expensive tenant-sync and version predicates.
+          // Reject cross-tenant products and cashier stock increases before expensive predicates.
+          && existing().ownerId == storeId
           && (canManageStock(storeId) || (canSell(storeId) && incoming().stock <= existing().stock))
           && isTenantSyncAuthorized(storeId)
           && isValidVersionBump()
@@ -1071,7 +1072,7 @@ service cloud.firestore {
           && (
             // Fast path for atomic POS stock deductions: keep the common checkout predicate
             // ahead of full product validation to avoid Firestore's 1,000-expression cap.
-            (existing().ownerId == storeId && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000)
+            (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000)
             || (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000 && incoming().lastCost is number && incoming().lastCost >= 0 && incoming().lastCost <= 1000000000)
             || (canManageStock(storeId) && isValidProduct(incoming(), storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt']))
           );
