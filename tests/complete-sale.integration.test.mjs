@@ -20,11 +20,17 @@ import {
 import { initializeApp as initializeAdminApp } from 'firebase-admin/app';
 import { getFirestore as getAdminFirestore, Timestamp } from 'firebase-admin/firestore';
 
-const firebaseConfig = JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8'));
-const PROJECT_ID = 'gen-lang-client-0297552690';
-const DATABASE_ID = 'ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa';
+const PROJECT_ID = 'demo-akt-pos-complete-sale';
+const DATABASE_ID = '(default)';
+// Override only this isolated Node test process; firebase.ts reads the same
+// explicit emulator project ID before its default app is initialized.
+process.env.AKT_FIREBASE_EMULATOR_PROJECT_ID = PROJECT_ID;
+const firebaseConfig = {
+  ...JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8')),
+  projectId: PROJECT_ID,
+};
 const FIRESTORE_HOST = '127.0.0.1';
-const FIRESTORE_PORT = 8080;
+const FIRESTORE_PORT = 8085;
 const AUTH_URL = 'http://127.0.0.1:9099';
 const OWNER_EMAIL = 'complete-sale-emulator-owner@example.com';
 const OWNER_PASSWORD = 'EmulatorOnly-Checkout-2026!';
