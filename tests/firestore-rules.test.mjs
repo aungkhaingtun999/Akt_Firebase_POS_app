@@ -149,6 +149,41 @@ test("Platform Admin can atomically create a tenant license with its canonical e
   await assertSucceeds(batch.commit());
 });
 
+test("Platform Admin can approve the Staging 14-day tenant trial with Cloud Sync", async () => {
+  const db = adminDb();
+  const storeId = "store_lzb8ny_yqg0i2";
+  const ownerEmail = "aungkhaingtun.agdb@gmail.com";
+  const ownerEmailLockId = ownerEmail.replace(/[^a-z0-9]/g, "_");
+  const now = serverTimestamp();
+  const batch = writeBatch(db);
+
+  batch.set(doc(db, "tenantLicenses", storeId), {
+    storeId,
+    ownerEmail,
+    ownerEmailLockId,
+    storeName: "Staging Verification Tenant",
+    plan: "trial",
+    status: "trial",
+    monthlyFee: 0,
+    maxProducts: 200,
+    maxUsers: 3,
+    expiresAtMs: Date.now() + 14 * 86400000,
+    syncEnabled: true,
+    contactPhone: "",
+    note: "",
+    createdAt: now,
+    updatedAt: now
+  });
+  batch.set(doc(db, "tenantEmails", ownerEmailLockId), {
+    storeId,
+    ownerEmail,
+    createdAt: now,
+    updatedAt: now
+  });
+
+  await assertSucceeds(batch.commit());
+});
+
 test("Platform Admin cannot attach a tenant license to a mismatched email lock", async () => {
   const db = adminDb();
   await assertFails(setDoc(doc(db, "tenantLicenses", "shop_bad_email_lock"), {
