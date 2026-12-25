@@ -31,6 +31,21 @@ let db;
 let runCompleteSale;
 
 before(async () => {
+  // Provide browser-like durable storage for the queue's eager online-handler
+  // registration during this Node integration test. This is test-only memory
+  // storage; no sale fixture or queue data can reach a real browser profile.
+  if (typeof globalThis.localStorage === 'undefined') {
+    const values = new Map();
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (key) => values.has(String(key)) ? values.get(String(key)) : null,
+        setItem: (key, value) => values.set(String(key), String(value)),
+        removeItem: (key) => values.delete(String(key)),
+        clear: () => values.clear(),
+      },
+    });
+  }
   // Node 24 exposes navigator but does not provide browser connectivity state.
   // Mark this isolated emulator process online BEFORE importing SyncManager,
   // otherwise production completeSale() correctly selects its offline queue path.
