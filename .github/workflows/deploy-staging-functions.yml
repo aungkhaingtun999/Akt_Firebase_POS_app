@@ -1,0 +1,93 @@
+name: Deploy Trial Callable to Firebase Staging
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fix/complete-sale-emulator-project-isolation-20261225
+    paths:
+      - "functions/**"
+      - "firebase.functions.staging.json"
+      - ".github/workflows/deploy-staging-functions.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: akt-firebase-pos-staging-functions
+  cancel-in-progress: false
+
+jobs:
+  validate-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Functions dependencies
+        working-directory: functions
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck Functions
+        working-directory: functions
+        run: npm run typecheck
+
+      - name: Build Functions
+        working-directory: functions
+        run: npm run build
+
+      - name: Verify isolated Staging Functions target
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const config = JSON.parse(fs.readFileSync('firebase.functions.staging.json', 'utf8'));
+          if (config.hosting || config.firestore || config.database || config.storage) {
+            throw new Error('Refusing config containing non-Functions Firebase resources.');
+          }
+          if (!Array.isArray(config.functions) || config.functions.length !== 1) {
+            throw new Error('Expected exactly one Functions codebase.');
+          }
+          if (config.functions[0].source !== 'functions') {
+            throw new Error('Unexpected Functions source directory.');
+          }
+          if (!fs.existsSync('functions/lib/index.js')) {
+            throw new Error('Compiled Functions entry point is missing.');
+          }
+          console.log('PASS: Functions-only Firebase config and compiled entry point verified.');
+          NODE
+
+      - name: Validate dedicated Staging Functions service account
+        env:
+          FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT }}
+        run: |
+          node --input-type=module <<'NODE'
+          const raw = process.env.FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT;
+          if (!raw) throw new Error('Missing FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT repository secret.');
+          let key;
+          try { key = JSON.parse(raw); } catch { throw new Error('Staging Functions service-account secret is not valid JSON.'); }
+          if (key.project_id !== 'akt-firebase-pos-staging') {
+            throw new Error('Refusing deployment: service-account project_id is not akt-firebase-pos-staging.');
+          }
+          if (!key.client_email?.endsWith('@akt-firebase-pos-staging.iam.gserviceaccount.com')) {
+            throw new Error('Refusing deployment: service account email is not from the Staging project.');
+          }
+          if (!key.private_key || !key.client_email) throw new Error('Service-account JSON is missing required fields.');
+          console.log('PASS: Dedicated Staging service-account identity verified.');
+          NODE
+
+      - name: Deploy only the Trial Callable to Staging
+        env:
+          FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          CREDENTIALS_FILE="$RUNNER_TEMP/firebase-staging-functions-service-account.json"
+          printf '%s' "$FIREBASE_STAGING_FUNCTIONS_SERVICE_ACCOUNT" > "$CREDENTIALS_FILE"
+          chmod 600 "$CREDENTIALS_FILE"
+          trap 'rm -f "$CREDENTIALS_FILE"' EXIT
+          export GOOGLE_APPLICATION_CREDENTIALS="$CREDENTIALS_FILE"
+          npx --yes firebase-tools@latest deploy --only functions:initializeTenantTrialLicense --config firebase.functions.staging.json --project akt-firebase-pos-staging --non-interactive
