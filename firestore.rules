@@ -247,7 +247,8 @@ service cloud.firestore {
         && data.status in ['trial', 'active', 'suspended', 'expired']
         && data.monthlyFee is number && data.monthlyFee >= 0 && data.monthlyFee <= 100000000
         && data.maxProducts is number && data.maxProducts >= 1 && data.maxProducts <= 1000000
-        && data.maxUsers is number && data.maxUsers >= 1 && data.maxUsers <= 10000        && data.expiresAtMs is number && data.expiresAtMs > 0
+        && data.maxUsers is number && data.maxUsers >= 1 && data.maxUsers <= 10000
+        && data.expiresAtMs is number && data.expiresAtMs > 0
         && (!( 'syncEnabled' in data) || data.syncEnabled is bool)
         && optStr(data, 'contactPhone', 40)
         && optStr(data, 'note', 240)
@@ -496,7 +497,8 @@ service cloud.firestore {
         && (!( 'approvalRequestId' in data) || isValidId(data.approvalRequestId))
         && optStr(data, 'idempotencyKey', 120)
         && optNum(data, 'version')
-        && data.saleDate is string && data.saleDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')        && data.createdAt is timestamp
+        && data.saleDate is string && data.saleDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
@@ -745,7 +747,8 @@ service cloud.firestore {
 
     // Customizable SaaS Pricing Plans (readable by signed-in users, editable ONLY by Platform Admin)
     match /saasPlans/{planId} {
-      allow get, list: if isSignedIn();      allow create, update: if isValidId(planId)
+      allow get, list: if isSignedIn();
+      allow create, update: if isValidId(planId)
         && planId in ['trial', 'starter', 'business', 'enterprise']
         && isPlatformAdmin()
         && isValidSaasPlan(incoming(), planId)
@@ -994,7 +997,8 @@ service cloud.firestore {
         allow delete: if isValidId(memberId)
           && (
             (
-              isStoreOwnerOrAdmin(storeId)              && isTenantSyncAuthorized(storeId)
+              isStoreOwnerOrAdmin(storeId)
+              && isTenantSyncAuthorized(storeId)
               && (existing().role != 'admin' || isStoreWriter(storeId))
             )
             || canPlatformAdminPurgeStore(storeId)
@@ -1245,7 +1249,8 @@ service cloud.firestore {
           && !isPlatformAdmin()
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time;
-        allow update: if false;        allow delete: if isValidId(logId) && canPlatformAdminPurgeStore(storeId);
+        allow update: if false;
+        allow delete: if isValidId(logId) && canPlatformAdminPurgeStore(storeId);
       }
 
       // Pricing Engine Rules
@@ -1494,7 +1499,8 @@ service cloud.firestore {
           && data.shortCode is string && data.shortCode.size() >= 4 && data.shortCode.size() <= 12
           && data.status in ['waiting', 'connected', 'closed']
           && data.expiresAtMs is number && data.expiresAtMs > 0
-          && data.createdAt is timestamp          && data.updatedAt is timestamp;
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
       }
 
       function isValidRemoteScanEvent(data, storeId, sessionId) {
