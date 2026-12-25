@@ -63,15 +63,18 @@ before(async () => {
   runCompleteSale = service.completeSale;
 
   const credential = await createUserWithEmailAndPassword(auth, OWNER_EMAIL, OWNER_PASSWORD);
-  const idToken = await credential.user.getIdToken();
-  const response = await fetch(
-    `${AUTH_URL}/identitytoolkit.googleapis.com/v1/accounts:update?key=${firebaseConfig.apiKey}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken, emailVerified: true, returnSecureToken: true }),
-    },
-  );
+  // Use the Auth Emulator's documented admin endpoint to mark this test-only user verified.
+  // This endpoint is emulator-only and never contacts production Firebase.
+  const response = await fetch(`${AUTH_URL}/emulator/v1/projects/${PROJECT_ID}/accounts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      localId: credential.user.uid,
+      email: OWNER_EMAIL,
+      emailVerified: true,
+      password: OWNER_PASSWORD,
+    }),
+  });
   const responseText = await response.text();
   assert.equal(response.ok, true, `Auth Emulator could not verify the test owner: ${responseText}`);
   await reload(credential.user);
