@@ -364,6 +364,75 @@ test('production completeSale() posts a full-credit sale to customer balance wit
   assert.equal(state.audits.length, 1);
 });
 
+test('production completeSale() calculates change correctly for an over-tendered split payment', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('cs_split_change', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 3, qtyRemaining: 3, receivedAtMs: now - 1000 },
+  ]);
+  await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_split_change_key',
+    qty: 2,
+    paymentMethod: 'split',
+    splitPayments: [
+      { method: 'cash', amount: 120 },
+      { method: 'kbzpay', amount: 100, ref: 'KBZ-TEST-CHANGE' },
+    ],
+  }));
+  const state = await readState(scenario.storeId);
+
+  assert.equal(state.sales.length, 1);
+  assert.equal(state.sales[0].total, 200);
+  assert.equal(state.sales[0].cashReceived, 220);
+  assert.equal(state.sales[0].changeGiven, 20);
+  assert.equal(state.customer.balance, 0);
+  assert.equal(state.customer.totalSpent, 200);
+  assert.equal(state.product.stock, 1);
+  assert.equal(state.movements.length, 1);
+  assert.equal(state.audits.length, 1);
+});
+
+test('production completeSale() rejects underpaid or excessive non-cash split tender without writing any sale data', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('cs_invalid_split', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 3, qtyRemaining: 3, receivedAtMs: now - 1000 },
+  ]);
+
+  await assert.rejects(
+    runCompleteSale(checkoutParams(scenario, {
+      idempotencyKey: 'cs_underpaid_split_key',
+      qty: 2,
+      paymentMethod: 'split',
+      splitPayments: [
+        { method: 'cash', amount: 80 },
+        { method: 'kbzpay', amount: 70 },
+      ],
+    })),
+    /less than grand total/i,
+  );
+
+  await assert.rejects(
+    runCompleteSale(checkoutParams(scenario, {
+      idempotencyKey: 'cs_excess_noncash_split_key',
+      qty: 2,
+      paymentMethod: 'split',
+      splitPayments: [
+        { method: 'kbzpay', amount: 150 },
+        { method: 'credit', amount: 100 },
+      ],
+    })),
+    /non-cash split amounts cannot exceed/i,
+  );
+
+  const state = await readState(scenario.storeId);
+  assert.equal(state.sales.length, 0);
+  assert.equal(state.product.stock, 3);
+  assert.equal(state.lots[0].qtyRemaining, 3);
+  assert.equal(state.customer.balance, 0);
+  assert.equal(state.customer.totalSpent, 0);
+  assert.equal(state.movements.length, 0);
+  assert.equal(state.audits.length, 0);
+});
+
 test('production completeSale() uses FEFO expiry ordering for the actual transaction allocation', async () => {
   const now = Date.now();
   const scenario = await seedScenario('cs_fefo', [
