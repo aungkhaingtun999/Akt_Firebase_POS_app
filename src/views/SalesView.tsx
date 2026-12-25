@@ -89,9 +89,11 @@ export function SalesView({
   const [reason, setReason] = useState('');
   const [processing, setProcessing] = useState(false);
   const [refundError, setRefundError] = useState<string | null>(null);
+  const [hasCachedApproval, setHasCachedApproval] = useState(false);
   const refundLockRef = useRef(false);
   const refundTapGuardRef = useRef(createDoubleTapGuard(400));
   const refundIdempotencyKeyRef = useRef<string | null>(null);
+  const approvedRefundRef = useRef<{ fingerprint: string; comment: string } | null>(null);
 
   const [voidDraft, setVoidDraft] = useState<{ sale: Sale; restock: boolean; reason: string } | null>(null);
   const [voidApprovalTarget, setVoidApprovalTarget] = useState<{
@@ -145,10 +147,31 @@ export function SalesView({
     return refundStateBySaleId.get(liveRefundTarget.id) ?? computeSaleRefundState(liveRefundTarget, refunds);
   }, [liveRefundTarget, refundStateBySaleId, refunds]);
 
+  const formatRefundErrorMessage = (err: unknown): string => {
+    const raw = err instanceof Error ? err.message : String(err ?? 'Refund failed. Please try again.');
+    try {
+      const parsed = JSON.parse(raw) as { error?: string; path?: string };
+      if (parsed && typeof parsed.error === 'string') {
+        return parsed.path ? `${parsed.error} (${parsed.path})` : parsed.error;
+      }
+    } catch {
+      // Plain error message
+    }
+    return raw;
+  };
+
+  const resetApprovedRefund = () => {
+    approvedRefundRef.current = null;
+    setHasCachedApproval(false);
+    refundIdempotencyKeyRef.current = generateIdempotencyKey('ref');
+  };
+
   const closeRefundModal = () => {
     if (refundLockRef.current) return;
     setRefundTarget(null);
     setRefundError(null);
+    approvedRefundRef.current = null;
+    setHasCachedApproval(false);
     refundIdempotencyKeyRef.current = null;
   };
 
@@ -167,6 +190,8 @@ export function SalesView({
       initial[line.productId] = line.remainingQty;
     }
     refundIdempotencyKeyRef.current = generateIdempotencyKey('ref');
+    approvedRefundRef.current = null;
+    setHasCachedApproval(false);
     setRefundQty(initial);
     setRestock(true);
     setReason('');
@@ -200,26 +225,40 @@ export function SalesView({
     }
 
     const totalRefundAmount = refundPlan.totalRefund;
+    const fingerprint = JSON.stringify({
+      saleId: liveRefundTarget.id,
+      items: refundPlan.items.map((i) => [i.productId, i.qty, i.amount]),
+      restock,
+      reason: reason.trim(),
+    });
     refundLockRef.current = true;
     setRefundError(null);
 
     try {
-      const check = await confirmAction({
-        severity: 'critical',
-        title: `Issue Refund: ${liveRefundTarget.invoiceNo}`,
-        description:
-          'Refunding reverses revenue and gross profit permanently and records a refund entry in the immutable audit log.',
-        target: `${liveRefundTarget.invoiceNo} (${refundPlan.items.length} item${refundPlan.items.length === 1 ? '' : 's'})`,
-        action: 'PROCESS_REFUND',
-        entity: 'sale',
-        storeId: store.id,
-        beforeAfter: `refund=${formatMoney(totalRefundAmount, store.currency)}, restock=${restock ? 'yes' : 'no'}, status=${refundPlan.newStatus}`,
-        requireKeyword: 'REFUND',
-        confirmLabel: 'Approve Refund',
-      });
-      if (!check.confirmed) return;
+      let approvalComment: string;
+      if (approvedRefundRef.current && approvedRefundRef.current.fingerprint === fingerprint) {
+        approvalComment = approvedRefundRef.current.comment;
+      } else {
+        const check = await confirmAction({
+          severity: 'critical',
+          title: `Issue Refund: ${liveRefundTarget.invoiceNo}`,
+          description:
+            'Refunding reverses revenue and gross profit permanently and records a refund entry in the immutable audit log.',
+          target: `${liveRefundTarget.invoiceNo} (${refundPlan.items.length} item${refundPlan.items.length === 1 ? '' : 's'})`,
+          action: 'PROCESS_REFUND',
+          entity: 'sale',
+          storeId: store.id,
+          beforeAfter: `refund=${formatMoney(totalRefundAmount, store.currency)}, restock=${restock ? 'yes' : 'no'}, status=${refundPlan.newStatus}`,
+          requireKeyword: 'REFUND',
+          confirmLabel: 'Approve Refund',
+        });
+        if (!check.confirmed) return;
+        approvalComment = check.comment;
+        approvedRefundRef.current = { fingerprint, comment: approvalComment };
+        setHasCachedApproval(true);
+      }
 
-      const finalReason = reason.trim() ? `${reason.trim()} — ${check.comment}` : check.comment;
+      const finalReason = reason.trim() ? `${reason.trim()} — ${approvalComment}` : approvalComment;
       const idempotencyKey = refundIdempotencyKeyRef.current ?? generateIdempotencyKey('ref');
       refundIdempotencyKeyRef.current = idempotencyKey;
 
@@ -235,6 +274,8 @@ export function SalesView({
       });
       setRefundTarget(null);
       setRefundError(null);
+      approvedRefundRef.current = null;
+      setHasCachedApproval(false);
       refundIdempotencyKeyRef.current = null;
       setToast(
         result.alreadyProcessed
@@ -242,7 +283,7 @@ export function SalesView({
           : `Refunded ${formatMoney(result.refundAmount, store.currency)} on ${liveRefundTarget.invoiceNo} (${result.newStatus === 'refunded' ? 'Fully Refunded' : 'Partial Refund'}).`,
       );
     } catch (err) {
-      setRefundError(err instanceof Error ? err.message : 'Refund failed. Please try again.');
+      setRefundError(formatRefundErrorMessage(err));
     } finally {
       setProcessing(false);
       refundLockRef.current = false;
@@ -562,9 +603,9 @@ export function SalesView({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form
             onSubmit={handleRefundSubmit}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-md overflow-hidden"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-md max-h-[90vh] flex flex-col overflow-hidden"
           >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between shrink-0">
               <h3 className="text-sm font-semibold text-slate-900">
                 Refund {liveRefundTarget.invoiceNo}
               </h3>
@@ -577,7 +618,7 @@ export function SalesView({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 space-y-4 text-xs">
+            <div className="p-5 space-y-4 text-xs overflow-y-auto flex-1">
               <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-slate-600">
                 <span>
                   Sale: <strong className="font-mono text-slate-900">{formatMoney(activeRefundState.saleTotal, store.currency)}</strong>
@@ -593,12 +634,6 @@ export function SalesView({
               {!activeRefundState.canRefund && (
                 <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-amber-900">
                   This invoice has already been fully refunded or voided and cannot be refunded again.
-                </div>
-              )}
-
-              {refundError && (
-                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-red-800">
-                  {refundError}
                 </div>
               )}
 
@@ -627,6 +662,7 @@ export function SalesView({
                       value={line.remainingQty <= 0 ? 0 : Math.min(line.remainingQty, refundQty[line.productId] ?? 0)}
                       onChange={(e) => {
                         setRefundError(null);
+                        if (approvedRefundRef.current) resetApprovedRefund();
                         setRefundQty({
                           ...refundQty,
                           [line.productId]: Math.min(
@@ -645,7 +681,11 @@ export function SalesView({
                   type="checkbox"
                   checked={restock}
                   disabled={processing}
-                  onChange={(e) => setRestock(e.target.checked)}
+                  onChange={(e) => {
+                    setRefundError(null);
+                    if (approvedRefundRef.current) resetApprovedRefund();
+                    setRestock(e.target.checked);
+                  }}
                 />
                 <span>Return refunded quantities back into FIFO inventory</span>
               </label>
@@ -656,7 +696,11 @@ export function SalesView({
                 <input
                   value={reason}
                   disabled={processing}
-                  onChange={(e) => setReason(e.target.value)}
+                  onChange={(e) => {
+                    setRefundError(null);
+                    if (approvedRefundRef.current) resetApprovedRefund();
+                    setReason(e.target.value);
+                  }}
                   placeholder="Damaged item, wrong size, customer changed mind..."
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg disabled:opacity-50"
                 />
@@ -675,22 +719,33 @@ export function SalesView({
                 </span>
               </div>
             </div>
-            <div className="px-5 py-3.5 border-t border-slate-200 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={closeRefundModal}
-                disabled={processing}
-                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg disabled:opacity-50 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={processing || !activeRefundState.canRefund || refundTotalPreview <= 0}
-                className="px-4 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg cursor-pointer"
-              >
-                {processing ? 'Processing...' : 'Confirm Refund'}
-              </button>
+            <div className="px-5 py-3.5 border-t border-slate-200 space-y-2">
+              {refundError && (
+                <div className="px-3 py-2 text-[11px] bg-red-50 border border-red-200 rounded-lg text-red-800 break-words">
+                  {refundError}
+                </div>
+              )}
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={closeRefundModal}
+                  disabled={processing}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg disabled:opacity-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={processing || !activeRefundState.canRefund || refundTotalPreview <= 0}
+                  className="px-4 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg cursor-pointer"
+                >
+                  {processing
+                    ? 'Processing...'
+                    : hasCachedApproval
+                      ? 'Retry Refund'
+                      : 'Confirm Refund'}
+                </button>
+              </div>
             </div>
           </form>
         </div>

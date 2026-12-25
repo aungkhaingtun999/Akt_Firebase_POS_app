@@ -242,27 +242,36 @@ export async function logOwnerChange(input: LogOwnerChangeInput): Promise<void> 
   if (input.beforeAfter?.trim()) payload.beforeAfter = input.beforeAfter.trim().slice(0, 300);
   if (auth.currentUser?.email) payload.actorEmail = auth.currentUser.email.slice(0, 120);
 
-  try {
-    await commitOfflineSafe(
+  const tasks: Promise<unknown>[] = [
+    commitOfflineSafe(
       setDoc(doc(collection(db, 'ownerChangeLogs')), payload),
       `Governance log: ${input.action}`,
-    );
-    // Mirror critical actions into store auditLogs when storeId is present
-    if (input.storeId?.trim()) {
-      const storeAudit: Record<string, unknown> = {
-        ownerId: input.storeId.trim(),
-        action: input.action.trim().slice(0, 64),
-        entity: input.entity.trim().slice(0, 64),
-        entityRef: input.target.trim().slice(0, 80),
-        summary: `[${input.severity.toUpperCase()}] ${cleanComment}`.slice(0, 300),
-        createdAt: serverTimestamp(),
-      };
-      if (auth.currentUser?.email) storeAudit.actorEmail = auth.currentUser.email.slice(0, 120);
-      await commitOfflineSafe(
+    ),
+  ];
+  // Mirror critical actions into store auditLogs when storeId is present
+  if (input.storeId?.trim()) {
+    const storeAudit: Record<string, unknown> = {
+      ownerId: input.storeId.trim(),
+      action: input.action.trim().slice(0, 64),
+      entity: input.entity.trim().slice(0, 64),
+      entityRef: input.target.trim().slice(0, 80),
+      summary: `[${input.severity.toUpperCase()}] ${cleanComment}`.slice(0, 300),
+      createdAt: serverTimestamp(),
+    };
+    if (auth.currentUser?.email) storeAudit.actorEmail = auth.currentUser.email.slice(0, 120);
+    tasks.push(
+      commitOfflineSafe(
         setDoc(doc(collection(db, 'stores', input.storeId.trim(), 'auditLogs')), storeAudit),
         `Audit mirror: ${input.action}`,
-      );
-    }
+      ),
+    );
+  }
+
+  try {
+    await Promise.race([
+      Promise.allSettled(tasks),
+      new Promise<void>((resolve) => setTimeout(resolve, 3500)),
+    ]);
   } catch (err) {
     console.warn('Could not write owner change log:', err);
   }

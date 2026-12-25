@@ -400,6 +400,10 @@ export async function approveAndExecuteRequest(params: {
 
   const nowMs = Date.now();
   const noteClean = checkerNote?.trim().slice(0, 400) || '';
+  const priorVoidRefunds =
+    parsed.kind === 'VOID' && parsed.restock
+      ? await loadPriorRefundsForVoid(store.id, parsed.saleId)
+      : [];
 
   try {
     await runTransaction(db, async (tx) => {
@@ -421,7 +425,7 @@ export async function approveAndExecuteRequest(params: {
 
       // 2. Read target docs & run stale-state checks + apply mutation atomically
       if (parsed.kind === 'VOID') {
-        await executeVoidInTx(tx, store.id, parsed, request.id, checker, noteClean, nowMs);
+        await executeVoidInTx(tx, store.id, parsed, request.id, checker, noteClean, nowMs, priorVoidRefunds);
       } else if (parsed.kind === 'STOCK_ADJUSTMENT') {
         await executeStockAdjustInTx(
           tx,
@@ -582,6 +586,19 @@ async function executeBatchImportPayload(
   );
 }
 
+async function loadPriorRefundsForVoid(storeId: string, saleId: string): Promise<Refund[]> {
+  const refQuery = query(subCol(storeId, 'refunds'), where('saleId', '==', saleId));
+  let refSnap;
+  try {
+    refSnap = await getDocsFromServer(refQuery);
+  } catch {
+    refSnap = await getDocs(refQuery);
+  }
+  return refSnap.docs
+    .map((d) => ({ id: d.id, ...(d.data() as Omit<Refund, 'id'>) }))
+    .filter((r) => r.ownerId === storeId && r.saleId === saleId);
+}
+
 async function executeVoidInTx(
   tx: Parameters<Parameters<typeof runTransaction>[1]>[0],
   storeId: string,
@@ -590,6 +607,7 @@ async function executeVoidInTx(
   checker: ApprovalActor,
   checkerNote: string,
   nowMs: number,
+  priorRefunds: Refund[] = [],
 ) {
   const saleRef = doc(subCol(storeId, 'sales'), snap.saleId);
   const saleSnap = await tx.get(saleRef);
@@ -611,21 +629,6 @@ async function executeVoidInTx(
   }
 
   const remaining = Math.max(0, sale.total - sale.refundedAmount);
-
-  // Pre-read prior refunds for this sale so partially refunded items are never double-restocked
-  let priorRefunds: Refund[] = [];
-  if (snap.restock) {
-    const refQuery = query(subCol(storeId, 'refunds'), where('saleId', '==', snap.saleId));
-    let refSnap;
-    try {
-      refSnap = await getDocsFromServer(refQuery);
-    } catch {
-      refSnap = await getDocs(refQuery);
-    }
-    priorRefunds = refSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<Refund, 'id'>) }))
-      .filter((r) => r.ownerId === storeId && r.saleId === snap.saleId);
-  }
 
   const restockLines = snap.restock
     ? computeRemainingRestockLines({ ...sale, id: snap.saleId }, priorRefunds)
@@ -1177,6 +1180,7 @@ export async function executeInlinePinVoid(params: {
   const reqRef = doc(subCol(store.id, 'approvalRequests'));
   const nowMs = Date.now();
   const idempotencyKey = generateApprovalIdempotencyKey('VOID', sale.id);
+  const priorVoidRefunds = restock ? await loadPriorRefundsForVoid(store.id, sale.id) : [];
 
   await runTransaction(db, async (tx) => {
     const snap: VoidPayloadSnapshot = {
@@ -1206,7 +1210,16 @@ export async function executeInlinePinVoid(params: {
       expectedTotal: sale.total,
     };
 
-    await executeVoidInTx(tx, store.id, snap, reqRef.id, checker, checkerNote || reason, nowMs);
+    await executeVoidInTx(
+      tx,
+      store.id,
+      snap,
+      reqRef.id,
+      checker,
+      checkerNote || reason,
+      nowMs,
+      priorVoidRefunds,
+    );
 
     const reqDoc: Record<string, unknown> = {
       ownerId: store.id,
