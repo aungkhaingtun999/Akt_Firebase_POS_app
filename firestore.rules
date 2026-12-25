@@ -758,7 +758,17 @@ service cloud.firestore {
 
     // SaaS Rental Tenant Licenses (Landlord super-admin controls all upgrades/renewals/suspensions)
     match /tenantLicenses/{storeId} {
-      allow get: if isValidId(storeId) && (isPlatformAdmin() || isStoreMember(storeId));
+      // Avoid recursive authorization: isStoreMember() -> isStoreOwner() -> tenantLicenses.
+      // A verified owner may read only the license addressed to their own UID/email;
+      // an active member may read the license for their own tenant.
+      allow get: if isValidId(storeId) && (
+        isPlatformAdmin()
+        || (isVerified() && (
+          request.auth.uid == storeId
+          || (hasAuthEmail() && existing().ownerEmail == authEmailLower())
+        ))
+        || isActiveMember(storeId)
+      );
       allow list: if isPlatformAdmin() || (hasAuthEmail() && existing().ownerEmail == authEmailLower());
       allow create: if isValidId(storeId)
         && isValidTenantLicense(incoming(), storeId)
