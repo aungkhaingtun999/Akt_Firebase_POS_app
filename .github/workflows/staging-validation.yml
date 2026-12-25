@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - staging/firebase-isolation-20261225
+      - fix/complete-sale-emulator-project-isolation-20261225
   pull_request:
     branches:
       - fix/complete-sale-rules-expression-budget-20261225
