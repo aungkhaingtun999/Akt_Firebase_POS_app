@@ -38,7 +38,7 @@ const firebaseConfig = stagingTarget
       firestoreDatabaseId: viteEnv.VITE_FIRESTORE_DATABASE_ID || '(default)',
     }
   : emulatorProjectId
-    ? { ...appletConfig, projectId: emulatorProjectId }
+    ? { ...appletConfig, projectId: emulatorProjectId, firestoreDatabaseId: '(default)' }
     : appletConfig;
 
 if (stagingTarget) {
