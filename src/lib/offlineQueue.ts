@@ -27,7 +27,7 @@ export interface DurableQueuedOp {
 
 export type QueueReplayHandler = (op: DurableQueuedOp) => Promise<void>;
 
-class DurableOfflineQueue {
+export class DurableOfflineQueue {
   private items: DurableQueuedOp[] = [];
   private handlers = new Map<string, QueueReplayHandler>();
   private replaying = false;
