@@ -1893,6 +1893,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     return {
       id: saleDocId,
       ...(fallbackPayload as unknown as Omit<Sale, 'id'>),
+      syncStatus: 'queued_offline',
       createdAt: { seconds: Math.floor(Date.now() / 1000), nanoseconds: 0 },
     };
   };
