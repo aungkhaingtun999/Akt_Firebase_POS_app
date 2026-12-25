@@ -4,7 +4,9 @@ import { HttpsError, onCall } from "firebase-functions/v2/https";
 
 const adminApp = initializeApp();
 // Match the named Firestore database used by the existing browser client.
-const firestore = getFirestore(adminApp, "ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa");
+const firestoreDatabaseId =
+  process.env.FIRESTORE_DATABASE_ID || "ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa";
+const firestore = getFirestore(adminApp, firestoreDatabaseId);
 
 const TRIAL_DAYS = 14;
 const MAX_OWNER_EMAIL_LENGTH = 120;
