@@ -4,6 +4,7 @@ import {
   retryWithBackoff,
   runtimeMonitor,
 } from './resilience';
+import { syncManager } from './syncManager';
 
 const STORAGE_KEY = 'akt_ass_durable_offline_queue_v1';
 const MAX_QUEUE_SIZE = 200;
@@ -30,6 +31,7 @@ class DurableOfflineQueue {
   private items: DurableQueuedOp[] = [];
   private handlers = new Map<string, QueueReplayHandler>();
   private replaying = false;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private listeners = new Set<() => void>();
 
   constructor() {
@@ -91,6 +93,17 @@ class DurableOfflineQueue {
 
   registerHandler(kind: string, handler: QueueReplayHandler): void {
     this.handlers.set(kind, handler);
+    // A queue may have been restored from storage while the browser was
+    // already online, so do not rely only on a future "online" event.
+    if (syncManager.isEffectivelyOnline()) void this.flush();
+  }
+
+  private scheduleRetry(delayMs: number): void {
+    if (typeof window === 'undefined' || this.retryTimer) return;
+    this.retryTimer = window.setTimeout(() => {
+      this.retryTimer = null;
+      void this.flush();
+    }, Math.max(250, delayMs));
   }
 
   /**
@@ -182,7 +195,14 @@ class DurableOfflineQueue {
 
   async flush(): Promise<{ replayed: number; failed: number; remaining: number }> {
     if (this.replaying) return { replayed: 0, failed: 0, remaining: this.items.length };
+    // Never invoke a replay handler while effectively offline: completeSale()
+    // intentionally re-enqueues offline work, which must not be mistaken for
+    // a successful server replay and then removed from this queue.
+    if (!syncManager.isEffectivelyOnline()) {
+      return { replayed: 0, failed: 0, remaining: this.items.length };
+    }
     if (!firestoreCircuitBreaker.canExecute()) {
+      this.scheduleRetry(16000);
       return { replayed: 0, failed: 0, remaining: this.items.length };
     }
     this.replaying = true;
@@ -225,6 +245,18 @@ class DurableOfflineQueue {
       this.emit();
     } finally {
       this.replaying = false;
+      if (syncManager.isEffectivelyOnline()) {
+        if (!firestoreCircuitBreaker.canExecute()) {
+          this.scheduleRetry(16000);
+        } else {
+          const nextDue = this.items
+            .filter((item) => item.status === 'pending')
+            .reduce((next, item) => Math.min(next, item.nextRetryAtMs), Number.POSITIVE_INFINITY);
+          if (Number.isFinite(nextDue)) {
+            this.scheduleRetry(Math.max(250, nextDue - Date.now()));
+          }
+        }
+      }
     }
     return { replayed, failed, remaining: this.items.length };
   }
