@@ -14,6 +14,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   OperationType,
   auth,
@@ -26,6 +27,7 @@ import { offlineQueue } from '../lib/offlineQueue';
 import {
   assertTenantScope,
   checkoutRateLimiter,
+  chunkForBatch,
   extractErrorCode,
   firestoreCircuitBreaker,
   generateIdempotencyKey,
@@ -36,11 +38,16 @@ import {
   validateProductPayload,
   validateSaleRequest,
   writeRateLimiter,
+  type RetryInfo,
 } from '../lib/resilience';
 import { isPlatformAdminEmail } from '../lib/saas';
 import { generateDocCode, todayIsoDate } from '../lib/format';
 import { isValidIsoDateString, normalizeDateInput, sortLotsByMethod } from '../lib/expiry';
-import { buildSaleArtifactsFromLotMap } from '../lib/stock-allocation';
+import {
+  aggregateSaleItemsByProduct,
+  assertValidSaleTotals,
+  buildSaleArtifactsFromLotMap,
+} from '../lib/stock-allocation';
 import type {
   Category,
   Customer,
@@ -1420,6 +1427,10 @@ export interface CompleteSaleParams {
   manualModeOverride?: boolean;
   modeOverrideReason?: string;
   idempotencyKey?: string;
+  onRetry?: (info: RetryInfo) => void;
+  onQueued?: (info: { idempotencyKey: string; invoiceNo: string; total: number; reason: 'offline' | 'transient' }) => void;
+  /** Internal: when true (replaying from offlineQueue), throw on transient outage so the queue keeps the item. */
+  replayMode?: boolean;
 }
 
 function normalizeSaleTotals(params: {
@@ -1603,6 +1614,7 @@ async function diagnoseCheckoutPermission(params: {
 
   // 3. Inspect live tenant license & role
   let licOwner = '';
+  let licTypes = 'none';
   try {
     const licSnap = await getDoc(doc(db, 'tenantLicenses', storeId));
     if (!licSnap.exists()) {
@@ -1613,11 +1625,12 @@ async function diagnoseCheckoutPermission(params: {
       const syncEnabled = ld.syncEnabled;
       const status = String(ld.status ?? 'missing');
       const exp = typeof ld.expiresAtMs === 'number' ? ld.expiresAtMs : 0;
+      licTypes = `st=${typeof ld.status},sy=${typeof ld.syncEnabled}:${String(ld.syncEnabled)},ex=${typeof ld.expiresAtMs},d=${Math.round((exp - Date.now()) / 86400000)}`;
       if (syncEnabled !== true) notes.push(`license.syncEnabled=${String(syncEnabled)}`);
       if (status !== 'trial' && status !== 'active') notes.push(`license.status=${status}`);
       if (exp <= Date.now()) notes.push(`license.expired(${exp})`);
       if (!licOwner) notes.push('license.ownerEmail-missing');
-      else if (email && licOwner !== email && user.uid !== storeId) {
+      else if (email && licOwner.toLowerCase() !== email && user.uid !== storeId) {
         notes.push(`license.ownerEmail=${licOwner}!=${email}`);
       }
       if (licOwner && licOwner !== licOwner.toLowerCase()) {
@@ -1628,7 +1641,7 @@ async function diagnoseCheckoutPermission(params: {
     notes.push(`license.read-err=${extractErrorCode(e)}`);
   }
 
-  if (user.uid !== storeId && email && licOwner !== email) {
+  if (user.uid !== storeId && email && licOwner.toLowerCase() !== email) {
     try {
       const emailKey = email.replace(/[^a-z0-9]/g, '_');
       const mSnap = await getDoc(doc(subCol(storeId, 'members'), emailKey));
@@ -1670,7 +1683,7 @@ async function diagnoseCheckoutPermission(params: {
       if (typeof pd.stock !== 'number' || !Number.isFinite(pd.stock)) {
         notes.push(`prod/${pid}.stock=${typeof pd.stock}`);
       }
-      prodInfo.push(`${pid}(s=${String(pd.stock)},v=${String(pd.version ?? 'none')})`);
+      prodInfo.push(`${pid}(s=${String(pd.stock)},v=${String(pd.version ?? 'none')},c=${cKind})`);
     } catch (e) {
       notes.push(`prod/${pid}.read-err=${extractErrorCode(e)}`);
     }
@@ -1695,15 +1708,20 @@ async function diagnoseCheckoutPermission(params: {
       if (typeof ld.qtyRemaining !== 'number' || typeof ld.qtyInitial !== 'number') {
         notes.push(`lot/${lid}.qty-type-invalid`);
       }
-      lotInfo.push(`${lid}(rem=${String(ld.qtyRemaining)}/${String(ld.qtyInitial)},v=${String(ld.version ?? 'none')})`);
+      lotInfo.push(`${lid}(rem=${String(ld.qtyRemaining)}/${String(ld.qtyInitial)},v=${String(ld.version ?? 'none')},c=${cKind})`);
     } catch (e) {
       notes.push(`lot/${lid}.read-err=${extractErrorCode(e)}`);
     }
   }
 
   if (notes.length === 0) {
+    const host = typeof window !== 'undefined' ? window.location.host : 'node';
+    const dbShort = String(firebaseConfig.firestoreDatabaseId || 'default').slice(-12);
+    const itemsArr = Array.isArray(salePayload?.items) ? (salePayload.items as Record<string, unknown>[]) : [];
+    const item0 = itemsArr[0];
+    const item0Meta = item0 ? `i0=${Object.keys(item0).length}` : 'i0=none';
     const saleSnap = salePayload
-      ? `sale[tot=${String(salePayload.total)},sub=${String(salePayload.subtotal)},disc=${String(salePayload.discountAmount)},tax=${String(salePayload.taxAmount)},cogs=${String(salePayload.totalCogs)},gp=${String(salePayload.grossProfit)},pm=${String(salePayload.paymentMethod)},dt=${String(salePayload.saleDate)},wh=${String(salePayload.warehouseId)},idemLen=${typeof salePayload.idempotencyKey === 'string' ? salePayload.idempotencyKey.length : 0}]`
+      ? `sale[tot=${String(salePayload.total)},sub=${String(salePayload.subtotal)},disc=${String(salePayload.discountAmount)},tax=${String(salePayload.taxAmount)},cogs=${String(salePayload.totalCogs)},gp=${String(salePayload.grossProfit)},pm=${String(salePayload.paymentMethod)},dt=${String(salePayload.saleDate)},wh=${String(salePayload.warehouseId)},idemLen=${typeof salePayload.idempotencyKey === 'string' ? salePayload.idempotencyKey.length : 0},${item0Meta}]`
       : 'sale[none]';
     const mov0 = movementPayloads[0];
     const movSnap = mov0
@@ -1713,7 +1731,7 @@ async function diagnoseCheckoutPermission(params: {
       ? `aud[a=${String(auditPayload.action)},len=${typeof auditPayload.summary === 'string' ? auditPayload.summary.length : 0},keys=${Object.keys(auditPayload).length}]`
       : 'aud[none]';
     notes.push(
-      `all-client-checks-passed(ops=${txOps.length};legacyMov=${triedLegacyMov};licOwner=${licOwner || 'none'};${saleSnap};${movSnap};${audSnap};p=${prodInfo.join(',')};l=${lotInfo.join(',')})`,
+      `all-client-checks-passed(host=${host};db=${dbShort};ops=${txOps.length};legacyCompat=${triedLegacyMov};licOwner=${licOwner || 'none'};lic[${licTypes}];${saleSnap};${movSnap};${audSnap};p=${prodInfo.join(',')};l=${lotInfo.join(',')})`,
     );
   }
   return notes.join('; ');
@@ -1739,10 +1757,10 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     manualModeOverride,
     modeOverrideReason,
     idempotencyKey,
+    onRetry,
+    onQueued,
+    replayMode = false,
   } = params;
-
-  const nextDocVersion = (raw: unknown): number =>
-    typeof raw === 'number' && Number.isFinite(raw) ? raw + 1 : 1;
 
   const startMs = Date.now();
   assertTenantScope(storeId);
@@ -1861,21 +1879,29 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     return payload;
   };
 
-  const enqueueGracefulOfflineSale = async (): Promise<Sale> => {
+  const enqueueGracefulOfflineSale = async (reason: 'offline' | 'transient'): Promise<Sale> => {
     const fallbackPayload = buildOptimisticSalePayload(
       previewAlloc.saleItems,
       previewAlloc.subtotal,
       previewTotals,
     );
+    // Strip non-serializable callbacks before persisting to localStorage offline queue
+    const { onRetry: _onRetry, onQueued: _onQueued, replayMode: _replayMode, ...serializableParams } = params;
     offlineQueue.enqueue({
       idempotencyKey: effectiveKey,
       storeId,
       kind: 'pos_sale',
       label: `Sale ${invoiceNo} (${previewTotals.total})`,
       payload: {
-        ...params,
+        ...serializableParams,
         idempotencyKey: effectiveKey,
       } as unknown as Record<string, unknown>,
+    });
+    onQueued?.({
+      idempotencyKey: effectiveKey,
+      invoiceNo,
+      total: previewTotals.total,
+      reason,
     });
     runtimeMonitor.recordOp({
       op: 'sale_queued_offline',
@@ -1891,7 +1917,12 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 
   // Graceful degradation when offline or circuit breaker is open
   if (!syncManager.isEffectivelyOnline() || !firestoreCircuitBreaker.canExecute()) {
-    return enqueueGracefulOfflineSale();
+    if (replayMode) {
+      const offlineErr = new Error('Still offline or cloud unavailable; keeping sale in queue.') as Error & { code: string };
+      offlineErr.code = 'unavailable';
+      throw offlineErr;
+    }
+    return enqueueGracefulOfflineSale('offline');
   }
 
   // Use fresh product/warehouse-scoped lot queries inside the transaction.
@@ -1916,9 +1947,10 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     }
   }
 
-  const runCheckoutAttempt = (includeExtendedMovementMeta: boolean) =>
+  const runCheckoutAttempt = (opts: { includeExtendedMovementMeta: boolean; legacyVersionCompat: boolean }) =>
     retryWithBackoff(
       async () => {
+        const { includeExtendedMovementMeta, legacyVersionCompat } = opts;
         // Fetch current lot IDs per product before opening the transaction because
         // the Firestore Web JS SDK's tx.get() only accepts DocumentReference objects.
         const lotIdsByProduct = new Map<string, string[]>();
@@ -1928,19 +1960,29 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             failingOp = OperationType.LIST;
             const ids = new Set<string>();
             for (const lot of fifoLots) {
-              if (lot.ownerId === storeId && lot.productId === pid && lot.id) {
+              if (lot.ownerId === storeId && lot.productId === pid && lot.id && Number(lot.qtyRemaining) > 0) {
                 ids.add(lot.id);
               }
             }
             const lotQuery = query(subCol(storeId, 'fifoLots'), where('productId', '==', pid));
             try {
               const snap = await getDocsFromServer(lotQuery);
-              for (const d of snap.docs) ids.add(d.id);
+              const skipDepleted = snap.docs.length > 25;
+              for (const d of snap.docs) {
+                if (!skipDepleted || Number(d.data().qtyRemaining) > 0) {
+                  ids.add(d.id);
+                }
+              }
             } catch (err) {
               const code = extractErrorCode(err);
               if (code === 'permission-denied' || code === 'unauthenticated') throw err;
               const snap = await getDocs(lotQuery);
-              for (const d of snap.docs) ids.add(d.id);
+              const skipDepleted = snap.docs.length > 25;
+              for (const d of snap.docs) {
+                if (!skipDepleted || Number(d.data().qtyRemaining) > 0) {
+                  ids.add(d.id);
+                }
+              }
             }
             lotIdsByProduct.set(pid, Array.from(ids));
           }),
@@ -2142,21 +2184,41 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             customer,
           });
 
+          assertValidSaleTotals({
+            subtotal: alloc.subtotal,
+            discountAmount: totals.safeOrderDiscount,
+            taxAmount: totals.taxAmount,
+            total: totals.total,
+            totalCogs: totals.roundedCogs,
+          });
+
           const salePayload = buildOptimisticSalePayload(alloc.saleItems, alloc.subtotal, totals);
 
-          // 4. Aggregate qty deduction per product (handles duplicate SKU lines safely)
-          const qtyByProduct = new Map<string, { qty: number; name: string; unitCogs: number }>();
-          for (const item of alloc.saleItems) {
-            const prev = qtyByProduct.get(item.productId);
-            if (prev) {
-              prev.qty += item.qty;
-              prev.unitCogs = item.unitCogs;
-            } else {
-              qtyByProduct.set(item.productId, { qty: item.qty, name: item.name, unitCogs: item.unitCogs });
+          // 4. Aggregate qty & weighted-average COGS per product (handles duplicate SKU lines accurately)
+          const qtyByProduct = aggregateSaleItemsByProduct(alloc.saleItems);
+
+          // Validate all product stock & customer invariants BEFORE staging any transaction writes
+          for (const [pid, info] of qtyByProduct.entries()) {
+            const liveProd = productSnaps.get(pid);
+            if (!liveProd) {
+              throw new Error(`Product ${info.name} could not be loaded. Sale was blocked.`);
+            }
+            if (liveProd.stock < info.qty) {
+              throw new Error(`Insufficient product stock for ${liveProd.name}. Available ${liveProd.stock}, required ${info.qty}.`);
             }
           }
+          if (customer && !liveCustomer) {
+            throw new Error('Customer balance could not be validated. Sale was blocked.');
+          }
 
-          // 5. Commit all writes atomically inside transaction
+          const maybeVersionPatch = (raw: unknown): { version: number } | Record<string, never> => {
+            if (legacyVersionCompat && (raw === undefined || raw === null)) {
+              return {};
+            }
+            return { version: nextDocVersion(raw) };
+          };
+
+          // 5. Commit all writes atomically inside transaction with deterministic idempotent doc IDs
           failingOp = OperationType.WRITE;
           txOps = [];
           lastSalePayload = salePayload;
@@ -2168,17 +2230,15 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             const liveProd = productSnaps.get(pid);
             if (liveProd) {
               txOps.push(`products/${pid}:update`);
-              if (liveProd.stock < info.qty) {
-                throw new Error(`Insufficient product stock for ${liveProd.name}. Available ${liveProd.stock}, required ${info.qty}.`);
-              }
               tx.update(doc(subCol(storeId, 'products'), pid), {
                 stock: liveProd.stock - info.qty,
-                version: nextDocVersion(liveProd.version),
+                ...maybeVersionPatch(liveProd.version),
                 updatedAt: serverTimestamp(),
               });
             }
             txOps.push('inventoryMovements:create');
             const liveProdAfter = productSnaps.get(pid);
+            const movDocId = toSafeDocId(`${effectiveKey}_${pid}`, 'mov');
             const movPayload: Record<string, unknown> = {
               ownerId: storeId,
               productId: pid,
@@ -2198,7 +2258,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               createdAt: serverTimestamp(),
             };
             lastMovementPayloads.push(movPayload);
-            tx.set(doc(subCol(storeId, 'inventoryMovements')), movPayload);
+            tx.set(doc(subCol(storeId, 'inventoryMovements'), movDocId), movPayload);
           }
 
           for (const lotId of alloc.changedLots) {
@@ -2207,22 +2267,20 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
               txOps.push(`fifoLots/${lotId}:update`);
               tx.update(doc(subCol(storeId, 'fifoLots'), lotId), {
                 qtyRemaining: Math.min(entry.qtyInitial, Math.max(0, entry.remaining)),
-                version: nextDocVersion(entry.version),
+                ...maybeVersionPatch(entry.version),
                 updatedAt: serverTimestamp(),
               });
             }
           }
 
-          if (customer) {
-            if (!liveCustomer) throw new Error('Customer balance could not be validated. Sale was blocked.');
-
+          if (customer && liveCustomer) {
             const earnedPoints = Math.floor(totals.total / 1000);
             txOps.push(`customers/${customer.id}:update`);
             tx.update(doc(subCol(storeId, 'customers'), customer.id), {
               balance: liveCustomer.balance + totals.addedBalance,
               totalSpent: liveCustomer.totalSpent + totals.total,
               points: liveCustomer.points + earnedPoints,
-              version: nextDocVersion(liveCustomer.version),
+              ...maybeVersionPatch(liveCustomer.version),
               updatedAt: serverTimestamp(),
             });
           }
@@ -2240,12 +2298,12 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             invoiceNo,
           );
           lastAuditPayload = auditPayload;
-          tx.set(doc(subCol(storeId, 'auditLogs')), auditPayload);
+          tx.set(doc(subCol(storeId, 'auditLogs'), toSafeDocId(`sale_aud_${effectiveKey}`, 'aud')), auditPayload);
 
           if (manualModeOverride) {
             txOps.push('auditLogs:override');
             tx.set(
-              doc(subCol(storeId, 'auditLogs')),
+              doc(subCol(storeId, 'auditLogs'), toSafeDocId(`sale_ovr_${effectiveKey}`, 'aud')),
               makeAuditPayload(
                 storeId,
                 'POS_MODE_OVERRIDE',
@@ -2259,7 +2317,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           if (driftWarnings.length > 0) {
             txOps.push('auditLogs:stock_drift');
             tx.set(
-              doc(subCol(storeId, 'auditLogs')),
+              doc(subCol(storeId, 'auditLogs'), toSafeDocId(`sale_drift_${effectiveKey}`, 'aud')),
               makeAuditPayload(
                 storeId,
                 'STOCK_DRIFT_WARN',
@@ -2280,13 +2338,23 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           };
         });
       },
-      { maxAttempts: 4, baseDelayMs: 140, maxDelayMs: 2500, label: 'completeSale' },
+      {
+        maxAttempts: 4,
+        baseDelayMs: 140,
+        maxDelayMs: 2500,
+        jitter: true,
+        label: 'completeSale',
+        onRetry,
+      },
     );
 
   try {
     let runResult: Awaited<ReturnType<typeof runCheckoutAttempt>>;
     try {
-      runResult = await runCheckoutAttempt(true);
+      runResult = await runCheckoutAttempt({
+        includeExtendedMovementMeta: true,
+        legacyVersionCompat: false,
+      });
     } catch (firstErr) {
       if (extractErrorCode(firstErr) === 'permission-denied') {
         if (auth.currentUser && !tokenRefreshedOnce) {
@@ -2294,13 +2362,19 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           await auth.currentUser.getIdToken(true).catch(() => {});
         }
         try {
-          runResult = await runCheckoutAttempt(true);
+          runResult = await runCheckoutAttempt({
+            includeExtendedMovementMeta: true,
+            legacyVersionCompat: false,
+          });
         } catch (secondErr) {
           if (extractErrorCode(secondErr) === 'permission-denied') {
             triedLegacyMov = true;
-            runResult = await runCheckoutAttempt(false);
+            runResult = await runCheckoutAttempt({
+              includeExtendedMovementMeta: false,
+              legacyVersionCompat: true,
+            });
             console.warn(
-              'Checkout succeeded with legacy 10-field inventoryMovements metadata; live Firestore ruleset may still be on the older schema without actorEmail/actorName/balanceAfter/idempotencyKey.',
+              'Checkout succeeded with legacy-compatible movement/version fields; the deployed Firestore ruleset appears older than local firestore.rules.',
             );
           } else {
             throw secondErr;
@@ -2331,7 +2405,8 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     });
     // Graceful degradation: on transient outage, queue idempotently for auto-replay instead of losing the sale
     if (isTransientError(error)) {
-      return enqueueGracefulOfflineSale();
+      if (replayMode) throw error;
+      return enqueueGracefulOfflineSale('transient');
     }
     if (extractErrorCode(error) === 'permission-denied') {
       const updatedLotIds = txOps
@@ -2358,7 +2433,35 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 // Register durable offline replay handler for queued POS sales (idempotent via saleDocId)
 offlineQueue.registerHandler('pos_sale', async (op) => {
   const payload = op.payload as unknown as CompleteSaleParams;
-  await completeSale({ ...payload, idempotencyKey: op.idempotencyKey });
+  await completeSale({
+    ...payload,
+    idempotencyKey: op.idempotencyKey,
+    replayMode: true,
+  });
+});
+
+// Batch-flush queued POS companion audit logs safely under Firestore's 500-op writeBatch limit
+offlineQueue.registerBatchHandler('pos_audit_log', async (ops) => {
+  if (ops.length === 0) return;
+  const chunks = chunkForBatch(ops, 450);
+  for (const chunk of chunks) {
+    const batch = writeBatch(db);
+    for (const op of chunk) {
+      const p = op.payload as {
+        storeId: string;
+        action: string;
+        entity: string;
+        summary: string;
+        entityRef?: string;
+      };
+      const auditRef = doc(subCol(p.storeId, 'auditLogs'), toSafeDocId(op.idempotencyKey, 'aud'));
+      batch.set(
+        auditRef,
+        makeAuditPayload(p.storeId, p.action, p.entity, p.summary, p.entityRef),
+      );
+    }
+    await batch.commit();
+  }
 });
 
 export async function logPosModeSwitchAudit(params: {
@@ -2385,17 +2488,28 @@ export async function logPosModeSwitchAudit(params: {
     actorEmail,
     reason,
   } = params;
+  const summary = `Switched cart (${itemCount} item${itemCount === 1 ? '' : 's'}, ${customerName}) from ${fromMode.toUpperCase()} (${oldTotal.toLocaleString()}) → ${toMode.toUpperCase()} (${newTotal.toLocaleString()})${actorName ? ` by ${actorName}` : ''}${actorEmail ? ` (${actorEmail})` : ''}${reason?.trim() ? ` · Reason: ${reason.trim().slice(0, 80)}` : ''}`.slice(0, 300);
+  const entityRef = `${fromMode}_to_${toMode}`;
+  const idemKey = generateIdempotencyKey('pos_aud');
+  if (!syncManager.isEffectivelyOnline() || !firestoreCircuitBreaker.canExecute()) {
+    try {
+      offlineQueue.enqueue({
+        idempotencyKey: idemKey,
+        storeId,
+        kind: 'pos_audit_log',
+        label: `Mode switch ${fromMode.toUpperCase()} → ${toMode.toUpperCase()}`,
+        payload: { storeId, action: 'POS_MODE_SWITCH', entity: 'pos', summary, entityRef },
+      });
+    } catch {
+      // ignore queue full for non-critical audit log
+    }
+    return;
+  }
   try {
     await commitOfflineSafe(
       setDoc(
-        doc(subCol(storeId, 'auditLogs')),
-        makeAuditPayload(
-          storeId,
-          'POS_MODE_SWITCH',
-          'pos',
-          `Switched cart (${itemCount} item${itemCount === 1 ? '' : 's'}, ${customerName}) from ${fromMode.toUpperCase()} (${oldTotal.toLocaleString()}) → ${toMode.toUpperCase()} (${newTotal.toLocaleString()})${actorName ? ` by ${actorName}` : ''}${actorEmail ? ` (${actorEmail})` : ''}${reason?.trim() ? ` · Reason: ${reason.trim().slice(0, 80)}` : ''}`,
-          `${fromMode}_to_${toMode}`,
-        ),
+        doc(subCol(storeId, 'auditLogs'), toSafeDocId(idemKey, 'aud')),
+        makeAuditPayload(storeId, 'POS_MODE_SWITCH', 'pos', summary, entityRef),
       ),
       'Log POS mode switch',
     );

@@ -2,8 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Camera,
+  CheckCircle2,
   Clock,
+  CloudOff,
   Keyboard,
+  Loader2,
   Minus,
   Monitor,
   Package,
@@ -11,6 +14,7 @@ import {
   PlayCircle,
   Plus,
   QrCode,
+  RefreshCw,
   Search,
   ShieldAlert,
   ShoppingCart,
@@ -75,7 +79,8 @@ import {
   type PhoneScannerSession,
 } from '../lib/phoneScanner';
 import { useLocalProductImages } from '../lib/localMediaStore';
-import { generateIdempotencyKey } from '../lib/resilience';
+import { offlineQueue, type OfflineQueueStats } from '../lib/offlineQueue';
+import { createDoubleTapGuard, generateIdempotencyKey } from '../lib/resilience';
 import { evaluateProductPrice } from '../lib/pricingEngine';
 import { useReadOnly } from '../lib/readOnly';
 import { recordInlinePinApproval } from '../services/approvalService';
@@ -210,6 +215,9 @@ export function PosView({
   ]);
   const [splitQrRowId, setSplitQrRowId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [checkoutPhase, setCheckoutPhase] = useState<'idle' | 'processing' | 'retrying' | 'queued' | 'synced' | 'error'>('idle');
+  const [retryLabel, setRetryLabel] = useState<string | null>(null);
+  const [queueStats, setQueueStats] = useState<OfflineQueueStats>(() => offlineQueue.getStoreStats(store.id));
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [showQrPreview, setShowQrPreview] = useState(false);
@@ -229,10 +237,26 @@ export function PosView({
   } | null>(null);
   const lastHandledLanScanIdRef = useRef<string>('');
   const checkoutInFlightRef = useRef(false);
+  const checkoutActionLockedRef = useRef(false);
+  const doubleTapGuardRef = useRef(createDoubleTapGuard(400));
+  const checkoutPhaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const checkoutIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
   const handleRemoteScanRef = useRef<(scan: IncomingPhoneScan) => void>(() => {});
   const completedHoldUntilRef = useRef<number>(0);
   const idleResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setQueueStats(offlineQueue.getStoreStats(store.id));
+    return offlineQueue.subscribe(() => {
+      setQueueStats(offlineQueue.getStoreStats(store.id));
+    });
+  }, [store.id]);
+
+  useEffect(() => {
+    return () => {
+      if (checkoutPhaseTimerRef.current) clearTimeout(checkoutPhaseTimerRef.current);
+    };
+  }, []);
   const [manualModeOverride, setManualModeOverride] = useState(false);
   const [modeOverrideReason, setModeOverrideReason] = useState('');
   const [modeSwitchModal, setModeSwitchModal] = useState<{
@@ -720,6 +744,11 @@ export function PosView({
     if (!activeWarehouse || checkoutInFlightRef.current) return;
     checkoutInFlightRef.current = true;
     setSubmitting(true);
+    setCheckoutPhase('processing');
+    setRetryLabel(null);
+    const queuedOfflineBox: {
+      info: { idempotencyKey: string; invoiceNo: string; total: number; reason: 'offline' | 'transient' } | null;
+    } = { info: null };
     try {
       const checkoutLines: CheckoutCartLine[] = evaluatedCart.map((l) => ({
         product: l.product,
@@ -885,6 +914,18 @@ export function PosView({
           approvalRequestId,
           manualModeOverride: isOverride || undefined,
           modeOverrideReason: modeOverrideReason || undefined,
+          onRetry: ({ attempt, maxAttempts }) => {
+            setCheckoutPhase('retrying');
+            setRetryLabel(
+              lang === 'my'
+                ? `ပြန်ကြိုးစားနေသည် (${attempt + 1}/${maxAttempts})...`
+                : `Retrying (${attempt + 1}/${maxAttempts})...`,
+            );
+          },
+          onQueued: (info) => {
+            queuedOfflineBox.info = info;
+            setCheckoutPhase('queued');
+          },
         });
       }
       const cfdItems: CustomerDisplayItem[] = evaluatedCart.map((l) => ({
@@ -982,13 +1023,31 @@ export function PosView({
       setPaymentMethod('cash');
       // ALWAYS reset to Retail mode after every completed checkout
       resetToRetailMode();
-      setNotice('Sale completed. POS automatically reset to RETAIL mode.');
+      if (checkoutPhaseTimerRef.current) clearTimeout(checkoutPhaseTimerRef.current);
+      const queuedOfflineInfo = queuedOfflineBox.info;
+      if (queuedOfflineInfo) {
+        const shortKey = queuedOfflineInfo.idempotencyKey.slice(-8);
+        setCheckoutPhase('queued');
+        setNotice(
+          lang === 'my'
+            ? `Offline စာရင်းထဲသို့ သိမ်းပြီးပါပြီ (Ref: ${shortKey}) — အင်တာနက်ပြန်ရချိန် အလိုအလျောက် Sync လုပ်ပါမည်။`
+            : `Sale queued offline (Ref: ${shortKey}) — will auto-sync when online. POS reset to RETAIL mode.`,
+        );
+      } else {
+        setCheckoutPhase('synced');
+        setNotice('Sale completed. POS automatically reset to RETAIL mode.');
+      }
+      checkoutPhaseTimerRef.current = setTimeout(() => {
+        setCheckoutPhase('idle');
+      }, 2800);
       onSaleCompleted(sale);
     } catch (err) {
+      setCheckoutPhase('error');
       setError(err instanceof Error ? err.message : 'Checkout failed.');
     } finally {
       checkoutInFlightRef.current = false;
       setSubmitting(false);
+      setRetryLabel(null);
     }
   };
 
@@ -997,6 +1056,11 @@ export function PosView({
       setError('Read-Only Mode: App Owner cannot process sales in the user app.');
       return;
     }
+    // 400ms double-tap / F8 key-repeat throttle + synchronous lock across async confirmation modals
+    if (checkoutInFlightRef.current || checkoutActionLockedRef.current) return;
+    if (!doubleTapGuardRef.current.tryAcquire()) return;
+    checkoutActionLockedRef.current = true;
+    try {
     setError(null);
     setNotice(null);
     if (evaluatedCart.length === 0) return;
@@ -1214,6 +1278,9 @@ export function PosView({
     }
 
     await executeCheckout(matchedApproved?.id);
+    } finally {
+      checkoutActionLockedRef.current = false;
+    }
   };
 
   // Register POS actions into the single central hotkey handler (no duplicate window keydown listener)
@@ -2376,9 +2443,68 @@ export function PosView({
             </div>
           )}
 
+          {queueStats.total > 0 && (
+            <div
+              className={`p-2 text-[11px] rounded-lg border flex items-center justify-between gap-2 ${
+                queueStats.deadLetter > 0
+                  ? 'bg-red-50 border-red-200 text-red-800'
+                  : 'bg-sky-50 border-sky-200 text-sky-900'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                {queueStats.replaying > 0 ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span className="truncate font-medium">
+                  {queueStats.replaying > 0
+                    ? lang === 'my'
+                      ? `Offline အရောင်းများ Sync လုပ်နေသည် (${queueStats.replaying})...`
+                      : `Syncing queued offline ops (${queueStats.replaying})...`
+                    : queueStats.deadLetter > 0
+                      ? lang === 'my'
+                        ? `Sync မအောင်မြင် ${queueStats.deadLetter} ခု · စောင့်ဆိုင်းဆဲ ${queueStats.pending} ခု`
+                        : `${queueStats.deadLetter} failed · ${queueStats.pending} queued offline`
+                      : lang === 'my'
+                        ? `Offline စောင့်ဆိုင်းဆဲ ${queueStats.pending} ခု (အလိုအလျောက် Sync လုပ်မည်)`
+                        : `${queueStats.pending} queued offline · auto-sync ready`}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={queueStats.replaying > 0}
+                onClick={() => {
+                  if (queueStats.deadLetter > 0) {
+                    offlineQueue.retryDeadLetters(store.id);
+                  } else {
+                    void offlineQueue.flush({ force: true });
+                  }
+                }}
+                className="px-2 py-0.5 text-[10px] font-semibold bg-white border border-current/20 rounded-md hover:bg-slate-50 disabled:opacity-50 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${queueStats.replaying > 0 ? 'animate-spin' : ''}`} />
+                {queueStats.deadLetter > 0 ? 'Retry' : 'Sync'}
+              </button>
+            </div>
+          )}
+
           {notice && (
-            <div className="p-2.5 text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg flex items-center justify-between gap-2">
-              <span>{notice}</span>
+            <div
+              className={`p-2.5 text-xs rounded-lg border flex items-center justify-between gap-2 ${
+                checkoutPhase === 'queued'
+                  ? 'text-sky-900 bg-sky-50 border-sky-200'
+                  : 'text-amber-900 bg-amber-50 border-amber-200'
+              }`}
+            >
+              <span className="flex items-center gap-1.5 min-w-0">
+                {checkoutPhase === 'queued' ? (
+                  <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                ) : checkoutPhase === 'synced' ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+                ) : null}
+                <span className="break-words">{notice}</span>
+              </span>
               {onOpenApprovals && (
                 <button
                   type="button"
@@ -2401,17 +2527,21 @@ export function PosView({
             onClick={() => void handleCheckout()}
             disabled={readOnly || cart.length === 0 || submitting}
             title={withShortcutTooltip(t(lang, 'pos.checkout'), 'pos.checkout')}
-            className={`w-full py-2.5 text-sm font-semibold rounded-lg transition-colors disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2 ${
-              pricingTier === 'wholesale'
-                ? 'text-slate-950 bg-amber-500 hover:bg-amber-600'
-                : 'text-white bg-teal-700 hover:bg-teal-800'
+            aria-busy={submitting}
+            className={`w-full py-2.5 text-sm font-semibold rounded-lg transition-colors disabled:opacity-60 cursor-pointer flex items-center justify-center gap-2 ${
+              checkoutPhase === 'retrying'
+                ? 'text-white bg-amber-600'
+                : pricingTier === 'wholesale'
+                  ? 'text-slate-950 bg-amber-500 hover:bg-amber-600'
+                  : 'text-white bg-teal-700 hover:bg-teal-800'
             }`}
           >
+            {submitting && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
             <span>
               {readOnly
                 ? 'Read-Only Mode (View Only)'
                 : submitting
-                  ? 'Processing...'
+                  ? retryLabel || (lang === 'my' ? 'အတည်ပြုနေသည်...' : 'Processing sale...')
                   : `${pricingTier.toUpperCase()} · ${t(lang, 'pos.checkout')} · ${formatMoney(grandTotal, store.currency)}`}
             </span>
             {!readOnly && !submitting && (

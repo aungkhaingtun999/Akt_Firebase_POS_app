@@ -1,4 +1,5 @@
 import {
+  computeBackoffDelayMs,
   firestoreCircuitBreaker,
   isTransientError,
   retryWithBackoff,
@@ -25,11 +26,21 @@ export interface DurableQueuedOp {
 }
 
 export type QueueReplayHandler = (op: DurableQueuedOp) => Promise<void>;
+export type QueueBatchReplayHandler = (ops: DurableQueuedOp[]) => Promise<void>;
+
+export interface OfflineQueueStats {
+  pending: number;
+  replaying: number;
+  deadLetter: number;
+  total: number;
+}
 
 class DurableOfflineQueue {
   private items: DurableQueuedOp[] = [];
   private handlers = new Map<string, QueueReplayHandler>();
+  private batchHandlers = new Map<string, QueueBatchReplayHandler>();
   private replaying = false;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private listeners = new Set<() => void>();
 
   constructor() {
@@ -39,11 +50,12 @@ class DurableOfflineQueue {
         void this.flush();
       });
     }
+    this.scheduleNextRetry();
   }
 
   private load(): void {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null;
       if (!raw) return;
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
@@ -59,7 +71,9 @@ class DurableOfflineQueue {
 
   private save(): void {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.items.slice(0, MAX_QUEUE_SIZE)));
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(this.items.slice(0, MAX_QUEUE_SIZE)));
+      }
     } catch {
       // ignore storage quota errors gracefully
     }
@@ -75,8 +89,44 @@ class DurableOfflineQueue {
     }
   }
 
+  private clearRetryTimer(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private scheduleNextRetry(): void {
+    this.clearRetryTimer();
+    if (typeof window === 'undefined') return;
+    const pending = this.items.filter((i) => i.status === 'pending');
+    if (pending.length === 0) return;
+    const soonest = pending.reduce((min, i) => Math.min(min, i.nextRetryAtMs), Infinity);
+    const delay = Math.max(500, Math.min(30000, soonest - Date.now()));
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        void this.flush();
+      } else {
+        this.scheduleNextRetry();
+      }
+    }, delay);
+  }
+
   registerHandler(kind: string, handler: QueueReplayHandler): void {
     this.handlers.set(kind, handler);
+  }
+
+  /**
+   * Registers a batch replay handler for non-transactional companion operations
+   * so multiple queued entries commit together via Firestore writeBatch.
+   */
+  registerBatchHandler(kind: string, handler: QueueBatchReplayHandler): void {
+    this.batchHandlers.set(kind, handler);
+  }
+
+  isFlushing(): boolean {
+    return this.replaying;
   }
 
   /**
@@ -116,6 +166,7 @@ class DurableOfflineQueue {
     });
     this.save();
     this.emit();
+    this.scheduleNextRetry();
     return { enqueued: true, duplicate: false, size: this.items.length };
   }
 
@@ -123,30 +174,41 @@ class DurableOfflineQueue {
     return [...this.items];
   }
 
-  getStats(): { pending: number; deadLetter: number; total: number } {
-    let pending = 0;
-    let deadLetter = 0;
-    for (const item of this.items) {
-      if (item.status === 'dead_letter') deadLetter += 1;
-      else pending += 1;
-    }
-    return { pending, deadLetter, total: this.items.length };
+  getStats(): OfflineQueueStats {
+    return this.computeStats(this.items);
   }
 
-  retryDeadLetters(): void {
+  getStoreStats(storeId: string): OfflineQueueStats {
+    return this.computeStats(this.items.filter((i) => i.storeId === storeId));
+  }
+
+  private computeStats(list: DurableQueuedOp[]): OfflineQueueStats {
+    let pending = 0;
+    let replaying = 0;
+    let deadLetter = 0;
+    for (const item of list) {
+      if (item.status === 'dead_letter') deadLetter += 1;
+      else if (item.status === 'replaying') replaying += 1;
+      else pending += 1;
+    }
+    return { pending, replaying, deadLetter, total: list.length };
+  }
+
+  retryDeadLetters(storeId?: string): void {
     let changed = false;
     for (const item of this.items) {
-      if (item.status === 'dead_letter') {
+      if (item.status === 'dead_letter' && (!storeId || item.storeId === storeId)) {
         item.status = 'pending';
         item.attempts = 0;
         item.nextRetryAtMs = Date.now();
+        item.lastError = undefined;
         changed = true;
       }
     }
     if (changed) {
       this.save();
       this.emit();
-      void this.flush();
+      void this.flush({ force: true });
     }
   }
 
@@ -156,46 +218,104 @@ class DurableOfflineQueue {
     if (this.items.length !== before) {
       this.save();
       this.emit();
+      this.scheduleNextRetry();
     }
   }
 
-  async flush(): Promise<{ replayed: number; failed: number; remaining: number }> {
+  private markItemFailed(item: DurableQueuedOp, err: unknown): void {
+    item.attempts += 1;
+    item.lastError = err instanceof Error ? err.message.slice(0, 180) : 'Replay failed';
+    if (item.attempts >= MAX_ATTEMPTS || !isTransientError(err)) {
+      item.status = 'dead_letter';
+    } else {
+      item.status = 'pending';
+      item.nextRetryAtMs = Date.now() + computeBackoffDelayMs(item.attempts, 1000, 30000, true);
+    }
+  }
+
+  async flush(opts?: { force?: boolean }): Promise<{ replayed: number; failed: number; remaining: number }> {
     if (this.replaying) return { replayed: 0, failed: 0, remaining: this.items.length };
-    if (!firestoreCircuitBreaker.canExecute()) {
+    if (!opts?.force && !firestoreCircuitBreaker.canExecute()) {
+      this.scheduleNextRetry();
       return { replayed: 0, failed: 0, remaining: this.items.length };
     }
+    this.clearRetryTimer();
     this.replaying = true;
     let replayed = 0;
     let failed = 0;
 
     try {
       const now = Date.now();
-      const snapshot = [...this.items];
-      for (const item of snapshot) {
-        if (item.status === 'dead_letter') continue;
-        if (item.nextRetryAtMs > now) continue;
+      const due = this.items.filter(
+        (item) =>
+          item.status !== 'dead_letter' &&
+          (opts?.force || item.nextRetryAtMs <= now),
+      );
+      if (due.length === 0) {
+        return { replayed: 0, failed: 0, remaining: this.items.length };
+      }
+
+      // 1. Flush batchable kinds together in one writeBatch per kind+storeId
+      const handledKeys = new Set<string>();
+      const batchGroups = new Map<string, DurableQueuedOp[]>();
+      for (const item of due) {
+        if (!this.batchHandlers.has(item.kind)) continue;
+        const gk = `${item.kind}::${item.storeId}`;
+        const list = batchGroups.get(gk) ?? [];
+        list.push(item);
+        batchGroups.set(gk, list);
+      }
+      for (const group of batchGroups.values()) {
+        const handler = this.batchHandlers.get(group[0].kind);
+        if (!handler) continue;
+        for (const item of group) {
+          item.status = 'replaying';
+          handledKeys.add(item.idempotencyKey);
+        }
+        this.emit();
+        try {
+          await retryWithBackoff(() => handler(group), {
+            maxAttempts: 3,
+            baseDelayMs: 200,
+            maxDelayMs: 2500,
+            jitter: true,
+          });
+          firestoreCircuitBreaker.recordSuccess();
+          const doneKeys = new Set(group.map((g) => g.idempotencyKey));
+          this.items = this.items.filter((i) => !doneKeys.has(i.idempotencyKey));
+          replayed += group.length;
+        } catch (err) {
+          failed += group.length;
+          for (const item of group) {
+            this.markItemFailed(item, err);
+          }
+          firestoreCircuitBreaker.recordFailure(err);
+          if (!firestoreCircuitBreaker.canExecute()) break;
+        }
+      }
+
+      // 2. Flush transactional / per-item kinds sequentially preserving FIFO order
+      for (const item of due) {
+        if (handledKeys.has(item.idempotencyKey)) continue;
+        if (!this.items.some((i) => i.idempotencyKey === item.idempotencyKey)) continue;
         const handler = this.handlers.get(item.kind);
         if (!handler) continue;
 
         item.status = 'replaying';
+        this.emit();
         try {
           await retryWithBackoff(() => handler(item), {
             maxAttempts: 3,
             baseDelayMs: 200,
+            maxDelayMs: 2500,
+            jitter: true,
           });
           firestoreCircuitBreaker.recordSuccess();
           this.items = this.items.filter((i) => i.idempotencyKey !== item.idempotencyKey);
           replayed += 1;
         } catch (err) {
           failed += 1;
-          item.attempts += 1;
-          item.lastError = err instanceof Error ? err.message.slice(0, 180) : 'Replay failed';
-          if (item.attempts >= MAX_ATTEMPTS || !isTransientError(err)) {
-            item.status = 'dead_letter';
-          } else {
-            item.status = 'pending';
-            item.nextRetryAtMs = Date.now() + Math.min(30000, 1000 * Math.pow(2, item.attempts));
-          }
+          this.markItemFailed(item, err);
           firestoreCircuitBreaker.recordFailure(err);
           if (!firestoreCircuitBreaker.canExecute()) break;
         }
@@ -204,6 +324,7 @@ class DurableOfflineQueue {
       this.emit();
     } finally {
       this.replaying = false;
+      this.scheduleNextRetry();
     }
     return { replayed, failed, remaining: this.items.length };
   }
@@ -217,3 +338,4 @@ class DurableOfflineQueue {
 }
 
 export const offlineQueue = new DurableOfflineQueue();
+

@@ -91,3 +91,65 @@ export function buildSaleArtifactsFromLotMap(params: {
 
   return { subtotal, totalCogs, saleItems, changedLots };
 }
+
+export interface AggregatedProductSale {
+  qty: number;
+  name: string;
+  totalLineCogs: number;
+  unitCogs: number;
+}
+
+/**
+ * Aggregates sale lines by productId while preserving true weighted-average unit COGS
+ * when the same SKU appears multiple times in one cart (e.g. regular + promo lines).
+ */
+export function aggregateSaleItemsByProduct(
+  saleItems: SaleItem[],
+): Map<string, AggregatedProductSale> {
+  const byProduct = new Map<string, AggregatedProductSale>();
+  for (const item of saleItems) {
+    const qty = Math.max(0, Number(item.qty) || 0);
+    const lineCogs = Math.max(0, Number(item.lineCogs) || 0);
+    const prev = byProduct.get(item.productId);
+    if (prev) {
+      prev.qty += qty;
+      prev.totalLineCogs += lineCogs;
+      prev.unitCogs = prev.qty > 0
+        ? Math.round((prev.totalLineCogs / prev.qty) * 100) / 100
+        : 0;
+    } else {
+      byProduct.set(item.productId, {
+        qty,
+        name: item.name,
+        totalLineCogs: lineCogs,
+        unitCogs: qty > 0 ? Math.round((lineCogs / qty) * 100) / 100 : item.unitCogs,
+      });
+    }
+  }
+  return byProduct;
+}
+
+export function assertValidSaleTotals(totals: {
+  subtotal: number;
+  discountAmount: number;
+  taxAmount: number;
+  total: number;
+  totalCogs: number;
+}): void {
+  const values = [
+    ['subtotal', totals.subtotal],
+    ['discountAmount', totals.discountAmount],
+    ['taxAmount', totals.taxAmount],
+    ['total', totals.total],
+    ['totalCogs', totals.totalCogs],
+  ] as const;
+  for (const [label, value] of values) {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Error(`Invalid sale ${label}: ${String(value)}.`);
+    }
+  }
+  if (totals.discountAmount > totals.subtotal) {
+    throw new Error('Sale discount cannot exceed subtotal.');
+  }
+}
+

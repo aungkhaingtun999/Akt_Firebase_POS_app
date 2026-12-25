@@ -9,6 +9,13 @@
  * - Strict runtime input/payload validation & safe key sanitization
  */
 
+export interface RetryInfo {
+  attempt: number;
+  maxAttempts: number;
+  delayMs: number;
+  code: string;
+}
+
 export interface RetryOptions {
   maxAttempts?: number;
   baseDelayMs?: number;
@@ -16,6 +23,101 @@ export interface RetryOptions {
   jitter?: boolean;
   label?: string;
   shouldRetry?: (err: unknown, attempt: number) => boolean;
+  onRetry?: (info: RetryInfo) => void;
+}
+
+/**
+ * Computes exponential backoff delay with optional full jitter, capped at maxDelayMs.
+ */
+export function computeBackoffDelayMs(
+  attempt: number,
+  baseDelayMs = 150,
+  maxDelayMs = 3000,
+  jitter = true,
+): number {
+  const safeAttempt = Math.max(1, Math.floor(attempt));
+  const safeBase = Math.max(20, baseDelayMs);
+  const safeMax = Math.max(safeBase, maxDelayMs);
+  const exp = Math.min(safeMax, safeBase * Math.pow(2, safeAttempt - 1));
+  if (!jitter) return Math.round(exp);
+  return Math.floor(Math.random() * exp) + Math.floor(exp * 0.25);
+}
+
+/**
+ * Double-tap / key-repeat throttle guard for POS actions (defaults to 400ms within 300-500ms UX window).
+ */
+export class DoubleTapGuard {
+  private lastAcceptedAtMs = 0;
+
+  constructor(private readonly windowMs = 400) {}
+
+  tryAcquire(nowMs = Date.now()): boolean {
+    if (this.lastAcceptedAtMs > 0 && nowMs - this.lastAcceptedAtMs < this.windowMs) {
+      return false;
+    }
+    this.lastAcceptedAtMs = nowMs;
+    return true;
+  }
+
+  remainingMs(nowMs = Date.now()): number {
+    if (this.lastAcceptedAtMs === 0) return 0;
+    return Math.max(0, this.windowMs - (nowMs - this.lastAcceptedAtMs));
+  }
+
+  reset(): void {
+    this.lastAcceptedAtMs = 0;
+  }
+}
+
+export function createDoubleTapGuard(windowMs = 400): DoubleTapGuard {
+  const clamped = Math.max(300, Math.min(500, Math.round(windowMs)));
+  return new DoubleTapGuard(clamped);
+}
+
+/**
+ * Splits writes into safe chunks under Firestore's 500-operation writeBatch limit.
+ */
+export function chunkForBatch<T>(items: readonly T[], maxChunkSize = 450): T[][] {
+  const size = Math.max(1, Math.min(500, Math.floor(maxChunkSize)));
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
+
+/**
+ * Exponential backoff with full jitter to avoid thundering-herd retries across thousands of POS clients.
+ */
+export async function retryWithBackoff<T>(
+  fn: (attempt: number) => Promise<T>,
+  options: RetryOptions = {},
+): Promise<{ value: T; attempts: number }> {
+  const maxAttempts = Math.max(1, Math.min(6, options.maxAttempts ?? 4));
+  const baseDelayMs = Math.max(20, options.baseDelayMs ?? 150);
+  const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? 3000);
+  const jitter = options.jitter !== false;
+  const shouldRetry = options.shouldRetry ?? isTransientError;
+
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const value = await fn(attempt);
+      return { value, attempts: attempt };
+    } catch (err) {
+      lastErr = err;
+      const canRetry = attempt < maxAttempts && shouldRetry(err, attempt);
+      if (!canRetry) {
+        throw err;
+      }
+      const code = extractErrorCode(err);
+      runtimeMonitor.recordRetry(code === 'aborted');
+      const delay = computeBackoffDelayMs(attempt, baseDelayMs, maxDelayMs, jitter);
+      options.onRetry?.({ attempt, maxAttempts, delayMs: delay, code });
+      await sleep(delay);
+    }
+  }
+  throw lastErr;
 }
 
 export interface RateLimitResult {
@@ -142,38 +244,6 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * Exponential backoff with full jitter to avoid thundering-herd retries across thousands of POS clients.
- */
-export async function retryWithBackoff<T>(
-  fn: (attempt: number) => Promise<T>,
-  options: RetryOptions = {},
-): Promise<{ value: T; attempts: number }> {
-  const maxAttempts = Math.max(1, Math.min(6, options.maxAttempts ?? 4));
-  const baseDelayMs = Math.max(20, options.baseDelayMs ?? 150);
-  const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? 3000);
-  const jitter = options.jitter !== false;
-  const shouldRetry = options.shouldRetry ?? isTransientError;
-
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      const value = await fn(attempt);
-      return { value, attempts: attempt };
-    } catch (err) {
-      lastErr = err;
-      const canRetry = attempt < maxAttempts && shouldRetry(err, attempt);
-      if (!canRetry) {
-        throw err;
-      }
-      runtimeMonitor.recordRetry(extractErrorCode(err) === 'aborted');
-      const exp = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt - 1));
-      const delay = jitter ? Math.floor(Math.random() * exp) + Math.floor(exp * 0.25) : exp;
-      await sleep(delay);
-    }
-  }
-  throw lastErr;
-}
 
 /**
  * Client-side token-bucket rate limiter protecting Firestore quota and LAN hosts from accidental bursts.
