@@ -31,7 +31,7 @@ class DurableOfflineQueue {
   private items: DurableQueuedOp[] = [];
   private handlers = new Map<string, QueueReplayHandler>();
   private replaying = false;
-  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryTimer: number | null = null;
   private listeners = new Set<() => void>();
 
   constructor() {
