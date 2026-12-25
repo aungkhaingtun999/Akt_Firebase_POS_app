@@ -1071,7 +1071,7 @@ service cloud.firestore {
             // ahead of full product validation to avoid Firestore's 1,000-expression cap.
             (existing().ownerId == storeId && (canManageStock(storeId) || (canSell(storeId) && incoming().stock <= existing().stock)) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000)
             || (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000 && incoming().lastCost is number && incoming().lastCost >= 0 && incoming().lastCost <= 1000000000)
-            || (isValidProduct(incoming(), storeId) && canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt']))
+            || (canManageStock(storeId) && isValidProduct(incoming(), storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt']))
           );
         allow delete: if isValidId(productId)
           && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
