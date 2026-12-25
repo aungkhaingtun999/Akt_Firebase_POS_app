@@ -7,7 +7,9 @@ import {
   createUserWithEmailAndPassword,
   deleteUser,
   getAuth,
+  applyActionCode,
   reload,
+  sendEmailVerification,
   signOut,
 } from 'firebase/auth';
 import {
@@ -63,23 +65,18 @@ before(async () => {
   runCompleteSale = service.completeSale;
 
   const credential = await createUserWithEmailAndPassword(auth, OWNER_EMAIL, OWNER_PASSWORD);
-  // Update the test-only account through the Auth Emulator's Identity Toolkit endpoint.
-  // The emulator host is explicitly local; no production Auth endpoint is contacted.
-  const idToken = await credential.user.getIdToken();
-  const response = await fetch(
-    `${AUTH_URL}/identitytoolkit.googleapis.com/v1/accounts:update?key=${firebaseConfig.apiKey}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        idToken,
-        emailVerified: true,
-        returnSecureToken: true,
-      }),
-    },
-  );
-  const responseText = await response.text();
-  assert.equal(response.ok, true, `Auth Emulator could not verify the test owner: ${responseText}`);
+  // Exercise the Auth Emulator's real email-verification flow instead of trying to
+  // elevate emailVerified through a client update (which the Auth Emulator ignores).
+  await sendEmailVerification(credential.user);
+  const oobResponse = await fetch(`${AUTH_URL}/emulator/v1/projects/${PROJECT_ID}/oobCodes`);
+  const oobText = await oobResponse.text();
+  assert.equal(oobResponse.ok, true, `Could not read local Auth Emulator verification codes: ${oobText}`);
+  const oobPayload = JSON.parse(oobText);
+  const verificationCode = oobPayload.oobCodes?.find(
+    (entry) => entry.email === OWNER_EMAIL && entry.requestType === 'VERIFY_EMAIL',
+  )?.oobCode;
+  assert.ok(verificationCode, 'Auth Emulator must issue a VERIFY_EMAIL action code for the test owner.');
+  await applyActionCode(auth, verificationCode);
   await reload(credential.user);
   await credential.user.getIdToken(true);
   assert.equal(auth.currentUser?.emailVerified, true, 'Emulator owner must have a verified email claim.');
