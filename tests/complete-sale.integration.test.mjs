@@ -194,6 +194,7 @@ function checkoutParams(scenario, options) {
     paymentMethod: options.paymentMethod ?? 'cash',
     ...(options.splitPayments ? { splitPayments: options.splitPayments } : {}),
     cashReceived: options.cashReceived ?? options.qty * 100,
+    ...(options.invoiceNo ? { invoiceNo: options.invoiceNo } : {}),
     idempotencyKey: options.idempotencyKey,
   };
 }
@@ -327,6 +328,20 @@ test('production completeSale() records a tax-exempt reason and compliance audit
   assert.equal(sale.taxAmount, 0);
   assert.equal(sale.total, 100);
   assert.ok(state.audits.some((entry) => entry.action === 'TAX_EXEMPTION'));
+});
+
+test('production completeSale() preserves a terminal-generated invoice number', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('cs_invoice_stable', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_invoice_stable_key',
+    invoiceNo: 'INV-OFFLINE-0001',
+    qty: 1,
+    cashReceived: 100,
+  }));
+  assert.equal(sale.invoiceNo, 'INV-OFFLINE-0001');
 });
 
 test('production completeSale() duplicate submission with the same idempotency key reuses the original sale without extra writes', async () => {

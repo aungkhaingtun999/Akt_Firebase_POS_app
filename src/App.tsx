@@ -1186,6 +1186,8 @@ function NexoraWorkspace() {
 
   useEffect(() => {
     if (!activeStoreId || products.length === 0) return;
+    // Do not seed one tenant's stock snapshot under another tenant during a store switch.
+    if (products.some((product) => product.ownerId !== activeStoreId)) return;
     offlineStockCache.saveServerSnapshot(activeStoreId, products, fifoLots);
   }, [activeStoreId, products, fifoLots]);
 

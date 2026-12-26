@@ -1418,6 +1418,8 @@ export interface CheckoutCartLine {
 
 export interface CompleteSaleParams {
   storeId: string;
+  /** Stable invoice number generated at the terminal; preserved across offline replay. */
+  invoiceNo?: string;
   warehouse: Warehouse;
   customer?: Customer | null;
   cashierName?: string;
@@ -1841,7 +1843,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   const effectiveKey = idempotencyKey?.trim() || generateIdempotencyKey('sale');
   const saleDocId = toSafeDocId(effectiveKey, 'sale');
   const saleRef = doc(subCol(storeId, 'sales'), saleDocId);
-  const invoiceNo = generateDocCode('INV');
+  const invoiceNo = params.invoiceNo?.trim().slice(0, 48) || generateDocCode('INV');
 
   // Pre-validate payment math upfront before running transaction
   const previewTracker = new Map<string, { lot: FifoLot; remaining: number }>();
@@ -1994,6 +1996,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
         label: `Sale ${invoiceNo} (${previewTotals.total})`,
         payload: {
           ...params,
+          invoiceNo,
           idempotencyKey: effectiveKey,
         } as unknown as Record<string, unknown>,
       });
@@ -2540,7 +2543,7 @@ async function recordSyncConflict(params: {
   const { storeId, idempotencyKey, saleParams, reasonCode, errorMessage } = params;
   const conflictId = toSafeDocId(`conflict_${idempotencyKey}`, 'cnf');
   const nowMs = Date.now();
-  const invoiceNo = generateDocCode('INV').slice(0, 48);
+  const invoiceNo = (saleParams.invoiceNo?.trim() || generateDocCode('INV')).slice(0, 48);
 
   const items: SyncConflictItem[] = saleParams.cart.slice(0, 50).map((line) => ({
     productId: String(line.product.id).slice(0, 128),
