@@ -32,7 +32,7 @@ jobs:
       - name: Typecheck frontend
         run: npm run lint
       - name: Run refund safety regression tests
-        run: npm run test:refund
+        run: npx tsx --test tests/refund-safety.test.ts
       - name: Build frontend with non-production Staging target
         env:
           VITE_FIREBASE_TARGET: staging
