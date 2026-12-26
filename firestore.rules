@@ -849,7 +849,7 @@ service cloud.firestore {
         && incoming().storeId == existing().storeId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
       allow delete: if isValidId(storeId) && isPlatformAdmin();
     }
 
