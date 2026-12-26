@@ -802,7 +802,7 @@ function NexoraWorkspace() {
                 storeName: user?.displayName ? `${user.displayName} Store` : 'Akt_A_SS Store',
                 ownerEmail: userEmail,
               })) ??
-              (cachedWorkspace?.license?.ownerEmail?.trim().toLowerCase() === userEmail
+              (!syncManager.isEffectivelyOnline() && cachedWorkspace?.license?.ownerEmail?.trim().toLowerCase() === userEmail
                 ? cachedWorkspace.license
                 : null);
           if (!active) return;
