@@ -139,14 +139,19 @@ export const initializeTenantTrialLicense = onCall(
     const legacyLockRefs = legacyTenantEmailLockIds(verifiedEmail).map((key) =>
       firestore.collection("tenantLicenseEmailLocks").doc(key),
     );
+    // The former client/platform lock collection used a lossy underscore key.
+    // Read it as well as the old hex lock IDs and fail closed on any legacy hit.
+    const legacyTenantEmailKey = verifiedEmail.replace(/[^a-z0-9]/g, "_").slice(0, MAX_OWNER_EMAIL_LENGTH);
+    const legacyTenantEmailRef = firestore.collection("tenantEmails").doc(legacyTenantEmailKey);
     const result = await firestore.runTransaction(async (transaction) => {
-      const [lockSnapshot, licenseSnapshot, ...legacyLockSnapshots] = await Promise.all([
+      const [lockSnapshot, licenseSnapshot, legacyTenantEmailSnapshot, ...legacyLockSnapshots] = await Promise.all([
         transaction.get(lockRef),
         transaction.get(licenseRef),
+        transaction.get(legacyTenantEmailRef),
         ...legacyLockRefs.map((ref) => transaction.get(ref)),
       ]);
 
-      if (legacyLockSnapshots.some((snapshot) => snapshot.exists)) {
+      if (legacyTenantEmailSnapshot.exists || legacyLockSnapshots.some((snapshot) => snapshot.exists)) {
         throw new HttpsError(
           "failed-precondition",
           "A legacy tenant email lock exists. App Owner review is required before this email can be re-enrolled.",
