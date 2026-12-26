@@ -1063,3 +1063,83 @@ test('P0-10: EVERY operational create/update rule under /stores/{storeId} stays 
   }
 });
 
+test('P0-11: INV-261224-9662 partial refund (qty 2, refund 1 then 1) reconciles cleanly and rules avoid ternary', () => {
+  const rules = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf8');
+  const salesStart = rules.indexOf('match /sales/{saleId}');
+  const salesEnd = rules.indexOf('// Purchase orders', salesStart);
+  const salesRules = rules.slice(salesStart, salesEnd);
+  assert.doesNotMatch(salesRules, /\?/, 'sales rules should use explicit boolean logic instead of ternary');
+  assert.match(salesRules, /incoming\(\)\.refundedAmount >= existing\(\)\.total && incoming\(\)\.status == 'refunded'/);
+  assert.match(salesRules, /incoming\(\)\.refundedAmount < existing\(\)\.total && incoming\(\)\.status == 'partial_refund'/);
+
+  const sale = makeSale({
+    id: 'sale_bf9df543012e400dbbf59913db6623ee',
+    invoiceNo: 'INV-261224-9662',
+    subtotal: 48000,
+    discountAmount: 0,
+    taxAmount: 2400,
+    total: 50400,
+    totalCogs: 34000,
+    grossProfit: 14000,
+    refundedAmount: 0,
+    status: 'completed',
+    items: [
+      {
+        productId: 'prod_jasmine_rice',
+        sku: 'NX-RICE-03',
+        name: 'Premium Jasmine Rice 5kg',
+        qty: 2,
+        unitPrice: 24000,
+        discount: 0,
+        lineTotal: 48000,
+        unitCogs: 17000,
+        lineCogs: 34000,
+      },
+    ],
+  });
+
+  // Step 1: refund 1 of 2 units
+  const state1 = computeSaleRefundState(sale, []);
+  const plan1 = buildRefundPlanFromQuantities(state1, { prod_jasmine_rice: 1 });
+  assert.ok(plan1);
+  assert.equal(plan1.newStatus, 'partial_refund');
+  assert.ok(plan1.newRefundedAmount > 0 && plan1.newRefundedAmount < sale.total);
+  const validated1 = validateRefundSubmission(state1, plan1.items);
+  assert.equal(validated1.newStatus, 'partial_refund');
+  assert.equal(validated1.newRefundedAmount, plan1.newRefundedAmount);
+
+  // Step 2: refund the remaining 1 unit -> full refunded matching exact total
+  const saleAfter1: Sale = {
+    ...sale,
+    status: validated1.newStatus,
+    refundedAmount: validated1.newRefundedAmount,
+  };
+  const ref1: Refund = {
+    id: 'ref_step_1',
+    ownerId: sale.ownerId,
+    saleId: sale.id,
+    invoiceNo: sale.invoiceNo,
+    items: validated1.items,
+    refundAmount: validated1.totalRefund,
+    restock: true,
+    reason: 'Partial return',
+  };
+  const state2 = computeSaleRefundState(saleAfter1, [ref1]);
+  assert.equal(state2.lines[0].remainingQty, 1);
+  const plan2 = buildRefundPlanFromQuantities(state2, { prod_jasmine_rice: 1 });
+  assert.ok(plan2);
+  assert.equal(plan2.newStatus, 'refunded');
+  assert.equal(plan2.newRefundedAmount, 50400);
+  const validated2 = validateRefundSubmission(state2, plan2.items);
+  assert.equal(validated2.newStatus, 'refunded');
+  assert.equal(validated2.newRefundedAmount, 50400);
+
+  // Step 3: any further refund attempt is rejected
+  const state3 = computeSaleRefundState(
+    { ...saleAfter1, status: validated2.newStatus, refundedAmount: validated2.newRefundedAmount },
+    [ref1, { ...ref1, id: 'ref_step_2', items: validated2.items, refundAmount: validated2.totalRefund }],
+  );
+  assert.equal(state3.canRefund, false);
+});
+
+

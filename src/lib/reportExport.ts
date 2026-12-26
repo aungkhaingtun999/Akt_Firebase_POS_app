@@ -3,7 +3,15 @@ import type { StoreSettings } from '../types/erp';
 
 export type ReportSectionKey =
   | 'pnl'
+  | 'tax_discount'
+  | 'period_comparison'
+  | 'discount_audit'
+  | 'tax_exempt_audit'
   | 'retail_wholesale'
+  | 'sales_by_category'
+  | 'sales_by_cashier'
+  | 'sales_hourly'
+  | 'sales_monthly'
   | 'daily'
   | 'products'
   | 'invoices'

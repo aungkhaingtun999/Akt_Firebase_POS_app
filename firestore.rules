@@ -207,7 +207,7 @@ service cloud.firestore {
     // Entity validation blueprints (ownerId must always equal parent storeId)
     function isValidStore(data, storeId) {
       return data.keys().hasAll(['ownerId', 'name', 'currency', 'taxRate', 'lowStockThreshold', 'sampleSeeded', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'adminPinHash', 'adminPinSalt', 'lockEnabled', 'approvalPolicy', 'sampleSeeded', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'taxMode', 'taxLabel', 'taxRegistrationNo', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'adminPinHash', 'adminPinSalt', 'lockEnabled', 'approvalPolicy', 'sampleSeeded', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && optStr(data, 'nameMm', 160)
@@ -215,6 +215,9 @@ service cloud.firestore {
         && optStr(data, 'address', 240)
         && data.currency in ['MMK', 'USD', 'THB']
         && data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 50
+        && (!('taxMode' in data) || data.taxMode in ['exclusive', 'inclusive'])
+        && optStr(data, 'taxLabel', 40)
+        && optStr(data, 'taxRegistrationNo', 64)
         && data.lowStockThreshold is number && data.lowStockThreshold >= 0 && data.lowStockThreshold <= 100000
         && (!( 'stockMethod' in data) || data.stockMethod in ['FIFO', 'FEFO'])
         && (!( 'expiryAlertDays' in data) || (data.expiryAlertDays is number && data.expiryAlertDays >= 1 && data.expiryAlertDays <= 365))
@@ -491,18 +494,30 @@ service cloud.firestore {
 
     function isValidSale(data, storeId) {
       return data.keys().hasAll(['ownerId', 'invoiceNo', 'warehouseId', 'pricingTier', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'status', 'saleDate', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'pricingTier', 'saleType', 'manualModeOverride', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'splitPayments', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'idempotencyKey', 'version', 'saleDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'cashierName', 'cashierEmail', 'pricingTier', 'saleType', 'manualModeOverride', 'items', 'subtotal', 'lineDiscountTotal', 'discountAmount', 'discountType', 'discountValue', 'discountReason', 'taxRate', 'taxMode', 'taxLabel', 'taxableAmount', 'taxExempt', 'taxExemptReason', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'splitPayments', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'idempotencyKey', 'version', 'saleDate', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.invoiceNo is string && data.invoiceNo.size() >= 1 && data.invoiceNo.size() <= 48
         && isValidId(data.warehouseId)
         && (!( 'customerId' in data) || isValidId(data.customerId))
         && optStr(data, 'customerName', 120)
+        && optStr(data, 'cashierName', 120)
+        && optStr(data, 'cashierEmail', 120)
         && data.pricingTier in ['retail', 'wholesale']
         && (!('saleType' in data) || data.saleType in ['retail', 'wholesale'])
         && (!('manualModeOverride' in data) || data.manualModeOverride is bool)
         && data.items is list && data.items.size() > 0 && data.items.size() <= 50 && data.items[0] is map
         && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 10000000000
+        && (!('lineDiscountTotal' in data) || (data.lineDiscountTotal is number && data.lineDiscountTotal >= 0 && data.lineDiscountTotal <= 10000000000))
         && data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= data.subtotal
+        && (!('discountType' in data) || data.discountType in ['amount', 'percent'])
+        && (!('discountValue' in data) || (data.discountValue is number && data.discountValue >= 0 && data.discountValue <= 10000000000))
+        && optStr(data, 'discountReason', 160)
+        && (!('taxRate' in data) || (data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 50))
+        && (!('taxMode' in data) || data.taxMode in ['exclusive', 'inclusive'])
+        && optStr(data, 'taxLabel', 40)
+        && (!('taxableAmount' in data) || (data.taxableAmount is number && data.taxableAmount >= 0 && data.taxableAmount <= 10000000000))
+        && (!('taxExempt' in data) || data.taxExempt is bool)
+        && optStr(data, 'taxExemptReason', 160)
         && data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 10000000000
         && data.total is number && data.total >= 0 && data.total <= 10000000000
         && data.totalCogs is number && data.totalCogs >= 0 && data.totalCogs <= 10000000000
@@ -1031,7 +1046,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && exists(licensePath(storeId))
         && (
-          (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin']) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'approvalPolicy', 'updatedAt']))
+          (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin']) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'taxMode', 'taxLabel', 'taxRegistrationNo', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'approvalPolicy', 'updatedAt']))
           || (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []) && incoming().diff(existing()).affectedKeys().hasOnly(['adminPinHash', 'adminPinSalt', 'lockEnabled', 'updatedAt']))
           || (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []) && incoming().diff(existing()).affectedKeys().hasOnly(['lockEnabled', 'updatedAt']))
           || (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []) && incoming().diff(existing()).affectedKeys().hasOnly(['sampleSeeded', 'updatedAt']))
@@ -1275,9 +1290,10 @@ service cloud.firestore {
             (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'updatedAt'])
               && incoming().refundedAmount > existing().refundedAmount
               && incoming().refundedAmount <= existing().total
-              && (incoming().refundedAmount >= existing().total
-                ? incoming().status == 'refunded'
-                : incoming().status == 'partial_refund')
+              && (
+                (incoming().refundedAmount >= existing().total && incoming().status == 'refunded')
+                || (incoming().refundedAmount < existing().total && incoming().status == 'partial_refund')
+              )
               && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']))
             || (incoming().status == 'voided'
               && incoming().refundedAmount >= existing().refundedAmount

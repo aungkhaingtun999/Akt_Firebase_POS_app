@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocFromCache,
+  getDocFromServer,
   getDocs,
   getDocsFromServer,
   query,
@@ -55,6 +56,15 @@ import {
   resolveRefundDocId,
   validateRefundSubmission,
 } from '../lib/refund';
+import {
+  buildDiscountComplianceSummary,
+  buildTaxExemptionSummary,
+  calculateDiscountAndTax,
+  formatTaxDisplayLabel,
+  validateDiscountAndTaxInput,
+  type DiscountType,
+  type TaxMode,
+} from '../lib/discount-tax';
 import type {
   Category,
   Customer,
@@ -375,6 +385,9 @@ export async function updateStoreSettings(
       | 'address'
       | 'currency'
       | 'taxRate'
+      | 'taxMode'
+      | 'taxLabel'
+      | 'taxRegistrationNo'
       | 'lowStockThreshold'
       | 'receiptFooter'
       | 'language'
@@ -1423,12 +1436,21 @@ export interface CompleteSaleParams {
   storeId: string;
   warehouse: Warehouse;
   customer?: Customer | null;
+  cashierName?: string;
+  cashierEmail?: string;
   pricingTier: PricingTier;
   cart: CheckoutCartLine[];
   fifoLots: FifoLot[];
   stockMethod?: StockMethod;
   orderDiscount: number;
+  orderDiscountType?: DiscountType;
+  orderDiscountValue?: number;
+  discountReason?: string;
   taxRate: number;
+  taxMode?: TaxMode;
+  taxLabel?: string;
+  taxExempt?: boolean;
+  taxExemptReason?: string;
   paymentMethod: PaymentMethod;
   splitPayments?: SplitPaymentPart[];
   paymentRef?: string;
@@ -1447,20 +1469,42 @@ export interface CompleteSaleParams {
 
 function normalizeSaleTotals(params: {
   subtotal: number;
+  items?: Array<{ unitPrice: number; qty: number; discount?: number }>;
   orderDiscount: number;
+  orderDiscountType?: DiscountType;
+  orderDiscountValue?: number;
+  discountReason?: string;
   taxRate: number;
+  taxMode?: TaxMode;
+  taxLabel?: string;
+  taxExempt?: boolean;
+  taxExemptReason?: string;
   totalCogs: number;
   paymentMethod: PaymentMethod;
   splitPayments?: SplitPaymentPart[];
   cashReceived?: number;
   customer?: Customer | null;
 }) {
-  const safeOrderDiscount = Math.max(0, Math.min(params.subtotal, params.orderDiscount));
-  const taxableBase = Math.max(0, params.subtotal - safeOrderDiscount);
-  const taxAmount = Math.round((taxableBase * Math.max(0, params.taxRate)) / 100);
-  const total = Math.round(taxableBase + taxAmount);
+  const calc = calculateDiscountAndTax({
+    subtotal: params.subtotal,
+    items: params.items,
+    orderDiscountValue:
+      params.orderDiscountValue !== undefined ? params.orderDiscountValue : params.orderDiscount,
+    orderDiscountType: params.orderDiscountType,
+    discountReason: params.discountReason,
+    taxRate: params.taxRate,
+    taxMode: params.taxMode,
+    taxLabel: params.taxLabel,
+    taxExempt: params.taxExempt,
+    taxExemptReason: params.taxExemptReason,
+  });
+  const safeOrderDiscount = calc.orderDiscountAmount;
+  const taxAmount = calc.taxAmount;
+  const total = calc.total;
   const roundedCogs = Math.round(params.totalCogs);
-  const grossProfit = Math.round(taxableBase - roundedCogs);
+  // Tax collected is a liability passed through to the tax authority, never gross profit.
+  const revenueExTax = calc.taxExempt ? calc.netAfterDiscount : calc.taxableAmount;
+  const grossProfit = Math.round(revenueExTax - roundedCogs);
 
   let normalizedSplit: SplitPaymentPart[] | undefined;
   let safeCash = total;
@@ -1506,6 +1550,7 @@ function normalizeSaleTotals(params: {
   }
 
   return {
+    calc,
     safeOrderDiscount,
     taxAmount,
     total,
@@ -1581,19 +1626,83 @@ async function diagnoseCheckoutPermission(params: {
       'sale',
       salePayload,
       ['ownerId', 'invoiceNo', 'warehouseId', 'pricingTier', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'status', 'saleDate', 'createdAt', 'updatedAt'],
-      ['ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'pricingTier', 'saleType', 'manualModeOverride', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'splitPayments', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'idempotencyKey', 'version', 'saleDate', 'createdAt', 'updatedAt'],
+      ['ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'cashierName', 'cashierEmail', 'pricingTier', 'saleType', 'manualModeOverride', 'items', 'subtotal', 'lineDiscountTotal', 'discountAmount', 'discountType', 'discountValue', 'discountReason', 'taxRate', 'taxMode', 'taxLabel', 'taxableAmount', 'taxExempt', 'taxExemptReason', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'splitPayments', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'idempotencyKey', 'version', 'saleDate', 'createdAt', 'updatedAt'],
     );
-    if (typeof salePayload.saleDate === 'string' && !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(salePayload.saleDate)) {
-      notes.push(`sale.saleDate-bad=${salePayload.saleDate}`);
+    const idRe = /^[a-zA-Z0-9_-]{1,128}$/;
+    if (salePayload.ownerId !== storeId) notes.push(`sale.ownerId=${String(salePayload.ownerId)}!=${storeId}`);
+    if (salePayload.status !== 'completed') notes.push(`sale.status=${String(salePayload.status)}`);
+    if (salePayload.refundedAmount !== 0) notes.push(`sale.refundedAmount=${String(salePayload.refundedAmount)}`);
+    if (typeof salePayload.invoiceNo !== 'string' || salePayload.invoiceNo.length < 1 || salePayload.invoiceNo.length > 48) {
+      notes.push(`sale.invoiceNo-bad=${String(salePayload.invoiceNo)}`);
     }
-    if (Number(salePayload.discountAmount) > Number(salePayload.subtotal)) {
-      notes.push('sale.discount>subtotal');
+    if (typeof salePayload.warehouseId !== 'string' || !idRe.test(salePayload.warehouseId)) {
+      notes.push(`sale.wh-bad=${String(salePayload.warehouseId)}`);
+    }
+    if ('customerId' in salePayload && (typeof salePayload.customerId !== 'string' || !idRe.test(salePayload.customerId))) {
+      notes.push(`sale.custId-bad=${String(salePayload.customerId)}`);
+    }
+    if ('approvalRequestId' in salePayload && (typeof salePayload.approvalRequestId !== 'string' || !idRe.test(salePayload.approvalRequestId))) {
+      notes.push(`sale.approvalId-bad=${String(salePayload.approvalRequestId)}`);
+    }
+    if (salePayload.pricingTier !== 'retail' && salePayload.pricingTier !== 'wholesale') {
+      notes.push(`sale.pricingTier-bad=${String(salePayload.pricingTier)}`);
+    }
+    if ('saleType' in salePayload && salePayload.saleType !== 'retail' && salePayload.saleType !== 'wholesale') {
+      notes.push(`sale.saleType-bad=${String(salePayload.saleType)}`);
+    }
+    if ('manualModeOverride' in salePayload && typeof salePayload.manualModeOverride !== 'boolean') {
+      notes.push(`sale.manualModeOverride-type=${typeof salePayload.manualModeOverride}`);
+    }
+    if (typeof salePayload.saleDate !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(salePayload.saleDate)) {
+      notes.push(`sale.saleDate-bad=${String(salePayload.saleDate)}`);
+    }
+    if (typeof salePayload.subtotal !== 'number' || salePayload.subtotal < 0 || salePayload.subtotal > 10000000000) {
+      notes.push(`sale.subtotal-bad=${String(salePayload.subtotal)}`);
+    }
+    if (typeof salePayload.discountAmount !== 'number' || salePayload.discountAmount < 0 || salePayload.discountAmount > Number(salePayload.subtotal)) {
+      notes.push(`sale.discount-bad=${String(salePayload.discountAmount)}/${String(salePayload.subtotal)}`);
+    }
+    if ('lineDiscountTotal' in salePayload && (typeof salePayload.lineDiscountTotal !== 'number' || salePayload.lineDiscountTotal < 0 || salePayload.lineDiscountTotal > 10000000000)) {
+      notes.push(`sale.lineDiscountTotal-bad=${String(salePayload.lineDiscountTotal)}`);
+    }
+    if ('discountValue' in salePayload && (typeof salePayload.discountValue !== 'number' || salePayload.discountValue < 0 || salePayload.discountValue > 10000000000)) {
+      notes.push(`sale.discountValue-bad=${String(salePayload.discountValue)}`);
+    }
+    if ('taxableAmount' in salePayload && (typeof salePayload.taxableAmount !== 'number' || salePayload.taxableAmount < 0 || salePayload.taxableAmount > 10000000000)) {
+      notes.push(`sale.taxableAmount-bad=${String(salePayload.taxableAmount)}`);
+    }
+    if ('taxExempt' in salePayload && typeof salePayload.taxExempt !== 'boolean') {
+      notes.push(`sale.taxExempt-type=${typeof salePayload.taxExempt}`);
     }
     if (typeof salePayload.idempotencyKey === 'string' && salePayload.idempotencyKey.length > 120) {
       notes.push(`sale.idem-len=${salePayload.idempotencyKey.length}`);
     }
     if (!Array.isArray(salePayload.items) || salePayload.items.length === 0 || salePayload.items.length > 50) {
       notes.push(`sale.items-bad=${Array.isArray(salePayload.items) ? salePayload.items.length : typeof salePayload.items}`);
+    }
+    if ('taxRate' in salePayload && (typeof salePayload.taxRate !== 'number' || salePayload.taxRate < 0 || salePayload.taxRate > 50)) {
+      notes.push(`sale.taxRate-bad=${String(salePayload.taxRate)}`);
+    }
+    if ('taxMode' in salePayload && salePayload.taxMode !== 'exclusive' && salePayload.taxMode !== 'inclusive') {
+      notes.push(`sale.taxMode-bad=${String(salePayload.taxMode)}`);
+    }
+    if ('discountType' in salePayload && salePayload.discountType !== 'amount' && salePayload.discountType !== 'percent') {
+      notes.push(`sale.discountType-bad=${String(salePayload.discountType)}`);
+    }
+    for (const [f, maxLen] of [
+      ['customerName', 120],
+      ['cashierName', 120],
+      ['cashierEmail', 120],
+      ['discountReason', 160],
+      ['taxLabel', 40],
+      ['taxExemptReason', 160],
+      ['paymentRef', 80],
+      ['note', 240],
+      ['idempotencyKey', 120],
+    ] as const) {
+      if (f in salePayload && (typeof salePayload[f] !== 'string' || (salePayload[f] as string).length > maxLen)) {
+        notes.push(`sale.${f}-bad(${typeof salePayload[f]}:${typeof salePayload[f] === 'string' ? (salePayload[f] as string).length : String(salePayload[f])})`);
+      }
     }
   }
 
@@ -1605,7 +1714,12 @@ async function diagnoseCheckoutPermission(params: {
       ['ownerId', 'productId', 'productName', 'warehouseId', 'type', 'qtyChange', 'unitCost', 'createdAt'],
       ['ownerId', 'productId', 'productName', 'warehouseId', 'type', 'qtyChange', 'unitCost', 'refNo', 'note', 'actorEmail', 'actorName', 'balanceAfter', 'idempotencyKey', 'createdAt'],
     );
+    if (mp.ownerId !== storeId) notes.push(`mov${i}.ownerId-mismatch`);
     if (mp.qtyChange === 0) notes.push(`mov${i}.qtyChange=0`);
+    if (typeof mp.productName !== 'string' || mp.productName.length < 1 || mp.productName.length > 140) {
+      notes.push(`mov${i}.productName-bad`);
+    }
+    if (typeof mp.refNo === 'string' && mp.refNo.length > 80) notes.push(`mov${i}.refNo-len`);
     if (typeof mp.actorName === 'string' && mp.actorName.length > 120) notes.push(`mov${i}.actorName-len`);
     if (typeof mp.actorEmail === 'string' && mp.actorEmail.length > 120) notes.push(`mov${i}.actorEmail-len`);
     if (typeof mp.idempotencyKey === 'string' && mp.idempotencyKey.length > 128) notes.push(`mov${i}.idem-len`);
@@ -1619,16 +1733,18 @@ async function diagnoseCheckoutPermission(params: {
       ['ownerId', 'action', 'entity', 'summary', 'createdAt'],
       ['ownerId', 'action', 'entity', 'entityRef', 'summary', 'actorEmail', 'createdAt'],
     );
-    if (typeof auditPayload.summary === 'string' && auditPayload.summary.length > 300) {
-      notes.push(`audit.summary-len=${auditPayload.summary.length}`);
+    if (auditPayload.ownerId !== storeId) notes.push('audit.ownerId-mismatch');
+    if (typeof auditPayload.summary !== 'string' || auditPayload.summary.length < 1 || auditPayload.summary.length > 300) {
+      notes.push(`audit.summary-bad=${typeof auditPayload.summary === 'string' ? auditPayload.summary.length : typeof auditPayload.summary}`);
     }
   }
 
-  // 3. Inspect live tenant license & role
+  // 3. Inspect live tenant license & role directly from server (rule out cache staleness)
   let licOwner = '';
   let licTypes = 'none';
   try {
-    const licSnap = await getDoc(doc(db, 'tenantLicenses', storeId));
+    const licRef = doc(db, 'tenantLicenses', storeId);
+    const licSnap = await getDocFromServer(licRef).catch(() => getDoc(licRef));
     if (!licSnap.exists()) {
       notes.push('license=missing');
     } else {
@@ -1637,7 +1753,7 @@ async function diagnoseCheckoutPermission(params: {
       const syncEnabled = ld.syncEnabled;
       const status = String(ld.status ?? 'missing');
       const exp = typeof ld.expiresAtMs === 'number' ? ld.expiresAtMs : 0;
-      licTypes = `st=${typeof ld.status},sy=${typeof ld.syncEnabled}:${String(ld.syncEnabled)},ex=${typeof ld.expiresAtMs},d=${Math.round((exp - Date.now()) / 86400000)}`;
+      licTypes = `st=${status},sy=${typeof ld.syncEnabled}:${String(ld.syncEnabled)},ex=${typeof ld.expiresAtMs},d=${Math.round((exp - Date.now()) / 86400000)}`;
       if (syncEnabled !== true) notes.push(`license.syncEnabled=${String(syncEnabled)}`);
       if (status !== 'trial' && status !== 'active') notes.push(`license.status=${status}`);
       if (exp <= Date.now()) notes.push(`license.expired(${exp})`);
@@ -1677,10 +1793,12 @@ async function diagnoseCheckoutPermission(params: {
     return typeof v;
   };
 
+  let prodProbe = 'skip';
   const prodInfo: string[] = [];
   for (const pid of productIds.slice(0, 3)) {
     try {
-      const pSnap = await getDoc(doc(subCol(storeId, 'products'), pid));
+      const pRef = doc(subCol(storeId, 'products'), pid);
+      const pSnap = await getDocFromServer(pRef).catch(() => getDoc(pRef));
       if (!pSnap.exists()) {
         notes.push(`prod/${pid}=missing`);
         continue;
@@ -1694,17 +1812,27 @@ async function diagnoseCheckoutPermission(params: {
       }
       if (typeof pd.stock !== 'number' || !Number.isFinite(pd.stock)) {
         notes.push(`prod/${pid}.stock=${typeof pd.stock}`);
+      } else if (prodProbe === 'skip' && pd.ownerId === storeId && pd.stock >= 0) {
+        // Strictly non-destructive probe: keeps exact stock & version, only tests products:update rule.
+        try {
+          await updateDoc(pRef, { stock: pd.stock, updatedAt: serverTimestamp() });
+          prodProbe = 'ok';
+        } catch (probeErr) {
+          prodProbe = `ERR:${extractErrorCode(probeErr)}`;
+        }
       }
-      prodInfo.push(`${pid}(s=${String(pd.stock)},v=${String(pd.version ?? 'none')},c=${cKind})`);
+      prodInfo.push(`${pid}(s=${String(pd.stock)},v=${String(pd.version ?? 'none')},c=${cKind},act=${String(pd.isActive)})`);
     } catch (e) {
       notes.push(`prod/${pid}.read-err=${extractErrorCode(e)}`);
     }
   }
 
+  let lotProbe = 'skip';
   const lotInfo: string[] = [];
   for (const lid of lotIds.slice(0, 3)) {
     try {
-      const lSnap = await getDoc(doc(subCol(storeId, 'fifoLots'), lid));
+      const lRef = doc(subCol(storeId, 'fifoLots'), lid);
+      const lSnap = await getDocFromServer(lRef).catch(() => getDoc(lRef));
       if (!lSnap.exists()) {
         notes.push(`lot/${lid}=missing`);
         continue;
@@ -1719,6 +1847,14 @@ async function diagnoseCheckoutPermission(params: {
       }
       if (typeof ld.qtyRemaining !== 'number' || typeof ld.qtyInitial !== 'number') {
         notes.push(`lot/${lid}.qty-type-invalid`);
+      } else if (lotProbe === 'skip' && ld.ownerId === storeId && ld.qtyRemaining >= 0) {
+        // Strictly non-destructive probe: keeps exact qtyRemaining & version, only tests fifoLots:update rule.
+        try {
+          await updateDoc(lRef, { qtyRemaining: ld.qtyRemaining, updatedAt: serverTimestamp() });
+          lotProbe = 'ok';
+        } catch (probeErr) {
+          lotProbe = `ERR:${extractErrorCode(probeErr)}`;
+        }
       }
       lotInfo.push(`${lid}(rem=${String(ld.qtyRemaining)}/${String(ld.qtyInitial)},v=${String(ld.version ?? 'none')},c=${cKind})`);
     } catch (e) {
@@ -1733,7 +1869,7 @@ async function diagnoseCheckoutPermission(params: {
     const item0 = itemsArr[0];
     const item0Meta = item0 ? `i0=${Object.keys(item0).length}` : 'i0=none';
     const saleSnap = salePayload
-      ? `sale[tot=${String(salePayload.total)},sub=${String(salePayload.subtotal)},disc=${String(salePayload.discountAmount)},tax=${String(salePayload.taxAmount)},cogs=${String(salePayload.totalCogs)},gp=${String(salePayload.grossProfit)},pm=${String(salePayload.paymentMethod)},dt=${String(salePayload.saleDate)},wh=${String(salePayload.warehouseId)},idemLen=${typeof salePayload.idempotencyKey === 'string' ? salePayload.idempotencyKey.length : 0},${item0Meta}]`
+      ? `sale[k=${Object.keys(salePayload).length}:tot=${String(salePayload.total)},sub=${String(salePayload.subtotal)},ldisc=${String(salePayload.lineDiscountTotal)},disc=${String(salePayload.discountAmount)}:${String(salePayload.discountType)}:${String(salePayload.discountValue)},tax=${String(salePayload.taxAmount)}:${String(salePayload.taxRate)}:${String(salePayload.taxMode)}:${String(salePayload.taxLabel)}:${String(salePayload.taxExempt)}:tAmt=${String(salePayload.taxableAmount)},cashier=${String(salePayload.cashierName ?? '')}/${String(salePayload.cashierEmail ?? '')},cogs=${String(salePayload.totalCogs)},gp=${String(salePayload.grossProfit)},pm=${String(salePayload.paymentMethod)},dt=${String(salePayload.saleDate)},wh=${String(salePayload.warehouseId)},idemLen=${typeof salePayload.idempotencyKey === 'string' ? salePayload.idempotencyKey.length : 0},${item0Meta}]`
       : 'sale[none]';
     const mov0 = movementPayloads[0];
     const movSnap = mov0
@@ -1743,8 +1879,10 @@ async function diagnoseCheckoutPermission(params: {
       ? `aud[a=${String(auditPayload.action)},len=${typeof auditPayload.summary === 'string' ? auditPayload.summary.length : 0},keys=${Object.keys(auditPayload).length}]`
       : 'aud[none]';
     notes.push(
-      `all-client-checks-passed(host=${host};db=${dbShort};ops=${txOps.length};legacyCompat=${triedLegacyMov};licOwner=${licOwner || 'none'};lic[${licTypes}];${saleSnap};${movSnap};${audSnap};p=${prodInfo.join(',')};l=${lotInfo.join(',')})`,
+      `prodProbe=${prodProbe};lotProbe=${lotProbe};all-client-checks-passed(host=${host};db=${dbShort};uid=${user.uid.slice(0, 8)};ops=${txOps.length};legacyCompat=${triedLegacyMov};licOwner=${licOwner || 'none'};lic[${licTypes}];${saleSnap};${movSnap};${audSnap};p=${prodInfo.join(',')};l=${lotInfo.join(',')})`,
     );
+  } else {
+    notes.unshift(`prodProbe=${prodProbe};lotProbe=${lotProbe}`);
   }
   return notes.join('; ');
 }
@@ -1754,12 +1892,21 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     storeId,
     warehouse,
     customer,
+    cashierName,
+    cashierEmail,
     pricingTier,
     cart,
     fifoLots,
     stockMethod = 'FIFO',
     orderDiscount,
+    orderDiscountType,
+    orderDiscountValue,
+    discountReason,
     taxRate,
+    taxMode,
+    taxLabel,
+    taxExempt,
+    taxExemptReason,
     paymentMethod,
     splitPayments,
     paymentRef,
@@ -1776,6 +1923,25 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 
   const startMs = Date.now();
   assertTenantScope(storeId);
+  const rawSubtotalCheck = cart.reduce(
+    (sum, l) => sum + Math.max(0, l.unitPrice * Math.max(1, Math.floor(l.qty)) - Math.max(0, l.discount)),
+    0,
+  );
+  const dtValidation = validateDiscountAndTaxInput({
+    subtotal: rawSubtotalCheck,
+    items: cart.map((l) => ({ unitPrice: l.unitPrice, qty: l.qty, discount: l.discount })),
+    orderDiscountValue: orderDiscountValue !== undefined ? orderDiscountValue : orderDiscount,
+    orderDiscountType,
+    discountReason,
+    taxRate,
+    taxMode,
+    taxLabel,
+    taxExempt,
+    taxExemptReason,
+  });
+  if (!dtValidation.valid) {
+    throw new Error(dtValidation.errors[0]);
+  }
   validateSaleRequest({
     storeId,
     warehouseId: warehouse.id,
@@ -1785,7 +1951,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       unitPrice: l.unitPrice,
       discount: l.discount,
     })),
-    orderDiscount,
+    orderDiscount: orderDiscountType === 'percent' ? 0 : orderDiscount,
     taxRate,
   });
 
@@ -1821,8 +1987,16 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   });
   const previewTotals = normalizeSaleTotals({
     subtotal: previewAlloc.subtotal,
+    items: previewAlloc.saleItems,
     orderDiscount,
+    orderDiscountType,
+    orderDiscountValue,
+    discountReason,
     taxRate,
+    taxMode,
+    taxLabel,
+    taxExempt,
+    taxExemptReason,
     totalCogs: previewAlloc.totalCogs,
     paymentMethod,
     splitPayments,
@@ -1848,7 +2022,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     const safeCash = Math.max(0, Math.round(safeNum(totals.safeCash)));
     const safeChange = Math.max(0, Math.round(safeNum(totals.changeGiven)));
     const cleanItems: SaleItem[] = items.map((item) => ({
-      ...item,
+      productId: String(item.productId || ''),
       sku: String(item.sku || 'SKU').slice(0, 64),
       name: String(item.name || 'Item').slice(0, 140),
       qty: Math.max(1, Math.floor(safeNum(item.qty, 1))),
@@ -1868,7 +2042,15 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       saleType: pricingTier,
       items: cleanItems,
       subtotal: roundedSubtotal,
+      lineDiscountTotal: totals.calc.lineDiscountTotal,
       discountAmount: roundedDiscount,
+      discountType: totals.calc.discountType,
+      discountValue: totals.calc.discountValue,
+      taxRate: totals.calc.effectiveTaxRate,
+      taxMode: totals.calc.taxMode,
+      taxLabel: totals.calc.taxLabel,
+      taxableAmount: totals.calc.taxableAmount,
+      taxExempt: totals.calc.taxExempt,
       taxAmount: safeTax,
       total: safeTotal,
       totalCogs: safeCogs,
@@ -1882,6 +2064,14 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
+    const safeCashierName = (cashierName || auth.currentUser?.displayName || '').trim().slice(0, 120);
+    const safeCashierEmail = (cashierEmail || auth.currentUser?.email || '').trim().toLowerCase().slice(0, 120);
+    if (safeCashierName) payload.cashierName = safeCashierName;
+    if (safeCashierEmail) payload.cashierEmail = safeCashierEmail;
+    if (totals.calc.discountReason) payload.discountReason = totals.calc.discountReason.slice(0, 160);
+    if (totals.calc.taxExempt && totals.calc.taxExemptReason) {
+      payload.taxExemptReason = totals.calc.taxExemptReason.slice(0, 160);
+    }
     if (totals.normalizedSplit) payload.splitPayments = totals.normalizedSplit;
     if (customer) payload.customerId = customer.id;
     if (paymentRef?.trim()) payload.paymentRef = paymentRef.trim().slice(0, 80);
@@ -2207,8 +2397,16 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           });
           const totals = normalizeSaleTotals({
             subtotal: alloc.subtotal,
+            items: alloc.saleItems,
             orderDiscount,
+            orderDiscountType,
+            orderDiscountValue,
+            discountReason,
             taxRate,
+            taxMode,
+            taxLabel,
+            taxExempt,
+            taxExemptReason,
             totalCogs: alloc.totalCogs,
             paymentMethod,
             splitPayments,
@@ -2222,6 +2420,9 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             taxAmount: totals.taxAmount,
             total: totals.total,
             totalCogs: totals.roundedCogs,
+            taxableAmount: totals.calc.taxableAmount,
+            lineDiscountTotal: totals.calc.lineDiscountTotal,
+            taxMode: totals.calc.taxMode,
           });
 
           const salePayload = buildOptimisticSalePayload(alloc.saleItems, alloc.subtotal, totals);
@@ -2322,15 +2523,49 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             : paymentMethod.toUpperCase();
 
           txOps.push('auditLogs:create');
+          const taxTag = formatTaxDisplayLabel({
+            taxLabel: totals.calc.taxLabel,
+            taxRate: totals.calc.effectiveTaxRate,
+            taxMode: totals.calc.taxMode,
+            taxExempt: totals.calc.taxExempt,
+          });
           const auditPayload = makeAuditPayload(
             storeId,
             'SALE',
             'sale',
-            `Completed ${invoiceNo} [${pricingTier.toUpperCase()}${manualModeOverride ? ' · MANUAL OVERRIDE' : ''}] · ${totals.total} via ${paymentSummary} (COGS: ${totals.roundedCogs})`.slice(0, 300),
+            `Completed ${invoiceNo} [${pricingTier.toUpperCase()}${manualModeOverride ? ' · MANUAL OVERRIDE' : ''}] · total=${totals.total}, disc=${totals.calc.totalDiscountAmount}, ${taxTag}=${totals.taxAmount} via ${paymentSummary} (COGS: ${totals.roundedCogs})`.slice(0, 300),
             invoiceNo,
           );
           lastAuditPayload = auditPayload;
           tx.set(doc(subCol(storeId, 'auditLogs'), toSafeDocId(`sale_aud_${effectiveKey}`, 'aud')), auditPayload);
+
+          if (totals.calc.totalDiscountAmount > 0) {
+            txOps.push('auditLogs:discount_compliance');
+            tx.set(
+              doc(subCol(storeId, 'auditLogs'), toSafeDocId(`sale_disc_${effectiveKey}`, 'aud')),
+              makeAuditPayload(
+                storeId,
+                'DISCOUNT_APPLIED',
+                'compliance',
+                buildDiscountComplianceSummary(invoiceNo, totals.calc),
+                invoiceNo,
+              ),
+            );
+          }
+
+          if (totals.calc.taxExempt) {
+            txOps.push('auditLogs:tax_exempt_compliance');
+            tx.set(
+              doc(subCol(storeId, 'auditLogs'), toSafeDocId(`sale_taxex_${effectiveKey}`, 'aud')),
+              makeAuditPayload(
+                storeId,
+                'TAX_EXEMPTION',
+                'compliance',
+                buildTaxExemptionSummary(invoiceNo, totals.calc),
+                invoiceNo,
+              ),
+            );
+          }
 
           if (manualModeOverride) {
             txOps.push('auditLogs:override');
@@ -3822,6 +4057,209 @@ function withRefundTimeout<T>(promise: Promise<T>, ms: number, label: string): P
   });
 }
 
+async function diagnoseRefundPermission(params: {
+  storeId: string;
+  saleId: string;
+  txOps: string[];
+  existingSale: Record<string, unknown> | null;
+  salePatch: Record<string, unknown> | null;
+  refundPayload: Record<string, unknown> | null;
+  lotPayloads: Record<string, unknown>[];
+  movPayloads: Record<string, unknown>[];
+  auditPayload: Record<string, unknown> | null;
+  productSnapsMeta: Array<{ id: string; ownerId: unknown; stock: unknown; version: unknown; createdAtKind: string }>;
+}): Promise<string> {
+  const {
+    storeId,
+    saleId,
+    txOps,
+    existingSale,
+    salePatch,
+    refundPayload,
+    lotPayloads,
+    movPayloads,
+    auditPayload,
+    productSnapsMeta,
+  } = params;
+  const notes: string[] = [];
+  const user = auth.currentUser;
+  if (!user) return 'no-auth-user';
+  const email = (user.email || '').trim().toLowerCase();
+  if (!user.emailVerified) notes.push('emailVerified=false');
+  if (!email) notes.push('email-missing');
+
+  try {
+    const tr = await user.getIdTokenResult(false);
+    if (tr.claims.email_verified !== true) notes.push(`token.email_verified=${String(tr.claims.email_verified)}`);
+    if (typeof tr.claims.email !== 'string' || !tr.claims.email) notes.push('token.email-missing');
+  } catch (e) {
+    notes.push(`token.err=${extractErrorCode(e)}`);
+  }
+
+  const tsKind = (v: unknown): string => {
+    if (v === null || v === undefined) return 'missing';
+    if (typeof v === 'object' && typeof (v as { toMillis?: unknown }).toMillis === 'function') return 'timestamp';
+    return typeof v;
+  };
+
+  const saleHasAll = ['ownerId', 'invoiceNo', 'warehouseId', 'pricingTier', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'status', 'saleDate', 'createdAt', 'updatedAt'];
+  const saleHasOnly = ['ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'cashierName', 'cashierEmail', 'pricingTier', 'saleType', 'manualModeOverride', 'items', 'subtotal', 'lineDiscountTotal', 'discountAmount', 'discountType', 'discountValue', 'discountReason', 'taxRate', 'taxMode', 'taxLabel', 'taxableAmount', 'taxExempt', 'taxExemptReason', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'splitPayments', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'idempotencyKey', 'version', 'saleDate', 'createdAt', 'updatedAt'];
+  const idRe = /^[a-zA-Z0-9_-]{1,128}$/;
+
+  if (existingSale) {
+    const keys = Object.keys(existingSale);
+    const missing = saleHasAll.filter((k) => !(k in existingSale));
+    const extra = keys.filter((k) => !saleHasOnly.includes(k));
+    if (missing.length > 0) notes.push(`existingSale.missing=[${missing.join(',')}]`);
+    if (extra.length > 0) notes.push(`existingSale.extra=[${extra.join(',')}]`);
+    if (existingSale.ownerId !== storeId) notes.push(`existingSale.ownerId=${String(existingSale.ownerId)}`);
+    if (existingSale.status === 'refunded' || existingSale.status === 'voided') {
+      notes.push(`existingSale.terminal=${String(existingSale.status)}`);
+    }
+    if (tsKind(existingSale.createdAt) !== 'timestamp') notes.push(`existingSale.createdAt=${tsKind(existingSale.createdAt)}`);
+    if (typeof existingSale.warehouseId !== 'string' || !idRe.test(existingSale.warehouseId)) {
+      notes.push(`existingSale.warehouseId-bad=${String(existingSale.warehouseId)}`);
+    }
+    if (typeof existingSale.saleDate !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(existingSale.saleDate)) {
+      notes.push(`existingSale.saleDate-bad=${String(existingSale.saleDate)}`);
+    }
+    for (const sf of ['customerName', 'cashierName', 'cashierEmail', 'discountReason', 'taxLabel', 'taxExemptReason', 'paymentRef', 'note', 'voidReason', 'idempotencyKey']) {
+      if (sf in existingSale && typeof existingSale[sf] !== 'string') {
+        notes.push(`existingSale.${sf}-type=${existingSale[sf] === null ? 'null' : typeof existingSale[sf]}`);
+      }
+    }
+    if ('customerId' in existingSale && (typeof existingSale.customerId !== 'string' || !idRe.test(existingSale.customerId))) {
+      notes.push(`existingSale.customerId-bad=${String(existingSale.customerId)}`);
+    }
+    if ('approvalRequestId' in existingSale && (typeof existingSale.approvalRequestId !== 'string' || !idRe.test(existingSale.approvalRequestId))) {
+      notes.push(`existingSale.approvalRequestId-bad=${String(existingSale.approvalRequestId)}`);
+    }
+    if (Number(existingSale.discountAmount) > Number(existingSale.subtotal)) {
+      notes.push(`existingSale.disc>sub(${String(existingSale.discountAmount)}>${String(existingSale.subtotal)})`);
+    }
+    if (salePatch) {
+      const nextRef = Number(salePatch.refundedAmount);
+      const prevRef = Number(existingSale.refundedAmount);
+      const tot = Number(existingSale.total);
+      if (!(nextRef > prevRef && nextRef <= tot)) {
+        notes.push(`salePatch.ref-bad(${String(prevRef)}->${String(nextRef)}/${String(tot)})`);
+      }
+      const expectedStatus = nextRef >= tot ? 'refunded' : 'partial_refund';
+      if (salePatch.status !== expectedStatus) {
+        notes.push(`salePatch.status=${String(salePatch.status)}!=${expectedStatus}`);
+      }
+    }
+  } else {
+    notes.push(`existingSale=not-loaded(${saleId})`);
+  }
+
+  let prodProbe = 'skip';
+  for (const pm of productSnapsMeta) {
+    if (pm.ownerId !== storeId) notes.push(`prod/${pm.id}.ownerId=${String(pm.ownerId)}`);
+    if (pm.createdAtKind !== 'timestamp') notes.push(`prod/${pm.id}.createdAt=${pm.createdAtKind}`);
+    if (pm.version !== undefined && pm.version !== null && typeof pm.version !== 'number') {
+      notes.push(`prod/${pm.id}.version=${typeof pm.version}`);
+    }
+    if (typeof pm.stock !== 'number' || !Number.isFinite(pm.stock)) {
+      notes.push(`prod/${pm.id}.stock=${typeof pm.stock}`);
+    } else if (prodProbe === 'skip' && pm.ownerId === storeId && pm.stock >= 0) {
+      // Strictly non-destructive probe: keeps exact stock & version, only tests products:update rule.
+      try {
+        await withRefundTimeout(
+          updateDoc(doc(subCol(storeId, 'products'), pm.id), {
+            stock: pm.stock,
+            updatedAt: serverTimestamp(),
+          }),
+          5000,
+          'Product rule probe',
+        );
+        prodProbe = 'ok';
+      } catch (probeErr) {
+        prodProbe = `ERR:${extractErrorCode(probeErr)}`;
+      }
+    }
+  }
+
+  if (refundPayload) {
+    const rAll = ['ownerId', 'saleId', 'invoiceNo', 'items', 'refundAmount', 'restock', 'reason', 'createdAt'];
+    const rKeys = Object.keys(refundPayload);
+    const rMissing = rAll.filter((k) => !(k in refundPayload));
+    const rExtra = rKeys.filter((k) => !rAll.includes(k));
+    if (rMissing.length) notes.push(`refund.missing=[${rMissing.join(',')}]`);
+    if (rExtra.length) notes.push(`refund.extra=[${rExtra.join(',')}]`);
+    if (!(Number(refundPayload.refundAmount) > 0)) notes.push(`refund.amount-bad=${String(refundPayload.refundAmount)}`);
+    if (typeof refundPayload.reason !== 'string' || refundPayload.reason.length < 1 || refundPayload.reason.length > 240) {
+      notes.push(`refund.reason-bad`);
+    }
+  }
+
+  for (let i = 0; i < lotPayloads.length; i += 1) {
+    const lp = lotPayloads[i];
+    if (!(Number(lp.qtyInitial) > 0) || Number(lp.qtyRemaining) !== Number(lp.qtyInitial)) {
+      notes.push(`lot${i}.qty-bad(${String(lp.qtyRemaining)}/${String(lp.qtyInitial)})`);
+    }
+    if (typeof lp.warehouseId !== 'string' || !idRe.test(lp.warehouseId)) {
+      notes.push(`lot${i}.wh-bad=${String(lp.warehouseId)}`);
+    }
+  }
+
+  for (let i = 0; i < movPayloads.length; i += 1) {
+    const mp = movPayloads[i];
+    const mOnly = ['ownerId', 'productId', 'productName', 'warehouseId', 'type', 'qtyChange', 'unitCost', 'refNo', 'note', 'actorEmail', 'actorName', 'balanceAfter', 'idempotencyKey', 'createdAt'];
+    const extra = Object.keys(mp).filter((k) => !mOnly.includes(k));
+    if (extra.length) notes.push(`mov${i}.extra=[${extra.join(',')}]`);
+    if (typeof mp.note === 'string' && mp.note.length > 200) notes.push(`mov${i}.note-len=${mp.note.length}`);
+    if (typeof mp.idempotencyKey === 'string' && mp.idempotencyKey.length > 128) notes.push(`mov${i}.idem-len=${mp.idempotencyKey.length}`);
+  }
+
+  if (auditPayload) {
+    if (typeof auditPayload.summary !== 'string' || auditPayload.summary.length > 300) {
+      notes.push(`audit.summary-bad`);
+    }
+  }
+
+  let licInfo = 'none';
+  try {
+    const licRef = doc(db, 'tenantLicenses', storeId);
+    const licSnap = await withRefundTimeout(
+      getDocFromServer(licRef).catch(() => getDoc(licRef)),
+      5000,
+      'License diagnostic',
+    );
+    if (!licSnap.exists()) {
+      notes.push('license=missing');
+    } else {
+      const ld = licSnap.data() as Record<string, unknown>;
+      const exp = typeof ld.expiresAtMs === 'number' ? ld.expiresAtMs : 0;
+      const status = String(ld.status ?? 'missing');
+      const ownerEmail = typeof ld.ownerEmail === 'string' ? ld.ownerEmail : '';
+      licInfo = `st=${status},sy=${String(ld.syncEnabled)},d=${Math.round((exp - Date.now()) / 86400000)},own=${ownerEmail}`;
+      if (ld.syncEnabled !== true) notes.push(`license.syncEnabled=${String(ld.syncEnabled)}`);
+      if (status !== 'trial' && status !== 'active') notes.push(`license.status=${status}`);
+      if (exp <= Date.now()) notes.push('license.expired');
+      if (ownerEmail && email && ownerEmail.toLowerCase() !== email && user.uid !== storeId) {
+        notes.push(`license.ownerEmail=${ownerEmail}!=${email}`);
+      }
+    }
+  } catch (e) {
+    notes.push(`license.read-err=${extractErrorCode(e)}`);
+  }
+
+  if (notes.length === 0) {
+    const dbShort = String(firebaseConfig.firestoreDatabaseId || 'default').slice(-12);
+    const saleSnap = existingSale
+      ? `exSale[k=${Object.keys(existingSale).length},st=${String(existingSale.status)},ref=${String(existingSale.refundedAmount)},tot=${String(existingSale.total)},sub=${String(existingSale.subtotal)},disc=${String(existingSale.discountAmount)},tax=${String(existingSale.taxAmount)},wh=${String(existingSale.warehouseId)}]`
+      : 'exSale[none]';
+    const patchSnap = salePatch
+      ? `patch[ref=${String(salePatch.refundedAmount)},st=${String(salePatch.status)}]`
+      : 'patch[none]';
+    notes.push(`prodProbe=${prodProbe};all-client-checks-passed(db=${dbShort};ops=${txOps.length};lic[${licInfo}];${saleSnap};${patchSnap};movKeys=${movPayloads[0] ? Object.keys(movPayloads[0]).length : 0})`);
+  } else {
+    notes.unshift(`prodProbe=${prodProbe}`);
+  }
+  return notes.join('; ');
+}
+
 // Refund Processing (strictly transactional, idempotent, double-refund safe)
 export async function processRefund(params: {
   storeId: string;
@@ -3859,6 +4297,19 @@ export async function processRefund(params: {
   let failingPath = `stores/${storeId}/sales/${sale.id}`;
   let failingOp: OperationType = OperationType.WRITE;
   let txOps: string[] = [];
+  let lastExistingSale: Record<string, unknown> | null = null;
+  let lastSalePatch: Record<string, unknown> | null = null;
+  let lastRefundPayload: Record<string, unknown> | null = null;
+  let lastLotPayloads: Record<string, unknown>[] = [];
+  let lastMovPayloads: Record<string, unknown>[] = [];
+  let lastAuditPayload: Record<string, unknown> | null = null;
+  let lastProductSnapsMeta: Array<{ id: string; ownerId: unknown; stock: unknown; version: unknown; createdAtKind: string }> = [];
+
+  const tsKind = (v: unknown): string => {
+    if (v === null || v === undefined) return 'missing';
+    if (typeof v === 'object' && typeof (v as { toMillis?: unknown }).toMillis === 'function') return 'timestamp';
+    return typeof v;
+  };
 
   const loadPriorRefundsFromServer = async (): Promise<Refund[]> => {
     failingPath = `stores/${storeId}/refunds [saleId: ${sale.id}]`;
@@ -3879,17 +4330,8 @@ export async function processRefund(params: {
       .filter((r) => r.ownerId === storeId && r.saleId === sale.id);
   };
 
-  try {
-    await withRefundTimeout(syncManager.awaitNetworkReady(), 6000, 'Network sync check');
-    if (auth.currentUser) {
-      try {
-        await auth.currentUser.getIdToken(false);
-      } catch {
-        // Firestore Rules remain authoritative if token refresh fails offline.
-      }
-    }
-
-    const { value } = await retryWithBackoff(
+  const runRefundAttempt = () =>
+    retryWithBackoff(
       async () => {
         // Query prior refunds OUTSIDE runTransaction so we never mix external queries with tx.get()
         const [preSaleSnap, priorRefunds] = await Promise.all([
@@ -3903,6 +4345,13 @@ export async function processRefund(params: {
         return withRefundTimeout(
           runTransaction(db, async (tx) => {
             txOps = [];
+            lastExistingSale = null;
+            lastSalePatch = null;
+            lastRefundPayload = null;
+            lastLotPayloads = [];
+            lastMovPayloads = [];
+            lastAuditPayload = null;
+            lastProductSnapsMeta = [];
             failingPath = `stores/${storeId}/refunds/${refundDocId}`;
             failingOp = OperationType.GET;
             // 1. Idempotency check FIRST so retries never create duplicate refunds or double-restock
@@ -3937,6 +4386,7 @@ export async function processRefund(params: {
               throw new Error(`Sale ${sale.invoiceNo} no longer exists.`);
             }
             const liveSaleRaw = saleSnap.data() as Omit<Sale, 'id'>;
+            lastExistingSale = liveSaleRaw as unknown as Record<string, unknown>;
             if (liveSaleRaw.ownerId !== storeId) {
               throw new Error('Cross-tenant refund blocked.');
             }
@@ -3969,17 +4419,26 @@ export async function processRefund(params: {
             failingPath = `stores/${storeId}/sales/${sale.id}`;
             failingOp = OperationType.WRITE;
 
-            txOps.push(`sales/${sale.id}:update`);
-            tx.update(saleRef, {
+            const salePatchPayload: Record<string, unknown> = {
               refundedAmount: plan.newRefundedAmount,
               status: plan.newStatus,
               updatedAt: serverTimestamp(),
-            });
+            };
+            lastSalePatch = salePatchPayload;
+            txOps.push(`sales/${sale.id}:update`);
+            tx.update(saleRef, salePatchPayload);
 
             for (let i = 0; i < productEntries.length; i += 1) {
               const pSnap = productSnaps[i];
               if (!pSnap.exists()) continue;
               const pData = pSnap.data();
+              lastProductSnapsMeta.push({
+                id: productEntries[i][0],
+                ownerId: pData.ownerId,
+                stock: pData.stock,
+                version: pData.version,
+                createdAtKind: tsKind(pData.createdAt),
+              });
               if (pData.ownerId !== storeId) continue;
               const addQty = productEntries[i][1];
               if (addQty <= 0) continue;
@@ -3995,8 +4454,7 @@ export async function processRefund(params: {
               });
             }
 
-            txOps.push(`refunds/${refundDocId}:create`);
-            tx.set(refundRef, {
+            const refundDocPayload: Record<string, unknown> = {
               ownerId: storeId,
               saleId: sale.id,
               invoiceNo: liveSale.invoiceNo,
@@ -4005,7 +4463,10 @@ export async function processRefund(params: {
               restock,
               reason: reason.trim().slice(0, 240) || 'Customer return',
               createdAt: serverTimestamp(),
-            });
+            };
+            lastRefundPayload = refundDocPayload;
+            txOps.push(`refunds/${refundDocId}:create`);
+            tx.set(refundRef, refundDocPayload);
 
             if (restock) {
               for (const ri of plan.items) {
@@ -4015,8 +4476,7 @@ export async function processRefund(params: {
                 const lotDocId = toSafeDocId(`${idempotencyKey}_${ri.productId}`, 'lot');
                 const movDocId = toSafeDocId(`${idempotencyKey}_${ri.productId}`, 'mov');
 
-                txOps.push(`fifoLots/${lotDocId}:create`);
-                tx.set(doc(subCol(storeId, 'fifoLots'), lotDocId), {
+                const lotPayload: Record<string, unknown> = {
                   ownerId: storeId,
                   productId: ri.productId,
                   warehouseId: liveSale.warehouseId,
@@ -4028,9 +4488,12 @@ export async function processRefund(params: {
                   receivedAtMs: Date.now(),
                   createdAt: serverTimestamp(),
                   updatedAt: serverTimestamp(),
-                });
-                txOps.push(`inventoryMovements/${movDocId}:create`);
-                tx.set(doc(subCol(storeId, 'inventoryMovements'), movDocId), {
+                };
+                lastLotPayloads.push(lotPayload);
+                txOps.push(`fifoLots/${lotDocId}:create`);
+                tx.set(doc(subCol(storeId, 'fifoLots'), lotDocId), lotPayload);
+
+                const movPayload: Record<string, unknown> = {
                   ownerId: storeId,
                   productId: ri.productId,
                   productName: (ri.name || prod?.name || ri.productId).slice(0, 140),
@@ -4044,22 +4507,24 @@ export async function processRefund(params: {
                     idempotencyKey: `REF:${idempotencyKey}:${ri.productId}`.slice(0, 128),
                   }),
                   createdAt: serverTimestamp(),
-                });
+                };
+                lastMovPayloads.push(movPayload);
+                txOps.push(`inventoryMovements/${movDocId}:create`);
+                tx.set(doc(subCol(storeId, 'inventoryMovements'), movDocId), movPayload);
               }
             }
 
             const auditDocId = toSafeDocId(`${idempotencyKey}_audit`, 'aud');
-            txOps.push(`auditLogs/${auditDocId}:create`);
-            tx.set(
-              doc(subCol(storeId, 'auditLogs'), auditDocId),
-              makeAuditPayload(
-                storeId,
-                'REFUND',
-                'sale',
-                `Refunded ${plan.totalRefund} on ${liveSale.invoiceNo} (restock: ${restock ? 'yes' : 'no'}, status: ${plan.newStatus})`,
-                liveSale.invoiceNo,
-              ),
+            const auditPayload = makeAuditPayload(
+              storeId,
+              'REFUND',
+              'sale',
+              `Refunded ${plan.totalRefund} on ${liveSale.invoiceNo} (restock: ${restock ? 'yes' : 'no'}, status: ${plan.newStatus})`,
+              liveSale.invoiceNo,
             );
+            lastAuditPayload = auditPayload;
+            txOps.push(`auditLogs/${auditDocId}:create`);
+            tx.set(doc(subCol(storeId, 'auditLogs'), auditDocId), auditPayload);
 
             return {
               refundId: refundDocId,
@@ -4076,12 +4541,50 @@ export async function processRefund(params: {
       { maxAttempts: 3, baseDelayMs: 120, label: 'processRefund' },
     );
 
-    return value;
+  try {
+    await withRefundTimeout(syncManager.awaitNetworkReady(), 6000, 'Network sync check');
+    if (auth.currentUser) {
+      try {
+        await auth.currentUser.getIdToken(false);
+      } catch {
+        // Firestore Rules remain authoritative if token refresh fails offline.
+      }
+    }
+
+    let runResult: Awaited<ReturnType<typeof runRefundAttempt>>;
+    try {
+      runResult = await runRefundAttempt();
+    } catch (firstErr) {
+      if (extractErrorCode(firstErr) === 'permission-denied' && auth.currentUser) {
+        await auth.currentUser.getIdToken(true).catch(() => {});
+        runResult = await runRefundAttempt();
+      } else {
+        throw firstErr;
+      }
+    }
+
+    return runResult.value;
   } catch (error) {
     // Re-throw business/validation errors cleanly so UI displays exact double-refund warnings
     const code = extractErrorCode(error);
     if (code === 'permission-denied' || code === 'unauthenticated') {
-      const detail = txOps.length > 0 ? `${failingPath} [tx: ${txOps.join(', ')}]` : failingPath;
+      const diag =
+        code === 'permission-denied'
+          ? await diagnoseRefundPermission({
+              storeId,
+              saleId: sale.id,
+              txOps,
+              existingSale: lastExistingSale,
+              salePatch: lastSalePatch,
+              refundPayload: lastRefundPayload,
+              lotPayloads: lastLotPayloads,
+              movPayloads: lastMovPayloads,
+              auditPayload: lastAuditPayload,
+              productSnapsMeta: lastProductSnapsMeta,
+            }).catch(() => '')
+          : '';
+      const base = txOps.length > 0 ? `${failingPath} [tx: ${txOps.join(', ')}]` : failingPath;
+      const detail = diag ? `${base} | diag: ${diag}` : base;
       handleFirestoreError(error, failingOp, detail);
     }
     throw error;

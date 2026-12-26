@@ -117,6 +117,9 @@ export function SettingsView({
   const [address, setAddress] = useState(store.address ?? '');
   const [currency, setCurrency] = useState<CurrencyCode>(store.currency);
   const [taxRate, setTaxRate] = useState(store.taxRate);
+  const [taxMode, setTaxMode] = useState<'exclusive' | 'inclusive'>(store.taxMode ?? 'exclusive');
+  const [taxLabel, setTaxLabel] = useState(store.taxLabel ?? 'Commercial Tax');
+  const [taxRegistrationNo, setTaxRegistrationNo] = useState(store.taxRegistrationNo ?? '');
   const [lowStockThreshold, setLowStockThreshold] = useState(store.lowStockThreshold);
   const [stockMethod, setStockMethod] = useState<StockMethod>(store.stockMethod ?? 'FIFO');
   const [expiryAlertDays, setExpiryAlertDays] = useState<number>(store.expiryAlertDays ?? 30);
@@ -143,15 +146,26 @@ export function SettingsView({
     e.preventDefault();
     if (readOnly) return;
     const safeTax = Math.max(0, Math.min(50, Number(taxRate) || 0));
+    const cleanTaxLabel = taxLabel.trim().slice(0, 40) || 'Commercial Tax';
+    const cleanTaxReg = taxRegistrationNo.trim().slice(0, 64);
+    const prevTaxMode = store.taxMode ?? 'exclusive';
+    const prevTaxLabel = store.taxLabel ?? 'Commercial Tax';
+    const prevTaxReg = store.taxRegistrationNo ?? '';
     const financialChanged =
       currency !== store.currency ||
       safeTax !== store.taxRate ||
+      taxMode !== prevTaxMode ||
+      cleanTaxLabel !== prevTaxLabel ||
+      cleanTaxReg !== prevTaxReg ||
       JSON.stringify(paymentAccounts) !== JSON.stringify(store.paymentAccounts ?? {});
 
     if (financialChanged) {
       const diffs: string[] = [];
       if (currency !== store.currency) diffs.push(`currency=${store.currency}→${currency}`);
       if (safeTax !== store.taxRate) diffs.push(`tax=${store.taxRate}%→${safeTax}%`);
+      if (taxMode !== prevTaxMode) diffs.push(`taxMode=${prevTaxMode}→${taxMode}`);
+      if (cleanTaxLabel !== prevTaxLabel) diffs.push(`taxLabel=${prevTaxLabel}→${cleanTaxLabel}`);
+      if (cleanTaxReg !== prevTaxReg) diffs.push(`taxId=${prevTaxReg || 'none'}→${cleanTaxReg || 'none'}`);
       if (JSON.stringify(paymentAccounts) !== JSON.stringify(store.paymentAccounts ?? {})) {
         diffs.push('paymentQR=updated');
       }
@@ -179,6 +193,9 @@ export function SettingsView({
         address: address.trim(),
         currency,
         taxRate: safeTax,
+        taxMode,
+        taxLabel: cleanTaxLabel,
+        taxRegistrationNo: cleanTaxReg,
         lowStockThreshold: Math.max(0, Number(lowStockThreshold) || 0),
         stockMethod,
         expiryAlertDays: Math.max(1, Math.min(365, Math.round(Number(expiryAlertDays) || 30))),
@@ -377,6 +394,21 @@ export function SettingsView({
             <div>
               <label className="block text-slate-600 mb-1">Default Commercial Tax (%)</label>
               <input type="number" min={0} max={50} step="0.5" value={taxRate} onChange={(e) => setTaxRate(Number(e.target.value) || 0)} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
+            </div>
+            <div>
+              <label className="block text-slate-600 mb-1">Tax Calculation Mode</label>
+              <select value={taxMode} onChange={(e) => setTaxMode(e.target.value as 'exclusive' | 'inclusive')} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+                <option value="exclusive">Exclusive (Added on top of subtotal)</option>
+                <option value="inclusive">Inclusive (Extracted from shelf price)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-slate-600 mb-1">Tax Label (Receipt & Reports)</label>
+              <input maxLength={40} value={taxLabel} onChange={(e) => setTaxLabel(e.target.value)} placeholder="Commercial Tax" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg" />
+            </div>
+            <div>
+              <label className="block text-slate-600 mb-1">Tax Registration No / TIN</label>
+              <input maxLength={64} value={taxRegistrationNo} onChange={(e) => setTaxRegistrationNo(e.target.value)} placeholder="Optional Tax ID for compliance receipts" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
             </div>
             <div>
               <label className="block text-slate-600 mb-1">Default Low Stock Alert Threshold</label>

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Ban, Clock, Download, Printer, RotateCcw, Search, X } from 'lucide-react';
+import { AlertTriangle, Ban, Check, Clock, Copy, Download, Printer, RotateCcw, Search, X } from 'lucide-react';
 import { ApprovalPinModal } from '../components/ApprovalPinModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { SyncConflictsPanel } from '../components/SyncConflictsPanel';
@@ -89,6 +89,7 @@ export function SalesView({
   const [reason, setReason] = useState('');
   const [processing, setProcessing] = useState(false);
   const [refundError, setRefundError] = useState<string | null>(null);
+  const [copiedRefundError, setCopiedRefundError] = useState(false);
   const [hasCachedApproval, setHasCachedApproval] = useState(false);
   const refundLockRef = useRef(false);
   const refundTapGuardRef = useRef(createDoubleTapGuard(400));
@@ -152,7 +153,11 @@ export function SalesView({
     try {
       const parsed = JSON.parse(raw) as { error?: string; path?: string };
       if (parsed && typeof parsed.error === 'string') {
-        return parsed.path ? `${parsed.error} (${parsed.path})` : parsed.error;
+        if (!parsed.path) return parsed.error;
+        const [pathPart, diagPart] = parsed.path.split(' | diag: ');
+        return diagPart
+          ? `${parsed.error}\ndiag: ${diagPart}\n${pathPart}`
+          : `${parsed.error}\n${pathPart}`;
       }
     } catch {
       // Plain error message
@@ -407,23 +412,37 @@ export function SalesView({
           onClick={() =>
             exportToCsv(
               'akt_a_ss-sales.csv',
-              ['Invoice', 'Date', 'Sale Type', 'Manual Override', 'Customer', 'Payment', 'Subtotal', 'Discount', 'Tax', 'Total', 'COGS', 'Gross Profit', 'Refunded', 'Status'],
-              filtered.map((s) => [
-                s.invoiceNo,
-                s.saleDate,
-                s.saleType || s.pricingTier,
-                s.manualModeOverride ? 'yes' : 'no',
-                s.customerName || 'Walk-in',
-                formatPaymentSummary(s.paymentMethod, s.splitPayments),
-                s.subtotal,
-                s.discountAmount,
-                s.taxAmount,
-                s.total,
-                s.totalCogs,
-                s.grossProfit,
-                s.refundedAmount,
-                s.status,
-              ]),
+              ['Invoice', 'Date', 'Sale Type', 'Manual Override', 'Customer', 'Payment', 'Subtotal', 'Item Disc', 'Order Disc', 'Disc Type', 'Disc Reason', 'Taxable', 'Tax Rate %', 'Tax Mode', 'Tax Exempt', 'Tax Exempt Reason', 'Tax', 'Total', 'COGS', 'Gross Profit', 'Refunded', 'Status'],
+              filtered.map((s) => {
+                const itemDisc =
+                  typeof s.lineDiscountTotal === 'number'
+                    ? s.lineDiscountTotal
+                    : (s.items || []).reduce((acc, it) => acc + Math.max(0, Number(it.discount) || 0), 0);
+                return [
+                  s.invoiceNo,
+                  s.saleDate,
+                  s.saleType || s.pricingTier,
+                  s.manualModeOverride ? 'yes' : 'no',
+                  s.customerName || 'Walk-in',
+                  formatPaymentSummary(s.paymentMethod, s.splitPayments),
+                  s.subtotal,
+                  itemDisc,
+                  s.discountAmount,
+                  s.discountType || 'amount',
+                  s.discountReason || '',
+                  s.taxExempt ? 0 : (s.taxableAmount ?? Math.max(0, s.subtotal - s.discountAmount)),
+                  s.taxExempt ? 0 : (s.taxRate ?? ''),
+                  s.taxMode || 'exclusive',
+                  s.taxExempt ? 'yes' : 'no',
+                  s.taxExemptReason || '',
+                  s.taxAmount,
+                  s.total,
+                  s.totalCogs,
+                  s.grossProfit,
+                  s.refundedAmount,
+                  s.status,
+                ];
+              }),
             )
           }
           className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap cursor-pointer"
@@ -721,8 +740,26 @@ export function SalesView({
             </div>
             <div className="px-5 py-3.5 border-t border-slate-200 space-y-2">
               {refundError && (
-                <div className="px-3 py-2 text-[11px] bg-red-50 border border-red-200 rounded-lg text-red-800 break-words">
-                  {refundError}
+                <div className="px-3 py-2 text-[11px] bg-red-50 border border-red-200 rounded-lg text-red-800 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">Error</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(refundError).then(() => {
+                          setCopiedRefundError(true);
+                          setTimeout(() => setCopiedRefundError(false), 1800);
+                        }).catch(() => {});
+                      }}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium text-red-700 bg-white border border-red-200 rounded hover:bg-red-100 shrink-0 cursor-pointer"
+                    >
+                      {copiedRefundError ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedRefundError ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <div className="break-words whitespace-pre-line max-h-40 overflow-y-auto font-mono leading-snug">
+                    {refundError}
+                  </div>
                 </div>
               )}
               <div className="flex justify-end gap-2">

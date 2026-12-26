@@ -19,7 +19,27 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { ReportExportModal } from '../components/ReportExportModal';
+import { SalesAnalyticsPanel } from '../components/SalesAnalyticsPanel';
+import { TaxDiscountReportPanel } from '../components/TaxDiscountReportPanel';
 import { summarizeExpiryAlerts } from '../lib/expiry';
+import {
+  aggregateTaxDiscountReport,
+  computeSaleLineDiscountTotal,
+  formatTaxDisplayLabel,
+  inferSaleTaxRate,
+  inferSaleTaxableAmount,
+} from '../lib/discount-tax';
+import {
+  aggregateDailyDetailBreakdown,
+  aggregateHourlyBreakdown,
+  aggregateMonthlyBreakdown,
+  aggregateSalesByCashier,
+  aggregateSalesByCategory,
+  computePeriodComparison,
+  computeSalesSummaryMetrics,
+  getPreviousPeriodBounds,
+  resolveSaleCashier,
+} from '../lib/sales-analytics';
 import {
   PAYMENT_METHOD_LABELS,
   exportToCsv,
@@ -72,6 +92,8 @@ interface ReportsViewProps {
 
 type ReportTab =
   | 'pnl'
+  | 'tax_discount'
+  | 'analytics'
   | 'daily'
   | 'products'
   | 'invoices'
@@ -282,10 +304,67 @@ export function ReportsView({
     }).length;
   }, [refunds, dateBounds]);
 
+  const taxDiscountReport = useMemo(
+    () => aggregateTaxDiscountReport(filteredSales),
+    [filteredSales],
+  );
+
+  const salesSummary = useMemo(
+    () => computeSalesSummaryMetrics(allRangeSales),
+    [allRangeSales],
+  );
+
+  const previousPeriod = useMemo(
+    () => getPreviousPeriodBounds(dateBounds.from, dateBounds.to),
+    [dateBounds],
+  );
+
+  const previousRangeSales = useMemo(() => {
+    if (!previousPeriod) return [];
+    return sales.filter(
+      (s) => s.saleDate >= previousPeriod.from && s.saleDate <= previousPeriod.to,
+    );
+  }, [sales, previousPeriod]);
+
+  const previousSummary = useMemo(
+    () => computeSalesSummaryMetrics(previousRangeSales),
+    [previousRangeSales],
+  );
+
+  const comparisonRows = useMemo(
+    () => computePeriodComparison(salesSummary, previousSummary),
+    [salesSummary, previousSummary],
+  );
+
+  const categoryBreakdown = useMemo(
+    () => aggregateSalesByCategory(filteredSales, products, categories),
+    [filteredSales, products, categories],
+  );
+
+  const cashierBreakdown = useMemo(
+    () => aggregateSalesByCashier(allRangeSales, shifts),
+    [allRangeSales, shifts],
+  );
+
+  const hourlyBreakdown = useMemo(
+    () => aggregateHourlyBreakdown(filteredSales),
+    [filteredSales],
+  );
+
+  const monthlyBreakdown = useMemo(
+    () => aggregateMonthlyBreakdown(allRangeSales),
+    [allRangeSales],
+  );
+
+  const dailyDetailBreakdown = useMemo(
+    () => aggregateDailyDetailBreakdown(allRangeSales),
+    [allRangeSales],
+  );
+
   const pnl = useMemo(() => {
     const grossSales = filteredSales.reduce((acc, s) => acc + s.total, 0);
-    const totalDiscounts = filteredSales.reduce((acc, s) => acc + (s.discountAmount || 0), 0);
-    const totalTax = filteredSales.reduce((acc, s) => acc + (s.taxAmount || 0), 0);
+    const totalDiscounts = taxDiscountReport.totalDiscountsGranted;
+    const totalTax = taxDiscountReport.taxCollected;
     const totalRefunds = filteredSales.reduce((acc, s) => acc + (s.refundedAmount || 0), 0);
     const netRevenue = grossSales - totalRefunds;
     const fifoCogs = filteredSales.reduce((acc, s) => acc + s.totalCogs, 0);
@@ -316,7 +395,7 @@ export function ReportsView({
       avgTicket,
       voidedCount,
     };
-  }, [filteredSales, allRangeSales, filteredExpenses, filteredPurchases]);
+  }, [filteredSales, allRangeSales, filteredExpenses, filteredPurchases, taxDiscountReport]);
 
   const retailWholesaleBreakdown = useMemo(() => {
     const calc = (mode: 'retail' | 'wholesale') => {
@@ -652,14 +731,168 @@ export function ReportsView({
           ['Less: Operating Expenses', pnl.operatingExpenses],
           ['Net Profit (Loss)', pnl.netProfit],
           ['Net Margin %', Number(pnl.netMarginPct.toFixed(1))],
-          ['Discounts Granted', pnl.totalDiscounts],
-          ['Commercial Tax Collected', pnl.totalTax],
+          ['Item / Rule Discounts', taxDiscountReport.lineDiscountTotal],
+          ['Order Discounts', taxDiscountReport.orderDiscountTotal],
+          ['Total Discounts Granted', pnl.totalDiscounts],
+          ['Taxable Net Sales', taxDiscountReport.taxableSales],
+          ['Tax-Exempt Sales', taxDiscountReport.taxExemptSales],
+          ['Tax Collected', pnl.totalTax],
+          ['Effective Tax Rate %', Number(taxDiscountReport.effectiveTaxRatePct.toFixed(2))],
           ['Inventory Purchases Total', pnl.totalPurchases],
           ['Completed Invoices', filteredSales.length],
           ['Voided Invoices', pnl.voidedCount],
           ['Refund Records', rangeRefundCount],
         ],
         alignRightCols: [1],
+      },
+      {
+        key: 'tax_discount',
+        label: 'Tax & Discount Compliance Summary',
+        sheetName: 'Tax & Discounts',
+        headers: ['Tax Label', 'Rate %', 'Mode', 'Invoices', 'Taxable Base', 'Tax Collected', 'Gross Invoiced'],
+        rows: taxDiscountReport.byTaxRate.map((b) => [
+          b.taxExempt ? `${b.taxLabel} (Exempt)` : b.taxLabel,
+          b.taxRate,
+          b.taxExempt ? 'exempt' : b.taxMode,
+          b.invoices,
+          b.taxableSales,
+          b.taxCollected,
+          b.totalSales,
+        ]),
+        alignRightCols: [1, 3, 4, 5, 6],
+      },
+      {
+        key: 'period_comparison',
+        label: 'Period Comparison',
+        sheetName: 'Period Compare',
+        headers: ['Metric', 'Current Period', 'Previous Period', 'Delta', 'Delta %'],
+        rows: comparisonRows.map((c) => [
+          c.label,
+          c.current,
+          c.previous,
+          c.delta,
+          c.deltaPct ?? 0,
+        ]),
+        alignRightCols: [1, 2, 3, 4],
+      },
+      {
+        key: 'discount_audit',
+        label: 'Discounted Invoices Audit',
+        sheetName: 'Discount Audit',
+        headers: ['Invoice', 'Date', 'Cashier', 'Item Disc', 'Order Disc', 'Type', 'Value', 'Reason', 'Total'],
+        rows: filteredSales
+          .filter((s) => computeSaleLineDiscountTotal(s) + (s.discountAmount || 0) > 0)
+          .map((s) => {
+            const cashier = resolveSaleCashier(s, shifts);
+            return [
+              s.invoiceNo,
+              s.saleDate,
+              cashier.name,
+              computeSaleLineDiscountTotal(s),
+              s.discountAmount || 0,
+              s.discountType || 'amount',
+              s.discountValue ?? s.discountAmount ?? 0,
+              s.discountReason || '',
+              s.total,
+            ];
+          }),
+        alignRightCols: [3, 4, 6, 8],
+      },
+      {
+        key: 'tax_exempt_audit',
+        label: 'Tax-Exempt Invoices Audit',
+        sheetName: 'Tax Exempt Log',
+        headers: ['Invoice', 'Date', 'Cashier', 'Waived Rate %', 'Net Base', 'Exemption Reason', 'Total'],
+        rows: filteredSales
+          .filter((s) => Boolean(s.taxExempt))
+          .map((s) => {
+            const cashier = resolveSaleCashier(s, shifts);
+            return [
+              s.invoiceNo,
+              s.saleDate,
+              cashier.name,
+              inferSaleTaxRate(s),
+              Math.max(0, Math.round(s.subtotal - (s.discountAmount || 0))),
+              s.taxExemptReason || 'Unspecified',
+              s.total,
+            ];
+          }),
+        alignRightCols: [3, 4, 6],
+      },
+      {
+        key: 'sales_by_category',
+        label: 'Sales by Category',
+        sheetName: 'By Category',
+        headers: ['Category', 'Qty', 'Gross Sales', 'Item Discounts', 'Net Sales', 'COGS', 'Profit', 'Margin %', 'Share %'],
+        rows: categoryBreakdown.map((c) => [
+          c.category,
+          c.qty,
+          c.grossSales,
+          c.discounts,
+          c.netSales,
+          c.cogs,
+          c.profit,
+          c.marginPct,
+          c.sharePct,
+        ]),
+        alignRightCols: [1, 2, 3, 4, 5, 6, 7, 8],
+      },
+      {
+        key: 'sales_by_cashier',
+        label: 'Sales by Cashier',
+        sheetName: 'By Cashier',
+        headers: ['Cashier', 'Email', 'Txns', 'Gross Sales', 'Discounts', 'Discount %', 'Tax', 'Refunds', 'Voids', 'Void Total', 'Net Sales', 'Avg Ticket'],
+        rows: cashierBreakdown.map((c) => [
+          c.cashierName,
+          c.cashierEmail,
+          c.transactions,
+          c.grossSales,
+          c.discounts,
+          c.discountRatePct,
+          c.tax,
+          c.refunds,
+          c.voidCount,
+          c.voidTotal,
+          c.netSales,
+          c.avgTicket,
+        ]),
+        alignRightCols: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      },
+      {
+        key: 'sales_hourly',
+        label: 'Hourly Sales Breakdown',
+        sheetName: 'Hourly Sales',
+        headers: ['Hour', 'Txns', 'Gross Sales', 'Discounts', 'Tax', 'Refunds', 'Net Sales'],
+        rows: hourlyBreakdown.rows.map((h) => [
+          h.label,
+          h.transactions,
+          h.grossSales,
+          h.discounts,
+          h.tax,
+          h.refunds,
+          h.netSales,
+        ]),
+        alignRightCols: [1, 2, 3, 4, 5, 6],
+      },
+      {
+        key: 'sales_monthly',
+        label: 'Monthly Sales Breakdown',
+        sheetName: 'Monthly Sales',
+        headers: ['Month', 'Txns', 'Gross Sales', 'Discounts', 'Tax', 'Refunds', 'Voids', 'Net Sales', 'Avg Ticket', 'Taxable Sales', 'Non-Taxable Sales'],
+        rows: monthlyBreakdown.map((m) => [
+          m.month,
+          m.transactions,
+          m.grossSales,
+          m.discounts,
+          m.tax,
+          m.refunds,
+          m.voidCount,
+          m.netSales,
+          m.avgTicket,
+          m.taxableSales,
+          m.nonTaxableSales,
+        ]),
+        alignRightCols: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
       },
       {
         key: 'retail_wholesale',
@@ -706,7 +939,7 @@ export function ReportsView({
         key: 'invoices',
         label: 'Detailed Sales Invoices',
         sheetName: 'Invoices',
-        headers: ['Invoice No', 'Date', 'Mode', 'Customer', 'Payment', 'Subtotal', 'Discount', 'Tax', 'Total', 'Refunded', 'Profit', 'Status'],
+        headers: ['Invoice No', 'Date', 'Mode', 'Customer', 'Payment', 'Subtotal', 'Item Disc', 'Order Disc', 'Disc Reason', 'Taxable Amt', 'Tax Rate %', 'Tax Mode', 'Tax Exempt', 'Tax', 'Total', 'Refunded', 'Profit', 'Status'],
         rows: filteredInvoices.map((s) => [
           s.invoiceNo,
           s.saleDate,
@@ -714,14 +947,20 @@ export function ReportsView({
           s.customerName || 'Walk-in',
           formatPaymentSummary(s.paymentMethod, s.splitPayments),
           s.subtotal,
+          computeSaleLineDiscountTotal(s),
           s.discountAmount,
+          s.discountReason || '',
+          inferSaleTaxableAmount(s),
+          inferSaleTaxRate(s),
+          s.taxMode || 'exclusive',
+          s.taxExempt ? `YES (${s.taxExemptReason || ''})` : 'NO',
           s.taxAmount,
           s.total,
           s.refundedAmount || 0,
           s.grossProfit,
           s.status,
         ]),
-        alignRightCols: [5, 6, 7, 8, 9, 10],
+        alignRightCols: [5, 6, 7, 9, 10, 13, 14, 15, 16],
       },
       {
         key: 'payments',
@@ -911,14 +1150,24 @@ export function ReportsView({
     store.lowStockThreshold,
     apAging,
     supplierOutflows,
+    taxDiscountReport,
+    comparisonRows,
+    categoryBreakdown,
+    cashierBreakdown,
+    hourlyBreakdown,
+    monthlyBreakdown,
+    filteredSales,
+    shifts,
   ]);
 
   const currentTabKeys = useMemo((): ReportSectionKey[] => {
     if (tab === 'pnl') return ['pnl', 'retail_wholesale'];
+    if (tab === 'tax_discount') return ['tax_discount', 'period_comparison', 'discount_audit', 'tax_exempt_audit'];
+    if (tab === 'analytics') return ['sales_by_category', 'sales_by_cashier', 'sales_hourly', 'sales_monthly', 'products', 'payments'];
     if (tab === 'daily') return ['daily'];
     if (tab === 'products') return ['products'];
     if (tab === 'invoices') return ['invoices'];
-    if (tab === 'payments') return ['payments', 'retail_wholesale'];
+    if (tab === 'payments') return ['payments', 'tax_discount', 'retail_wholesale'];
     if (tab === 'expenses') return ['expenses'];
     if (tab === 'purchases') return ['purchases'];
     if (tab === 'parties') return ['customers', 'suppliers', 'ap_aging', 'supplier_outflows'];
@@ -963,6 +1212,8 @@ export function ReportsView({
 
   const tabs: { id: ReportTab; label: string }[] = [
     { id: 'pnl', label: 'Profit & Loss' },
+    { id: 'tax_discount', label: 'Tax & Discounts' },
+    { id: 'analytics', label: 'Sales Analytics' },
     { id: 'daily', label: 'Daily Trend' },
     { id: 'products', label: 'Product Margin' },
     { id: 'invoices', label: 'Invoices' },
@@ -1094,6 +1345,33 @@ export function ReportsView({
 
       {/* Tab Content (Hidden during print; #nexora-print-report takes over for crisp A4 output) */}
       <div className="print:hidden space-y-5">
+        {tab === 'tax_discount' && (
+          <TaxDiscountReportPanel
+            store={store}
+            allRangeSales={allRangeSales}
+            shifts={shifts}
+            summary={salesSummary}
+            taxDiscountReport={taxDiscountReport}
+            previousPeriodLabel={previousPeriod ? previousPeriod.label : null}
+            comparisonRows={comparisonRows}
+          />
+        )}
+
+        {tab === 'analytics' && (
+          <SalesAnalyticsPanel
+            store={store}
+            summary={salesSummary}
+            hourlyRows={hourlyBreakdown.rows}
+            hourlyUnknownCount={hourlyBreakdown.unknownTimestampCount}
+            dailyRows={dailyDetailBreakdown}
+            monthlyRows={monthlyBreakdown}
+            productRows={productPerf}
+            categoryRows={categoryBreakdown}
+            paymentRows={paymentBreakdown}
+            cashierRows={cashierBreakdown}
+          />
+        )}
+
         {tab === 'pnl' && (
           <div className="space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1184,15 +1462,39 @@ export function ReportsView({
                     </div>
                   ))}
                   <div className="px-5 py-2.5 flex items-center justify-between text-slate-500">
-                    <span>Discounts Granted (incl. Pricing Rules)</span>
+                    <span>Item / Rule Discounts</span>
+                    <span className="font-mono tabular-nums">
+                      {formatMoney(taxDiscountReport.lineDiscountTotal, store.currency)}
+                    </span>
+                  </div>
+                  <div className="px-5 py-2.5 flex items-center justify-between text-slate-500">
+                    <span>Order Discounts ({taxDiscountReport.percentDiscountInvoiceCount} % / {taxDiscountReport.discountedInvoiceCount} inv)</span>
+                    <span className="font-mono tabular-nums">
+                      {formatMoney(taxDiscountReport.orderDiscountTotal, store.currency)}
+                    </span>
+                  </div>
+                  <div className="px-5 py-2.5 flex items-center justify-between text-slate-700 font-medium">
+                    <span>Total Discounts Granted</span>
                     <span className="font-mono tabular-nums">
                       {formatMoney(pnl.totalDiscounts, store.currency)}
                     </span>
                   </div>
                   <div className="px-5 py-2.5 flex items-center justify-between text-slate-500">
-                    <span>Commercial Tax Collected</span>
+                    <span>Taxable Net Sales / Exempt Sales</span>
+                    <span className="font-mono tabular-nums">
+                      {formatMoney(taxDiscountReport.taxableSales, store.currency)} / {formatMoney(taxDiscountReport.taxExemptSales, store.currency)}
+                    </span>
+                  </div>
+                  <div className="px-5 py-2.5 flex items-center justify-between text-slate-700 font-medium">
+                    <span>Tax Collected (eff. {taxDiscountReport.effectiveTaxRatePct.toFixed(2)}%)</span>
                     <span className="font-mono tabular-nums">
                       {formatMoney(pnl.totalTax, store.currency)}
+                    </span>
+                  </div>
+                  <div className="px-5 py-2.5 flex items-center justify-between text-slate-500">
+                    <span>Tax-Exempt Invoices / Reason-Logged Discounts</span>
+                    <span className="font-mono tabular-nums">
+                      {taxDiscountReport.taxExemptInvoiceCount} / {taxDiscountReport.reasonRecordedDiscountCount}
                     </span>
                   </div>
                   <div className="px-5 py-2.5 flex items-center justify-between text-slate-500">
@@ -1206,6 +1508,31 @@ export function ReportsView({
                     <span className="font-mono tabular-nums">{pnl.voidedCount}</span>
                   </div>
                 </div>
+                {taxDiscountReport.byTaxRate.length > 0 && (
+                  <div className="border-t border-slate-200 px-5 py-3.5 bg-slate-50/60 space-y-2">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      Tax Compliance Breakdown by Rate & Mode
+                    </div>
+                    <div className="space-y-1.5 text-xs">
+                      {taxDiscountReport.byTaxRate.map((b) => (
+                        <div key={b.key} className="flex items-center justify-between gap-3">
+                          <span className="text-slate-700">
+                            {formatTaxDisplayLabel({
+                              taxLabel: b.taxLabel,
+                              taxRate: b.taxRate,
+                              taxMode: b.taxMode,
+                              taxExempt: b.taxExempt,
+                            })}{' '}
+                            <span className="text-slate-400">({b.invoices} inv)</span>
+                          </span>
+                          <span className="font-mono tabular-nums text-slate-700">
+                            Base {formatMoney(b.taxableSales, store.currency)} · Tax {formatMoney(b.taxCollected, store.currency)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-5">

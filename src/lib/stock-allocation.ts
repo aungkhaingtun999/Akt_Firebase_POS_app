@@ -135,6 +135,9 @@ export function assertValidSaleTotals(totals: {
   taxAmount: number;
   total: number;
   totalCogs: number;
+  taxableAmount?: number;
+  lineDiscountTotal?: number;
+  taxMode?: 'exclusive' | 'inclusive';
 }): void {
   const values = [
     ['subtotal', totals.subtotal],
@@ -148,8 +151,17 @@ export function assertValidSaleTotals(totals: {
       throw new Error(`Invalid sale ${label}: ${String(value)}.`);
     }
   }
+  if (totals.taxableAmount !== undefined && (!Number.isFinite(totals.taxableAmount) || totals.taxableAmount < 0)) {
+    throw new Error(`Invalid sale taxableAmount: ${String(totals.taxableAmount)}.`);
+  }
+  if (totals.lineDiscountTotal !== undefined && (!Number.isFinite(totals.lineDiscountTotal) || totals.lineDiscountTotal < 0)) {
+    throw new Error(`Invalid sale lineDiscountTotal: ${String(totals.lineDiscountTotal)}.`);
+  }
   if (totals.discountAmount > totals.subtotal) {
     throw new Error('Sale discount cannot exceed subtotal.');
+  }
+  if (totals.taxMode === 'inclusive' && totals.taxAmount > totals.total) {
+    throw new Error('Tax-inclusive tax amount cannot exceed sale total.');
   }
 }
 
