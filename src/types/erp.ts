@@ -46,6 +46,9 @@ export interface StoreSettings {
   address?: string;
   currency: CurrencyCode;
   taxRate: number;
+  taxMode?: 'exclusive' | 'inclusive';
+  taxLabel?: string;
+  taxRegistrationNo?: string;
   lowStockThreshold: number;
   stockMethod?: StockMethod;
   expiryAlertDays?: number;
@@ -260,7 +263,18 @@ export interface Sale {
   manualModeOverride?: boolean;
   items: SaleItem[];
   subtotal: number;
+  /** Sum of item-level discounts, retained separately for audit/reporting. */
+  lineDiscountTotal?: number;
   discountAmount: number;
+  discountType?: 'amount' | 'percent';
+  discountValue?: number;
+  discountReason?: string;
+  taxRate?: number;
+  taxMode?: 'exclusive' | 'inclusive';
+  taxLabel?: string;
+  taxableAmount?: number;
+  taxExempt?: boolean;
+  taxExemptReason?: string;
   taxAmount: number;
   total: number;
   totalCogs: number;
