@@ -188,6 +188,10 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
   const normalizedEmail = input.ownerEmail.trim().toLowerCase().slice(0, 120);
   const ref = licenseRef(cleanStoreId);
 
+  if (input.isEdit && input.approvalRequestId) {
+    throw new Error('A signup request can only be approved while creating its tenant license.');
+  }
+
   if (input.isEdit) {
     // Owner identity changes require the separate reviewed recovery workflow.
     assertTenantOwnerEmailUnchanged(input.previousOwnerEmail ?? '', normalizedEmail);
@@ -291,8 +295,6 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
           updatedAt: serverTimestamp(),
         });
       }
-    } else if (input.approvalRequestId) {
-      throw new Error('A signup request can only be approved while creating its tenant license.');
     }
     await batch.commit();
   } catch (error) {
