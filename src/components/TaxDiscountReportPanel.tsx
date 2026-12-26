@@ -450,7 +450,7 @@ export function TaxDiscountReportPanel({
                 ) : (
                   taxExemptInvoices.map((s) => {
                     const cashier = resolveSaleCashier(s, shifts);
-                    const netBase = Math.max(0, Math.round(s.subtotal - (s.discountAmount || 0)));
+                    const netBase = Math.max(0, roundCurrencyAmount(s.subtotal - (s.discountAmount || 0), store.currency));
                     return (
                       <tr key={s.id} className="hover:bg-slate-50/70">
                         <td className="px-3 py-2">
