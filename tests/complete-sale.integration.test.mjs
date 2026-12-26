@@ -35,6 +35,7 @@ let auth;
 let db;
 let runCompleteSale;
 let runProcessRefund;
+let runReconcileProductStock;
 
 before(async () => {
   // Node 24 exposes navigator but does not provide browser connectivity state.
@@ -72,6 +73,7 @@ before(async () => {
   const service = await import('../src/services/erpService.ts');
   runCompleteSale = service.completeSale;
   runProcessRefund = service.processRefund;
+  runReconcileProductStock = service.reconcileProductStock;
 
   const credential = await createUserWithEmailAndPassword(auth, OWNER_EMAIL, OWNER_PASSWORD);
   // Exercise the Auth Emulator's real email-verification flow instead of trying to
@@ -629,5 +631,76 @@ test('processRefund() concurrent duplicate requests commit only one refund and o
   assert.equal(state.refunds.length, 1);
   assert.equal(state.movements.length, 2);
   assert.equal(state.movements.reduce((sum, movement) => sum + movement.qtyChange, 0), 0);
+  assert.equal(state.audits.filter((entry) => entry.action === 'REFUND').length, 1);
+});
+
+
+test('reconciliation racing with refund cannot overwrite refund stock, FIFO lots, or movement ledger', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('rf_reconcile_race', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: now - 1000 },
+  ]);
+  // Model the opening-stock receipt so the immutable movement ledger net equals live stock.
+  await adminDb.doc(`stores/${scenario.storeId}/inventoryMovements/opening_stock`).set({
+    ownerId: scenario.storeId,
+    productId: scenario.product.id,
+    productName: scenario.product.name,
+    warehouseId: scenario.warehouse.id,
+    type: 'purchase',
+    qtyChange: 2,
+    unitCost: 20,
+    refNo: 'OPENING-STOCK-TEST',
+    createdAt: Timestamp.now(),
+  });
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'rf_reconcile_race_sale',
+    qty: 2,
+  }));
+  const refundParams = {
+    storeId: scenario.storeId,
+    sale,
+    products: [scenario.product],
+    refundItems: [{
+      productId: scenario.product.id,
+      name: scenario.product.name,
+      qty: 2,
+      unitPrice: 100,
+      amount: 200,
+    }],
+    restock: true,
+    reason: 'Refund and reconciliation race integration test',
+    idempotencyKey: 'rf_reconcile_race_refund',
+  };
+  const reconcileParams = {
+    storeId: scenario.storeId,
+    product: scenario.product,
+    fifoLots: scenario.lots,
+    target: 'match_product',
+    reason: 'Concurrent refund reconciliation test',
+    idempotencyKey: 'rf_reconcile_race_reconcile',
+    defaultWarehouseId: scenario.warehouse.id,
+  };
+
+  const [refundOutcome, reconcileOutcome] = await Promise.allSettled([
+    runProcessRefund(refundParams),
+    runReconcileProductStock(reconcileParams),
+  ]);
+  assert.equal(refundOutcome.status, 'fulfilled', JSON.stringify(refundOutcome));
+  if (reconcileOutcome.status === 'rejected') {
+    assert.match(
+      String(reconcileOutcome.reason?.message ?? reconcileOutcome.reason),
+      /Inventory changed while reconciliation was preparing|retry/i,
+    );
+  }
+
+  const state = await readState(scenario.storeId);
+  const lotTotal = state.lots.reduce((sum, lot) => sum + Number(lot.qtyRemaining || 0), 0);
+  const ledgerNet = state.movements.reduce((sum, movement) => sum + Number(movement.qtyChange || 0), 0);
+  assert.equal(state.sales[0].status, 'refunded');
+  assert.equal(state.sales[0].refundedAmount, 200);
+  assert.equal(state.product.stock, 2);
+  assert.equal(lotTotal, 2);
+  assert.equal(ledgerNet, 2);
+  assert.equal(state.refunds.length, 1);
   assert.equal(state.audits.filter((entry) => entry.action === 'REFUND').length, 1);
 });
