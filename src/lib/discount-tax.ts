@@ -152,7 +152,7 @@ export function validateDiscountAndTaxInput(
  * Single source of truth for POS, backend checkout, receipts, offline queue, and reports.
  * Guarantee:
  * - Tax-exclusive: total === taxableAmount + taxAmount
- * - Tax-inclusive: taxableAmount + taxAmount === total (exact integer rounding reconciliation)
+ * - Tax-inclusive: taxableAmount + taxAmount === total at the currency's minor-unit precision
  * - Tax-exempt: effectiveTaxRate === 0, taxAmount === 0, taxableAmount === 0
  * - Order discount is always clamped to [0, subtotal]
  */
@@ -204,11 +204,11 @@ export function calculateDiscountAndTax(input: DiscountTaxInput): DiscountTaxRes
       : normalizedDiscVal;
   const orderDiscountAmount = Math.max(0, Math.min(subtotal, rawOrderDiscount));
 
-  const totalDiscountAmount = lineDiscountTotal + orderDiscountAmount;
+  const totalDiscountAmount = roundMoney(lineDiscountTotal + orderDiscountAmount, currency);
   const effectiveDiscountPct =
     grossBeforeDiscounts > 0 ? roundPct((totalDiscountAmount / grossBeforeDiscounts) * 100) : 0;
 
-  const netAfterDiscount = Math.max(0, subtotal - orderDiscountAmount);
+  const netAfterDiscount = roundMoney(Math.max(0, subtotal - orderDiscountAmount), currency);
   const effectiveTaxRate = taxExempt ? 0 : safeTaxRate;
 
   let taxableAmount = 0;
@@ -222,11 +222,11 @@ export function calculateDiscountAndTax(input: DiscountTaxInput): DiscountTaxRes
   } else if (taxMode === 'inclusive') {
     total = roundMoney(netAfterDiscount, currency);
     taxableAmount = roundMoney(total / (1 + effectiveTaxRate / 100), currency);
-    taxAmount = Math.max(0, total - taxableAmount);
+    taxAmount = roundMoney(Math.max(0, total - taxableAmount), currency);
   } else {
     taxableAmount = roundMoney(netAfterDiscount, currency);
     taxAmount = roundMoney((taxableAmount * effectiveTaxRate) / 100, currency);
-    total = taxableAmount + taxAmount;
+    total = roundMoney(taxableAmount + taxAmount, currency);
   }
 
   return {
