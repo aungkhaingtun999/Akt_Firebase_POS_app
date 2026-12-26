@@ -35,6 +35,7 @@ export class DurableOfflineQueue {
   private replaying = false;
   private retryTimer: number | null = null;
   private listeners = new Set<() => void>();
+  private storageLoadError: Error | null = null;
 
   constructor() {
     this.load();
@@ -46,19 +47,67 @@ export class DurableOfflineQueue {
   }
 
   private load(): void {
+    // In non-browser runtimes there is no durable browser queue to restore.
+    if (typeof localStorage === 'undefined') return;
+
+    let raw: string | null;
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        this.items = parsed.slice(0, MAX_QUEUE_SIZE).filter(
-          (x): x is DurableQueuedOp =>
-            Boolean(x && typeof x.idempotencyKey === 'string' && typeof x.kind === 'string'),
-        );
-      }
-    } catch {
-      this.items = [];
+      raw = localStorage.getItem(STORAGE_KEY);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Storage read failed';
+      this.storageLoadError = new Error(
+        `Offline queue could not be loaded safely: ${detail}. Do not retry checkout until device storage is available.`,
+      );
+      return;
     }
+    if (!raw) return;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      this.storageLoadError = new Error(
+        'Offline queue data is unreadable. Existing queue data was preserved; do not retry checkout until it is recovered.',
+      );
+      return;
+    }
+
+    const isQueuedOp = (x: unknown): x is DurableQueuedOp => {
+      if (!x || typeof x !== 'object' || Array.isArray(x)) return false;
+      const op = x as Record<string, unknown>;
+      return (
+        typeof op.idempotencyKey === 'string' &&
+        op.idempotencyKey.length > 0 &&
+        typeof op.storeId === 'string' &&
+        op.storeId.length > 0 &&
+        typeof op.kind === 'string' &&
+        typeof op.label === 'string' &&
+        Boolean(op.payload && typeof op.payload === 'object' && !Array.isArray(op.payload)) &&
+        typeof op.createdAtMs === 'number' &&
+        Number.isFinite(op.createdAtMs) &&
+        typeof op.attempts === 'number' &&
+        Number.isFinite(op.attempts) &&
+        typeof op.nextRetryAtMs === 'number' &&
+        Number.isFinite(op.nextRetryAtMs) &&
+        (op.status === 'pending' || op.status === 'replaying' || op.status === 'dead_letter')
+      );
+    };
+
+    if (!Array.isArray(parsed) || parsed.length > MAX_QUEUE_SIZE || !parsed.every(isQueuedOp)) {
+      this.storageLoadError = new Error(
+        'Offline queue data failed integrity validation. Existing queue data was preserved; do not retry checkout until it is recovered.',
+      );
+      return;
+    }
+    this.items = parsed;
+  }
+
+  getStorageError(): string | null {
+    return this.storageLoadError?.message ?? null;
+  }
+
+  private assertStorageLoaded(): void {
+    if (this.storageLoadError) throw this.storageLoadError;
   }
 
   private persistOrThrow(): void {
@@ -132,6 +181,7 @@ export class DurableOfflineQueue {
     label: string;
     payload: Record<string, unknown>;
   }): { enqueued: boolean; duplicate: boolean; size: number } {
+    this.assertStorageLoaded();
     if (!isValidEntityId(input.storeId)) {
       throw new Error('Cannot enqueue offline operation without a valid tenant storeId.');
     }
@@ -234,6 +284,9 @@ export class DurableOfflineQueue {
   }
 
   async flush(): Promise<{ replayed: number; failed: number; remaining: number }> {
+    if (this.storageLoadError) {
+      return { replayed: 0, failed: 1, remaining: this.items.length };
+    }
     if (this.replaying) return { replayed: 0, failed: 0, remaining: this.items.length };
     // Never invoke a replay handler while effectively offline: completeSale()
     // intentionally re-enqueues offline work, which must not be mistaken for
