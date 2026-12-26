@@ -116,9 +116,9 @@ async function seedScenario(storeId, lotSeeds, options = {}) {
     name: 'Emulator Test Tea',
     categoryId: 'cat_tea',
     unit: 'PCS',
-    retailPrice: 100,
-    wholesalePrice: 90,
-    lastCost: 20,
+    retailPrice: options.retailPrice ?? 100,
+    wholesalePrice: options.wholesalePrice ?? 90,
+    lastCost: options.lastCost ?? 20,
     stock: totalStock,
     minStock: 0,
     isActive: true,
@@ -158,7 +158,7 @@ async function seedScenario(storeId, lotSeeds, options = {}) {
   await Promise.all([
     adminDb.doc(`tenantLicenses/${storeId}`).set(license),
     adminDb.doc(`stores/${storeId}`).set({
-      ownerId: storeId, name: `Emulator ${storeId}`, currency: 'MMK',
+      ownerId: storeId, name: `Emulator ${storeId}`, currency: options.currency ?? 'MMK',
       taxRate: 0, lowStockThreshold: 0, sampleSeeded: false,
       createdAt: now, updatedAt: now,
     }),
@@ -177,7 +177,8 @@ function checkoutParams(scenario, options) {
     warehouse: scenario.warehouse,
     customer: scenario.customer,
     pricingTier: 'retail',
-    cart: [{ product: scenario.product, qty: options.qty, unitPrice: 100, discount: 0 }],
+    currency: options.currency,
+    cart: [{ product: scenario.product, qty: options.qty, unitPrice: options.unitPrice ?? 100, discount: options.lineDiscount ?? 0 }],
     fifoLots: scenario.lots,
     stockMethod: options.stockMethod ?? 'FIFO',
     orderDiscount: options.orderDiscount ?? 0,
@@ -193,7 +194,7 @@ function checkoutParams(scenario, options) {
     ...(options.cashierEmail ? { cashierEmail: options.cashierEmail } : {}),
     paymentMethod: options.paymentMethod ?? 'cash',
     ...(options.splitPayments ? { splitPayments: options.splitPayments } : {}),
-    cashReceived: options.cashReceived ?? options.qty * 100,
+    cashReceived: options.cashReceived ?? options.qty * (options.unitPrice ?? 100),
     ...(options.invoiceNo ? { invoiceNo: options.invoiceNo } : {}),
     idempotencyKey: options.idempotencyKey,
   };
@@ -537,6 +538,40 @@ test('production completeSale() rejects underpaid or excessive non-cash split te
   assert.equal(state.customer.totalSpent, 0);
   assert.equal(state.movements.length, 0);
   assert.equal(state.audits.length, 0);
+});
+
+test('production completeSale() preserves USD cents consistently in discount, tax, tender and sale ledger', async () => {
+  const scenario = await seedScenario('cs_usd_currency_precision', [
+    { id: 'lot_usd_seed', unitCost: 0.25, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: Date.now() - 1000 },
+  ], { currency: 'USD', retailPrice: 1.25, wholesalePrice: 1.1, lastCost: 0.25 });
+
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_usd_currency_precision_key',
+    currency: 'USD',
+    qty: 2,
+    unitPrice: 1.25,
+    orderDiscountType: 'amount',
+    orderDiscountValue: 0.10,
+    taxRate: 5,
+    taxMode: 'exclusive',
+    cashReceived: 2.52,
+  }));
+
+  assert.equal(sale.subtotal, 2.50);
+  assert.equal(sale.discountAmount, 0.10);
+  assert.equal(sale.taxableAmount, 2.40);
+  assert.equal(sale.taxAmount, 0.12);
+  assert.equal(sale.total, 2.52);
+  assert.equal(sale.cashReceived, 2.52);
+  assert.equal(sale.changeGiven, 0);
+  assert.equal(sale.totalCogs, 0.50);
+  assert.equal(sale.grossProfit, 1.90);
+
+  const stored = await adminDb.doc(`stores/${scenario.storeId}/sales/${sale.id}`).get();
+  assert.equal(stored.exists, true);
+  assert.equal(stored.data().total, 2.52);
+  assert.equal(stored.data().taxAmount, 0.12);
+  assert.equal(stored.data().items[0].lineTotal, 2.50);
 });
 
 test('production completeSale() uses FEFO expiry ordering for the actual transaction allocation', async () => {
