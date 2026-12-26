@@ -252,10 +252,11 @@ service cloud.firestore {
 
     function isValidTenantLicense(data, storeId) {
       return data.keys().hasAll(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'ownerEmail', 'ownerEmailLockId', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
         && data.storeId == storeId
         && isValidId(data.storeId)
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120
+        && optStr(data, 'ownerEmailLockId', 240)
         && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120
         && data.plan in ['trial', 'starter', 'business', 'enterprise']
         && data.status in ['trial', 'active', 'suspended', 'expired']
@@ -839,17 +840,9 @@ service cloud.firestore {
         && isValidTenantLicense(incoming(), storeId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            isStoreOwner(storeId)
-            && incoming().plan == 'trial'
-            && incoming().status == 'trial'
-            && incoming().monthlyFee == 0
-            && (!('syncEnabled' in incoming()) || incoming().syncEnabled == false)
-            && isWithinTrialLimits(incoming())
-          )
-        );
+        // Tenant licenses are provisioned only by the App Owner after approval.
+        // A verified Google user must never self-create a Trial license directly.
+        && isPlatformAdmin();
       allow update: if isValidTenantLicense(incoming(), storeId)
         && isValidId(storeId)
         && isPlatformAdmin()
@@ -867,19 +860,13 @@ service cloud.firestore {
     match /tenantEmails/{emailKey} {
       allow get: if isValidId(emailKey) && (isPlatformAdmin() || (hasAuthEmail() && emailKey == authEmailKey()));
       allow list: if isPlatformAdmin();
+      // Tenant-to-email ownership mappings are created only by App Owner approval.
+      // A verified tenant must not be able to reserve an email mapping without a license.
       allow create: if isValidId(emailKey)
         && isValidTenantEmail(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            hasAuthEmail()
-            && emailKey == authEmailKey()
-            && incoming().ownerEmail == authEmailLower()
-            && incoming().storeId == request.auth.uid
-          )
-        );
+        && isPlatformAdmin();
       allow update: if false;
       allow delete: if isValidId(emailKey) && isPlatformAdmin();
     }

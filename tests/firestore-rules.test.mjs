@@ -71,14 +71,14 @@ test("Platform Admin can create a valid tenant email lock using the canonical co
   }));
 });
 
-test("verified owner can create only their own canonical tenant email lock", async () => {
+test("verified owner cannot self-create a tenant email lock; App Owner approval is required", async () => {
   const uid = "new-trial-owner-uid";
   const ownerDb = env.authenticatedContext(uid, {
     email: OWNER_EMAIL,
     email_verified: true
   }).firestore();
 
-  await assertSucceeds(setDoc(doc(ownerDb, "tenantEmails", "owner_example_com"), {
+  await assertFails(setDoc(doc(ownerDb, "tenantEmails", "owner_example_com"), {
     ownerEmail: OWNER_EMAIL,
     storeId: uid,
     createdAt: serverTimestamp(),
@@ -132,14 +132,14 @@ test("Platform Admin can create a valid tenant license without obsolete lock fie
   await assertSucceeds(setDoc(doc(db, "tenantLicenses", "shop_one"), license("shop_one")));
 });
 
-test("verified store owner can create a Trial license only within configured trial limits", async () => {
+test("verified owner cannot self-create a Trial license; App Owner approval is required", async () => {
   const ownerUid = "new-trial-owner-uid";
   const ownerDb = env.authenticatedContext(ownerUid, {
     email: OWNER_EMAIL,
     email_verified: true
   }).firestore();
 
-  await assertSucceeds(setDoc(doc(ownerDb, "tenantLicenses", ownerUid), {
+  await assertFails(setDoc(doc(ownerDb, "tenantLicenses", ownerUid), {
     storeId: ownerUid,
     ownerEmail: OWNER_EMAIL,
     storeName: "Client Created Trial",
