@@ -2,6 +2,11 @@ name: Deploy Refund Safety to Firebase Staging
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - staging/firebase-isolation-20261225
+    paths:
+      - .github/workflows/deploy-staging-refund-safety.yml
 
 permissions:
   contents: read
@@ -33,8 +38,11 @@ jobs:
         with:
           node-version: 24
 
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies from committed lockfile
+        run: bun install --frozen-lockfile
 
       - name: Build Staging client
         env:
@@ -46,7 +54,7 @@ jobs:
           VITE_FIREBASE_STORAGE_BUCKET: akt-firebase-pos-staging.firebasestorage.app
           VITE_FIREBASE_MESSAGING_SENDER_ID: "19094174085"
           VITE_FIRESTORE_DATABASE_ID: (default)
-        run: npm run build
+        run: bun run build
 
       - name: Authenticate with Staging service account
         shell: bash
