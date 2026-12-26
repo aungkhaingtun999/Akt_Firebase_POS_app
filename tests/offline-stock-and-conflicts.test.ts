@@ -267,7 +267,7 @@ describe('syncConflicts classification & store', () => {
     );
     assert.match(
       rules,
-      /affectedKeys\(\)\.hasOnly\(\['status', 'resolution', 'refundAmount', 'resolutionNote', 'resolvedByEmail', 'resolvedSaleId', 'resolvedAtMs', 'updatedAt'\]\)/,
+      /affectedKeys\(\)\.hasOnly\(\['status', 'resolution', 'resolutionNote', 'resolvedByEmail', 'resolvedSaleId', 'resolvedAtMs', 'updatedAt'\]\)/,
     );
 
     // Ensure braces are balanced across the entire rules file
