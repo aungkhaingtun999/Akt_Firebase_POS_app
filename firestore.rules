@@ -1742,17 +1742,6 @@ service cloud.firestore {
     }
   }
 }
-)
-        && isValidId(incoming().storeId)
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && (!exists(/databases/$(database)/documents/tenantEmails/$(emailKeyFor(incoming().ownerEmail)) )
-          || get(/databases/$(database)/documents/tenantEmails/$(emailKeyFor(incoming().ownerEmail))).data.storeId == incoming().storeId)
-        && existsAfter(licensePath(incoming().storeId))
-        && getAfter(licensePath(incoming().storeId)).data.ownerEmail.lower() == incoming().ownerEmail.lower()
-        && getAfter(licensePath(incoming().storeId)).data.ownerEmailLockId == lockId;
-      allow update, delete: if false;
-    }
 
     // Unique Email -> Tenant Store lock index (guarantees max 1 tenant per email)
     match /tenantEmails/{emailKey} {
