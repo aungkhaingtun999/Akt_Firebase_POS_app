@@ -29,8 +29,11 @@ npm install
 node scripts/audit-legacy-tenant-emails.js --page-size 200 --output ./legacy-tenant-email-audit.json
 ```
 
-The database ID is intentionally fixed in the script to match the browser client database:
-`ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa`.
+The audit script is intentionally restricted to the Staging Firebase project and its default Firestore database:
+- Project: `akt-firebase-pos-staging`
+- Database: `(default)`
+
+It cannot be pointed at Production by a command-line argument. Production audit or migration requires a separate, explicitly approved procedure.
 
 ## Review gates
 
