@@ -402,6 +402,38 @@ export const checkoutRateLimiter = new TokenBucketLimiter(18, 6);
 export const writeRateLimiter = new TokenBucketLimiter(40, 15);
 
 /**
+ * Double-tap / key-repeat throttle guard for critical POS actions.
+ * Uses a bounded 300-500ms window and is intentionally local to the UI.
+ */
+export class DoubleTapGuard {
+  private lastAcceptedAtMs = 0;
+
+  constructor(private readonly windowMs = 400) {}
+
+  tryAcquire(nowMs = Date.now()): boolean {
+    if (this.lastAcceptedAtMs > 0 && nowMs - this.lastAcceptedAtMs < this.windowMs) {
+      return false;
+    }
+    this.lastAcceptedAtMs = nowMs;
+    return true;
+  }
+
+  remainingMs(nowMs = Date.now()): number {
+    if (this.lastAcceptedAtMs === 0) return 0;
+    return Math.max(0, this.windowMs - (nowMs - this.lastAcceptedAtMs));
+  }
+
+  reset(): void {
+    this.lastAcceptedAtMs = 0;
+  }
+}
+
+export function createDoubleTapGuard(windowMs = 400): DoubleTapGuard {
+  const clamped = Math.max(300, Math.min(500, Math.round(windowMs)));
+  return new DoubleTapGuard(clamped);
+}
+
+/**
  * Validates a POS sale request strictly before touching Firestore.
  */
 export function validateSaleRequest(input: {
