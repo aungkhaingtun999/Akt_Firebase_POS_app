@@ -3772,6 +3772,7 @@ export async function processRefund(params: {
   sale: Sale;
   products: Product[];
   refundItems: RefundItem[];
+  currency?: CurrencyCode;
   restock: boolean;
   reason: string;
   idempotencyKey?: string;
@@ -3783,6 +3784,7 @@ export async function processRefund(params: {
   newStatus: 'partial_refund' | 'refunded';
 }> {
   const { storeId, sale, products, refundItems, restock, reason } = params;
+  const currency = params.currency || 'MMK';
   assertTenantScope(storeId);
   if (sale.ownerId && sale.ownerId !== storeId) {
     throw new Error('Cross-tenant refund blocked.');
@@ -3883,7 +3885,7 @@ export async function processRefund(params: {
           };
 
           // 2. Validate against BOTH live sale doc AND all committed prior refund docs
-          const refundState = computeSaleRefundState(liveSale, priorRefunds);
+          const refundState = computeSaleRefundState(liveSale, priorRefunds, currency);
           const plan = validateRefundSubmission(refundState, refundItems);
 
           // 3. Pre-read all affected product docs before issuing writes (Firestore tx requirement)
