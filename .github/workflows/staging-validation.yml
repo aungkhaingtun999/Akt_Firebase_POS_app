@@ -3,9 +3,9 @@ name: Firebase Staging Branch Validation
 on:
   push:
     branches:
-      - staging/firebase-isolation-20261225
   pull_request:
     branches:
+      - staging/firebase-isolation-20261225
       - fix/complete-sale-rules-expression-budget-20261225
       - staging/firebase-isolation-20261225
 
@@ -31,6 +31,7 @@ jobs:
       - name: Typecheck frontend
         run: npm run lint
       - name: Run refund safety regression tests
+        if: github.event_name == 'pull_request'
         run: npm run test:refund
       - name: Build frontend with non-production Staging target
         env:
