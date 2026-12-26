@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { beforeEach, describe, it } from 'node:test';
 import { offlineStockCache } from '../src/lib/offlineStockCache';
 import { isSyncConflictError, syncConflictsStore } from '../src/lib/syncConflicts';
+import { DurableOfflineQueue } from '../src/lib/offlineQueue';
 import type { FifoLot, Product, SyncConflict } from '../src/types/erp';
 
 const STORE_ID = 'store_test_offline';
@@ -69,6 +70,43 @@ function makeConflict(overrides: Partial<SyncConflict> = {}): SyncConflict {
     ...overrides,
   };
 }
+
+describe('DurableOfflineQueue storage recovery', () => {
+  it('fails closed and preserves unreadable queue data instead of overwriting it', async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const rawQueue = '{not-valid-json';
+    let writes = 0;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: () => rawQueue,
+        setItem: () => { writes += 1; },
+        removeItem: () => undefined,
+      },
+    });
+
+    try {
+      const queue = new DurableOfflineQueue();
+      assert.match(queue.getStorageError() || '', /Offline queue data is unreadable/i);
+      assert.throws(
+        () => queue.enqueue({
+          idempotencyKey: 'idem_storage_recovery',
+          storeId: STORE_ID,
+          kind: 'pos_sale',
+          label: 'Sale INV-RECOVERY',
+          payload: { invoiceNo: 'INV-RECOVERY' },
+        }),
+        /Offline queue data is unreadable/i,
+      );
+      const flushResult = await queue.flush();
+      assert.equal(flushResult.failed, 1);
+      assert.equal(writes, 0, 'unreadable durable data must never be overwritten');
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'localStorage', original);
+      else Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  });
+});
 
 describe('offlineStockCache', () => {
   beforeEach(() => {
