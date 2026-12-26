@@ -579,7 +579,7 @@ service cloud.firestore {
 
     function isValidSyncConflict(data, storeId) {
       return data.keys().hasAll(['ownerId', 'idempotencyKey', 'invoiceNo', 'warehouseId', 'pricingTier', 'paymentMethod', 'total', 'items', 'reasonCode', 'errorMessage', 'status', 'salePayloadJson', 'createdAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'idempotencyKey', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'pricingTier', 'paymentMethod', 'total', 'items', 'reasonCode', 'errorMessage', 'status', 'resolution', 'refundAmount', 'resolutionNote', 'resolvedByEmail', 'resolvedSaleId', 'salePayloadJson', 'createdAtMs', 'resolvedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'idempotencyKey', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'pricingTier', 'paymentMethod', 'total', 'items', 'reasonCode', 'errorMessage', 'status', 'resolution', 'resolutionNote', 'resolvedByEmail', 'resolvedSaleId', 'salePayloadJson', 'createdAtMs', 'resolvedAtMs', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.idempotencyKey is string && data.idempotencyKey.size() >= 4 && data.idempotencyKey.size() <= 128
         && data.invoiceNo is string && data.invoiceNo.size() >= 1 && data.invoiceNo.size() <= 48
@@ -593,8 +593,7 @@ service cloud.firestore {
         && data.reasonCode is string && data.reasonCode.size() >= 1 && data.reasonCode.size() <= 64
         && data.errorMessage is string && data.errorMessage.size() >= 1 && data.errorMessage.size() <= 400
         && data.status in ['open', 'resolved']
-        && (!('resolution' in data) || data.resolution in ['void', 'fulfill_from_stock', 'partial_refund'])
-        && (!('refundAmount' in data) || (data.refundAmount is number && data.refundAmount >= 0 && data.refundAmount <= data.total))
+        && (!('resolution' in data) || data.resolution in ['void', 'fulfill_from_stock'])
         && optStr(data, 'resolutionNote', 400)
         && optStr(data, 'resolvedByEmail', 120)
         && (!('resolvedSaleId' in data) || isValidId(data.resolvedSaleId))
@@ -1379,7 +1378,7 @@ service cloud.firestore {
           && incoming().salePayloadJson == existing().salePayloadJson
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolution', 'refundAmount', 'resolutionNote', 'resolvedByEmail', 'resolvedSaleId', 'resolvedAtMs', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolution', 'resolutionNote', 'resolvedByEmail', 'resolvedSaleId', 'resolvedAtMs', 'updatedAt'])
           && exists(licensePath(storeId))
           && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']);
         allow delete: if isValidId(conflictId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);

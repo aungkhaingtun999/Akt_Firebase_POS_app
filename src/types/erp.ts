@@ -767,7 +767,7 @@ export type SessionLogoutReason =
   | 'tab_duplicate';
 
 export type SyncConflictStatus = 'open' | 'resolved';
-export type SyncConflictResolution = 'void' | 'fulfill_from_stock' | 'partial_refund';
+export type SyncConflictResolution = 'void' | 'fulfill_from_stock';
 
 export interface SyncConflictItem {
   productId: string;
@@ -794,7 +794,6 @@ export interface SyncConflict {
   errorMessage: string;
   status: SyncConflictStatus;
   resolution?: SyncConflictResolution;
-  refundAmount?: number;
   resolutionNote?: string;
   resolvedByEmail?: string;
   resolvedSaleId?: string;

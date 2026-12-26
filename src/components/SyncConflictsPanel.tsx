@@ -52,10 +52,6 @@ const RESOLUTION_LABELS: Record<SyncConflictResolution, { label: string; classNa
     label: 'Fulfilled from Stock',
     className: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   },
-  partial_refund: {
-    label: 'Partial Refund',
-    className: 'bg-amber-50 text-amber-800 border-amber-200',
-  },
 };
 
 export const SyncConflictsPanel: React.FC<SyncConflictsPanelProps> = ({
@@ -74,7 +70,6 @@ export const SyncConflictsPanel: React.FC<SyncConflictsPanelProps> = ({
   const [activeConflict, setActiveConflict] = useState<SyncConflict | null>(null);
   const [activeAction, setActiveAction] = useState<SyncConflictResolution>('void');
   const [note, setNote] = useState('');
-  const [refundAmount, setRefundAmount] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -96,9 +91,6 @@ export const SyncConflictsPanel: React.FC<SyncConflictsPanelProps> = ({
     setActiveConflict(conflict);
     setActiveAction(action);
     setNote('');
-    setRefundAmount(
-      action === 'partial_refund' ? String(Math.max(1, Math.round(conflict.total / 2))) : '',
-    );
     setErrorMsg('');
   };
 
@@ -115,15 +107,6 @@ export const SyncConflictsPanel: React.FC<SyncConflictsPanelProps> = ({
     if (note.trim().length < 3) {
       setErrorMsg('Please enter a reason note (at least 3 characters) for the audit log.');
       return;
-    }
-
-    let parsedRefund: number | undefined;
-    if (activeAction === 'partial_refund') {
-      parsedRefund = Math.round(Number(refundAmount));
-      if (!Number.isFinite(parsedRefund) || parsedRefund <= 0 || parsedRefund > activeConflict.total) {
-        setErrorMsg(`Enter a refund amount between 1 and ${formatMoney(activeConflict.total, currency)}.`);
-        return;
-      }
     }
 
     setSubmitting(true);
@@ -287,11 +270,6 @@ export const SyncConflictsPanel: React.FC<SyncConflictsPanelProps> = ({
                           <span className="font-semibold text-slate-900">
                             {resMeta?.label || conflict.resolution}
                           </span>
-                          {conflict.refundAmount !== undefined && (
-                            <span className="font-semibold text-amber-800">
-                              Refund: {formatMoney(conflict.refundAmount, currency)}
-                            </span>
-                          )}
                           {conflict.resolvedSaleId && (
                             <span className="font-mono text-[11px] text-emerald-700">
                               Sale: {conflict.resolvedSaleId}
@@ -359,7 +337,6 @@ export const SyncConflictsPanel: React.FC<SyncConflictsPanelProps> = ({
                 <h3 className="text-sm font-bold text-slate-900">
                   {activeAction === 'void' && 'Void Sync Conflict'}
                   {activeAction === 'fulfill_from_stock' && 'Fulfill from Live Stock'}
-                  {activeAction === 'partial_refund' && 'Record Partial Refund'}
                 </h3>
                 <p className="font-mono text-xs text-slate-500">
                   {activeConflict.invoiceNo} · {formatMoney(activeConflict.total, currency)}
@@ -381,28 +358,7 @@ export const SyncConflictsPanel: React.FC<SyncConflictsPanelProps> = ({
                   'Marks this aborted offline sale as voided with an audit log entry. No server stock is deducted.'}
                 {activeAction === 'fulfill_from_stock' &&
                   'Runs an atomic Firestore checkout transaction against current live warehouse stock and FIFO/FEFO lots. Fails safely if stock is still short.'}
-                {activeAction === 'partial_refund' &&
-                  'Records the refund amount against this conflict and writes an audit log entry (updating any matching server sale if present).'}
               </div>
-
-              {activeAction === 'partial_refund' && (
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700">
-                    Refund Amount ({currency})
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={activeConflict.total}
-                    step={1}
-                    required
-                    value={refundAmount}
-                    onChange={(e) => setRefundAmount(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:outline-none"
-                    placeholder={`Max ${activeConflict.total}`}
-                  />
-                </div>
-              )}
 
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-700">
@@ -441,9 +397,7 @@ export const SyncConflictsPanel: React.FC<SyncConflictsPanelProps> = ({
                   className={`rounded-lg px-4 py-2 text-xs font-semibold text-white transition disabled:opacity-60 ${
                     activeAction === 'void'
                       ? 'bg-rose-600 hover:bg-rose-700'
-                      : activeAction === 'partial_refund'
-                        ? 'bg-amber-600 hover:bg-amber-700'
-                        : 'bg-teal-700 hover:bg-teal-800'
+                      : 'bg-teal-700 hover:bg-teal-800'
                   }`}
                 >
                   {submitting ? 'Processing…' : 'Confirm Resolution'}

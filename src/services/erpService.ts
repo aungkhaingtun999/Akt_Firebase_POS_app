@@ -2704,9 +2704,6 @@ export async function resolveSyncConflict(params: {
   assertTenantScope(storeId);
   if (conflict.ownerId !== storeId) throw new Error('Sync conflict belongs to another store.');
   if (conflict.status !== 'open') throw new Error('This sync conflict has already been resolved.');
-  if (resolution === 'partial_refund') {
-    throw new Error('Partial refunds must be processed from a committed sale in Sales History.');
-  }
   if (!syncManager.isEffectivelyOnline() || !firestoreCircuitBreaker.canExecute()) {
     throw new Error('Internet connection is required to resolve a sync conflict safely.');
   }

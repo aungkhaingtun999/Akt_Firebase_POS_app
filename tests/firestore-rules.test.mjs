@@ -241,6 +241,27 @@ function cashierDb() {
   }).firestore();
 }
 
+function syncConflictData(overrides = {}) {
+  return {
+    ownerId: SHOP_ID,
+    idempotencyKey: "idem_sync_001",
+    invoiceNo: "INV-SYNC-001",
+    warehouseId: "main",
+    pricingTier: "retail",
+    paymentMethod: "cash",
+    total: 100,
+    items: [{ productId: "p1", sku: "SKU-1", name: "Test", qty: 1, unitPrice: 100, discount: 0 }],
+    reasonCode: "OVERSELL_STOCK",
+    errorMessage: "Insufficient stock during offline sale replay.",
+    status: "open",
+    salePayloadJson: JSON.stringify({ storeId: SHOP_ID, cart: [] }),
+    createdAtMs: Date.now(),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    ...overrides
+  };
+}
+
 test("existing verified Starter owner can read existing shop and transaction history", async () => {
   await seedExistingShop();
   const db = ownerDb();
@@ -326,6 +347,66 @@ test("sale refund amount cannot change without a matching atomic refund document
     });
     tx.set(refundRef, refundData);
   }));
+});
+
+test("verified owner can create, read and resolve a sync conflict with an audit note", async () => {
+  await seedExistingShop();
+  const db = ownerDb();
+  const ref = doc(db, "stores", SHOP_ID, "syncConflicts", "cnf_owner_001");
+
+  await assertSucceeds(setDoc(ref, syncConflictData()));
+  await assertSucceeds(getDoc(ref));
+  await assertSucceeds(updateDoc(ref, {
+    status: "resolved",
+    resolution: "void",
+    resolutionNote: "Customer cancelled after offline stock conflict.",
+    resolvedByEmail: OWNER_EMAIL,
+    resolvedAtMs: Date.now(),
+    updatedAt: serverTimestamp()
+  }));
+
+  const unsupportedRef = doc(db, "stores", SHOP_ID, "syncConflicts", "cnf_no_partial_refund");
+  await assertSucceeds(setDoc(unsupportedRef, syncConflictData({
+    idempotencyKey: "idem_sync_002",
+    invoiceNo: "INV-SYNC-002"
+  })));
+  await assertFails(updateDoc(unsupportedRef, {
+    status: "resolved",
+    resolution: "partial_refund",
+    resolutionNote: "Unsupported on an uncommitted sale.",
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("cashier can report a sync conflict but cannot resolve it", async () => {
+  await seedExistingShop();
+  const db = cashierDb();
+  const ref = doc(db, "stores", SHOP_ID, "syncConflicts", "cnf_cashier_001");
+  await assertSucceeds(setDoc(ref, syncConflictData({
+    idempotencyKey: "idem_sync_cashier",
+    invoiceNo: "INV-SYNC-CASHIER"
+  })));
+  await assertFails(updateDoc(ref, {
+    status: "resolved",
+    resolution: "void",
+    resolutionNote: "Cashier must not resolve this.",
+    resolvedAtMs: Date.now(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("unrelated user cannot read or create another tenant's sync conflict", async () => {
+  await seedExistingShop();
+  const db = env.authenticatedContext("unrelated-sync-user", {
+    email: "intruder@example.com",
+    email_verified: true
+  }).firestore();
+  const ref = doc(db, "stores", SHOP_ID, "syncConflicts", "cnf_intruder_001");
+  await assertFails(getDoc(ref));
+  await assertFails(setDoc(ref, syncConflictData({
+    idempotencyKey: "idem_sync_intruder",
+    invoiceNo: "INV-SYNC-INTRUDER"
+  })));
 });
 
 test("licensed Starter owner can read the existing store and transaction history", async () => {
