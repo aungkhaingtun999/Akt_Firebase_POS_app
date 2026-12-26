@@ -528,7 +528,8 @@ service cloud.firestore {
 
     function isValidRefund(data, storeId) {
       return data.keys().hasAll(['ownerId', 'saleId', 'invoiceNo', 'items', 'refundAmount', 'restock', 'reason', 'createdAt'])
-        && data.keys().hasOnly(['ownerId', 'saleId', 'invoiceNo', 'items', 'refundAmount', 'restock', 'reason', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'saleId', 'invoiceNo', 'items', 'refundAmount', 'requestFingerprint', 'restock', 'reason', 'createdAt'])
+        && optStr(data, 'requestFingerprint', 10000)
         && data.ownerId == storeId
         && isValidId(data.saleId)
         && data.invoiceNo is string && data.invoiceNo.size() >= 1 && data.invoiceNo.size() <= 48
