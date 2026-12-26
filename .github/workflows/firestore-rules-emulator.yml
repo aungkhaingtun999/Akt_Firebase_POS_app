@@ -43,7 +43,6 @@ jobs:
       - name: Run FIFO and FEFO allocation tests
         run: npx tsx --test tests/fifo-allocation.test.ts
       - name: Run refund safety regression tests
-        if: github.event_name == 'pull_request'
         run: npx tsx --test tests/refund-safety.test.ts
       - name: Run offline queue integrity tests
         run: npx tsx --test tests/offline-queue.integrity.test.mjs
