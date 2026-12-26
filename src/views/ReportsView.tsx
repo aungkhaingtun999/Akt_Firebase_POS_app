@@ -19,6 +19,19 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { ReportExportModal } from '../components/ReportExportModal';
+import { SalesAnalyticsPanel } from '../components/SalesAnalyticsPanel';
+import { TaxDiscountReportPanel } from '../components/TaxDiscountReportPanel';
+import { aggregateTaxDiscountReport } from '../lib/discount-tax';
+import {
+  aggregateDailyDetailBreakdown,
+  aggregateHourlyBreakdown,
+  aggregateMonthlyBreakdown,
+  aggregateSalesByCategory,
+  aggregateSalesByCashier,
+  computePeriodComparison,
+  computeSalesSummaryMetrics,
+  getPreviousPeriodBounds,
+} from '../lib/sales-analytics';
 import { summarizeExpiryAlerts } from '../lib/expiry';
 import {
   PAYMENT_METHOD_LABELS,
@@ -72,6 +85,8 @@ interface ReportsViewProps {
 
 type ReportTab =
   | 'pnl'
+  | 'tax_discount'
+  | 'analytics'
   | 'daily'
   | 'products'
   | 'invoices'
@@ -281,6 +296,53 @@ export function ReportsView({
       return true;
     }).length;
   }, [refunds, dateBounds]);
+
+  const taxDiscountReport = useMemo(
+    () => aggregateTaxDiscountReport(filteredSales),
+    [filteredSales],
+  );
+  const salesSummary = useMemo(
+    () => computeSalesSummaryMetrics(allRangeSales),
+    [allRangeSales],
+  );
+  const previousPeriod = useMemo(
+    () => getPreviousPeriodBounds(dateBounds.from, dateBounds.to),
+    [dateBounds],
+  );
+  const previousRangeSales = useMemo(() => {
+    if (!previousPeriod) return [];
+    return sales.filter(
+      (s) => s.saleDate >= previousPeriod.from && s.saleDate <= previousPeriod.to,
+    );
+  }, [sales, previousPeriod]);
+  const previousSummary = useMemo(
+    () => computeSalesSummaryMetrics(previousRangeSales),
+    [previousRangeSales],
+  );
+  const comparisonRows = useMemo(
+    () => computePeriodComparison(salesSummary, previousSummary),
+    [salesSummary, previousSummary],
+  );
+  const categoryBreakdown = useMemo(
+    () => aggregateSalesByCategory(filteredSales, products, categories),
+    [filteredSales, products, categories],
+  );
+  const cashierBreakdown = useMemo(
+    () => aggregateSalesByCashier(allRangeSales, shifts),
+    [allRangeSales, shifts],
+  );
+  const hourlyBreakdown = useMemo(
+    () => aggregateHourlyBreakdown(filteredSales),
+    [filteredSales],
+  );
+  const monthlyBreakdown = useMemo(
+    () => aggregateMonthlyBreakdown(allRangeSales),
+    [allRangeSales],
+  );
+  const dailyDetailBreakdown = useMemo(
+    () => aggregateDailyDetailBreakdown(allRangeSales),
+    [allRangeSales],
+  );
 
   const pnl = useMemo(() => {
     const grossSales = filteredSales.reduce((acc, s) => acc + s.total, 0);
@@ -963,6 +1025,8 @@ export function ReportsView({
 
   const tabs: { id: ReportTab; label: string }[] = [
     { id: 'pnl', label: 'Profit & Loss' },
+    { id: 'tax_discount', label: 'Tax & Discounts' },
+    { id: 'analytics', label: 'Sales Analytics' },
     { id: 'daily', label: 'Daily Trend' },
     { id: 'products', label: 'Product Margin' },
     { id: 'invoices', label: 'Invoices' },
@@ -1094,6 +1158,31 @@ export function ReportsView({
 
       {/* Tab Content (Hidden during print; #nexora-print-report takes over for crisp A4 output) */}
       <div className="print:hidden space-y-5">
+        {tab === 'tax_discount' && (
+          <TaxDiscountReportPanel
+            store={store}
+            allRangeSales={allRangeSales}
+            shifts={shifts}
+            summary={salesSummary}
+            taxDiscountReport={taxDiscountReport}
+            previousPeriodLabel={previousPeriod ? previousPeriod.label : null}
+            comparisonRows={comparisonRows}
+          />
+        )}
+        {tab === 'analytics' && (
+          <SalesAnalyticsPanel
+            store={store}
+            summary={salesSummary}
+            hourlyRows={hourlyBreakdown.rows}
+            hourlyUnknownCount={hourlyBreakdown.unknownTimestampCount}
+            dailyRows={dailyDetailBreakdown}
+            monthlyRows={monthlyBreakdown}
+            productRows={productPerf}
+            categoryRows={categoryBreakdown}
+            paymentRows={paymentBreakdown}
+            cashierRows={cashierBreakdown}
+          />
+        )}
         {tab === 'pnl' && (
           <div className="space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
