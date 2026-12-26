@@ -21,7 +21,11 @@ import {
 import { ReportExportModal } from '../components/ReportExportModal';
 import { SalesAnalyticsPanel } from '../components/SalesAnalyticsPanel';
 import { TaxDiscountReportPanel } from '../components/TaxDiscountReportPanel';
-import { aggregateTaxDiscountReport } from '../lib/discount-tax';
+import {
+  aggregateTaxDiscountReport,
+  computeSaleLineDiscountTotal,
+  inferSaleTaxRate,
+} from '../lib/discount-tax';
 import {
   aggregateDailyDetailBreakdown,
   aggregateHourlyBreakdown,
@@ -31,6 +35,7 @@ import {
   computePeriodComparison,
   computeSalesSummaryMetrics,
   getPreviousPeriodBounds,
+  resolveSaleCashier,
 } from '../lib/sales-analytics';
 import { summarizeExpiryAlerts } from '../lib/expiry';
 import {
@@ -714,14 +719,93 @@ export function ReportsView({
           ['Less: Operating Expenses', pnl.operatingExpenses],
           ['Net Profit (Loss)', pnl.netProfit],
           ['Net Margin %', Number(pnl.netMarginPct.toFixed(1))],
-          ['Discounts Granted', pnl.totalDiscounts],
-          ['Commercial Tax Collected', pnl.totalTax],
+          ['Item / Rule Discounts', taxDiscountReport.lineDiscountTotal],
+          ['Order Discounts', taxDiscountReport.orderDiscountTotal],
+          ['Total Discounts Granted', pnl.totalDiscounts],
+          ['Taxable Net Sales', taxDiscountReport.taxableSales],
+          ['Tax-Exempt Sales', taxDiscountReport.taxExemptSales],
+          ['Tax Collected', pnl.totalTax],
+          ['Effective Tax Rate %', Number(taxDiscountReport.effectiveTaxRatePct.toFixed(2))],
           ['Inventory Purchases Total', pnl.totalPurchases],
           ['Completed Invoices', filteredSales.length],
           ['Voided Invoices', pnl.voidedCount],
           ['Refund Records', rangeRefundCount],
         ],
         alignRightCols: [1],
+      },
+      {
+        key: 'tax_discount',
+        label: 'Tax & Discount Compliance Summary',
+        sheetName: 'Tax & Discounts',
+        headers: ['Tax Label', 'Rate %', 'Mode', 'Invoices', 'Taxable Base', 'Tax Collected', 'Gross Invoiced'],
+        rows: taxDiscountReport.byTaxRate.map((b) => [
+          b.taxExempt ? `${b.taxLabel} (Exempt)` : b.taxLabel,
+          b.taxRate, b.taxExempt ? 'exempt' : b.taxMode, b.invoices,
+          b.taxableSales, b.taxCollected, b.totalSales,
+        ]),
+        alignRightCols: [1, 3, 4, 5, 6],
+      },
+      {
+        key: 'period_comparison',
+        label: 'Period Comparison',
+        sheetName: 'Period Compare',
+        headers: ['Metric', 'Current Period', 'Previous Period', 'Delta', 'Delta %'],
+        rows: comparisonRows.map((x) => [x.label, x.current, x.previous, x.delta, x.deltaPct ?? 0]),
+        alignRightCols: [1, 2, 3, 4],
+      },
+      {
+        key: 'discount_audit',
+        label: 'Discounted Invoices Audit',
+        sheetName: 'Discount Audit',
+        headers: ['Invoice', 'Date', 'Cashier', 'Item Disc', 'Order Disc', 'Type', 'Value', 'Reason', 'Total'],
+        rows: filteredSales.filter((s) => computeSaleLineDiscountTotal(s) + (s.discountAmount || 0) > 0).map((s) => {
+          const cashier = resolveSaleCashier(s, shifts);
+          return [s.invoiceNo, s.saleDate, cashier.name, computeSaleLineDiscountTotal(s), s.discountAmount || 0, s.discountType || 'amount', s.discountValue ?? s.discountAmount ?? 0, s.discountReason || '', s.total];
+        }),
+        alignRightCols: [3, 4, 6, 8],
+      },
+      {
+        key: 'tax_exempt_audit',
+        label: 'Tax-Exempt Invoices Audit',
+        sheetName: 'Tax Exempt Log',
+        headers: ['Invoice', 'Date', 'Cashier', 'Waived Rate %', 'Net Base', 'Exemption Reason', 'Total'],
+        rows: filteredSales.filter((s) => Boolean(s.taxExempt)).map((s) => {
+          const cashier = resolveSaleCashier(s, shifts);
+          return [s.invoiceNo, s.saleDate, cashier.name, inferSaleTaxRate(s), Math.max(0, Math.round(s.subtotal - (s.discountAmount || 0))), s.taxExemptReason || 'Unspecified', s.total];
+        }),
+        alignRightCols: [3, 4, 6],
+      },
+      {
+        key: 'sales_by_category',
+        label: 'Sales by Category',
+        sheetName: 'By Category',
+        headers: ['Category', 'Qty', 'Gross Sales', 'Item Discounts', 'Net Sales', 'COGS', 'Profit', 'Margin %', 'Share %'],
+        rows: categoryBreakdown.map((x) => [x.category, x.qty, x.grossSales, x.discounts, x.netSales, x.cogs, x.profit, x.marginPct, x.sharePct]),
+        alignRightCols: [1, 2, 3, 4, 5, 6, 7, 8],
+      },
+      {
+        key: 'sales_by_cashier',
+        label: 'Sales by Cashier',
+        sheetName: 'By Cashier',
+        headers: ['Cashier', 'Email', 'Txns', 'Gross Sales', 'Discounts', 'Discount %', 'Tax', 'Refunds', 'Voids', 'Void Total', 'Net Sales', 'Avg Ticket'],
+        rows: cashierBreakdown.map((x) => [x.cashierName, x.cashierEmail, x.transactions, x.grossSales, x.discounts, x.discountRatePct, x.tax, x.refunds, x.voidCount, x.voidTotal, x.netSales, x.avgTicket]),
+        alignRightCols: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      },
+      {
+        key: 'sales_hourly',
+        label: 'Hourly Sales Breakdown',
+        sheetName: 'Hourly Sales',
+        headers: ['Hour', 'Txns', 'Gross Sales', 'Discounts', 'Tax', 'Refunds', 'Net Sales'],
+        rows: hourlyBreakdown.rows.map((x) => [x.label, x.transactions, x.grossSales, x.discounts, x.tax, x.refunds, x.netSales]),
+        alignRightCols: [1, 2, 3, 4, 5, 6],
+      },
+      {
+        key: 'sales_monthly',
+        label: 'Monthly Sales Breakdown',
+        sheetName: 'Monthly Sales',
+        headers: ['Month', 'Txns', 'Gross Sales', 'Discounts', 'Tax', 'Refunds', 'Voids', 'Net Sales', 'Avg Ticket', 'Taxable Sales', 'Non-Taxable Sales'],
+        rows: monthlyBreakdown.map((x) => [x.month, x.transactions, x.grossSales, x.discounts, x.tax, x.refunds, x.voidCount, x.netSales, x.avgTicket, x.taxableSales, x.nonTaxableSales]),
+        alignRightCols: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
       },
       {
         key: 'retail_wholesale',
@@ -957,6 +1041,14 @@ export function ReportsView({
     ];
   }, [
     pnl,
+    taxDiscountReport,
+    comparisonRows,
+    categoryBreakdown,
+    cashierBreakdown,
+    hourlyBreakdown,
+    monthlyBreakdown,
+    filteredSales,
+    shifts,
     filteredSales.length,
     rangeRefundCount,
     retailWholesaleBreakdown,
@@ -977,6 +1069,8 @@ export function ReportsView({
 
   const currentTabKeys = useMemo((): ReportSectionKey[] => {
     if (tab === 'pnl') return ['pnl', 'retail_wholesale'];
+    if (tab === 'tax_discount') return ['tax_discount', 'period_comparison', 'discount_audit', 'tax_exempt_audit'];
+    if (tab === 'analytics') return ['sales_by_category', 'sales_by_cashier', 'sales_hourly', 'sales_monthly', 'products', 'payments'];
     if (tab === 'daily') return ['daily'];
     if (tab === 'products') return ['products'];
     if (tab === 'invoices') return ['invoices'];
