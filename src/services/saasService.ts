@@ -23,7 +23,7 @@ import {
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
 import { SAAS_PLANS, SAAS_PLAN_ORDER, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
-import { tenantEmailLockId, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail';
+import { assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
   SignupRequest,
@@ -40,9 +40,6 @@ function licenseRef(storeId: string) {
   return doc(db, 'tenantLicenses', storeId);
 }
 
-function tenantEmailLockRef(email: string) {
-  return doc(db, 'tenantLicenseEmailLocks', tenantEmailLockId(email));
-}
 
 
 export function emailToLockKey(email: string): string {
@@ -201,7 +198,7 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
   // when email ownership cannot be verified.
   if (!input.isEdit) {
     const tenantEmailRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
-    const [legacyMatches, normalizedMatches, lockSnap, tenantEmailSnap] = await Promise.all([
+    const [legacyMatches, normalizedMatches, tenantEmailSnap] = await Promise.all([
       getDocsFromServer(query(
         collection(db, 'tenantLicenses'),
         where('ownerEmail', '==', normalizedEmail),
@@ -212,14 +209,12 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
         where('ownerEmailNormalized', '==', normalizedEmail),
         limit(5),
       )),
-      getDocFromServer(tenantEmailLockRef(normalizedEmail)),
       getDocFromServer(tenantEmailRef),
     ]);
     const conflicting = [...legacyMatches.docs, ...normalizedMatches.docs]
       .find((d) => d.id !== cleanStoreId);
     if (conflicting) throw new DuplicateTenantEmailError(normalizedEmail);
     if (
-      (lockSnap.exists() && String(lockSnap.data().storeId ?? '') !== cleanStoreId) ||
       (tenantEmailSnap.exists() && (
         String(tenantEmailSnap.data().storeId ?? '') !== cleanStoreId ||
         String(tenantEmailSnap.data().ownerEmail ?? '').trim().toLowerCase() !== normalizedEmail
@@ -264,12 +259,6 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
         ownerEmailLockId,
         ...base,
         createdAt: serverTimestamp(),
-      });
-      batch.set(tenantEmailLockRef(normalizedEmail), {
-        storeId: cleanStoreId,
-        ownerEmail: normalizedEmail,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
       const tenantEmailRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
       // Preserve an existing correct legacy mapping (rules intentionally disallow updates).
