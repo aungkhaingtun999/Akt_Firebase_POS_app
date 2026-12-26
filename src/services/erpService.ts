@@ -3408,11 +3408,17 @@ export async function processRefund(params: {
 
           for (let i = 0; i < productEntries.length; i += 1) {
             const pSnap = productSnaps[i];
-            if (!pSnap.exists()) continue;
+            if (!pSnap.exists()) {
+              throw new Error(`Cannot restock product ${productEntries[i][0]}: product record no longer exists.`);
+            }
             const pData = pSnap.data();
-            if (pData.ownerId !== storeId) continue;
+            if (pData.ownerId !== storeId) {
+              throw new Error(`Cannot restock product ${productEntries[i][0]}: store ownership validation failed.`);
+            }
             const addQty = productEntries[i][1];
-            if (addQty <= 0) continue;
+            if (!Number.isFinite(addQty) || addQty <= 0) {
+              throw new Error(`Cannot restock product ${productEntries[i][0]}: invalid refund quantity.`);
+            }
             tx.update(productRefs[i], {
               stock: Math.max(0, Number(pData.stock) || 0) + addQty,
               version: nextDocVersion(pData.version),
