@@ -3,11 +3,14 @@ name: Firebase Staging Branch Validation
 on:
   push:
     branches:
+      - staging/firebase-isolation-20261225
   pull_request:
     branches:
       - staging/firebase-isolation-20261225
       - fix/complete-sale-rules-expression-budget-20261225
-      - staging/firebase-isolation-20261225
+
+permissions:
+  contents: read
 
 permissions:
   contents: read
