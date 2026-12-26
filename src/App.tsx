@@ -68,6 +68,7 @@ import {
 import {
   OperationType,
   auth,
+  completeGoogleRedirectSignIn,
   clearTwoFactorSessionFlags,
   db,
   handleFirestoreError,
@@ -211,6 +212,7 @@ import { UsersView } from './views/UsersView';
 function NexoraWorkspace() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [redirectError, setRedirectError] = useState<string | null>(null);
   const [ownStoreId, setOwnStoreId] = useState<string | null>(null);
   const [ownStoreReady, setOwnStoreReady] = useState(false);
   const [activeStoreId, setActiveStoreId] = useState<string | null>(null);
@@ -292,9 +294,14 @@ function NexoraWorkspace() {
   const hostFlushingRef = useRef(false);
 
   useEffect(() => {
+    let active = true;
+    void completeGoogleRedirectSignIn().then(({ error }) => {
+      if (active && error) setRedirectError(error);
+    });
     void testConnection();
     const unsub = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
+      if (currentUser) setRedirectError(null);
       setAuthReady(true);
       if (currentUser) {
         setOwnStoreReady(false);
@@ -330,7 +337,10 @@ function NexoraWorkspace() {
         clearWorkspaceCache();
       }
     });
-    return unsub;
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   // Discover invited stores when signed in
@@ -1327,7 +1337,7 @@ function NexoraWorkspace() {
   }
 
   if (!user) {
-    return <AuthGate />;
+    return <AuthGate redirectError={redirectError} />;
   }
 
   if (!ownerSecurityReady) {
