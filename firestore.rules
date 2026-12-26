@@ -1187,15 +1187,27 @@ service cloud.firestore {
         allow update: if isValidSale(incoming(), storeId)
           && isValidId(saleId)
           && isTenantSyncAuthorized(storeId)
-          && !(existing().status in ['refunded', 'voided'])
+          && existing().ownerId == storeId
+          && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
           && incoming().invoiceNo == existing().invoiceNo
           && incoming().total == existing().total
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && !(existing().status in ['refunded', 'voided'])
           && (
-            (canSell(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'updatedAt']))
-            || (isManagerUp(storeId) && incoming().status == 'voided' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'updatedAt']))
+            (canSell(storeId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'updatedAt'])
+              && incoming().refundedAmount > existing().refundedAmount
+              && incoming().refundedAmount <= existing().total
+              && (incoming().refundedAmount >= existing().total
+                ? incoming().status == 'refunded'
+                : incoming().status == 'partial_refund'))
+            || (isManagerUp(storeId)
+              && incoming().status == 'voided'
+              && incoming().refundedAmount >= existing().refundedAmount
+              && incoming().refundedAmount <= existing().total
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'updatedAt']))
           );
         allow delete: if isValidId(saleId) && canPlatformAdminPurgeStore(storeId);
       }
