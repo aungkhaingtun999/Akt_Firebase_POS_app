@@ -71,14 +71,14 @@ test("Platform Admin can create a valid tenant email lock using the canonical co
   }));
 });
 
-test("verified owner can create only their own canonical tenant email lock", async () => {
+test("verified owner cannot self-create a tenant email lock; App Owner approval is required", async () => {
   const uid = "new-trial-owner-uid";
   const ownerDb = env.authenticatedContext(uid, {
     email: OWNER_EMAIL,
     email_verified: true
   }).firestore();
 
-  await assertSucceeds(setDoc(doc(ownerDb, "tenantEmails", "owner_example_com"), {
+  await assertFails(setDoc(doc(ownerDb, "tenantEmails", "owner_example_com"), {
     ownerEmail: OWNER_EMAIL,
     storeId: uid,
     createdAt: serverTimestamp(),
