@@ -196,7 +196,8 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
   // Fail closed if duplicate checks cannot reach the server. Never create a license
   // when email ownership cannot be verified.
   if (!input.isEdit) {
-    const [legacyMatches, normalizedMatches, lockSnap] = await Promise.all([
+    const tenantEmailRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
+    const [legacyMatches, normalizedMatches, lockSnap, tenantEmailSnap] = await Promise.all([
       getDocsFromServer(query(
         collection(db, 'tenantLicenses'),
         where('ownerEmail', '==', normalizedEmail),
@@ -208,11 +209,18 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
         limit(5),
       )),
       getDocFromServer(tenantEmailLockRef(normalizedEmail)),
+      getDocFromServer(tenantEmailRef),
     ]);
     const conflicting = [...legacyMatches.docs, ...normalizedMatches.docs]
       .find((d) => d.id !== cleanStoreId);
     if (conflicting) throw new DuplicateTenantEmailError(normalizedEmail);
-    if (lockSnap.exists() && String(lockSnap.data().storeId ?? '') !== cleanStoreId) {
+    if (
+      (lockSnap.exists() && String(lockSnap.data().storeId ?? '') !== cleanStoreId) ||
+      (tenantEmailSnap.exists() && (
+        String(tenantEmailSnap.data().storeId ?? '') !== cleanStoreId ||
+        String(tenantEmailSnap.data().ownerEmail ?? '').trim().toLowerCase() !== normalizedEmail
+      ))
+    ) {
       throw new DuplicateTenantEmailError(normalizedEmail);
     }
   }
@@ -259,6 +267,18 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      const tenantEmailRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
+      // Preserve an existing correct legacy mapping (rules intentionally disallow updates).
+      // Create the mapping only when absent; a conflicting mapping was rejected above.
+      const existingTenantEmail = await getDocFromServer(tenantEmailRef);
+      if (!existingTenantEmail.exists()) {
+        batch.set(tenantEmailRef, {
+          storeId: cleanStoreId,
+          ownerEmail: normalizedEmail,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
       if (input.approvalRequestId) {
         if (!input.approvalPlan) {
           throw new Error('An approved signup request must include its assigned plan.');
