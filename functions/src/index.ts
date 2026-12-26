@@ -35,6 +35,14 @@ function tenantEmailLockId(normalizedEmail: string): string {
   return normalizedEmail;
 }
 
+function legacyTenantEmailLockIds(normalizedEmail: string): string[] {
+  const underscoreKey = normalizedEmail.replace(/[^a-z0-9]/g, "_").slice(0, MAX_OWNER_EMAIL_LENGTH);
+  const hexKey = Array.from(new TextEncoder().encode(normalizedEmail), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+  return [...new Set([underscoreKey, hexKey].filter((key) => key && key !== normalizedEmail))];
+}
+
 function cleanStoreName(value: unknown): string {
   if (typeof value !== "string") return "NEXORA Store";
   return value.trim().slice(0, MAX_STORE_NAME_LENGTH) || "NEXORA Store";
@@ -128,11 +136,22 @@ export const initializeTenantTrialLicense = onCall(
       );
     }
 
+    const legacyLockRefs = legacyTenantEmailLockIds(verifiedEmail).map((key) =>
+      firestore.collection("tenantLicenseEmailLocks").doc(key),
+    );
     const result = await firestore.runTransaction(async (transaction) => {
-      const [lockSnapshot, licenseSnapshot] = await Promise.all([
+      const [lockSnapshot, licenseSnapshot, ...legacyLockSnapshots] = await Promise.all([
         transaction.get(lockRef),
         transaction.get(licenseRef),
+        ...legacyLockRefs.map((ref) => transaction.get(ref)),
       ]);
+
+      if (legacyLockSnapshots.some((snapshot) => snapshot.exists)) {
+        throw new HttpsError(
+          "failed-precondition",
+          "A legacy tenant email lock exists. App Owner review is required before this email can be re-enrolled.",
+        );
+      }
 
       if (lockSnapshot.exists) {
         const lockedStoreId = String(lockSnapshot.get("storeId") ?? "");
