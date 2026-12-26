@@ -472,6 +472,8 @@ service cloud.firestore {
         && isValidId(data.warehouseId)
         && (!( 'customerId' in data) || isValidId(data.customerId))
         && optStr(data, 'customerName', 120)
+        && optStr(data, 'cashierName', 120)
+        && optStr(data, 'cashierEmail', 120)
         && data.pricingTier in ['retail', 'wholesale']
         && (!('saleType' in data) || data.saleType in ['retail', 'wholesale'])
         && (!('manualModeOverride' in data) || data.manualModeOverride is bool)
