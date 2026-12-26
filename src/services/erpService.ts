@@ -48,6 +48,7 @@ import {
   buildDiscountComplianceSummary,
   buildTaxExemptionSummary,
   calculateDiscountAndTax,
+  roundCurrencyAmount,
   type DiscountType,
   type TaxMode,
   validateDiscountAndTaxInput,
@@ -1489,10 +1490,11 @@ function normalizeSaleTotals(params: {
   const safeOrderDiscount = calc.orderDiscountAmount;
   const taxAmount = calc.taxAmount;
   const total = calc.total;
-  const roundedCogs = Math.round(params.totalCogs);
+  const currency = params.currency || 'MMK';
+  const roundedCogs = roundCurrencyAmount(params.totalCogs, currency);
   // Tax collected is a liability passed through to the tax authority, never gross profit.
   const revenueExTax = calc.taxExempt ? calc.netAfterDiscount : calc.taxableAmount;
-  const grossProfit = Math.round(revenueExTax - roundedCogs);
+  const grossProfit = roundCurrencyAmount(revenueExTax - roundedCogs, currency);
 
   let normalizedSplit: SplitPaymentPart[] | undefined;
   let safeCash = total;
@@ -1502,7 +1504,7 @@ function normalizeSaleTotals(params: {
   if (params.paymentMethod === 'split') {
     normalizedSplit = (params.splitPayments || [])
       .map((p) => {
-        const cleanAmt = Math.round(Math.max(0, Number(p.amount) || 0));
+        const cleanAmt = roundCurrencyAmount(Math.max(0, Number(p.amount) || 0), currency);
         const cleanRef = p.ref?.trim().slice(0, 80);
         return cleanRef
           ? { method: p.method, amount: cleanAmt, ref: cleanRef }
@@ -1532,8 +1534,8 @@ function normalizeSaleTotals(params: {
     changeGiven = Math.max(0, splitTotal - total);
     addedBalance = creditTotal;
   } else {
-    safeCash = params.paymentMethod === 'cash' ? Math.max(0, params.cashReceived ?? total) : total;
-    changeGiven = params.paymentMethod === 'cash' ? Math.max(0, safeCash - total) : 0;
+    safeCash = roundCurrencyAmount(params.paymentMethod === 'cash' ? Math.max(0, params.cashReceived ?? total) : total, currency);
+    changeGiven = roundCurrencyAmount(params.paymentMethod === 'cash' ? Math.max(0, safeCash - total) : 0, currency);
     addedBalance = params.paymentMethod === 'credit' ? total : 0;
   }
 
@@ -1869,6 +1871,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     stockMethod,
     warehouseId: warehouse.id,
     allowEstimatedCogs: true,
+    currency: params.currency,
   });
   const previewTotals = normalizeSaleTotals({
     subtotal: previewAlloc.subtotal,
@@ -1899,24 +1902,26 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       const parsed = Number(value);
       return Number.isFinite(parsed) ? parsed : fallback;
     };
-    const roundedSubtotal = Math.max(0, Math.round(safeNum(subtotal)));
-    const roundedDiscount = Math.max(0, Math.min(roundedSubtotal, Math.round(safeNum(totals.safeOrderDiscount))));
-    const safeTax = Math.max(0, Math.round(safeNum(totals.taxAmount)));
-    const safeTotal = Math.max(0, Math.round(safeNum(totals.total)));
-    const safeCogs = Math.max(0, Math.round(safeNum(totals.roundedCogs)));
-    const safeGrossProfit = Math.round(safeNum(totals.grossProfit));
-    const safeCash = Math.max(0, Math.round(safeNum(totals.safeCash)));
-    const safeChange = Math.max(0, Math.round(safeNum(totals.changeGiven)));
+    const currency = params.currency || 'MMK';
+    const money = (value: unknown) => roundCurrencyAmount(safeNum(value), currency);
+    const roundedSubtotal = Math.max(0, money(subtotal));
+    const roundedDiscount = Math.max(0, Math.min(roundedSubtotal, money(totals.safeOrderDiscount)));
+    const safeTax = Math.max(0, money(totals.taxAmount));
+    const safeTotal = Math.max(0, money(totals.total));
+    const safeCogs = Math.max(0, money(totals.roundedCogs));
+    const safeGrossProfit = money(totals.grossProfit);
+    const safeCash = Math.max(0, money(totals.safeCash));
+    const safeChange = Math.max(0, money(totals.changeGiven));
     const cleanItems: SaleItem[] = items.map((item) => ({
       ...item,
       sku: String(item.sku || 'SKU').slice(0, 64),
       name: String(item.name || 'Item').slice(0, 140),
       qty: Math.max(1, Math.floor(safeNum(item.qty, 1))),
-      unitPrice: Math.max(0, safeNum(item.unitPrice)),
-      discount: Math.max(0, safeNum(item.discount)),
-      lineTotal: Math.max(0, safeNum(item.lineTotal)),
-      unitCogs: Math.max(0, safeNum(item.unitCogs)),
-      lineCogs: Math.max(0, Math.round(safeNum(item.lineCogs))),
+      unitPrice: Math.max(0, money(item.unitPrice)),
+      discount: Math.max(0, money(item.discount)),
+      lineTotal: Math.max(0, money(item.lineTotal)),
+      unitCogs: Math.max(0, money(item.unitCogs)),
+      lineCogs: Math.max(0, money(item.lineCogs)),
     }));
     const payload: Record<string, unknown> = {
       ownerId: storeId,
@@ -2265,6 +2270,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             stockMethod,
             warehouseId: warehouse.id,
             allowEstimatedCogs: false,
+            currency: params.currency,
           });
           const totals = normalizeSaleTotals({
             subtotal: alloc.subtotal,
