@@ -647,6 +647,75 @@ test('production processRefund() concurrent distinct keys cannot refund and rest
   assert.equal(state.refundAudits, 1);
 });
 
+test('production processRefund() supports sequential partial refunds and blocks any refund beyond the remaining balance', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('rf_sequential_partial', [
+    { id: 'refund_lot_seed', unitCost: 20, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: now - 1000 },
+  ]);
+  const saleResult = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'rf_sequential_partial_sale',
+    qty: 2,
+  }));
+  const saleSnap = await adminDb.doc(`stores/${scenario.storeId}/sales/${saleResult.id}`).get();
+  assert.equal(saleSnap.exists, true);
+  const sale = { id: saleSnap.id, ...saleSnap.data() };
+
+  const firstParams = {
+    ...makeRefundParams(scenario, sale, 'rf_partial_first'),
+    refundItems: [{ productId: scenario.product.id, name: scenario.product.name, qty: 1, unitPrice: 100, amount: 100 }],
+  };
+  const first = await runProcessRefund(firstParams);
+  assert.equal(first.alreadyProcessed, false);
+  assert.equal(first.refundAmount, 100);
+  assert.equal(first.newRefundedAmount, 100);
+  assert.equal(first.newStatus, 'partial_refund');
+
+  const afterFirst = await readRefundResult(scenario.storeId, sale.id);
+  assert.equal(afterFirst.refunds, 1);
+  assert.equal(afterFirst.sale?.refundedAmount, 100);
+  assert.equal(afterFirst.sale?.status, 'partial_refund');
+  assert.equal(afterFirst.stock, 1);
+  assert.equal(afterFirst.refundLots, 1);
+  assert.equal(afterFirst.refundMovements, 1);
+  assert.equal(afterFirst.refundAudits, 1);
+
+  const secondParams = {
+    ...makeRefundParams(scenario, sale, 'rf_partial_second'),
+    refundItems: [{ productId: scenario.product.id, name: scenario.product.name, qty: 1, unitPrice: 100, amount: 100 }],
+  };
+  const second = await runProcessRefund(secondParams);
+  assert.equal(second.alreadyProcessed, false);
+  assert.equal(second.refundAmount, 100);
+  assert.equal(second.newRefundedAmount, 200);
+  assert.equal(second.newStatus, 'refunded');
+
+  const afterSecond = await readRefundResult(scenario.storeId, sale.id);
+  assert.equal(afterSecond.refunds, 2);
+  assert.equal(afterSecond.sale?.refundedAmount, 200);
+  assert.equal(afterSecond.sale?.status, 'refunded');
+  assert.equal(afterSecond.stock, 2);
+  assert.equal(afterSecond.refundLots, 2);
+  assert.equal(afterSecond.refundMovements, 2);
+  assert.equal(afterSecond.refundAudits, 2);
+
+  await assert.rejects(
+    runProcessRefund({
+      ...makeRefundParams(scenario, sale, 'rf_partial_over_refund'),
+      refundItems: [{ productId: scenario.product.id, name: scenario.product.name, qty: 1, unitPrice: 100, amount: 100 }],
+    }),
+    /remaining|refundable|over|refund/i,
+    'A third refund must be rejected once the sale is fully refunded.',
+  );
+
+  const afterRejected = await readRefundResult(scenario.storeId, sale.id);
+  assert.equal(afterRejected.refunds, 2);
+  assert.equal(afterRejected.sale?.refundedAmount, 200);
+  assert.equal(afterRejected.stock, 2);
+  assert.equal(afterRejected.refundLots, 2);
+  assert.equal(afterRejected.refundMovements, 2);
+  assert.equal(afterRejected.refundAudits, 2);
+});
+
 test('production processRefund() same-key retry returns original refund without duplicate restock or ledgers', async () => {
   const { scenario, sale } = await prepareRefundSale('rf_same_key_retry');
   const params = makeRefundParams(scenario, sale, 'rf_same_key_stable');
