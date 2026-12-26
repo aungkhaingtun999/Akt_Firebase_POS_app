@@ -607,11 +607,9 @@ export async function submitSignupRequest(
         ? String((error as { code?: unknown }).code)
         : '';
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    // Since public rules allow create (never update) on deterministic emailKey doc IDs,
-    // a permission-denied error on a valid payload indicates this email already requested access.
-    // signupRequests are intentionally create-only: a second write to the same
-    // deterministic email document is rejected by Firestore Rules as permission-denied
-    // (not already-exists). Treat that expected collision as a duplicate request.
+    // Public signup requests use deterministic email-key IDs and create-only rules.
+    // A repeated create can be denied as permission-denied, but that code can also
+    // signal a real rules/auth problem, so report it as ambiguous rather than duplicate.
     // The client cannot read another request's PII because get/list remain App Owner-only.
     if (code === 'already-exists' || msg.includes('already-exists')) {
       throw new DuplicateSignupRequestError();
