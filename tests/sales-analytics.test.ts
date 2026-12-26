@@ -206,6 +206,6 @@ test('firestore.rules allows cashierName and cashierEmail on Sale documents', ()
   const rules = fs.readFileSync('firestore.rules', 'utf8');
   assert.ok(rules.includes("'cashierName'"));
   assert.ok(rules.includes("'cashierEmail'"));
-  assert.ok(rules.includes("optStr(data, 'cashierName', 120)"));
-  assert.ok(rules.includes("optStr(data, 'cashierEmail', 120)"));
+  assert.ok(rules.includes("data.get('cashierName', '') is string"));
+  assert.ok(rules.includes("data.get('cashierEmail', '') is string"));
 });
