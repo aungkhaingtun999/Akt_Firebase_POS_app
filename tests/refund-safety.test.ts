@@ -337,7 +337,9 @@ test('reconciliation reads FIFO lots and movement ledger inside its transaction 
   const end = source.indexOf('// Refund Processing', start);
   assert.ok(start >= 0 && end > start, 'reconciliation service must exist');
   const reconciliation = source.slice(start, end);
-  assert.match(reconciliation, /tx\.get\(query\(subCol\(storeId, 'fifoLots'/);
-  assert.match(reconciliation, /tx\.get\(query\(subCol\(storeId, 'inventoryMovements'/);
-  assert.match(reconciliation, /const liveLedgerNet/);
+  assert.match(reconciliation, /preAudit\.fromServer/);
+  assert.match(reconciliation, /lotIds\.map\(\(id\) => tx\.get\(doc\(subCol\(storeId, 'fifoLots'/);
+  assert.match(reconciliation, /movementIds\.map\(\(id\) => tx\.get\(doc\(subCol\(storeId, 'inventoryMovements'/);
+  assert.match(reconciliation, /actualVersion !== expectedVersion/);
+  assert.match(reconciliation, /version: nextDocVersion\(pData\.version\)/);
 });
