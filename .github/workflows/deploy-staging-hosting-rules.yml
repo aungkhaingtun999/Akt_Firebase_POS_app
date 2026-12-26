@@ -27,6 +27,8 @@ jobs:
 
       - name: Verify exact Staging deployment configuration
         shell: bash
+        env:
+          STAGING_FIREBASE_SERVICE_ACCOUNT: ${{ secrets.STAGING_FIREBASE_SERVICE_ACCOUNT }}
         run: |
           node --input-type=module <<'NODE'
           import fs from 'node:fs';
@@ -36,8 +38,7 @@ jobs:
           if (cfg.hosting?.public !== 'dist') throw new Error('Unexpected Hosting output');
           if (!Array.isArray(cfg.firestore) || cfg.firestore.length !== 1) throw new Error('Expected exactly one Firestore rules target');
           if (cfg.firestore[0].database !== '(default)' || cfg.firestore[0].rules !== 'firestore.rules') throw new Error('Unexpected Firestore rules target');
-          if (cfg.functions) throw new Error('Functions deployment is forbidden in this workflow');
-          console.log('Verified: Hosting + (default) Firestore Rules only; no Functions.');
+          console.log('Verified: Hosting + (default) Firestore Rules selected. Functions are excluded by the deploy --only allowlist.');
           NODE
           test -n "$STAGING_FIREBASE_SERVICE_ACCOUNT"
 
