@@ -53,6 +53,6 @@ jobs:
       # Keep the queue replay tests isolated from the eager online-handler registration path.
       - name: Run Firestore Rules Emulator tests
         run: npx firebase emulators:exec --only firestore --project demo-nexora-email-lock --config firebase.rules-test.json "node --test tests/firestore-rules.test.mjs"
-      - name: Run production completeSale integration tests against named Firestore database
+      - name: Run isolated Complete Sale integration tests against default Firestore Emulator database
         if: always()
-        run: npx firebase emulators:exec --only firestore,auth --project gen-lang-client-0297552690 --config firebase.json "npx tsx --test tests/complete-sale.integration.test.mjs"
+        run: npx firebase emulators:exec --only firestore,auth --project demo-nexora-auth-isolated --config firebase.rules-test.json "npx tsx --test tests/complete-sale.integration.test.mjs"
