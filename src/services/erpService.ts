@@ -23,6 +23,8 @@ import {
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
 import { offlineQueue } from '../lib/offlineQueue';
+import { offlineStockCache } from '../lib/offlineStockCache';
+import { isSyncConflictError, syncConflictsStore } from '../lib/syncConflicts';
 import {
   assertTenantScope,
   checkoutRateLimiter,
@@ -71,6 +73,9 @@ import type {
   SupplierPaymentMethod,
   CashFundingSource,
   Shift,
+  SyncConflict,
+  SyncConflictItem,
+  SyncConflictResolution,
   Warehouse,
 } from '../types/erp';
 
@@ -1961,21 +1966,42 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     if (params.__replayAttempt) {
       throw new Error('Sale replay has not been confirmed by the server; keep it queued and retry.');
     }
+
+    // Reserve product + FIFO/FEFO quantities locally before accepting an offline sale.
+    // Roll the reservation back if the durable queue cannot persist the operation.
+    offlineStockCache.reserveOfflineSale({
+      storeId,
+      idempotencyKey: effectiveKey,
+      warehouseId: warehouse.id,
+      stockMethod,
+      cart,
+      baseProducts: cart.map((line) => line.product),
+      baseLots: fifoLots,
+      todayIso: todayIsoDate(),
+      invoiceNo,
+    });
+
     const fallbackPayload = buildOptimisticSalePayload(
       previewAlloc.saleItems,
       previewAlloc.subtotal,
       previewTotals,
     );
-    offlineQueue.enqueue({
-      idempotencyKey: effectiveKey,
-      storeId,
-      kind: 'pos_sale',
-      label: `Sale ${invoiceNo} (${previewTotals.total})`,
-      payload: {
-        ...params,
+    try {
+      offlineQueue.enqueue({
         idempotencyKey: effectiveKey,
-      } as unknown as Record<string, unknown>,
-    });
+        storeId,
+        kind: 'pos_sale',
+        label: `Sale ${invoiceNo} (${previewTotals.total})`,
+        payload: {
+          ...params,
+          idempotencyKey: effectiveKey,
+        } as unknown as Record<string, unknown>,
+      });
+    } catch (enqueueErr) {
+      offlineStockCache.releaseReservation(storeId, effectiveKey);
+      throw enqueueErr;
+    }
+
     runtimeMonitor.recordOp({
       op: 'sale_queued_offline',
       durationMs: Date.now() - startMs,
@@ -2486,15 +2512,327 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 }
 
 // Register durable offline replay handler for queued POS sales (idempotent via saleDocId)
+async function writeSyncConflictAudit(
+  storeId: string,
+  action: string,
+  summary: string,
+  entityRef: string,
+  idempotencyKey: string,
+): Promise<void> {
+  try {
+    const auditRef = doc(subCol(storeId, 'auditLogs'), toSafeDocId(idempotencyKey, 'aud'));
+    await commitOfflineSafe(
+      setDoc(auditRef, makeAuditPayload(storeId, action, 'sync_conflict', summary, entityRef)),
+      `Sync conflict audit: ${action}`,
+    );
+  } catch {
+    // Conflict state remains durable locally even if the audit write cannot be queued.
+  }
+}
+
+async function recordSyncConflict(params: {
+  storeId: string;
+  idempotencyKey: string;
+  saleParams: CompleteSaleParams;
+  reasonCode: string;
+  errorMessage: string;
+}): Promise<SyncConflict> {
+  const { storeId, idempotencyKey, saleParams, reasonCode, errorMessage } = params;
+  const conflictId = toSafeDocId(`conflict_${idempotencyKey}`, 'cnf');
+  const nowMs = Date.now();
+  const invoiceNo = (saleParams.invoiceNo?.trim() || generateDocCode('INV')).slice(0, 48);
+
+  const items: SyncConflictItem[] = saleParams.cart.slice(0, 50).map((line) => ({
+    productId: String(line.product.id).slice(0, 128),
+    sku: String(line.product.sku || 'SKU').slice(0, 64),
+    name: String(line.product.name || 'Item').slice(0, 140),
+    qty: Math.max(1, Math.floor(Number(line.qty) || 1)),
+    unitPrice: Math.max(0, Number(line.unitPrice) || 0),
+    discount: Math.max(0, Number(line.discount) || 0),
+  }));
+
+  const calc = calculateDiscountAndTax({
+    items: saleParams.cart.map((line) => ({
+      qty: line.qty,
+      unitPrice: line.unitPrice,
+      discount: line.discount,
+    })),
+    orderDiscountValue:
+      saleParams.orderDiscountValue !== undefined
+        ? saleParams.orderDiscountValue
+        : saleParams.orderDiscount,
+    orderDiscountType: saleParams.orderDiscountType,
+    discountReason: saleParams.discountReason,
+    taxRate: saleParams.taxRate,
+    taxMode: saleParams.taxMode,
+    taxLabel: saleParams.taxLabel,
+    taxExempt: saleParams.taxExempt,
+    taxExemptReason: saleParams.taxExemptReason,
+  });
+
+  const serializableParams: Record<string, unknown> = {
+    ...saleParams,
+    fifoLots: [],
+    idempotencyKey,
+    invoiceNo,
+  };
+  delete serializableParams.onRetry;
+  delete serializableParams.onQueued;
+  delete serializableParams.__replayAttempt;
+
+  let salePayloadJson = JSON.stringify(serializableParams);
+  if (salePayloadJson.length > 58000) {
+    const compactCart = saleParams.cart.slice(0, 50).map((line) => ({
+      ...line,
+      product: {
+        id: line.product.id,
+        ownerId: line.product.ownerId,
+        sku: line.product.sku,
+        name: line.product.name,
+        categoryId: line.product.categoryId,
+        unit: line.product.unit,
+        retailPrice: line.product.retailPrice,
+        wholesalePrice: line.product.wholesalePrice,
+        lastCost: line.product.lastCost,
+        stock: line.product.stock,
+        minStock: line.product.minStock,
+        isActive: line.product.isActive,
+      },
+    }));
+    salePayloadJson = JSON.stringify({
+      ...serializableParams,
+      cart: compactCart,
+      fifoLots: [],
+    });
+  }
+  if (salePayloadJson.length > 60000) {
+    throw new Error('Offline sale conflict payload is too large to persist safely.');
+  }
+
+  const baseRecord: SyncConflict = {
+    id: conflictId,
+    ownerId: storeId,
+    idempotencyKey: idempotencyKey.slice(0, 128),
+    invoiceNo,
+    warehouseId: saleParams.warehouse.id,
+    ...(saleParams.customer?.id ? { customerId: saleParams.customer.id } : {}),
+    ...(saleParams.customer?.name ? { customerName: saleParams.customer.name.slice(0, 120) } : {}),
+    pricingTier: saleParams.pricingTier,
+    paymentMethod: saleParams.paymentMethod,
+    total: Math.max(0, Math.round(calc.total)),
+    items,
+    reasonCode: reasonCode.slice(0, 64) || 'SYNC_CONFLICT',
+    errorMessage: errorMessage.slice(0, 400) || 'Offline sale failed validation during sync.',
+    status: 'open',
+    salePayloadJson,
+    createdAtMs: nowMs,
+    localOnly: true,
+  };
+
+  // Persist locally first so a failed replay is never silently lost.
+  syncConflictsStore.upsertLocalConflict(baseRecord);
+
+  if (syncManager.isEffectivelyOnline() && firestoreCircuitBreaker.canExecute()) {
+    try {
+      const firestorePayload: Record<string, unknown> = {
+        ownerId: baseRecord.ownerId,
+        idempotencyKey: baseRecord.idempotencyKey,
+        invoiceNo: baseRecord.invoiceNo,
+        warehouseId: baseRecord.warehouseId,
+        pricingTier: baseRecord.pricingTier,
+        paymentMethod: baseRecord.paymentMethod,
+        total: baseRecord.total,
+        items: baseRecord.items,
+        reasonCode: baseRecord.reasonCode,
+        errorMessage: baseRecord.errorMessage,
+        status: 'open',
+        salePayloadJson: baseRecord.salePayloadJson,
+        createdAtMs: baseRecord.createdAtMs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (baseRecord.customerId) firestorePayload.customerId = baseRecord.customerId;
+      if (baseRecord.customerName) firestorePayload.customerName = baseRecord.customerName;
+      await setDoc(doc(subCol(storeId, 'syncConflicts'), conflictId), firestorePayload);
+      baseRecord.localOnly = false;
+      syncConflictsStore.upsertLocalConflict(baseRecord);
+    } catch {
+      // Keep localOnly: true; the manager can still review it on this device.
+    }
+  }
+
+  await writeSyncConflictAudit(
+    storeId,
+    'SYNC_CONFLICT_CREATED',
+    `Offline sale ${invoiceNo} (${baseRecord.total}) moved to Sync Conflicts [${baseRecord.reasonCode}]: ${baseRecord.errorMessage}`.slice(0, 300),
+    conflictId,
+    `aud_cnf_create_${idempotencyKey}`,
+  );
+  return baseRecord;
+}
+
+export async function resolveSyncConflict(params: {
+  storeId: string;
+  conflict: SyncConflict;
+  resolution: SyncConflictResolution;
+  note: string;
+  actorEmail?: string;
+  warehouses?: Warehouse[];
+  products?: Product[];
+  fifoLots?: FifoLot[];
+  stockMethod?: StockMethod;
+}): Promise<{ resolvedSaleId?: string }> {
+  const {
+    storeId,
+    conflict,
+    resolution,
+    note,
+    actorEmail,
+    warehouses = [],
+    products = [],
+    fifoLots = [],
+    stockMethod = 'FIFO',
+  } = params;
+
+  assertTenantScope(storeId);
+  if (conflict.ownerId !== storeId) throw new Error('Sync conflict belongs to another store.');
+  if (conflict.status !== 'open') throw new Error('This sync conflict has already been resolved.');
+  if (resolution === 'partial_refund') {
+    throw new Error('Partial refunds must be processed from a committed sale in Sales History.');
+  }
+  if (!syncManager.isEffectivelyOnline() || !firestoreCircuitBreaker.canExecute()) {
+    throw new Error('Internet connection is required to resolve a sync conflict safely.');
+  }
+
+  const cleanNote = note.trim().slice(0, 400);
+  if (cleanNote.length < 3) {
+    throw new Error('Please enter a resolution note (at least 3 characters) for the audit trail.');
+  }
+  const nowMs = Date.now();
+  const safeEmail = (actorEmail || auth.currentUser?.email || '').trim().slice(0, 120) || undefined;
+  let resolvedSaleId: string | undefined;
+
+  if (resolution === 'fulfill_from_stock') {
+    let parsedPayload: CompleteSaleParams;
+    try {
+      parsedPayload = JSON.parse(conflict.salePayloadJson) as CompleteSaleParams;
+    } catch {
+      throw new Error('Conflict payload could not be parsed for fulfillment.');
+    }
+    const matchedWarehouse =
+      warehouses.find((w) => w.id === parsedPayload.warehouse?.id) || parsedPayload.warehouse;
+    if (!matchedWarehouse?.id) {
+      throw new Error('Original warehouse is missing; cannot fulfill from stock.');
+    }
+    if (!Array.isArray(parsedPayload.cart) || parsedPayload.cart.length === 0) {
+      throw new Error('Original cart is missing; cannot fulfill from stock.');
+    }
+
+    const liveProductMap = new Map<string, Product>(products.map((p) => [p.id, p]));
+    const refreshedCart = parsedPayload.cart.map((line) => {
+      const liveProduct = liveProductMap.get(line.product.id);
+      if (!liveProduct || liveProduct.ownerId !== storeId) {
+        throw new Error(`Product ${line.product.name} is no longer available in this store.`);
+      }
+      return { ...line, product: liveProduct };
+    });
+
+    const committed = await completeSale({
+      ...parsedPayload,
+      storeId,
+      warehouse: matchedWarehouse,
+      cart: refreshedCart,
+      fifoLots,
+      stockMethod: parsedPayload.stockMethod || stockMethod,
+      idempotencyKey: `resolve_${conflict.id}`.slice(0, 120),
+      __replayAttempt: true,
+      note: `[Conflict Resolved] ${cleanNote}`.slice(0, 240),
+    });
+    resolvedSaleId = committed.id;
+  }
+
+  const conflictRef = doc(subCol(storeId, 'syncConflicts'), conflict.id);
+  const existing = await getDoc(conflictRef);
+  if (!existing.exists()) {
+    const createPayload: Record<string, unknown> = {
+      ownerId: conflict.ownerId,
+      idempotencyKey: conflict.idempotencyKey,
+      invoiceNo: conflict.invoiceNo,
+      warehouseId: conflict.warehouseId,
+      pricingTier: conflict.pricingTier,
+      paymentMethod: conflict.paymentMethod,
+      total: conflict.total,
+      items: conflict.items,
+      reasonCode: conflict.reasonCode,
+      errorMessage: conflict.errorMessage,
+      status: 'open',
+      salePayloadJson: conflict.salePayloadJson,
+      createdAtMs: conflict.createdAtMs,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (conflict.customerId) createPayload.customerId = conflict.customerId;
+    if (conflict.customerName) createPayload.customerName = conflict.customerName;
+    await setDoc(conflictRef, createPayload);
+  }
+
+  const updatePatch: Record<string, unknown> = {
+    status: 'resolved',
+    resolution,
+    resolutionNote: cleanNote,
+    resolvedAtMs: nowMs,
+    updatedAt: serverTimestamp(),
+  };
+  if (safeEmail) updatePatch.resolvedByEmail = safeEmail;
+  if (resolvedSaleId) updatePatch.resolvedSaleId = resolvedSaleId;
+  await updateDoc(conflictRef, updatePatch);
+
+  syncConflictsStore.markLocalConflictResolved(storeId, conflict.id, {
+    resolution,
+    resolutionNote: cleanNote,
+    ...(safeEmail ? { resolvedByEmail: safeEmail } : {}),
+    ...(resolvedSaleId ? { resolvedSaleId } : {}),
+    resolvedAtMs: nowMs,
+    localOnly: false,
+  });
+
+  const action = resolution === 'void' ? 'SYNC_CONFLICT_VOID' : 'SYNC_CONFLICT_FULFILL';
+  const extraDetail = resolvedSaleId ? ` · Sale: ${resolvedSaleId}` : '';
+  await writeSyncConflictAudit(
+    storeId,
+    action,
+    `Resolved ${conflict.invoiceNo} (${conflict.total}) via ${resolution.toUpperCase()}${extraDetail}${safeEmail ? ` by ${safeEmail}` : ''} · ${cleanNote}`.slice(0, 300),
+    conflict.id,
+    `aud_cnf_res_${conflict.id}_${resolution}`,
+  );
+
+  return { resolvedSaleId };
+}
+
 offlineQueue.registerHandler('pos_sale', async (op) => {
   const payload = op.payload as unknown as CompleteSaleParams;
-  // Replay mode disables optimistic offline success. The queue may remove this
-  // operation only after completeSale returns a server-confirmed/idempotent sale.
-  await completeSale({
-    ...payload,
-    idempotencyKey: op.idempotencyKey,
-    __replayAttempt: true,
-  });
+  try {
+    await completeSale({
+      ...payload,
+      idempotencyKey: op.idempotencyKey,
+      __replayAttempt: true,
+    });
+    offlineStockCache.releaseReservation(op.storeId, op.idempotencyKey);
+  } catch (err) {
+    const classification = isSyncConflictError(err);
+    if (classification.isConflict) {
+      await recordSyncConflict({
+        storeId: op.storeId,
+        idempotencyKey: op.idempotencyKey,
+        saleParams: payload,
+        reasonCode: classification.reasonCode,
+        errorMessage: classification.message,
+      });
+      offlineStockCache.releaseReservation(op.storeId, op.idempotencyKey);
+      return;
+    }
+    throw err;
+  }
 });
 
 export async function logPosModeSwitchAudit(params: {

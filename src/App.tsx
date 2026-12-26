@@ -100,6 +100,8 @@ import {
   type SecondaryLanConfig,
 } from './lib/lanSync';
 import type { IncomingPhoneScan } from './lib/phoneScanner';
+import { offlineStockCache } from './lib/offlineStockCache';
+import { syncConflictsStore } from './lib/syncConflicts';
 import {
   clearWorkspaceCache,
   loadWorkspaceCache,
@@ -184,6 +186,7 @@ import type {
   SubscriptionPlan,
   Supplier,
   SupplierPayment,
+  SyncConflict,
   TenantLicense,
   TenantPayment,
   UserSessionLock,
@@ -249,6 +252,9 @@ function NexoraWorkspace() {
   const [supplierPayments, setSupplierPayments] = useState<SupplierPayment[]>([]);
   const [cashDrawerTransactions, setCashDrawerTransactions] = useState<CashDrawerTransaction[]>([]);
   const [approvalRequests, setApprovalRequests] = useState<ApprovalRequest[]>([]);
+  const [cloudSyncConflicts, setCloudSyncConflicts] = useState<SyncConflict[]>([]);
+  const [stockCacheTick, setStockCacheTick] = useState(0);
+  const [conflictStoreTick, setConflictStoreTick] = useState(0);
   const [members, setMembers] = useState<StoreMember[]>([]);
   const [storeLicense, setStoreLicense] = useState<TenantLicense | null>(null);
   const [licenseCheckTick, setLicenseCheckTick] = useState(0);
@@ -760,6 +766,7 @@ function NexoraWorkspace() {
       listen<SupplierPayment>('supplierPayments', setSupplierPayments, 200, 'createdAt');
       listen<CashDrawerTransaction>('cashDrawerTransactions', setCashDrawerTransactions, 250, 'createdAt');
       listen<ApprovalRequest>('approvalRequests', setApprovalRequests, 200, 'createdAt');
+      listen<SyncConflict>('syncConflicts', setCloudSyncConflicts, 150, 'createdAt');
 
       if (isManagerUpRole(role) || isPlatformAdmin) {
         listen<Expense>('expenses', setExpenses, 200);
@@ -1164,6 +1171,34 @@ function NexoraWorkspace() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lanMode, secondaryLanConfig?.hostUrl, secondaryLanConfig?.pairingToken, secondaryLanConfig?.terminalId]);
 
+  useEffect(() => {
+    const unsubStock = offlineStockCache.subscribe(() => setStockCacheTick((n) => n + 1));
+    const unsubConflicts = syncConflictsStore.subscribe(() => setConflictStoreTick((n) => n + 1));
+    return () => {
+      unsubStock();
+      unsubConflicts();
+    };
+  }, []);
+
+  useEffect(() => {
+    setCloudSyncConflicts([]);
+  }, [activeStoreId]);
+
+  useEffect(() => {
+    if (!activeStoreId || products.length === 0) return;
+    offlineStockCache.saveServerSnapshot(activeStoreId, products, fifoLots);
+  }, [activeStoreId, products, fifoLots]);
+
+  const overlaidStock = useMemo(
+    () => offlineStockCache.applyOverlay(activeStoreId || '', products, fifoLots),
+    [activeStoreId, products, fifoLots, stockCacheTick],
+  );
+
+  const mergedSyncConflicts = useMemo(
+    () => syncConflictsStore.mergeCloudAndLocalConflicts(activeStoreId || '', cloudSyncConflicts),
+    [activeStoreId, cloudSyncConflicts, conflictStoreTick],
+  );
+
   const effectivePosCategories =
     lanMode === 'secondary' && secondaryHostCatalog?.categories?.length
       ? secondaryHostCatalog.categories
@@ -1175,7 +1210,7 @@ function NexoraWorkspace() {
   const effectivePosProducts =
     lanMode === 'secondary' && secondaryHostCatalog?.products?.length
       ? secondaryHostCatalog.products
-      : products;
+      : overlaidStock.products;
   const effectivePosCustomers =
     lanMode === 'secondary' && secondaryHostCatalog?.customers?.length
       ? secondaryHostCatalog.customers
@@ -1183,7 +1218,7 @@ function NexoraWorkspace() {
   const effectivePosFifoLots =
     lanMode === 'secondary' && secondaryHostCatalog?.fifoLots?.length
       ? secondaryHostCatalog.fifoLots
-      : fifoLots;
+      : overlaidStock.fifoLots;
 
   const idleGuard = useIdleSessionGuard({
     enabled: Boolean(user && store && sessionCheckState === 'allowed'),
@@ -2034,7 +2069,12 @@ function NexoraWorkspace() {
               store={store}
               sales={sales}
               refunds={refunds}
-              products={products}
+              products={overlaidStock.products}
+              fifoLots={overlaidStock.fifoLots}
+              warehouses={warehouses}
+              syncConflicts={mergedSyncConflicts}
+              canResolveConflicts={isManagerUpRole(effectiveRole) && !isOwnerReadOnly}
+              actorEmail={user?.email || undefined}
               approvalRequests={approvalRequests}
               members={members}
               maker={currentMakerActor}
@@ -2063,7 +2103,7 @@ function NexoraWorkspace() {
           {route === 'products' && effectivePermissions.products && (
             <ProductsView
               store={store}
-              products={products}
+              products={overlaidStock.products}
               categories={categories}
               warehouses={warehouses}
               lang={lang}
@@ -2079,9 +2119,9 @@ function NexoraWorkspace() {
           {route === 'inventory' && effectivePermissions.inventory && (
             <InventoryView
               store={store}
-              products={products}
+              products={overlaidStock.products}
               warehouses={warehouses}
-              fifoLots={fifoLots}
+              fifoLots={overlaidStock.fifoLots}
               movements={movements}
               auditLogs={auditLogs}
               approvalRequests={approvalRequests}
