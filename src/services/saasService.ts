@@ -175,6 +175,30 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     throw new Error('A signup request can only be approved while creating its tenant license.');
   }
 
+  // Bind an approval to the exact pending request. Do not allow a stale or
+  // mismatched request ID to approve one email while provisioning another.
+  if (input.approvalRequestId) {
+    if (!input.approvalPlan || input.approvalPlan !== input.plan) {
+      throw new Error('The approved signup plan does not match the tenant license plan.');
+    }
+    const approvalSnap = await getDocFromServer(
+      doc(db, 'signupRequests', input.approvalRequestId),
+    );
+    if (!approvalSnap.exists()) {
+      throw new Error('The signup request no longer exists. Refresh the request queue.');
+    }
+    const approval = approvalSnap.data();
+    if (approval.status !== 'pending') {
+      throw new Error('This signup request is no longer pending. Refresh the request queue.');
+    }
+    if (
+      String(approval.ownerEmail ?? '').trim().toLowerCase() !== normalizedEmail ||
+      String(approval.storeName ?? '').trim() !== input.storeName.trim()
+    ) {
+      throw new Error('The signup request does not match the tenant email and store name being approved.');
+    }
+  }
+
   if (input.isEdit) {
     // Owner identity changes require the separate reviewed recovery workflow.
     assertTenantOwnerEmailUnchanged(input.previousOwnerEmail ?? '', normalizedEmail);
