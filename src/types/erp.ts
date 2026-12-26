@@ -46,6 +46,9 @@ export interface StoreSettings {
   address?: string;
   currency: CurrencyCode;
   taxRate: number;
+  taxMode?: 'exclusive' | 'inclusive';
+  taxLabel?: string;
+  taxRegistrationNo?: string;
   lowStockThreshold: number;
   stockMethod?: StockMethod;
   expiryAlertDays?: number;
@@ -255,12 +258,25 @@ export interface Sale {
   warehouseId: string;
   customerId?: string;
   customerName?: string;
+  cashierName?: string;
+  cashierEmail?: string;
   pricingTier: PricingTier;
   saleType?: PricingTier;
   manualModeOverride?: boolean;
   items: SaleItem[];
   subtotal: number;
+  /** Sum of item-level discounts, retained separately for audit/reporting. */
+  lineDiscountTotal?: number;
   discountAmount: number;
+  discountType?: 'amount' | 'percent';
+  discountValue?: number;
+  discountReason?: string;
+  taxRate?: number;
+  taxMode?: 'exclusive' | 'inclusive';
+  taxLabel?: string;
+  taxableAmount?: number;
+  taxExempt?: boolean;
+  taxExemptReason?: string;
   taxAmount: number;
   total: number;
   totalCogs: number;
@@ -750,3 +766,41 @@ export type SessionLogoutReason =
   | 'concurrent_blocked'
   | 'tab_duplicate';
 
+export type SyncConflictStatus = 'open' | 'resolved';
+export type SyncConflictResolution = 'void' | 'fulfill_from_stock';
+
+export interface SyncConflictItem {
+  productId: string;
+  sku: string;
+  name: string;
+  qty: number;
+  unitPrice: number;
+  discount: number;
+}
+
+export interface SyncConflict {
+  id: string;
+  ownerId: string;
+  idempotencyKey: string;
+  invoiceNo: string;
+  warehouseId: string;
+  customerId?: string;
+  customerName?: string;
+  pricingTier: PricingTier;
+  paymentMethod: PaymentMethod;
+  total: number;
+  items: SyncConflictItem[];
+  reasonCode: string;
+  errorMessage: string;
+  status: SyncConflictStatus;
+  resolution?: SyncConflictResolution;
+  resolutionNote?: string;
+  resolvedByEmail?: string;
+  resolvedSaleId?: string;
+  salePayloadJson: string;
+  createdAtMs: number;
+  resolvedAtMs?: number;
+  localOnly?: boolean;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+  updatedAt?: unknown;
+}

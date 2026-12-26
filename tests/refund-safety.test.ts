@@ -78,6 +78,56 @@ function makeRefund(overrides: Partial<Refund> = {}): Refund {
   };
 }
 
+test('USD refund planning preserves cents across sequential partial refunds', () => {
+  const sale = makeSale({
+    subtotal: 10.5,
+    discountAmount: 0,
+    taxAmount: 0,
+    total: 10.5,
+    totalCogs: 5,
+    grossProfit: 5.5,
+    items: [{
+      productId: 'p1',
+      sku: 'USD-1',
+      name: 'USD Test Item',
+      qty: 2,
+      unitPrice: 5.25,
+      discount: 0,
+      lineTotal: 10.5,
+      unitCogs: 2.5,
+      lineCogs: 5,
+    }],
+  });
+
+  const firstState = computeSaleRefundState(sale, [], 'USD');
+  assert.equal(firstState.saleTotal, 10.5);
+  assert.equal(firstState.remainingAmount, 10.5);
+  const firstPlan = buildRefundPlanFromQuantities(firstState, { p1: 1 });
+  assert.ok(firstPlan);
+  assert.equal(firstPlan.totalRefund, 5.25);
+  assert.equal(firstPlan.newRefundedAmount, 5.25);
+  assert.equal(validateRefundSubmission(firstState, firstPlan.items).totalRefund, 5.25);
+
+  const prior = makeRefund({
+    saleId: sale.id,
+    items: firstPlan.items,
+    refundAmount: 5.25,
+  });
+  const partialSale = makeSale({
+    ...sale,
+    status: 'partial_refund',
+    refundedAmount: 5.25,
+  });
+  const secondState = computeSaleRefundState(partialSale, [prior], 'USD');
+  assert.equal(secondState.remainingAmount, 5.25);
+  assert.equal(secondState.lineMap.get('p1')?.remainingQty, 1);
+  const secondPlan = buildRefundPlanFromQuantities(secondState, { p1: 1 });
+  assert.ok(secondPlan);
+  assert.equal(secondPlan.totalRefund, 5.25);
+  assert.equal(secondPlan.newRefundedAmount, 10.5);
+  assert.equal(secondPlan.newStatus, 'refunded');
+});
+
 test('full refund transitions sale to refunded and blocks second refund', () => {
   const sale = makeSale();
   const state1 = computeSaleRefundState(sale, []);

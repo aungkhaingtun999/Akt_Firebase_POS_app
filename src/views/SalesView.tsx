@@ -1,6 +1,7 @@
-import { useMemo, useRef, useState } from 'react';
-import { Ban, Clock, Download, Printer, RotateCcw, Search, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Ban, Clock, Download, Printer, RotateCcw, Search, X } from 'lucide-react';
 import { ApprovalPinModal } from '../components/ApprovalPinModal';
+import { SyncConflictsPanel } from '../components/SyncConflictsPanel';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import {
   buildApprovalDiffRows,
@@ -22,11 +23,14 @@ import { processRefund } from '../services/erpService';
 import type {
   ApprovalActor,
   ApprovalRequest,
+  FifoLot,
   Product,
   Refund,
   Sale,
   StoreMember,
   StoreSettings,
+  SyncConflict,
+  Warehouse,
 } from '../types/erp';
 
 interface SalesViewProps {
@@ -34,6 +38,12 @@ interface SalesViewProps {
   sales: Sale[];
   refunds: Refund[];
   products: Product[];
+  fifoLots?: FifoLot[];
+  warehouses?: Warehouse[];
+  syncConflicts?: SyncConflict[];
+  canResolveConflicts?: boolean;
+  actorEmail?: string;
+  initialTab?: 'history' | 'conflicts';
   approvalRequests?: ApprovalRequest[];
   members?: StoreMember[];
   maker?: ApprovalActor;
@@ -46,6 +56,12 @@ export function SalesView({
   sales,
   refunds,
   products,
+  fifoLots = [],
+  warehouses = [],
+  syncConflicts = [],
+  canResolveConflicts = false,
+  actorEmail,
+  initialTab = 'history',
   approvalRequests = [],
   members = [],
   maker,
@@ -54,6 +70,12 @@ export function SalesView({
 }: SalesViewProps) {
   const confirmAction = useCriticalAction();
   const readOnly = useReadOnly();
+  const [activeTab, setActiveTab] = useState<'history' | 'conflicts'>(initialTab);
+  useEffect(() => setActiveTab(initialTab), [initialTab]);
+  const openConflictCount = useMemo(
+    () => syncConflicts.filter((conflict) => conflict.status === 'open').length,
+    [syncConflicts],
+  );
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<
     'all' | 'completed' | 'partial_refund' | 'refunded' | 'voided'
@@ -106,10 +128,10 @@ export function SalesView({
   const refundStateBySaleId = useMemo(() => {
     const map = new Map<string, ReturnType<typeof computeSaleRefundState>>();
     for (const s of sales) {
-      map.set(s.id, computeSaleRefundState(s, refunds));
+      map.set(s.id, computeSaleRefundState(s, refunds, store.currency));
     }
     return map;
-  }, [sales, refunds]);
+  }, [sales, refunds, store.currency]);
 
   const liveRefundTarget = useMemo(() => {
     if (!refundTarget) return null;
@@ -118,8 +140,8 @@ export function SalesView({
 
   const activeRefundState = useMemo(() => {
     if (!liveRefundTarget) return null;
-    return refundStateBySaleId.get(liveRefundTarget.id) ?? computeSaleRefundState(liveRefundTarget, refunds);
-  }, [liveRefundTarget, refundStateBySaleId, refunds]);
+    return refundStateBySaleId.get(liveRefundTarget.id) ?? computeSaleRefundState(liveRefundTarget, refunds, store.currency);
+  }, [liveRefundTarget, refundStateBySaleId, refunds, store.currency]);
 
   const closeRefundModal = () => {
     if (refundLockRef.current) return;
@@ -133,7 +155,7 @@ export function SalesView({
       setToast(`Cannot refund ${sale.invoiceNo} while a Void approval request is pending.`);
       return;
     }
-    const state = refundStateBySaleId.get(sale.id) ?? computeSaleRefundState(sale, refunds);
+    const state = refundStateBySaleId.get(sale.id) ?? computeSaleRefundState(sale, refunds, store.currency);
     if (!state.canRefund) {
       setToast(`${sale.invoiceNo} has no remaining refundable balance or items.`);
       return;
@@ -203,6 +225,7 @@ export function SalesView({
       const result = await processRefund({
         storeId: store.id,
         sale: liveRefundTarget,
+        currency: store.currency,
         products,
         refundItems: refundPlan.items,
         restock,
@@ -239,6 +262,39 @@ export function SalesView({
           </button>
         </div>
       )}
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
+        <button
+          type="button"
+          onClick={() => setActiveTab('history')}
+          className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition cursor-pointer ${activeTab === 'history' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'}`}
+        >
+          Sales History ({sales.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('conflicts')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg transition cursor-pointer ${activeTab === 'conflicts' ? 'bg-amber-600 text-white' : openConflictCount > 0 ? 'bg-amber-50 border border-amber-300 text-amber-900 hover:bg-amber-100' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'}`}
+        >
+          {openConflictCount > 0 && <AlertTriangle className="w-3.5 h-3.5" />}
+          Sync Conflicts
+          {openConflictCount > 0 && <span className="rounded-md bg-black/15 px-1.5 py-0.5 text-[10px] font-bold">{openConflictCount}</span>}
+        </button>
+      </div>
+      {activeTab === 'conflicts' ? (
+        <SyncConflictsPanel
+          storeId={store.id}
+          conflicts={syncConflicts}
+          currency={store.currency}
+          canResolve={canResolveConflicts && !readOnly}
+          actorEmail={actorEmail}
+          warehouses={warehouses}
+          products={products}
+          fifoLots={fifoLots}
+          stockMethod={store.stockMethod || 'FIFO'}
+          onNotice={(message) => setToast(message)}
+        />
+      ) : (
+        <>
       {pendingVoidSaleIds.size > 0 && (
         <div className="px-4 py-2.5 text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded-xl flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -757,6 +813,8 @@ export function SalesView({
           }}
           onClose={() => setVoidApprovalTarget(null)}
         />
+      )}
+        </>
       )}
     </div>
   );

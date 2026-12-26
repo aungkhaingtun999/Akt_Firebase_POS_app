@@ -61,6 +61,18 @@ export function isValidEntityId(id: unknown): id is string {
   return typeof id === 'string' && VALID_ID_RE.test(id);
 }
 
+/**
+ * Keep client-side listener results inside the active tenant boundary.
+ * Firestore Rules remain the authoritative security boundary; this is defense in depth.
+ */
+export function filterSameTenantDocs<T extends { ownerId?: unknown }>(
+  storeId: string,
+  docs: readonly T[],
+): T[] {
+  if (!isValidEntityId(storeId)) return [];
+  return docs.filter((item) => Boolean(item) && item.ownerId === storeId);
+}
+
 export function assertTenantScope(storeId: unknown): string {
   if (!isValidEntityId(storeId)) {
     throw new Error('Invalid or missing tenant store scope.');

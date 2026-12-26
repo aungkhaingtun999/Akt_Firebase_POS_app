@@ -7,6 +7,13 @@ import {
   formatTimestamp,
   isQrPaymentMethod,
 } from '../lib/format';
+import {
+  computeSaleLineDiscountTotal,
+  formatOrderDiscountLabel,
+  formatTaxDisplayLabel,
+  inferSaleTaxRate,
+  inferSaleTaxableAmount,
+} from '../lib/discount-tax';
 import type { Sale, StoreSettings } from '../types/erp';
 
 interface ReceiptModalProps {
@@ -27,6 +34,22 @@ export function ReceiptModal({ sale, store, onClose }: ReceiptModalProps) {
         payAccount?.accountNo,
       )
     : `AKT_A_SS_INV:${sale.invoiceNo}|TOTAL:${sale.total}|DATE:${sale.saleDate}`;
+
+  const lineDiscTotal = computeSaleLineDiscountTotal(sale, store.currency);
+  const effectiveRate = inferSaleTaxRate(sale);
+  const taxableAmt = inferSaleTaxableAmount(sale, store.currency);
+  const taxMode = sale.taxMode || store.taxMode || 'exclusive';
+  const taxLabelText = formatTaxDisplayLabel({
+    taxLabel: sale.taxLabel || store.taxLabel,
+    taxRate: effectiveRate,
+    taxMode,
+    taxExempt: sale.taxExempt,
+  });
+  const orderDiscLabel = formatOrderDiscountLabel({
+    discountType: sale.discountType,
+    discountValue: sale.discountValue,
+    discountReason: sale.discountReason,
+  });
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
@@ -68,6 +91,7 @@ export function ReceiptModal({ sale, store, onClose }: ReceiptModalProps) {
               {store.nameMm && <div className="text-xs font-sans">{store.nameMm}</div>}
               {store.address && <div className="text-[10px] text-slate-600">{store.address}</div>}
               {store.phone && <div className="text-[10px] text-slate-600">Tel: {store.phone}</div>}
+              {store.taxRegistrationNo && <div className="text-[10px] text-slate-600">TIN: {store.taxRegistrationNo}</div>}
             </div>
 
             <div className="py-2.5 border-b border-dashed border-slate-300 space-y-0.5 text-[10px]">
@@ -91,6 +115,12 @@ export function ReceiptModal({ sale, store, onClose }: ReceiptModalProps) {
                 <span className="text-slate-500">Customer</span>
                 <span>{sale.customerName || 'Walk-in'}</span>
               </div>
+              {(sale.cashierName || sale.cashierEmail) && (
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Cashier</span>
+                  <span>{sale.cashierName || sale.cashierEmail}</span>
+                </div>
+              )}
               <div className="flex justify-between items-center pt-0.5">
                 <span className="text-slate-500">Sale Type</span>
                 <span
@@ -126,20 +156,37 @@ export function ReceiptModal({ sale, store, onClose }: ReceiptModalProps) {
             </div>
 
             <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1 tabular-nums">
+              {lineDiscTotal > 0 && (
+                <div className="flex justify-between text-[10px] text-slate-500">
+                  <span>Item Discounts</span>
+                  <span>-{formatMoney(lineDiscTotal, store.currency)}</span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span className="text-slate-600">Subtotal</span>
                 <span>{formatMoney(sale.subtotal, store.currency)}</span>
               </div>
               {sale.discountAmount > 0 && (
-                <div className="flex justify-between">
-                  <span className="text-slate-600">Discount</span>
-                  <span>-{formatMoney(sale.discountAmount, store.currency)}</span>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-600 font-sans text-[10px]">{orderDiscLabel}</span>
+                  <span className="shrink-0">-{formatMoney(sale.discountAmount, store.currency)}</span>
                 </div>
               )}
-              {sale.taxAmount > 0 && (
-                <div className="flex justify-between">
-                  <span className="text-slate-600">Tax</span>
-                  <span>{formatMoney(sale.taxAmount, store.currency)}</span>
+              {(sale.taxAmount > 0 || sale.taxExempt) && (
+                <div className="flex justify-between text-[10px] text-slate-500">
+                  <span>Taxable Amount</span>
+                  <span>{formatMoney(taxableAmt, store.currency)}</span>
+                </div>
+              )}
+              {(sale.taxAmount > 0 || sale.taxExempt || effectiveRate > 0) && (
+                <div className="space-y-0.5">
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-600 font-sans text-[10px]">{taxLabelText}</span>
+                    <span className="shrink-0">{formatMoney(sale.taxAmount, store.currency)}</span>
+                  </div>
+                  {sale.taxExempt && sale.taxExemptReason && (
+                    <div className="text-[9px] text-amber-700 font-sans pl-1">Reason: {sale.taxExemptReason}</div>
+                  )}
                 </div>
               )}
               <div className="flex justify-between text-xs font-bold pt-1 border-t border-slate-200">

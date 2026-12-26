@@ -143,6 +143,17 @@ service cloud.firestore {
       return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'cashier']);
     }
 
+    function isSyncAndOwnerOrRole(storeId, lic, roles) {
+      return !isPlatformAdmin()
+        && lic.syncEnabled == true
+        && lic.status in ['trial', 'active']
+        && lic.expiresAtMs > request.time.toMillis()
+        && (
+          isStoreOwner(storeId)
+          || (isActiveMember(storeId) && memberRole(storeId) in roles)
+        );
+    }
+
     // Compact authorization for the atomic POS sale write. Combining the
     // owner/member and live-license checks avoids repeatedly expanding the
     // general-purpose role and tenant helpers in one multi-document commit.
@@ -179,7 +190,7 @@ service cloud.firestore {
     // Entity validation blueprints (ownerId must always equal parent storeId)
     function isValidStore(data, storeId) {
       return data.keys().hasAll(['ownerId', 'name', 'currency', 'taxRate', 'lowStockThreshold', 'sampleSeeded', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'adminPinHash', 'adminPinSalt', 'lockEnabled', 'approvalPolicy', 'sampleSeeded', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'taxMode', 'taxLabel', 'taxRegistrationNo', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'adminPinHash', 'adminPinSalt', 'lockEnabled', 'approvalPolicy', 'sampleSeeded', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && optStr(data, 'nameMm', 160)
@@ -187,6 +198,9 @@ service cloud.firestore {
         && optStr(data, 'address', 240)
         && data.currency in ['MMK', 'USD', 'THB']
         && data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 50
+        && (!('taxMode' in data) || data.taxMode in ['exclusive', 'inclusive'])
+        && optStr(data, 'taxLabel', 40)
+        && optStr(data, 'taxRegistrationNo', 64)
         && data.lowStockThreshold is number && data.lowStockThreshold >= 0 && data.lowStockThreshold <= 100000
         && (!( 'stockMethod' in data) || data.stockMethod in ['FIFO', 'FEFO'])
         && (!( 'expiryAlertDays' in data) || (data.expiryAlertDays is number && data.expiryAlertDays >= 1 && data.expiryAlertDays <= 365))
@@ -462,43 +476,39 @@ service cloud.firestore {
     }
 
     function isValidSale(data, storeId) {
+      // Keep the POS create validator intentionally compact: a checkout is a
+      // multi-document transaction and Firestore applies a shared expression
+      // budget across its writes. The allowlist + core financial invariants
+      // protect integrity; optional display metadata is not revalidated here.
       return data.keys().hasAll(['ownerId', 'invoiceNo', 'warehouseId', 'pricingTier', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'status', 'saleDate', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'pricingTier', 'saleType', 'manualModeOverride', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'splitPayments', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'idempotencyKey', 'lastRefundId', 'lastRefundAmount', 'version', 'saleDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'cashierName', 'cashierEmail', 'pricingTier', 'saleType', 'manualModeOverride', 'items', 'subtotal', 'lineDiscountTotal', 'discountAmount', 'discountType', 'discountValue', 'discountReason', 'taxRate', 'taxMode', 'taxLabel', 'taxableAmount', 'taxExempt', 'taxExemptReason', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'splitPayments', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'idempotencyKey', 'lastRefundId', 'lastRefundAmount', 'version', 'saleDate', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
+        && data.get('cashierName', '') is string
+        && data.get('cashierEmail', '') is string
         && data.invoiceNo is string && data.invoiceNo.size() >= 1 && data.invoiceNo.size() <= 48
         && isValidId(data.warehouseId)
-        && (!( 'customerId' in data) || isValidId(data.customerId))
-        && optStr(data, 'customerName', 120)
+        && (!('customerId' in data) || isValidId(data.customerId))
         && data.pricingTier in ['retail', 'wholesale']
-        && (!('saleType' in data) || data.saleType in ['retail', 'wholesale'])
-        && (!('manualModeOverride' in data) || data.manualModeOverride is bool)
         && data.items is list && data.items.size() > 0 && data.items.size() <= 50 && data.items[0] is map
         && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 10000000000
         && data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= data.subtotal
+        && (!('lineDiscountTotal' in data) || (data.lineDiscountTotal is number && data.lineDiscountTotal >= 0 && data.lineDiscountTotal <= 10000000000))
+        && (!('discountType' in data) || data.discountType in ['amount', 'percent'])
+        && (!('discountValue' in data) || (data.discountValue is number && data.discountValue >= 0 && data.discountValue <= 10000000000))
+        && (!('taxRate' in data) || (data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 50))
+        && (!('taxMode' in data) || data.taxMode in ['exclusive', 'inclusive'])
+        && (!('taxableAmount' in data) || (data.taxableAmount is number && data.taxableAmount >= 0 && data.taxableAmount <= 10000000000))
+        && (!('taxExempt' in data) || data.taxExempt is bool)
         && data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 10000000000
         && data.total is number && data.total >= 0 && data.total <= 10000000000
         && data.totalCogs is number && data.totalCogs >= 0 && data.totalCogs <= 10000000000
         && data.grossProfit is number
         && data.refundedAmount is number && data.refundedAmount >= 0 && data.refundedAmount <= data.total
         && data.paymentMethod in ['cash', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'mmqr', 'bank', 'credit', 'split']
-        && (!('splitPayments' in data) || (
-          data.splitPayments is list
-          && data.splitPayments.size() >= 2
-          && data.splitPayments.size() <= 6
-          && data.splitPayments[0] is map
-        ))
-        && optStr(data, 'paymentRef', 80)
-        && optNum(data, 'cashReceived')
-        && optNum(data, 'changeGiven')
+        && (!('splitPayments' in data) || (data.splitPayments is list && data.splitPayments.size() <= 6))
+        && (!('approvalRequestId' in data) || isValidId(data.approvalRequestId))
+        && (!('idempotencyKey' in data) || (data.idempotencyKey is string && data.idempotencyKey.size() <= 120))
         && data.status in ['completed', 'partial_refund', 'refunded', 'voided']
-        && optStr(data, 'note', 240)
-        && optStr(data, 'voidReason', 300)
-        && optNum(data, 'voidedAtMs')
-        && (!( 'approvalRequestId' in data) || isValidId(data.approvalRequestId))
-        && optStr(data, 'idempotencyKey', 120)
-        && (!( 'lastRefundId' in data) || isValidId(data.lastRefundId))
-        && optNum(data, 'lastRefundAmount')
-        && optNum(data, 'version')
         && data.saleDate is string && data.saleDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -565,6 +575,33 @@ service cloud.firestore {
         && data.restock is bool
         && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 240
         && data.createdAt is timestamp;
+    }
+
+    function isValidSyncConflict(data, storeId) {
+      return data.keys().hasAll(['ownerId', 'idempotencyKey', 'invoiceNo', 'warehouseId', 'pricingTier', 'paymentMethod', 'total', 'items', 'reasonCode', 'errorMessage', 'status', 'salePayloadJson', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'idempotencyKey', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'pricingTier', 'paymentMethod', 'total', 'items', 'reasonCode', 'errorMessage', 'status', 'resolution', 'resolutionNote', 'resolvedByEmail', 'resolvedSaleId', 'salePayloadJson', 'createdAtMs', 'resolvedAtMs', 'createdAt', 'updatedAt'])
+        && data.ownerId == storeId
+        && data.idempotencyKey is string && data.idempotencyKey.size() >= 4 && data.idempotencyKey.size() <= 128
+        && data.invoiceNo is string && data.invoiceNo.size() >= 1 && data.invoiceNo.size() <= 48
+        && isValidId(data.warehouseId)
+        && (!('customerId' in data) || isValidId(data.customerId))
+        && optStr(data, 'customerName', 120)
+        && data.pricingTier in ['retail', 'wholesale']
+        && data.paymentMethod in ['cash', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'mmqr', 'bank', 'credit', 'split']
+        && data.total is number && data.total >= 0 && data.total <= 10000000000
+        && data.items is list && data.items.size() > 0 && data.items.size() <= 50 && data.items[0] is map
+        && data.reasonCode is string && data.reasonCode.size() >= 1 && data.reasonCode.size() <= 64
+        && data.errorMessage is string && data.errorMessage.size() >= 1 && data.errorMessage.size() <= 400
+        && data.status in ['open', 'resolved']
+        && (!('resolution' in data) || data.resolution in ['void', 'fulfill_from_stock'])
+        && optStr(data, 'resolutionNote', 400)
+        && optStr(data, 'resolvedByEmail', 120)
+        && (!('resolvedSaleId' in data) || isValidId(data.resolvedSaleId))
+        && data.salePayloadJson is string && data.salePayloadJson.size() >= 2 && data.salePayloadJson.size() <= 60000
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && optNum(data, 'resolvedAtMs')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidMovement(data, storeId) {
@@ -1314,6 +1351,37 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
         allow update: if false;
         allow delete: if isValidId(logId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Offline Sync Conflicts: non-transient replay failures require owner/manager resolution.
+      match /syncConflicts/{conflictId} {
+        allow get: if isValidId(conflictId) && isStoreMember(storeId) && resource.data.ownerId == storeId;
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(conflictId)
+          && isValidSyncConflict(incoming(), storeId)
+          && incoming().status == 'open'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
+        allow update: if isValidId(conflictId)
+          && resource.data.ownerId == storeId
+          && isValidSyncConflict(incoming(), storeId)
+          && existing().status == 'open'
+          && incoming().status == 'resolved'
+          && ('resolution' in incoming())
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().idempotencyKey == existing().idempotencyKey
+          && incoming().invoiceNo == existing().invoiceNo
+          && incoming().total == existing().total
+          && incoming().salePayloadJson == existing().salePayloadJson
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolution', 'resolutionNote', 'resolvedByEmail', 'resolvedSaleId', 'resolvedAtMs', 'updatedAt'])
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']);
+        allow delete: if isValidId(conflictId) && resource.data.ownerId == storeId && canPlatformAdminPurgeStore(storeId);
       }
 
       // Pricing Engine Rules

@@ -116,9 +116,9 @@ async function seedScenario(storeId, lotSeeds, options = {}) {
     name: 'Emulator Test Tea',
     categoryId: 'cat_tea',
     unit: 'PCS',
-    retailPrice: 100,
-    wholesalePrice: 90,
-    lastCost: 20,
+    retailPrice: options.retailPrice ?? 100,
+    wholesalePrice: options.wholesalePrice ?? 90,
+    lastCost: options.lastCost ?? 20,
     stock: totalStock,
     minStock: 0,
     isActive: true,
@@ -158,7 +158,7 @@ async function seedScenario(storeId, lotSeeds, options = {}) {
   await Promise.all([
     adminDb.doc(`tenantLicenses/${storeId}`).set(license),
     adminDb.doc(`stores/${storeId}`).set({
-      ownerId: storeId, name: `Emulator ${storeId}`, currency: 'MMK',
+      ownerId: storeId, name: `Emulator ${storeId}`, currency: options.currency ?? 'MMK',
       taxRate: 0, lowStockThreshold: 0, sampleSeeded: false,
       createdAt: now, updatedAt: now,
     }),
@@ -177,14 +177,25 @@ function checkoutParams(scenario, options) {
     warehouse: scenario.warehouse,
     customer: scenario.customer,
     pricingTier: 'retail',
-    cart: [{ product: scenario.product, qty: options.qty, unitPrice: 100, discount: 0 }],
+    currency: options.currency,
+    cart: [{ product: scenario.product, qty: options.qty, unitPrice: options.unitPrice ?? 100, discount: options.lineDiscount ?? 0 }],
     fifoLots: scenario.lots,
     stockMethod: options.stockMethod ?? 'FIFO',
-    orderDiscount: 0,
-    taxRate: 0,
+    orderDiscount: options.orderDiscount ?? 0,
+    taxRate: options.taxRate ?? 0,
+    ...(options.orderDiscountType ? { orderDiscountType: options.orderDiscountType } : {}),
+    ...(options.orderDiscountValue !== undefined ? { orderDiscountValue: options.orderDiscountValue } : {}),
+    ...(options.discountReason ? { discountReason: options.discountReason } : {}),
+    ...(options.taxMode ? { taxMode: options.taxMode } : {}),
+    ...(options.taxLabel ? { taxLabel: options.taxLabel } : {}),
+    ...(options.taxExempt !== undefined ? { taxExempt: options.taxExempt } : {}),
+    ...(options.taxExemptReason ? { taxExemptReason: options.taxExemptReason } : {}),
+    ...(options.cashierName ? { cashierName: options.cashierName } : {}),
+    ...(options.cashierEmail ? { cashierEmail: options.cashierEmail } : {}),
     paymentMethod: options.paymentMethod ?? 'cash',
     ...(options.splitPayments ? { splitPayments: options.splitPayments } : {}),
-    cashReceived: options.cashReceived ?? options.qty * 100,
+    cashReceived: options.cashReceived ?? options.qty * (options.unitPrice ?? 100),
+    ...(options.invoiceNo ? { invoiceNo: options.invoiceNo } : {}),
     idempotencyKey: options.idempotencyKey,
   };
 }
@@ -238,6 +249,100 @@ test('production completeSale() commits one FIFO sale with matching payment, sto
   assert.equal(state.movements[0].unitCost, 13.33);
   assert.equal(state.audits.length, 1);
   assert.equal(state.audits[0].action, 'SALE');
+});
+
+test('production completeSale() persists percentage discount, exclusive tax and cashier compliance metadata', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('cs_tax_discount_exclusive', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 3, qtyRemaining: 3, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_tax_discount_exclusive_key',
+    qty: 2,
+    orderDiscountType: 'percent',
+    orderDiscountValue: 10,
+    discountReason: 'Promotion',
+    taxRate: 5,
+    taxMode: 'exclusive',
+    taxLabel: 'VAT',
+    cashierName: 'Emulator Cashier',
+    cashierEmail: 'cashier@example.com',
+    cashReceived: 189,
+  }));
+  const state = await readState(scenario.storeId);
+  assert.equal(sale.subtotal, 200);
+  assert.equal(sale.discountAmount, 20);
+  assert.equal(sale.discountType, 'percent');
+  assert.equal(sale.discountValue, 10);
+  assert.equal(sale.taxRate, 5);
+  assert.equal(sale.taxMode, 'exclusive');
+  assert.equal(sale.taxLabel, 'VAT');
+  assert.equal(sale.taxableAmount, 180);
+  assert.equal(sale.taxAmount, 9);
+  assert.equal(sale.total, 189);
+  assert.equal(state.sales[0].cashierName, 'Emulator Cashier');
+  assert.equal(state.sales[0].cashierEmail, 'cashier@example.com');
+  assert.ok(state.audits.some((entry) => entry.action === 'DISCOUNT_COMPLIANCE'));
+});
+
+test('production completeSale() extracts inclusive tax after a fixed order discount', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('cs_tax_inclusive', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 3, qtyRemaining: 3, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_tax_inclusive_key',
+    qty: 2,
+    orderDiscountType: 'amount',
+    orderDiscountValue: 10,
+    taxRate: 5,
+    taxMode: 'inclusive',
+    taxLabel: 'VAT',
+    cashReceived: 190,
+  }));
+  assert.equal(sale.subtotal, 200);
+  assert.equal(sale.discountAmount, 10);
+  assert.equal(sale.taxableAmount, 181);
+  assert.equal(sale.taxAmount, 9);
+  assert.equal(sale.total, 190);
+});
+
+test('production completeSale() records a tax-exempt reason and compliance audit', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('cs_tax_exempt', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_tax_exempt_key',
+    qty: 1,
+    taxRate: 5,
+    taxMode: 'exclusive',
+    taxLabel: 'VAT',
+    taxExempt: true,
+    taxExemptReason: 'Exempt transaction',
+    cashReceived: 100,
+  }));
+  const state = await readState(scenario.storeId);
+  assert.equal(sale.taxExempt, true);
+  assert.equal(sale.taxExemptReason, 'Exempt transaction');
+  assert.equal(sale.taxableAmount, 0);
+  assert.equal(sale.taxAmount, 0);
+  assert.equal(sale.total, 100);
+  assert.ok(state.audits.some((entry) => entry.action === 'TAX_EXEMPTION'));
+});
+
+test('production completeSale() preserves a terminal-generated invoice number', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('cs_invoice_stable', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_invoice_stable_key',
+    invoiceNo: 'INV-OFFLINE-0001',
+    qty: 1,
+    cashReceived: 100,
+  }));
+  assert.equal(sale.invoiceNo, 'INV-OFFLINE-0001');
 });
 
 test('production completeSale() duplicate submission with the same idempotency key reuses the original sale without extra writes', async () => {
@@ -435,6 +540,40 @@ test('production completeSale() rejects underpaid or excessive non-cash split te
   assert.equal(state.audits.length, 0);
 });
 
+test('production completeSale() preserves USD cents consistently in discount, tax, tender and sale ledger', async () => {
+  const scenario = await seedScenario('cs_usd_currency_precision', [
+    { id: 'lot_usd_seed', unitCost: 0.25, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: Date.now() - 1000 },
+  ], { currency: 'USD', retailPrice: 1.25, wholesalePrice: 1.1, lastCost: 0.25 });
+
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_usd_currency_precision_key',
+    currency: 'USD',
+    qty: 2,
+    unitPrice: 1.25,
+    orderDiscountType: 'amount',
+    orderDiscountValue: 0.10,
+    taxRate: 5,
+    taxMode: 'exclusive',
+    cashReceived: 2.52,
+  }));
+
+  assert.equal(sale.subtotal, 2.50);
+  assert.equal(sale.discountAmount, 0.10);
+  assert.equal(sale.taxableAmount, 2.40);
+  assert.equal(sale.taxAmount, 0.12);
+  assert.equal(sale.total, 2.52);
+  assert.equal(sale.cashReceived, 2.52);
+  assert.equal(sale.changeGiven, 0);
+  assert.equal(sale.totalCogs, 0.50);
+  assert.equal(sale.grossProfit, 1.90);
+
+  const stored = await adminDb.doc(`stores/${scenario.storeId}/sales/${sale.id}`).get();
+  assert.equal(stored.exists, true);
+  assert.equal(stored.data().total, 2.52);
+  assert.equal(stored.data().taxAmount, 0.12);
+  assert.equal(stored.data().items[0].lineTotal, 2.50);
+});
+
 test('production completeSale() uses FEFO expiry ordering for the actual transaction allocation', async () => {
   const now = Date.now();
   const scenario = await seedScenario('cs_fefo', [
@@ -525,6 +664,59 @@ async function readRefundResult(storeId, saleId) {
   };
 }
 
+test('production processRefund() preserves USD cents across sequential partial refunds', async () => {
+  const scenario = await seedScenario('rf_usd_sequential_partial', [
+    { id: 'refund_usd_lot_seed', unitCost: 0.25, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: Date.now() - 1000 },
+  ], { currency: 'USD', retailPrice: 5.25, wholesalePrice: 5, lastCost: 0.25 });
+  const saleResult = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'rf_usd_sequential_sale',
+    currency: 'USD',
+    qty: 2,
+    unitPrice: 5.25,
+    cashReceived: 10.50,
+  }));
+  const saleSnap = await adminDb.doc(`stores/${scenario.storeId}/sales/${saleResult.id}`).get();
+  assert.equal(saleSnap.exists, true);
+  const sale = { id: saleSnap.id, ...saleSnap.data() };
+  assert.equal(sale.total, 10.50);
+
+  const first = await runProcessRefund({
+    ...makeRefundParams(scenario, sale, 'rf_usd_partial_a'),
+    currency: 'USD',
+    refundItems: [{ productId: scenario.product.id, name: scenario.product.name, qty: 1, unitPrice: 5.25, amount: 5.25 }],
+  });
+  assert.equal(first.refundAmount, 5.25);
+  assert.equal(first.newRefundedAmount, 5.25);
+  assert.equal(first.newStatus, 'partial_refund');
+
+  const second = await runProcessRefund({
+    ...makeRefundParams(scenario, sale, 'rf_usd_partial_b'),
+    currency: 'USD',
+    refundItems: [{ productId: scenario.product.id, name: scenario.product.name, qty: 1, unitPrice: 5.25, amount: 5.25 }],
+  });
+  assert.equal(second.refundAmount, 5.25);
+  assert.equal(second.newRefundedAmount, 10.50);
+  assert.equal(second.newStatus, 'refunded');
+
+  await assert.rejects(
+    runProcessRefund({
+      ...makeRefundParams(scenario, sale, 'rf_usd_partial_over'),
+      currency: 'USD',
+      refundItems: [{ productId: scenario.product.id, name: scenario.product.name, qty: 1, unitPrice: 5.25, amount: 5.25 }],
+    }),
+    /remaining|refundable|over|refunded/i,
+  );
+
+  const state = await readRefundResult(scenario.storeId, sale.id);
+  assert.equal(state.refunds, 2);
+  assert.equal(state.sale?.refundedAmount, 10.50);
+  assert.equal(state.sale?.status, 'refunded');
+  assert.equal(state.stock, 2);
+  assert.equal(state.refundLots, 2);
+  assert.equal(state.refundMovements, 2);
+  assert.equal(state.refundAudits, 2);
+});
+
 test('production processRefund() concurrent distinct keys cannot refund and restock the same unit twice', async () => {
   const { scenario, sale } = await prepareRefundSale('rf_concurrent_distinct');
   const results = await Promise.allSettled([
@@ -541,6 +733,75 @@ test('production processRefund() concurrent distinct keys cannot refund and rest
   assert.equal(state.refundLots, 1);
   assert.equal(state.refundMovements, 1);
   assert.equal(state.refundAudits, 1);
+});
+
+test('production processRefund() supports sequential partial refunds and blocks any refund beyond the remaining balance', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('rf_sequential_partial', [
+    { id: 'refund_lot_seed', unitCost: 20, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: now - 1000 },
+  ]);
+  const saleResult = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'rf_sequential_partial_sale',
+    qty: 2,
+  }));
+  const saleSnap = await adminDb.doc(`stores/${scenario.storeId}/sales/${saleResult.id}`).get();
+  assert.equal(saleSnap.exists, true);
+  const sale = { id: saleSnap.id, ...saleSnap.data() };
+
+  const firstParams = {
+    ...makeRefundParams(scenario, sale, 'rf_partial_first'),
+    refundItems: [{ productId: scenario.product.id, name: scenario.product.name, qty: 1, unitPrice: 100, amount: 100 }],
+  };
+  const first = await runProcessRefund(firstParams);
+  assert.equal(first.alreadyProcessed, false);
+  assert.equal(first.refundAmount, 100);
+  assert.equal(first.newRefundedAmount, 100);
+  assert.equal(first.newStatus, 'partial_refund');
+
+  const afterFirst = await readRefundResult(scenario.storeId, sale.id);
+  assert.equal(afterFirst.refunds, 1);
+  assert.equal(afterFirst.sale?.refundedAmount, 100);
+  assert.equal(afterFirst.sale?.status, 'partial_refund');
+  assert.equal(afterFirst.stock, 1);
+  assert.equal(afterFirst.refundLots, 1);
+  assert.equal(afterFirst.refundMovements, 1);
+  assert.equal(afterFirst.refundAudits, 1);
+
+  const secondParams = {
+    ...makeRefundParams(scenario, sale, 'rf_partial_second'),
+    refundItems: [{ productId: scenario.product.id, name: scenario.product.name, qty: 1, unitPrice: 100, amount: 100 }],
+  };
+  const second = await runProcessRefund(secondParams);
+  assert.equal(second.alreadyProcessed, false);
+  assert.equal(second.refundAmount, 100);
+  assert.equal(second.newRefundedAmount, 200);
+  assert.equal(second.newStatus, 'refunded');
+
+  const afterSecond = await readRefundResult(scenario.storeId, sale.id);
+  assert.equal(afterSecond.refunds, 2);
+  assert.equal(afterSecond.sale?.refundedAmount, 200);
+  assert.equal(afterSecond.sale?.status, 'refunded');
+  assert.equal(afterSecond.stock, 2);
+  assert.equal(afterSecond.refundLots, 2);
+  assert.equal(afterSecond.refundMovements, 2);
+  assert.equal(afterSecond.refundAudits, 2);
+
+  await assert.rejects(
+    runProcessRefund({
+      ...makeRefundParams(scenario, sale, 'rf_partial_over_refund'),
+      refundItems: [{ productId: scenario.product.id, name: scenario.product.name, qty: 1, unitPrice: 100, amount: 100 }],
+    }),
+    /remaining|refundable|over|refund/i,
+    'A third refund must be rejected once the sale is fully refunded.',
+  );
+
+  const afterRejected = await readRefundResult(scenario.storeId, sale.id);
+  assert.equal(afterRejected.refunds, 2);
+  assert.equal(afterRejected.sale?.refundedAmount, 200);
+  assert.equal(afterRejected.stock, 2);
+  assert.equal(afterRejected.refundLots, 2);
+  assert.equal(afterRejected.refundMovements, 2);
+  assert.equal(afterRejected.refundAudits, 2);
 });
 
 test('production processRefund() same-key retry returns original refund without duplicate restock or ledgers', async () => {
