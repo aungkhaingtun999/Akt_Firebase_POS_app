@@ -44,6 +44,14 @@ service cloud.firestore {
       return authEmailLower().replace('[^a-z0-9]', '_');
     }
 
+    function emailKeyFor(email) {
+      return email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function licenseEmailLockPath(lockId) {
+      return /databases/$(database)/documents/tenantLicenseEmailLocks/$(lockId);
+    }
+
     function licensePath(storeId) {
       return /databases/$(database)/documents/tenantLicenses/$(storeId);
     }
@@ -266,7 +274,8 @@ service cloud.firestore {
 
     function isValidTenantLicense(data, storeId) {
       return data.keys().hasAll(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'ownerEmail', 'ownerEmailLockId', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
+        && data.ownerEmailLockId is string && data.ownerEmailLockId.size() >= 1 && data.ownerEmailLockId.size() <= 128
         && data.storeId == storeId
         && isValidId(data.storeId)
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120
@@ -829,26 +838,54 @@ service cloud.firestore {
         && isValidTenantLicense(incoming(), storeId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            isStoreOwner(storeId)
-            && incoming().plan == 'trial'
-            && incoming().status == 'trial'
-            && incoming().monthlyFee == 0
-            && (!('syncEnabled' in incoming()) || incoming().syncEnabled == false)
-            && isWithinTrialLimits(incoming())
-          )
-        );
+        && isPlatformAdmin()
+        && ('ownerEmailLockId' in incoming())
+        && existsAfter(licenseEmailLockPath(incoming().ownerEmailLockId))
+        && getAfter(licenseEmailLockPath(incoming().ownerEmailLockId)).data.ownerEmail == incoming().ownerEmail.lower()
+        && getAfter(licenseEmailLockPath(incoming().ownerEmailLockId)).data.storeId == storeId;
       allow update: if isValidTenantLicense(incoming(), storeId)
         && isValidId(storeId)
         && isPlatformAdmin()
         && incoming().storeId == existing().storeId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
+        && (
+          (('ownerEmailLockId' in existing()) && incoming().ownerEmailLockId == existing().ownerEmailLockId)
+          || (
+            !('ownerEmailLockId' in existing())
+            && exists(licenseEmailLockPath(incoming().ownerEmailLockId))
+            && get(licenseEmailLockPath(incoming().ownerEmailLockId)).data.ownerEmail == incoming().ownerEmail.lower()
+            && get(licenseEmailLockPath(incoming().ownerEmailLockId)).data.storeId == storeId
+          )
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmailLockId', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
       allow delete: if isValidId(storeId) && isPlatformAdmin();
     }
+
+    // Immutable Platform Admin email lock. Must be committed atomically with its license.
+    match /tenantLicenseEmailLocks/{lockId} {
+      allow get: if isPlatformAdmin();
+      allow list: if isPlatformAdmin();
+      allow create: if isPlatformAdmin()
+        && isValidId(lockId)
+        && incoming().keys().hasAll(['ownerEmail', 'storeId', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerEmail', 'storeId', 'createdAt', 'updatedAt'])
+        && incoming().ownerEmail is string
+        && incoming().ownerEmail.size() >= 5
+        && incoming().ownerEmail.size() <= 120
+        && incoming().ownerEmail.matches('^[^@ ]+@[^@ ]+[.][^@ ]+$')
+        && isValidId(incoming().storeId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (!exists(/databases/$(database)/documents/tenantEmails/$(emailKeyFor(incoming().ownerEmail))
+          ) || get(/databases/$(database)/documents/tenantEmails/$(emailKeyFor(incoming().ownerEmail))).data.storeId == incoming().storeId)
+        && existsAfter(licensePath(incoming().storeId))
+        && getAfter(licensePath(incoming().storeId)).data.ownerEmail.lower() == incoming().ownerEmail.lower()
+        && getAfter(licensePath(incoming().storeId)).data.ownerEmailLockId == lockId;
+      allow update, delete: if false;
+    }
+
+    // Immutable SaaS Rental Payment Ledger
 
     // Unique Email -> Tenant Store lock index (guarantees max 1 tenant per email)
     match /tenantEmails/{emailKey} {
@@ -871,7 +908,6 @@ service cloud.firestore {
       allow delete: if isValidId(emailKey) && isPlatformAdmin();
     }
 
-    // Immutable SaaS Rental Payment Ledger
     match /tenantPayments/{paymentId} {
       allow get: if isValidId(paymentId) && isVerified() && (
         isPlatformAdmin()
@@ -1149,7 +1185,8 @@ service cloud.firestore {
           && (
             (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt'])
               && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000
-              && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier']))
+              && (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse'])
+                || (incoming().stock <= existing().stock && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['cashier']))))
             || (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt'])
               && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000
               && incoming().lastCost is number && incoming().lastCost >= 0 && incoming().lastCost <= 1000000000
@@ -1186,7 +1223,8 @@ service cloud.firestore {
           && incoming().qtyRemaining <= 100000000
           && incoming().diff(existing()).affectedKeys().hasOnly(['qtyRemaining', 'version', 'updatedAt'])
           && exists(licensePath(storeId))
-          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier']);
+          && (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse'])
+            || (incoming().qtyRemaining <= existing().qtyRemaining && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['cashier'])));
         allow delete: if isValidId(lotId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
 

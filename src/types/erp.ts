@@ -531,6 +531,7 @@ export interface TenantLicense {
   id: string;
   storeId: string;
   ownerEmail: string;
+  ownerEmailLockId?: string;
   storeName: string;
   plan: SubscriptionPlan;
   status: SubscriptionStatus;
