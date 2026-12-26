@@ -68,6 +68,7 @@ import {
 import {
   OperationType,
   auth,
+  completeGoogleRedirectSignIn,
   clearTwoFactorSessionFlags,
   db,
   handleFirestoreError,
@@ -210,6 +211,7 @@ import { UsersView } from './views/UsersView';
 
 function NexoraWorkspace() {
   const [authReady, setAuthReady] = useState(false);
+  const [redirectError, setRedirectError] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [ownStoreId, setOwnStoreId] = useState<string | null>(null);
   const [ownStoreReady, setOwnStoreReady] = useState(false);
@@ -293,9 +295,21 @@ function NexoraWorkspace() {
 
   useEffect(() => {
     void testConnection();
+
+    let active = true;
+    let initialAuthStateResolved = false;
+    let redirectResultResolved = false;
+    const publishAuthReady = () => {
+      if (active && initialAuthStateResolved && redirectResultResolved) {
+        setAuthReady(true);
+      }
+    };
+
     const unsub = onAuthStateChanged(auth, (currentUser) => {
+      if (!active) return;
       setUser(currentUser);
-      setAuthReady(true);
+      initialAuthStateResolved = true;
+      publishAuthReady();
       if (currentUser) {
         setOwnStoreReady(false);
         setActiveOperator(null);
@@ -330,7 +344,21 @@ function NexoraWorkspace() {
         clearWorkspaceCache();
       }
     });
-    return unsub;
+
+    // Resolve the Google redirect callback before showing the login gate. This makes
+    // redirect errors visible and avoids racing the initial auth observer on mobile.
+    void completeGoogleRedirectSignIn().then(({ user: redirectUser, error }) => {
+      if (!active) return;
+      if (redirectUser) setUser(redirectUser);
+      if (error) setRedirectError(error);
+      redirectResultResolved = true;
+      publishAuthReady();
+    });
+
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   // Discover invited stores when signed in
@@ -1327,7 +1355,7 @@ function NexoraWorkspace() {
   }
 
   if (!user) {
-    return <AuthGate />;
+    return <AuthGate redirectError={redirectError} />;
   }
 
   if (!ownerSecurityReady) {
