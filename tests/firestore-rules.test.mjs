@@ -801,3 +801,32 @@ test("POS checkout atomically updates sale, stock, FIFO, customer, movement and 
   const auditDb = adminDb();
   assert.equal((await getDocs(collection(auditDb, "stores", POS_SHOP_ID, "auditLogs"))).size, 1);
 });
+
+
+test("verified store owner can create immutable refund records with a request fingerprint and legacy records without one", async () => {
+  await seedPosCheckoutScenario(1);
+  const db = posOwnerDb();
+  const saleId = "pos_refund_fingerprint_sale";
+  await commitTestCheckout(db, saleId, "pos_refund_fingerprint_checkout");
+
+  const baseRefund = {
+    ownerId: POS_SHOP_ID,
+    saleId,
+    invoiceNo: saleId,
+    items: [{ productId: POS_PRODUCT_ID, name: "Test Tea", qty: 1, amount: 100 }],
+    refundAmount: 100,
+    restock: true,
+    reason: "Rules emulator refund fingerprint test",
+    createdAt: serverTimestamp(),
+  };
+
+  await assertSucceeds(setDoc(
+    doc(db, "stores", POS_SHOP_ID, "refunds", "refund_with_fingerprint"),
+    { ...baseRefund, requestFingerprint: JSON.stringify({ saleId, restock: true, items: [{ productId: POS_PRODUCT_ID, qty: 1, unitPrice: 100, amount: 100 }] }) },
+  ));
+
+  await assertSucceeds(setDoc(
+    doc(db, "stores", POS_SHOP_ID, "refunds", "refund_legacy_without_fingerprint"),
+    { ...baseRefund, reason: "Legacy refund record without request fingerprint" },
+  ));
+});
