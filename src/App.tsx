@@ -302,13 +302,20 @@ function NexoraWorkspace() {
   const hostFlushingRef = useRef(false);
 
   useEffect(() => {
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+
     void testConnection();
-    // Resolve the Google redirect callback on mobile before relying on the auth observer.
-    // Keep callback errors visible on the sign-in screen instead of silently returning to login.
-    void completeGoogleRedirectSignIn().then(({ error }) => {
+
+    // Firebase redirect completion must settle before the auth observer is attached.
+    // Otherwise the observer can publish the transient null user and render Login
+    // while the redirect result is still being restored on mobile browsers.
+    const initializeAuth = async () => {
+      const { error } = await completeGoogleRedirectSignIn();
+      if (!active) return;
       if (error) setRedirectError(error);
-    });
-    const unsub = onAuthStateChanged(auth, (currentUser) => {
+
+      unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
       setAuthReady(true);
       if (currentUser) {
@@ -344,8 +351,15 @@ function NexoraWorkspace() {
         syncManager.clearCollectionMeta();
         clearWorkspaceCache();
       }
-    });
-    return unsub;
+      });
+    };
+
+    void initializeAuth();
+
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
   }, []);
 
   // Discover invited stores when signed in
