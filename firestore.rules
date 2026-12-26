@@ -44,6 +44,14 @@ service cloud.firestore {
       return authEmailLower().replace('[^a-z0-9]', '_');
     }
 
+    function emailKeyFor(email) {
+      return email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function licenseEmailLockPath(lockId) {
+      return /databases/$(database)/documents/tenantLicenseEmailLocks/$(lockId);
+    }
+
     function licensePath(storeId) {
       return /databases/$(database)/documents/tenantLicenses/$(storeId);
     }
@@ -266,7 +274,8 @@ service cloud.firestore {
 
     function isValidTenantLicense(data, storeId) {
       return data.keys().hasAll(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'ownerEmail', 'ownerEmailLockId', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
+        && data.ownerEmailLockId is string && data.ownerEmailLockId.size() >= 1 && data.ownerEmailLockId.size() <= 128
         && data.storeId == storeId
         && isValidId(data.storeId)
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120
@@ -829,17 +838,11 @@ service cloud.firestore {
         && isValidTenantLicense(incoming(), storeId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            isStoreOwner(storeId)
-            && incoming().plan == 'trial'
-            && incoming().status == 'trial'
-            && incoming().monthlyFee == 0
-            && (!('syncEnabled' in incoming()) || incoming().syncEnabled == false)
-            && isWithinTrialLimits(incoming())
-          )
-        );
+        && isPlatformAdmin()
+        && ('ownerEmailLockId' in incoming())
+        && existsAfter(licenseEmailLockPath(incoming().ownerEmailLockId))
+        && getAfter(licenseEmailLockPath(incoming().ownerEmailLockId)).data.ownerEmail == incoming().ownerEmail.lower()
+        && getAfter(licenseEmailLockPath(incoming().ownerEmailLockId)).data.storeId == storeId;
       allow update: if isValidTenantLicense(incoming(), storeId)
         && isValidId(storeId)
         && isPlatformAdmin()
@@ -848,6 +851,914 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
       allow delete: if isValidId(storeId) && isPlatformAdmin();
+    }
+
+    // Immutable Platform Admin email lock. Must be committed atomically with its license.
+    match /tenantLicenseEmailLocks/{lockId} {
+      allow get: if isPlatformAdmin();
+      allow list: if isPlatformAdmin();
+      allow create: if isPlatformAdmin()
+        && isValidId(lockId)
+        && incoming().keys().hasAll(['ownerEmail', 'storeId', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerEmail', 'storeId', 'createdAt', 'updatedAt'])
+        && incoming().ownerEmail is string
+        && incoming().ownerEmail.size() >= 5
+        && incoming().ownerEmail.size() <= 120
+        && incoming().ownerEmail.matches('^[^@\\\\s]+@[^@\\\\s]+\\\\.[^@\\\\s]+      allow get: if isValidId(emailKey) && (isPlatformAdmin() || (hasAuthEmail() && emailKey == authEmailKey()));
+      allow list: if isPlatformAdmin();
+      allow create: if isValidId(emailKey)
+        && isValidTenantEmail(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isPlatformAdmin()
+          || (
+            hasAuthEmail()
+            && emailKey == authEmailKey()
+            && incoming().ownerEmail == authEmailLower()
+            && incoming().storeId == request.auth.uid
+          )
+        );
+      allow update: if false;
+      allow delete: if isValidId(emailKey) && isPlatformAdmin();
+    }
+
+    // Immutable SaaS Rental Payment Ledger
+    match /tenantPayments/{paymentId} {
+      allow get: if isValidId(paymentId) && isVerified() && (
+        isPlatformAdmin()
+        || existing().storeId == request.auth.uid
+        || (hasAuthEmail() && existing().ownerEmail == authEmailLower())
+      );
+      allow list: if isVerified() && (
+        isPlatformAdmin()
+        || existing().storeId == request.auth.uid
+        || (hasAuthEmail() && existing().ownerEmail == authEmailLower())
+      );
+      allow create: if isValidId(paymentId)
+        && isValidTenantPayment(incoming())
+        && isPlatformAdmin()
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Public Store Sign-Up Requests (strict write-only create; PII readable & managed ONLY by Platform Admin)
+    match /signupRequests/{requestId} {
+      allow get: if isValidId(requestId) && isPlatformAdmin();
+      allow list: if isPlatformAdmin();
+      allow create: if isValidId(requestId)
+        && isValidSignupRequest(incoming())
+        && incoming().keys().hasOnly(['storeName', 'ownerEmail', 'contactPhone', 'status', 'createdAt', 'updatedAt'])
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(requestId)
+        && isPlatformAdmin()
+        && isValidSignupRequest(incoming())
+        && incoming().storeName == existing().storeName
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'assignedPlan', 'assignedStoreId', 'note', 'updatedAt']);
+      allow delete: if isValidId(requestId) && isPlatformAdmin();
+    }
+
+    // Owner-only 2FA Security Configuration (strictly isolated to own verified UID)
+    match /ownerSecurity/{ownerUid} {
+      allow get: if isValidId(ownerUid) && isVerified() && request.auth.uid == ownerUid;
+      allow list: if false;
+      allow create: if isValidId(ownerUid)
+        && isVerified()
+        && request.auth.uid == ownerUid
+        && isValidOwnerSecurity(incoming(), ownerUid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(ownerUid)
+        && isVerified()
+        && request.auth.uid == ownerUid
+        && isValidOwnerSecurity(incoming(), ownerUid)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['totpEnabled', 'totpSecret', 'recoveryCodeHashes', 'failedAttempts', 'lockUntilMs', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    function isValidUserSession(data, userUid) {
+      return data.keys().hasAll(['userId', 'sessionId', 'deviceLabel', 'deviceType', 'loginAtMs', 'lastActivityAtMs', 'leaseExpiresAtMs', 'idleTimeoutMinutes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'email', 'sessionId', 'deviceLabel', 'browser', 'os', 'deviceType', 'loginAtMs', 'lastActivityAtMs', 'leaseExpiresAtMs', 'idleTimeoutMinutes', 'storeId', 'createdAt', 'updatedAt'])
+        && data.userId == userUid
+        && optStr(data, 'email', 120)
+        && data.sessionId is string && data.sessionId.size() >= 8 && data.sessionId.size() <= 64
+        && data.sessionId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 120
+        && optStr(data, 'browser', 40)
+        && optStr(data, 'os', 40)
+        && data.deviceType in ['desktop', 'tablet', 'mobile']
+        && data.loginAtMs is number && data.loginAtMs > 0
+        && data.lastActivityAtMs is number && data.lastActivityAtMs > 0
+        && data.leaseExpiresAtMs is number && data.leaseExpiresAtMs > 0
+        && data.idleTimeoutMinutes is number && data.idleTimeoutMinutes >= 0 && data.idleTimeoutMinutes <= 480
+        && optStr(data, 'storeId', 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Single active session lock (own UID or Platform Admin oversight/force-release)
+    match /userSessions/{userUid} {
+      allow get: if isValidId(userUid) && isSignedIn() && (request.auth.uid == userUid || isPlatformAdmin());
+      allow list: if isPlatformAdmin();
+      allow create: if isValidId(userUid)
+        && isSignedIn()
+        && request.auth.uid == userUid
+        && isValidUserSession(incoming(), userUid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userUid)
+        && isSignedIn()
+        && request.auth.uid == userUid
+        && isValidUserSession(incoming(), userUid)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(userUid) && isSignedIn() && (request.auth.uid == userUid || isPlatformAdmin());
+    }
+
+    function isValidPlatformSessionPolicy(data) {
+      return data.keys().hasAll(['singleSessionEnabled', 'blockMultipleTabs', 'allowForceTakeover', 'idleTimeoutMinutes', 'warningBeforeLogoutMinutes', 'staleReleaseMinutes', 'heartbeatIntervalMinutes', 'lockOnWarning', 'showActiveDeviceDetails', 'enforceForOwners', 'updatedAt'])
+        && data.keys().hasOnly(['singleSessionEnabled', 'blockMultipleTabs', 'allowForceTakeover', 'idleTimeoutMinutes', 'warningBeforeLogoutMinutes', 'staleReleaseMinutes', 'heartbeatIntervalMinutes', 'lockOnWarning', 'showActiveDeviceDetails', 'enforceForOwners', 'updatedByEmail', 'updatedAt'])
+        && data.singleSessionEnabled is bool
+        && data.blockMultipleTabs is bool
+        && data.allowForceTakeover is bool
+        && data.idleTimeoutMinutes is number && data.idleTimeoutMinutes >= 0 && data.idleTimeoutMinutes <= 480
+        && data.warningBeforeLogoutMinutes is number && data.warningBeforeLogoutMinutes >= 1 && data.warningBeforeLogoutMinutes <= 10
+        && data.staleReleaseMinutes is number && data.staleReleaseMinutes >= 10 && data.staleReleaseMinutes <= 480
+        && data.heartbeatIntervalMinutes is number && data.heartbeatIntervalMinutes >= 1 && data.heartbeatIntervalMinutes <= 15
+        && data.lockOnWarning is bool
+        && data.showActiveDeviceDetails is bool
+        && data.enforceForOwners is bool
+        && optStr(data, 'updatedByEmail', 120)
+        && data.updatedAt is timestamp;
+    }
+
+    // Global platform security rules (readable by all signed-in users, writable ONLY by POS App Owner)
+    match /platformSettings/{settingsId} {
+      allow get: if isValidId(settingsId) && isSignedIn();
+      allow list: if isPlatformAdmin();
+      allow create, update: if settingsId == 'sessionPolicy'
+        && isPlatformAdmin()
+        && isValidPlatformSessionPolicy(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Immutable Owner Governance & Critical Change Audit Trail
+    match /ownerChangeLogs/{logId} {
+      allow get: if isValidId(logId) && isVerified() && (existing().ownerUid == request.auth.uid || isPlatformAdmin());
+      allow list: if isVerified() && (existing().ownerUid == request.auth.uid || isPlatformAdmin());
+      allow create: if isValidId(logId)
+        && isVerified()
+        && isValidOwnerChangeLog(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && (!('storeId' in incoming()) || isStoreMember(incoming().storeId))
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Store root document (Master Gate)
+    match /stores/{storeId} {
+      allow get: if isValidId(storeId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+      allow list: if false;
+      allow create: if isValidId(storeId)
+        && isStoreWriter(storeId)
+        && isValidStore(incoming(), storeId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidStore(incoming(), storeId)
+        && isValidId(storeId)
+        && isDocInTenant(storeId)
+        && isTenantSyncAuthorized(storeId)
+        && incoming().ownerId == storeId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isStoreOwnerOrAdmin(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'approvalPolicy', 'updatedAt']))
+          || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['adminPinHash', 'adminPinSalt', 'lockEnabled', 'updatedAt']))
+          || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['lockEnabled', 'updatedAt']))
+          || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sampleSeeded', 'updatedAt']))
+        );
+      allow delete: if isValidId(storeId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+
+      // Store Members / RBAC Staff Control
+      match /members/{memberId} {
+        allow get: if isValidId(memberId)
+          && isMissingOrInTenant(storeId)
+          && (isStoreOwnerOrAdmin(storeId) || isPlatformAdmin() || (hasAuthEmail() && authEmailKey() == memberId));
+        allow list: if isStoreOwnerOrAdmin(storeId) || isPlatformAdmin();
+        allow create: if isValidId(memberId)
+          && isValidStoreMember(incoming(), storeId)
+          && isStoreOwnerOrAdmin(storeId)
+          && isTenantOperational(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && (incoming().role != 'admin' || isStoreWriter(storeId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidStoreMember(incoming(), storeId)
+          && isValidId(memberId)
+          && isDocInTenant(storeId)
+          && isStoreOwnerOrAdmin(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && (existing().role != 'admin' || isStoreWriter(storeId))
+          && (incoming().role != 'admin' || isStoreWriter(storeId))
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().email == existing().email
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'role', 'status', 'permissions', 'maxDiscountPct', 'assignedWarehouseId', 'pinHash', 'pinSalt', 'note', 'updatedAt']);
+        allow delete: if isValidId(memberId)
+          && isDocInTenant(storeId)
+          && (
+            (
+              isStoreOwnerOrAdmin(storeId)
+              && isTenantSyncAuthorized(storeId)
+              && (existing().role != 'admin' || isStoreWriter(storeId))
+            )
+            || canPlatformAdminPurgeStore(storeId)
+          );
+      }
+
+      // Categories
+      match /categories/{categoryId} {
+        allow get: if isValidId(categoryId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(categoryId)
+          && isValidCategory(incoming(), storeId)
+          && canManageStock(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidCategory(incoming(), storeId)
+          && isValidId(categoryId)
+          && isDocInTenant(storeId)
+          && canManageStock(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameMm', 'updatedAt']);
+        allow delete: if isValidId(categoryId)
+          && isDocInTenant(storeId)
+          && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
+      }
+
+      // Warehouses
+      match /warehouses/{warehouseId} {
+        allow get: if isValidId(warehouseId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(warehouseId)
+          && isValidWarehouse(incoming(), storeId)
+          && isStoreOwnerOrAdmin(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidWarehouse(incoming(), storeId)
+          && isValidId(warehouseId)
+          && isDocInTenant(storeId)
+          && isStoreOwnerOrAdmin(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'location', 'isDefault', 'updatedAt']);
+        allow delete: if isValidId(warehouseId)
+          && isDocInTenant(storeId)
+          && ((isStoreOwnerOrAdmin(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
+      }
+
+      // Products
+      match /products/{productId} {
+        allow get: if isValidId(productId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(productId)
+          && isValidProduct(incoming(), storeId)
+          && canManageStock(storeId)
+          && isTenantOperational(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(productId)
+          && isDocInTenant(storeId)
+          && isValidVersionBump()
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && (
+            (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt'])
+              && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000
+              && (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse'])
+                || (incoming().stock <= existing().stock && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['cashier']))))
+            || (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt'])
+              && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000
+              && incoming().lastCost is number && incoming().lastCost >= 0 && incoming().lastCost <= 1000000000
+              && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']))
+            || (incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt'])
+              && isValidProduct(incoming(), storeId)
+              && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']))
+          );
+        allow delete: if isValidId(productId)
+          && isDocInTenant(storeId)
+          && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
+      }
+
+      // FIFO Cost Lots
+      match /fifoLots/{lotId} {
+        allow get: if isValidId(lotId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(lotId)
+          && isValidFifoLot(incoming(), storeId)
+          && (canManageStock(storeId) || canSell(storeId))
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(lotId)
+          && isDocInTenant(storeId)
+          && isValidVersionBump()
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().productId == existing().productId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().qtyRemaining is number
+          && incoming().qtyRemaining >= 0
+          && incoming().qtyRemaining <= 100000000
+          && incoming().diff(existing()).affectedKeys().hasOnly(['qtyRemaining', 'version', 'updatedAt'])
+          && exists(licensePath(storeId))
+          && (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse'])
+            || (incoming().qtyRemaining <= existing().qtyRemaining && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['cashier'])));
+        allow delete: if isValidId(lotId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Customers (PII strictly isolated to store members)
+      match /customers/{customerId} {
+        allow get: if isValidId(customerId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(customerId)
+          && isValidCustomer(incoming(), storeId)
+          && canSell(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(customerId)
+          && isDocInTenant(storeId)
+          && isValidVersionBump()
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalSpent', 'points', 'version', 'updatedAt']) && incoming().balance is number && incoming().balance >= 0 && incoming().totalSpent is number && incoming().totalSpent >= 0 && incoming().points is number && incoming().points >= 0)
+            || (incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'version', 'updatedAt']) && incoming().balance is number && incoming().balance >= 0)
+            || (incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'address', 'tier', 'version', 'updatedAt']) && isValidCustomer(incoming(), storeId))
+          )
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
+        allow delete: if isValidId(customerId)
+          && isDocInTenant(storeId)
+          && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
+      }
+
+      // Suppliers (PII strictly isolated to store members)
+      match /suppliers/{supplierId} {
+        allow get: if isValidId(supplierId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(supplierId)
+          && isValidSupplier(incoming(), storeId)
+          && canManageStock(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidSupplier(incoming(), storeId)
+          && isValidId(supplierId)
+          && isDocInTenant(storeId)
+          && canManageStock(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'contactName', 'phone', 'address', 'paymentTermsDays', 'preferredPaymentMethod', 'isActive', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'creditBalance', 'totalPurchased', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalPurchased', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'creditBalance', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'updatedAt'])
+          );
+        allow delete: if isValidId(supplierId)
+          && isDocInTenant(storeId)
+          && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
+      }
+
+      // Sales invoices (terminal state locked once refunded)
+      match /sales/{saleId} {
+        allow get: if isValidId(saleId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(saleId)
+          && isValidSale(incoming(), storeId)
+          && incoming().status == 'completed'
+          && incoming().refundedAmount == 0
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
+        allow update: if isValidSale(incoming(), storeId)
+          && isValidId(saleId)
+          && isDocInTenant(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && !(existing().status in ['refunded', 'voided'])
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().invoiceNo == existing().invoiceNo
+          && incoming().total == existing().total
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (canSell(storeId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'updatedAt'])
+              && incoming().refundedAmount > existing().refundedAmount
+              && incoming().refundedAmount <= existing().total
+              && (incoming().refundedAmount >= existing().total
+                ? incoming().status == 'refunded'
+                : incoming().status == 'partial_refund'))
+            || (isManagerUp(storeId)
+              && incoming().status == 'voided'
+              && incoming().refundedAmount >= existing().refundedAmount
+              && incoming().refundedAmount <= existing().total
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'updatedAt']))
+          );
+        allow delete: if isValidId(saleId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Purchase orders
+      match /purchases/{purchaseId} {
+        allow get: if isValidId(purchaseId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(purchaseId)
+          && isValidPurchase(incoming(), storeId)
+          && canManageStock(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidPurchase(incoming(), storeId)
+          && isValidId(purchaseId)
+          && isDocInTenant(storeId)
+          && canManageStock(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && existing().status != 'cancelled'
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().poNumber == existing().poNumber
+          && incoming().total == existing().total
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount', 'paymentStatus', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          );
+        allow delete: if isValidId(purchaseId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Refunds (immutable)
+      match /refunds/{refundId} {
+        allow get: if isValidId(refundId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(refundId)
+          && isValidRefund(incoming(), storeId)
+          && canSell(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(refundId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Inventory Movements (immutable)
+      match /inventoryMovements/{movementId} {
+        allow get: if isValidId(movementId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(movementId)
+          && isValidMovement(incoming(), storeId)
+          && incoming().createdAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier']);
+        allow update: if false;
+        allow delete: if isValidId(movementId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Audit Logs (immutable; readable by managers/admins/owner)
+      match /auditLogs/{logId} {
+        allow get: if isValidId(logId) && isMissingOrInTenant(storeId) && (isManagerUp(storeId) || isPlatformAdmin());
+        allow list: if isManagerUp(storeId) || isPlatformAdmin();
+        allow create: if isValidId(logId)
+          && isValidAuditLog(incoming(), storeId)
+          && incoming().createdAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndStoreMember(storeId, get(licensePath(storeId)).data);
+        allow update: if false;
+        allow delete: if isValidId(logId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Offline Sync Conflicts (oversell/validation failures routed for owner/manager resolution)
+      match /syncConflicts/{conflictId} {
+        allow get: if isValidId(conflictId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(conflictId)
+          && isValidSyncConflict(incoming(), storeId)
+          && incoming().status == 'open'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
+        allow update: if isValidId(conflictId)
+          && isDocInTenant(storeId)
+          && isValidSyncConflict(incoming(), storeId)
+          && existing().status == 'open'
+          && incoming().status == 'resolved'
+          && ('resolution' in incoming())
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().idempotencyKey == existing().idempotencyKey
+          && incoming().invoiceNo == existing().invoiceNo
+          && incoming().total == existing().total
+          && incoming().salePayloadJson == existing().salePayloadJson
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolution', 'refundAmount', 'resolutionNote', 'resolvedByEmail', 'resolvedSaleId', 'resolvedAtMs', 'updatedAt'])
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']);
+        allow delete: if isValidId(conflictId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Pricing Engine Rules
+      match /pricingRules/{ruleId} {
+        allow get: if isValidId(ruleId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(ruleId)
+          && isValidPricingRule(incoming(), storeId)
+          && isManagerUp(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidPricingRule(incoming(), storeId)
+          && isValidId(ruleId)
+          && isDocInTenant(storeId)
+          && isManagerUp(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'ruleType', 'scope', 'targetId', 'customerTier', 'minQty', 'discountType', 'discountValue', 'startDate', 'endDate', 'priority', 'isActive', 'updatedAt']);
+        allow delete: if isValidId(ruleId)
+          && isDocInTenant(storeId)
+          && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
+      }
+
+      // Operating Expenses
+      match /expenses/{expenseId} {
+        allow get: if isValidId(expenseId) && isMissingOrInTenant(storeId) && (isManagerUp(storeId) || isPlatformAdmin());
+        allow list: if isManagerUp(storeId) || isPlatformAdmin();
+        allow create: if isValidId(expenseId)
+          && isValidExpense(incoming(), storeId)
+          && isManagerUp(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidExpense(incoming(), storeId)
+          && isValidId(expenseId)
+          && isDocInTenant(storeId)
+          && isManagerUp(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'amount', 'expenseDate', 'paymentMethod', 'note', 'updatedAt']);
+        allow delete: if isValidId(expenseId)
+          && isDocInTenant(storeId)
+          && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
+      }
+
+      // Cash Register Shifts
+      match /shifts/{shiftId} {
+        allow get: if isValidId(shiftId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(shiftId)
+          && isValidShift(incoming(), storeId)
+          && canSell(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && incoming().status == 'open'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidShift(incoming(), storeId)
+          && isValidId(shiftId)
+          && isDocInTenant(storeId)
+          && canSell(storeId)
+          && isTenantSyncAuthorized(storeId)
+          && existing().status == 'open'
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().openedAtMs == existing().openedAtMs
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['cashSalesTotal', 'expectedCash', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['payInTotal', 'payOutSupplierCash', 'payOutExpensesCash', 'payOutOtherCash', 'expectedCash', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['payInTotal', 'expectedCash', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['payOutSupplierCash', 'expectedCash', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['payOutExpensesCash', 'expectedCash', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['payOutOtherCash', 'expectedCash', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cashSalesTotal', 'payInTotal', 'payOutSupplierCash', 'payOutExpensesCash', 'payOutOtherCash', 'expectedCash', 'actualCash', 'variance', 'closedAtMs', 'note', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cashSalesTotal', 'expectedCash', 'actualCash', 'variance', 'closedAtMs', 'note', 'updatedAt'])
+          );
+        allow delete: if isValidId(shiftId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Supplier Payments (AP ledger with non-destructive void/reversal)
+      match /supplierPayments/{paymentId} {
+        allow get: if isValidId(paymentId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(paymentId)
+          && isValidSupplierPayment(incoming(), storeId)
+          && (isManagerUp(storeId) || canManageStock(storeId) || (canSell(storeId) && ('approvalRequestId' in incoming())))
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && incoming().status == 'posted'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(paymentId)
+          && isDocInTenant(storeId)
+          && isValidSupplierPayment(incoming(), storeId)
+          && isManagerUp(storeId)
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && existing().status == 'posted'
+          && incoming().status == 'voided'
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().paymentNo == existing().paymentNo
+          && incoming().supplierId == existing().supplierId
+          && incoming().totalAmount == existing().totalAmount
+          && incoming().idempotencyKey == existing().idempotencyKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'voidReason', 'voidedAtMs', 'voidedBy', 'updatedAt']);
+        allow delete: if isValidId(paymentId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Cash Drawer Transactions (immutable Pay In / Pay Out ledger per shift)
+      match /cashDrawerTransactions/{txId} {
+        allow get: if isValidId(txId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(txId)
+          && isValidCashDrawerTx(incoming(), storeId)
+          && (canSell(storeId) || canManageStock(storeId))
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(txId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Maker-Checker Approval Requests (strict Separation of Duties + terminal-state immutability)
+      match /approvalRequests/{requestId} {
+        allow get: if isValidId(requestId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(requestId)
+          && isValidApprovalRequest(incoming(), storeId)
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (
+              (canSell(storeId) || canManageStock(storeId))
+              && incoming().status == 'PENDING'
+            )
+            || (
+              isManagerUp(storeId)
+              && incoming().status == 'APPROVED'
+              && incoming().approvalMode == 'pin'
+              && ('checkerUserId' in incoming())
+              && incoming().checkerUserId is string
+              && incoming().checkerUserId.size() >= 1
+              && incoming().checkerUserId != incoming().makerUserId
+              && ('checkerRole' in incoming())
+              && incoming().checkerRole in ['owner', 'admin', 'manager']
+            )
+          );
+        allow update: if isValidId(requestId)
+          && isDocInTenant(storeId)
+          && isValidApprovalRequest(incoming(), storeId)
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && existing().status == 'PENDING'
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().tenantId == storeId
+          && incoming().tenantId == existing().tenantId
+          && incoming().branchId == existing().branchId
+          && incoming().actionType == existing().actionType
+          && incoming().entityType == existing().entityType
+          && incoming().entityId == existing().entityId
+          && incoming().payloadJson == existing().payloadJson
+          && incoming().reason == existing().reason
+          && incoming().makerUserId == existing().makerUserId
+          && incoming().makerRole == existing().makerRole
+          && incoming().idempotencyKey == existing().idempotencyKey
+          && incoming().createdAtMs == existing().createdAtMs
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (
+              incoming().status in ['APPROVED', 'REJECTED']
+              && isManagerUp(storeId)
+              && ('checkerUserId' in incoming())
+              && incoming().checkerUserId is string
+              && incoming().checkerUserId.size() >= 1
+              && incoming().checkerUserId != existing().makerUserId
+              && ('checkerRole' in incoming())
+              && incoming().checkerRole in ['owner', 'admin', 'manager']
+              && ('decidedAtMs' in incoming())
+              && incoming().decidedAtMs is number
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvalMode', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'decidedAtMs', 'executedAtMs', 'executionError', 'updatedAt'])
+            )
+            || (
+              incoming().status == 'CANCELLED'
+              && (existing().makerUserId == request.auth.uid || isManagerUp(storeId))
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkerNote', 'decidedAtMs', 'updatedAt'])
+            )
+            || (
+              incoming().status == 'EXPIRED'
+              && isStoreMember(storeId)
+              && existing().expiresAtMs <= request.time.toMillis()
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decidedAtMs', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(requestId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Real-Time Customer-Facing Display (CFD) terminal state (non-PII live cart mirror)
+      function isValidCustomerDisplay(data, storeId) {
+        return data.keys().hasAll(['ownerId', 'terminalId', 'state', 'storeName', 'currency', 'pricingTier', 'itemsJson', 'subtotal', 'discountAmount', 'taxRate', 'taxAmount', 'grandTotal', 'cashReceived', 'changeDue', 'updatedAtMs', 'updatedAt'])
+          && data.keys().hasOnly(['ownerId', 'terminalId', 'state', 'storeName', 'storeNameMm', 'currency', 'pricingTier', 'itemsJson', 'subtotal', 'discountAmount', 'taxRate', 'taxAmount', 'grandTotal', 'paymentMethod', 'cashReceived', 'changeDue', 'invoiceNo', 'qrPayload', 'footerText', 'updatedAtMs', 'updatedAt'])
+          && data.ownerId == storeId
+          && data.terminalId is string && data.terminalId.size() >= 1 && data.terminalId.size() <= 40
+          && data.state in ['idle', 'active', 'completed']
+          && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120
+          && optStr(data, 'storeNameMm', 120)
+          && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 8
+          && data.pricingTier in ['retail', 'wholesale']
+          && data.itemsJson is string && data.itemsJson.size() >= 2 && data.itemsJson.size() <= 12000
+          && data.subtotal is number && data.subtotal >= 0
+          && data.discountAmount is number && data.discountAmount >= 0
+          && data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 100
+          && data.taxAmount is number && data.taxAmount >= 0
+          && data.grandTotal is number && data.grandTotal >= 0
+          && optStr(data, 'paymentMethod', 32)
+          && data.cashReceived is number && data.cashReceived >= 0
+          && data.changeDue is number && data.changeDue >= 0
+          && optStr(data, 'invoiceNo', 48)
+          && optStr(data, 'qrPayload', 512)
+          && optStr(data, 'footerText', 240)
+          && data.updatedAtMs is number && data.updatedAtMs > 0
+          && data.updatedAt is timestamp;
+      }
+
+      match /customerDisplays/{terminalId} {
+        allow get: if isValidId(terminalId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(terminalId)
+          && isValidCustomerDisplay(incoming(), storeId)
+          && canSell(storeId)
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(terminalId)
+          && isDocInTenant(storeId)
+          && isValidCustomerDisplay(incoming(), storeId)
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && canSell(storeId)
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(terminalId)
+          && isDocInTenant(storeId)
+          && (isManagerUp(storeId) || canPlatformAdminPurgeStore(storeId));
+      }
+
+      // Wireless Phone Camera Barcode Scanner sessions (zero-trust capability-token relay)
+      function isValidRemoteScanner(data, storeId) {
+        return data.keys().hasAll(['ownerId', 'terminalId', 'pairToken', 'shortCode', 'status', 'expiresAtMs', 'createdAt', 'updatedAt'])
+          && data.keys().hasOnly(['ownerId', 'terminalId', 'pairToken', 'shortCode', 'status', 'expiresAtMs', 'createdAt', 'updatedAt'])
+          && data.ownerId == storeId
+          && data.terminalId is string && data.terminalId.size() >= 1 && data.terminalId.size() <= 40
+          && data.pairToken is string && data.pairToken.size() >= 24 && data.pairToken.size() <= 96
+          && data.shortCode is string && data.shortCode.size() >= 4 && data.shortCode.size() <= 12
+          && data.status in ['waiting', 'connected', 'closed']
+          && data.expiresAtMs is number && data.expiresAtMs > 0
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      function isValidRemoteScanEvent(data, storeId, sessionId) {
+        return data.keys().hasAll(['ownerId', 'sessionId', 'pairToken', 'barcode', 'scannerName', 'scannedAtMs', 'createdAt'])
+          && data.keys().hasOnly(['ownerId', 'sessionId', 'pairToken', 'barcode', 'scannerName', 'scannedAtMs', 'createdAt'])
+          && data.ownerId == storeId
+          && data.sessionId == sessionId
+          && data.pairToken is string && data.pairToken.size() >= 24 && data.pairToken.size() <= 96
+          && data.barcode is string && data.barcode.size() >= 1 && data.barcode.size() <= 128
+          && data.scannerName is string && data.scannerName.size() >= 1 && data.scannerName.size() <= 64
+          && data.scannedAtMs is number && data.scannedAtMs > 0
+          && data.createdAt is timestamp;
+      }
+
+      function remoteScannerPath(storeId, sessionId) {
+        return /databases/$(database)/documents/stores/$(storeId)/remoteScanners/$(sessionId);
+      }
+
+      match /remoteScanners/{sessionId} {
+        allow get: if isValidId(sessionId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(sessionId)
+          && isValidRemoteScanner(incoming(), storeId)
+          && canSell(storeId)
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && incoming().status == 'waiting'
+          && incoming().expiresAtMs > request.time.toMillis()
+          && incoming().expiresAtMs <= request.time.toMillis() + 86400000
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(sessionId)
+          && isDocInTenant(storeId)
+          && isValidRemoteScanner(incoming(), storeId)
+          && canSell(storeId)
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().terminalId == existing().terminalId
+          && incoming().pairToken == existing().pairToken
+          && incoming().shortCode == existing().shortCode
+          && incoming().expiresAtMs == existing().expiresAtMs
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+        allow delete: if isValidId(sessionId)
+          && isDocInTenant(storeId)
+          && (canSell(storeId) || canPlatformAdminPurgeStore(storeId));
+
+        // Immutable scan events: create-only by presenting exact parent 240-bit pairToken while session is active, licensed, and unexpired
+        match /scans/{scanId} {
+          allow get: if isValidId(sessionId) && isValidId(scanId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+          allow list: if isValidId(sessionId) && isStoreMember(storeId);
+          allow create: if isValidId(sessionId)
+            && isValidId(scanId)
+            && isValidRemoteScanEvent(incoming(), storeId, sessionId)
+            && incoming().createdAt == request.time
+            && exists(licensePath(storeId))
+            && licenseIsSyncActive(get(licensePath(storeId)).data)
+            && exists(remoteScannerPath(storeId, sessionId))
+            && get(remoteScannerPath(storeId, sessionId)).data.ownerId == storeId
+            && get(remoteScannerPath(storeId, sessionId)).data.status in ['waiting', 'connected']
+            && get(remoteScannerPath(storeId, sessionId)).data.expiresAtMs > request.time.toMillis()
+            && incoming().pairToken == get(remoteScannerPath(storeId, sessionId)).data.pairToken;
+          allow update: if false;
+          allow delete: if isValidId(sessionId)
+            && isValidId(scanId)
+            && isDocInTenant(storeId)
+            && (canSell(storeId) || canPlatformAdminPurgeStore(storeId));
+        }
+      }
+    }
+  }
+}
+)
+        && isValidId(incoming().storeId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (!exists(/databases/$(database)/documents/tenantEmails/$(emailKeyFor(incoming().ownerEmail)) )
+          || get(/databases/$(database)/documents/tenantEmails/$(emailKeyFor(incoming().ownerEmail))).data.storeId == incoming().storeId)
+        && existsAfter(licensePath(incoming().storeId))
+        && getAfter(licensePath(incoming().storeId)).data.ownerEmail.lower() == incoming().ownerEmail.lower()
+        && getAfter(licensePath(incoming().storeId)).data.ownerEmailLockId == lockId;
+      allow update, delete: if false;
     }
 
     // Unique Email -> Tenant Store lock index (guarantees max 1 tenant per email)
