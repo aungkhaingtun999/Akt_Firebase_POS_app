@@ -316,3 +316,28 @@ test('firestore.rules enforces monotonic refundedAmount, exact status transition
   }
   assert.equal(depth, 0, 'Unbalanced opening brace in firestore.rules');
 });
+
+
+test('refund service fails closed offline and uses server-only prior refund reads', () => {
+  const source = readFileSync(resolve(process.cwd(), 'src/services/erpService.ts'), 'utf8');
+  const start = source.indexOf('async function withRefundTimeout');
+  const end = source.indexOf('export async function processRefund', start);
+  assert.ok(start >= 0 && end > start, 'transactional refund service must exist');
+  const refundService = source.slice(start, source.indexOf('}', end) + 1_000);
+  assert.match(refundService, /getDocsFromServer\(q\)/);
+  assert.match(refundService, /Internet connection is required to process a refund safely/);
+  assert.match(refundService, /tx\.get\(refundRef\)/);
+  assert.match(refundService, /resolveRefundDocId\(params\.idempotencyKey\)/);
+  assert.doesNotMatch(refundService, /snap = await withRefundTimeout\(getDocs\(q\)/);
+});
+
+test('reconciliation reads FIFO lots and movement ledger inside its transaction snapshot', () => {
+  const source = readFileSync(resolve(process.cwd(), 'src/services/erpService.ts'), 'utf8');
+  const start = source.indexOf('export async function reconcileProductStock');
+  const end = source.indexOf('// Refund Processing', start);
+  assert.ok(start >= 0 && end > start, 'reconciliation service must exist');
+  const reconciliation = source.slice(start, end);
+  assert.match(reconciliation, /tx\.get\(query\(subCol\(storeId, 'fifoLots'/);
+  assert.match(reconciliation, /tx\.get\(query\(subCol\(storeId, 'inventoryMovements'/);
+  assert.match(reconciliation, /const liveLedgerNet/);
+});
