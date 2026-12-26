@@ -51,4 +51,4 @@ jobs:
         run: npx firebase emulators:exec --only firestore --project demo-nexora-email-lock --config firebase.rules-test.json "node --test tests/firestore-rules.test.mjs"
       - name: Run isolated Complete Sale and refund integration tests against default Firestore Emulator database
         if: always()
-        run: npx firebase emulators:exec --only firestore,auth --project demo-akt-refund-isolated --config firebase.json "npx tsx --test tests/complete-sale.integration.test.mjs"
+        run: npx firebase emulators:exec --only firestore,auth --project demo-akt-refund-isolated --config firebase.integration-test.json "npx tsx --test tests/complete-sale.integration.test.mjs"
