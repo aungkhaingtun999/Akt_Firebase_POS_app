@@ -3059,54 +3059,30 @@ export async function reconcileProductStock(params: {
   const recAuditRef = doc(subCol(storeId, 'auditLogs'), recAuditId);
   const productRef = doc(subCol(storeId, 'products'), product.id);
 
-  // Load authoritative live lot IDs and movement ledger before opening the transaction
-  const preAudit = await fetchProductFullStockAudit(storeId, product.id);
-  const lotIds = Array.from(
-    new Set([
-      ...fifoLots
-        .filter((l) => l.ownerId === storeId && l.productId === product.id && l.id)
-        .map((l) => l.id),
-      ...preAudit.fifoLots.map((l) => l.id),
-    ]),
-  );
-  const liveLedgerNet =
-    Math.round(
-      preAudit.movements.reduce((sum, m) => sum + (Number(m.qtyChange) || 0), 0) * 1000000,
-    ) / 1000000;
-
   let txResult: ReconcileProductStockResult;
   try {
     txResult = await runTransaction(db, async (tx) => {
-      // 1. Idempotency check: prevent duplicate reconciliation on double-click/retry
+      // Read the idempotency marker and all stock sources from the same transaction snapshot.
       const existingAudit = await tx.get(recAuditRef);
-      if (existingAudit.exists()) {
-        return {
-          changed: false,
-          duplicate: true,
-          refNo: recRefNo,
-          beforeProduct: Number(product.stock) || 0,
-          beforeLots: 0,
-          beforeLedger: liveLedgerNet,
-          afterProduct: Number(product.stock) || 0,
-          afterLots: 0,
-          afterLedger: liveLedgerNet,
-          verifiedProduct: Number(product.stock) || 0,
-          verifiedLots: 0,
-          verifiedLedger: liveLedgerNet,
-          allThreeMatched: false,
-        };
-      }
-
-      // 2. Read live product + every FIFO lot inside transaction
       const pSnap = await tx.get(productRef);
       if (!pSnap.exists()) {
         throw new Error(`Product ${product.name} no longer exists.`);
       }
       const pData = pSnap.data();
       const beforeProduct = Math.max(0, Number(pData.stock) || 0);
-      const lotSnaps = await Promise.all(
-        lotIds.map((id) => tx.get(doc(subCol(storeId, 'fifoLots'), id))),
-      );
+
+      const [lotQuerySnap, movementQuerySnap] = await Promise.all([
+        tx.get(query(subCol(storeId, 'fifoLots'), where('productId', '==', product.id))),
+        tx.get(query(subCol(storeId, 'inventoryMovements'), where('productId', '==', product.id))),
+      ]);
+      const lotSnaps = lotQuerySnap.docs;
+      const liveLedgerNet =
+        Math.round(
+          movementQuerySnap.docs.reduce(
+            (sum, movement) => sum + (Number(movement.data().qtyChange) || 0),
+            0,
+          ) * 1000000,
+        ) / 1000000;
 
       const liveLots: Array<{
         id: string;
@@ -3116,7 +3092,6 @@ export async function reconcileProductStock(params: {
       }> = [];
       let beforeLots = 0;
       for (const ls of lotSnaps) {
-        if (!ls.exists()) continue;
         const ld = ls.data() as unknown as FifoLot & { version?: unknown };
         const rem = Math.max(0, Number(ld.qtyRemaining) || 0);
         const init = Math.max(rem, Number(ld.qtyInitial) || 0);
@@ -3129,6 +3104,26 @@ export async function reconcileProductStock(params: {
             qtyInitial: init,
           });
         }
+      }
+
+      if (existingAudit.exists()) {
+        return {
+          changed: false,
+          duplicate: true,
+          refNo: recRefNo,
+          beforeProduct,
+          beforeLots,
+          beforeLedger: liveLedgerNet,
+          afterProduct: beforeProduct,
+          afterLots: beforeLots,
+          afterLedger: liveLedgerNet,
+          verifiedProduct: beforeProduct,
+          verifiedLots: beforeLots,
+          verifiedLedger: liveLedgerNet,
+          allThreeMatched:
+            Math.abs(beforeProduct - beforeLots) <= 0.000001 &&
+            Math.abs(beforeProduct - liveLedgerNet) <= 0.000001,
+        };
       }
 
       // 3. Determine authoritative target stock
