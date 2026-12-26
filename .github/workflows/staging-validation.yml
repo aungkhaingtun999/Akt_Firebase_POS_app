@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - staging/firebase-isolation-20261225
+      - fix/staging-tenant-email-lock-alignment-20261226
   pull_request:
     branches:
       - staging/firebase-isolation-20261225
