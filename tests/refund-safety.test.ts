@@ -320,7 +320,7 @@ test('firestore.rules enforces monotonic refundedAmount, exact status transition
 
 test('refund service fails closed offline and uses server-only prior refund reads', () => {
   const source = readFileSync(resolve(process.cwd(), 'src/services/erpService.ts'), 'utf8');
-  const start = source.indexOf('async function withRefundTimeout');
+  const start = source.indexOf('function withRefundTimeout');
   const end = source.indexOf('export async function processRefund', start);
   assert.ok(start >= 0 && end > start, 'transactional refund service must exist');
   const refundService = source.slice(start);
