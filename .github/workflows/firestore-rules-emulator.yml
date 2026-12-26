@@ -17,9 +17,6 @@ on:
 permissions:
   contents: read
 
-permissions:
-  contents: read
-
 concurrency:
   group: firestore-rules-emulator-${{ github.ref }}
   cancel-in-progress: true
