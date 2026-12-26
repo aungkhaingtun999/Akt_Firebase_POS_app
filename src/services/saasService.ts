@@ -223,18 +223,35 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     const conflicting = dupSnap.docs.find((d) => d.id !== cleanStoreId);
     if (conflicting) throw new DuplicateTenantEmailError(normalizedEmail);
 
-    // Refuse automatic migration when a legacy lock exists under the old
-    // lossy underscore key. App Owner review is required before re-keying it.
-    if (!input.isEdit) {
-      const legacyKey = emailToLockKey(normalizedEmail);
-      if (legacyKey && legacyKey !== normalizedEmail) {
-        const legacyLock = await getDoc(doc(db, 'tenantEmails', legacyKey));
-        if (legacyLock.exists()) throw new DuplicateTenantEmailError(normalizedEmail);
-      }
-    }
   } catch (err) {
     if (err instanceof DuplicateTenantEmailError) throw err;
     console.warn('Could not verify duplicate tenant email via query:', err);
+    throw new Error('Could not verify tenant email uniqueness. Retry when online; no license was created.');
+  }
+
+  // Legacy lock checks are security-sensitive: never continue if they cannot
+  // be read. Check both the former tenantEmails underscore key and old hex IDs.
+  if (!input.isEdit) {
+    const legacyKey = emailToLockKey(normalizedEmail);
+    const legacyHexKey = Array.from(new TextEncoder().encode(normalizedEmail), (byte) =>
+      byte.toString(16).padStart(2, '0'),
+    ).join('');
+    try {
+      const legacyRefs = [
+        ...(legacyKey && legacyKey !== normalizedEmail ? [doc(db, 'tenantEmails', legacyKey)] : []),
+        ...(legacyHexKey && legacyHexKey !== normalizedEmail
+          ? [doc(db, 'tenantLicenseEmailLocks', legacyHexKey)]
+          : []),
+      ];
+      const legacySnapshots = await Promise.all(legacyRefs.map((legacyRef) => getDoc(legacyRef)));
+      if (legacySnapshots.some((snapshot) => snapshot.exists())) {
+        throw new DuplicateTenantEmailError(normalizedEmail);
+      }
+    } catch (err) {
+      if (err instanceof DuplicateTenantEmailError) throw err;
+      console.warn('Could not verify legacy tenant email locks:', err);
+      throw new Error('Could not verify legacy tenant email locks. Retry when online; no license was created.');
+    }
   }
 
   try {
