@@ -465,31 +465,27 @@ service cloud.firestore {
     }
 
     function isValidSale(data, storeId) {
+      // Keep the POS create validator intentionally compact: a checkout is a
+      // multi-document transaction and Firestore applies a shared expression
+      // budget across its writes. The allowlist + core financial invariants
+      // protect integrity; optional display metadata is not revalidated here.
       return data.keys().hasAll(['ownerId', 'invoiceNo', 'warehouseId', 'pricingTier', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'status', 'saleDate', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'cashierName', 'cashierEmail', 'pricingTier', 'saleType', 'manualModeOverride', 'items', 'subtotal', 'lineDiscountTotal', 'discountAmount', 'discountType', 'discountValue', 'discountReason', 'taxRate', 'taxMode', 'taxLabel', 'taxableAmount', 'taxExempt', 'taxExemptReason', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'splitPayments', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'idempotencyKey', 'lastRefundId', 'lastRefundAmount', 'version', 'saleDate', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.invoiceNo is string && data.invoiceNo.size() >= 1 && data.invoiceNo.size() <= 48
         && isValidId(data.warehouseId)
-        && (!( 'customerId' in data) || isValidId(data.customerId))
-        && data.get('customerName', '') is string
-        && data.get('cashierName', '') is string
-        && data.get('cashierEmail', '') is string
+        && (!('customerId' in data) || isValidId(data.customerId))
         && data.pricingTier in ['retail', 'wholesale']
-        && (!('saleType' in data) || data.saleType in ['retail', 'wholesale'])
-        && (!('manualModeOverride' in data) || data.manualModeOverride is bool)
         && data.items is list && data.items.size() > 0 && data.items.size() <= 50 && data.items[0] is map
         && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 10000000000
-        && (!('lineDiscountTotal' in data) || (data.lineDiscountTotal is number && data.lineDiscountTotal >= 0 && data.lineDiscountTotal <= 10000000000))
         && data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= data.subtotal
+        && (!('lineDiscountTotal' in data) || (data.lineDiscountTotal is number && data.lineDiscountTotal >= 0 && data.lineDiscountTotal <= 10000000000))
         && (!('discountType' in data) || data.discountType in ['amount', 'percent'])
         && (!('discountValue' in data) || (data.discountValue is number && data.discountValue >= 0 && data.discountValue <= 10000000000))
-        && data.get('discountReason', '') is string
         && (!('taxRate' in data) || (data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 50))
         && (!('taxMode' in data) || data.taxMode in ['exclusive', 'inclusive'])
-        && data.get('taxLabel', '') is string
         && (!('taxableAmount' in data) || (data.taxableAmount is number && data.taxableAmount >= 0 && data.taxableAmount <= 10000000000))
         && (!('taxExempt' in data) || data.taxExempt is bool)
-        && data.get('taxExemptReason', '') is string
         && data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 10000000000
         && data.total is number && data.total >= 0 && data.total <= 10000000000
         && data.totalCogs is number && data.totalCogs >= 0 && data.totalCogs <= 10000000000
@@ -497,18 +493,9 @@ service cloud.firestore {
         && data.refundedAmount is number && data.refundedAmount >= 0 && data.refundedAmount <= data.total
         && data.paymentMethod in ['cash', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'mmqr', 'bank', 'credit', 'split']
         && (!('splitPayments' in data) || (data.splitPayments is list && data.splitPayments.size() <= 6))
-        && data.get('paymentRef', '') is string
-        && (data.get('cashReceived', null) == null || data.get('cashReceived', null) is number)
-        && (data.get('changeGiven', null) == null || data.get('changeGiven', null) is number)
+        && (!('approvalRequestId' in data) || isValidId(data.approvalRequestId))
+        && (!('idempotencyKey' in data) || (data.idempotencyKey is string && data.idempotencyKey.size() <= 120))
         && data.status in ['completed', 'partial_refund', 'refunded', 'voided']
-        && data.get('note', '') is string
-        && data.get('voidReason', '') is string
-        && (data.get('voidedAtMs', null) == null || data.get('voidedAtMs', null) is number)
-        && (!( 'approvalRequestId' in data) || isValidId(data.approvalRequestId))
-        && optStr(data, 'idempotencyKey', 120)
-        && (!( 'lastRefundId' in data) || isValidId(data.lastRefundId))
-        && optNum(data, 'lastRefundAmount')
-        && (data.get('version', null) == null || data.get('version', null) is number)
         && data.saleDate is string && data.saleDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
