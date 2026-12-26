@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Ban, Clock, Download, Printer, Search, X } from 'lucide-react';
+import { AlertTriangle, Ban, Clock, Download, Printer, RotateCcw, Search, X } from 'lucide-react';
 import { ApprovalPinModal } from '../components/ApprovalPinModal';
 import { SyncConflictsPanel } from '../components/SyncConflictsPanel';
 import { useCriticalAction } from '../components/CriticalActionModal';

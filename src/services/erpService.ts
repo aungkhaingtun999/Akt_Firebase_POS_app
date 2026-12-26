@@ -2540,7 +2540,7 @@ async function recordSyncConflict(params: {
   const { storeId, idempotencyKey, saleParams, reasonCode, errorMessage } = params;
   const conflictId = toSafeDocId(`conflict_${idempotencyKey}`, 'cnf');
   const nowMs = Date.now();
-  const invoiceNo = (saleParams.invoiceNo?.trim() || generateDocCode('INV')).slice(0, 48);
+  const invoiceNo = generateDocCode('INV').slice(0, 48);
 
   const items: SyncConflictItem[] = saleParams.cart.slice(0, 50).map((line) => ({
     productId: String(line.product.id).slice(0, 128),
@@ -2552,6 +2552,10 @@ async function recordSyncConflict(params: {
   }));
 
   const calc = calculateDiscountAndTax({
+    subtotal: saleParams.cart.reduce(
+      (sum, line) => sum + Math.max(0, Number(line.unitPrice) * Math.max(1, Math.floor(Number(line.qty))) - Math.max(0, Number(line.discount) || 0)),
+      0,
+    ),
     items: saleParams.cart.map((line) => ({
       qty: line.qty,
       unitPrice: line.unitPrice,

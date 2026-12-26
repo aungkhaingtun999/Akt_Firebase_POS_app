@@ -133,7 +133,6 @@ export const SyncConflictsPanel: React.FC<SyncConflictsPanelProps> = ({
         conflict: activeConflict,
         resolution: activeAction,
         note,
-        refundAmount: parsedRefund,
         actorEmail,
         warehouses,
         products,
