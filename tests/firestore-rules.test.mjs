@@ -61,33 +61,23 @@ after(async () => {
   await env.cleanup();
 });
 
-test("Platform Admin can create a valid tenant email lock using the canonical collection", async () => {
-  const db = adminDb();
-  await assertSucceeds(setDoc(doc(db, "tenantEmails", "owner_example_com"), {
+test("legacy tenantEmails collection is read-only for Platform Admin and tenant owners", async () => {
+  const admin = adminDb();
+  const uid = "legacy-owner-uid";
+  const owner = env.authenticatedContext(uid, {
+    email: OWNER_EMAIL,
+    email_verified: true
+  }).firestore();
+
+  await assertFails(setDoc(doc(admin, "tenantEmails", "owner_example_com"), {
     ownerEmail: OWNER_EMAIL,
     storeId: "shop_one",
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp()
   }));
-});
-
-test("verified owner can create only their own canonical tenant email lock", async () => {
-  const uid = "new-trial-owner-uid";
-  const ownerDb = env.authenticatedContext(uid, {
-    email: OWNER_EMAIL,
-    email_verified: true
-  }).firestore();
-
-  await assertSucceeds(setDoc(doc(ownerDb, "tenantEmails", "owner_example_com"), {
+  await assertFails(setDoc(doc(owner, "tenantEmails", "owner_example_com"), {
     ownerEmail: OWNER_EMAIL,
     storeId: uid,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  }));
-
-  await assertFails(setDoc(doc(ownerDb, "tenantEmails", "other_example_com"), {
-    ownerEmail: "other@example.com",
-    storeId: "another-store",
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp()
   }));
@@ -108,28 +98,29 @@ test("unrelated users cannot read or create another owner's tenant email lock", 
   }));
 });
 
-test("tenant email locks are immutable and cannot be overwritten", async () => {
+test("canonical tenant email locks cannot be overwritten or deleted", async () => {
   const db = adminDb();
-  const ref = doc(db, "tenantEmails", "owner_example_com");
-  await assertSucceeds(setDoc(ref, {
+  const ref = doc(db, "tenantLicenseEmailLocks", OWNER_EMAIL);
+  const batch = writeBatch(db);
+  batch.set(doc(db, "tenantLicenses", "shop_one"), {
+    ...license("shop_one"),
+    ownerEmailLockId: OWNER_EMAIL
+  });
+  batch.set(ref, {
     ownerEmail: OWNER_EMAIL,
     storeId: "shop_one",
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp()
-  }));
+  });
+  await assertSucceeds(batch.commit());
 
   await assertFails(updateDoc(ref, { storeId: "shop_changed" }));
-  await assertFails(setDoc(ref, {
-    ownerEmail: OWNER_EMAIL,
-    storeId: "shop_changed",
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  }));
+  await assertFails(deleteDoc(ref));
 });
 
-test("Platform Admin can create a valid tenant license without obsolete lock fields", async () => {
+test("Platform Admin cannot create a tenant license without a canonical email lock", async () => {
   const db = adminDb();
-  await assertSucceeds(setDoc(doc(db, "tenantLicenses", "shop_one"), license("shop_one")));
+  await assertFails(setDoc(doc(db, "tenantLicenses", "shop_one"), license("shop_one")));
 });
 
 test("verified owner cannot bypass the trusted Trial Callable by creating a license directly", async () => {
