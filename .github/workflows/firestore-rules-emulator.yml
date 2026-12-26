@@ -7,6 +7,7 @@ on:
       - main
       - fix/firestore-rules-deduplicate-email-lock-20261219
       - fix/complete-sale-rules-expression-budget-20261225
+      - fix/staging-google-redirect-callback-20261226
   push:
     branches:
       - fix/firestore-rules-deduplicate-email-lock-20261219
