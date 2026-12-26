@@ -1355,7 +1355,7 @@ service cloud.firestore {
 
       // Offline Sync Conflicts: non-transient replay failures require owner/manager resolution.
       match /syncConflicts/{conflictId} {
-        allow get: if isValidId(conflictId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow get: if isValidId(conflictId) && isStoreMember(storeId) && resource.data.ownerId == storeId;
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(conflictId)
           && isValidSyncConflict(incoming(), storeId)
@@ -1365,7 +1365,7 @@ service cloud.firestore {
           && exists(licensePath(storeId))
           && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
         allow update: if isValidId(conflictId)
-          && isDocInTenant(storeId)
+          && resource.data.ownerId == storeId
           && isValidSyncConflict(incoming(), storeId)
           && existing().status == 'open'
           && incoming().status == 'resolved'
@@ -1381,7 +1381,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolution', 'resolutionNote', 'resolvedByEmail', 'resolvedSaleId', 'resolvedAtMs', 'updatedAt'])
           && exists(licensePath(storeId))
           && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']);
-        allow delete: if isValidId(conflictId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+        allow delete: if isValidId(conflictId) && resource.data.ownerId == storeId && canPlatformAdminPurgeStore(storeId);
       }
 
       // Pricing Engine Rules
