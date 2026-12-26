@@ -1,6 +1,7 @@
 import { isValidIsoDateString, sortLotsByMethod } from './expiry';
+import { roundCurrencyAmount } from './discount-tax';
 import { todayIsoDate } from './format';
-import type { FifoLot, Product, SaleItem, StockMethod } from '../types/erp';
+import type { CurrencyCode, FifoLot, Product, SaleItem, StockMethod } from '../types/erp';
 
 export interface CheckoutAllocationLine {
   product: Product;
@@ -15,6 +16,7 @@ export function buildSaleArtifactsFromLotMap(params: {
   stockMethod: StockMethod;
   warehouseId?: string;
   allowEstimatedCogs?: boolean;
+  currency?: CurrencyCode;
   todayIso?: string;
 }) {
   let subtotal = 0;
@@ -85,7 +87,7 @@ export function buildSaleArtifactsFromLotMap(params: {
       discount,
       lineTotal: lineGross,
       unitCogs,
-      lineCogs: Math.round(lineCogs),
+      lineCogs: roundCurrencyAmount(lineCogs, params.currency),
     });
   }
 
