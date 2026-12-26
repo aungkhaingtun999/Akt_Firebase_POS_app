@@ -197,7 +197,19 @@ export const initializeTenantTrialLicense = onCall(
             createdAt: FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(),
           });
-          return { created: false, license: asSafeLicense(uid, licenseSnapshot.data()!) };
+          transaction.update(licenseRef, {
+            ownerEmailNormalized: verifiedEmail,
+            ownerEmailLockId: emailLockId,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          return {
+            created: false,
+            license: asSafeLicense(uid, {
+              ...licenseSnapshot.data()!,
+              ownerEmailNormalized: verifiedEmail,
+              ownerEmailLockId: emailLockId,
+            }),
+          };
         }
         throw new HttpsError(
           "already-exists",
