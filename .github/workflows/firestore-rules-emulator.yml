@@ -33,13 +33,17 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "25"
-      - name: Install test-only tools
-        run: npm install --no-save --package-lock=false --no-audit --no-fund firebase-tools @firebase/rules-unit-testing firebase-admin
+      - name: Install project dependencies from committed lockfile
+        run: bun install --frozen-lockfile
+      - name: Install test-only tools without changing manifests or lockfile
+        run: bun install --no-save firebase-tools @firebase/rules-unit-testing firebase-admin
       - name: Run tenant email regression tests
         run: node --test tests/tenant-email.test.mjs
       - name: Run FIFO and FEFO allocation tests
