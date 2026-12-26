@@ -211,6 +211,39 @@ test("existing canonical email lock prevents a second tenant license", async () 
   }));
 });
 
+test("tenant owner cannot update Platform Admin-controlled license fields", async () => {
+  const admin = adminDb();
+  const storeId = "shop_license_update_auth";
+  const ref = doc(admin, "tenantLicenses", storeId);
+  const batch = writeBatch(admin);
+  batch.set(ref, {
+    ...license(storeId),
+    ownerEmailLockId: OWNER_EMAIL
+  });
+  batch.set(doc(admin, "tenantLicenseEmailLocks", OWNER_EMAIL), {
+    ownerEmail: OWNER_EMAIL,
+    storeId,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  await assertSucceeds(batch.commit());
+
+  const tenantOwner = env.authenticatedContext("tenant-owner-auth-uid", {
+    email: OWNER_EMAIL,
+    email_verified: true
+  }).firestore();
+
+  await assertFails(updateDoc(doc(tenantOwner, "tenantLicenses", storeId), {
+    status: "expired",
+    maxProducts: 999999,
+    updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(doc(tenantOwner, "tenantLicenses", storeId), {
+    storeName: "Owner Changed License",
+    updatedAt: serverTimestamp()
+  }));
+});
+
 test("Platform Admin cannot change a tenant owner email but can edit other license fields", async () => {
   const db = adminDb();
   const ref = doc(db, "tenantLicenses", "shop_immutable_email");
