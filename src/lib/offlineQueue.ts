@@ -110,9 +110,8 @@ export class DurableOfflineQueue {
 
   registerHandler(kind: string, handler: QueueReplayHandler): void {
     this.handlers.set(kind, handler);
-    // A queue may have been restored from storage while the browser was
-    // already online, so do not rely only on a future "online" event.
-    if (syncManager.isEffectivelyOnline()) void this.flush();
+    // Wait until the authenticated workspace is bound before replaying any tenant data.
+    if (this.activeStoreId && syncManager.isEffectivelyOnline()) void this.flush();
   }
 
   private scheduleRetry(delayMs: number): void {
