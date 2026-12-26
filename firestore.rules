@@ -860,19 +860,13 @@ service cloud.firestore {
     match /tenantEmails/{emailKey} {
       allow get: if isValidId(emailKey) && (isPlatformAdmin() || (hasAuthEmail() && emailKey == authEmailKey()));
       allow list: if isPlatformAdmin();
+      // Tenant-to-email ownership mappings are created only by App Owner approval.
+      // A verified tenant must not be able to reserve an email mapping without a license.
       allow create: if isValidId(emailKey)
         && isValidTenantEmail(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            hasAuthEmail()
-            && emailKey == authEmailKey()
-            && incoming().ownerEmail == authEmailLower()
-            && incoming().storeId == request.auth.uid
-          )
-        );
+        && isPlatformAdmin();
       allow update: if false;
       allow delete: if isValidId(emailKey) && isPlatformAdmin();
     }
