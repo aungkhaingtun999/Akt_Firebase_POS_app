@@ -214,7 +214,18 @@ test("existing canonical email lock prevents a second tenant license", async () 
 test("Platform Admin cannot change a tenant owner email but can edit other license fields", async () => {
   const db = adminDb();
   const ref = doc(db, "tenantLicenses", "shop_immutable_email");
-  await assertSucceeds(setDoc(ref, license("shop_immutable_email")));
+  const batch = writeBatch(db);
+  batch.set(ref, {
+    ...license("shop_immutable_email"),
+    ownerEmailLockId: OWNER_EMAIL
+  });
+  batch.set(doc(db, "tenantLicenseEmailLocks", OWNER_EMAIL), {
+    ownerEmail: OWNER_EMAIL,
+    storeId: "shop_immutable_email",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  await assertSucceeds(batch.commit());
 
   await assertFails(updateDoc(ref, {
     ownerEmail: "new-owner@example.com",
