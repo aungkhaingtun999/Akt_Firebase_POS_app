@@ -916,8 +916,18 @@ export function PosView({
             };
           }),
           subtotal: subtotalLan,
+          lineDiscountTotal: dtCalc.lineDiscountTotal,
           discountAmount: safeDiscount,
-          taxAmount: Math.max(0, grandTotal - Math.max(0, subtotalLan - safeDiscount)),
+          discountType: dtCalc.discountType,
+          discountValue: dtCalc.discountValue,
+          ...(dtCalc.discountReason ? { discountReason: dtCalc.discountReason } : {}),
+          taxRate: dtCalc.effectiveTaxRate,
+          taxMode: dtCalc.taxMode,
+          taxLabel: dtCalc.taxLabel,
+          taxableAmount: dtCalc.taxableAmount,
+          taxExempt: dtCalc.taxExempt,
+          ...(dtCalc.taxExempt && dtCalc.taxExemptReason ? { taxExemptReason: dtCalc.taxExemptReason } : {}),
+          taxAmount: dtCalc.taxAmount,
           total: grandTotal,
           totalCogs: checkoutLines.reduce(
             (acc, l) => acc + (l.product.lastCost || 0) * Math.max(1, Math.floor(l.qty)),
@@ -1355,6 +1365,10 @@ export function PosView({
       'pos.newSale': () => {
         setCart([]);
         setOrderDiscount(0);
+        setOrderDiscountType('amount');
+        setDiscountReason('');
+        setTaxExempt(false);
+        setTaxExemptReason('');
         setCashReceivedInput('');
         setPaymentRef('');
         resetToRetailMode();
@@ -1385,6 +1399,10 @@ export function PosView({
             if (res.confirmed) {
               setCart([]);
               setOrderDiscount(0);
+              setOrderDiscountType('amount');
+              setDiscountReason('');
+              setTaxExempt(false);
+              setTaxExemptReason('');
               setCashReceivedInput('');
               setPaymentRef('');
               resetToRetailMode();
@@ -1882,6 +1900,10 @@ export function PosView({
                 onClick={() => {
                   setCart([]);
                   setOrderDiscount(0);
+                  setOrderDiscountType('amount');
+                  setDiscountReason('');
+                  setTaxExempt(false);
+                  setTaxExemptReason('');
                   setCashReceivedInput('');
                   setPaymentRef('');
                   resetToRetailMode();
