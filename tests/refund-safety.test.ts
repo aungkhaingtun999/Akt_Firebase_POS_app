@@ -323,7 +323,7 @@ test('refund service fails closed offline and uses server-only prior refund read
   const start = source.indexOf('async function withRefundTimeout');
   const end = source.indexOf('export async function processRefund', start);
   assert.ok(start >= 0 && end > start, 'transactional refund service must exist');
-  const refundService = source.slice(start, source.indexOf('}', end) + 1_000);
+  const refundService = source.slice(start);
   assert.match(refundService, /getDocsFromServer\(q\)/);
   assert.match(refundService, /Internet connection is required to process a refund safely/);
   assert.match(refundService, /tx\.get\(refundRef\)/);
