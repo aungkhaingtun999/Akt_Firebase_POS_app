@@ -1,7 +1,7 @@
 import {
   collection,
   doc,
-  getDoc,
+  getDocFromServer,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -46,7 +46,7 @@ export async function fetchOwnerSecurity(ownerUid: string): Promise<OwnerSecurit
     // 2FA configuration is security-critical: only a server-confirmed read may
     // establish whether 2FA is enabled. An empty/stale offline cache is not proof
     // that the owner has no security configuration.
-    const snap = await withTimeout(getDoc(ref, { source: 'server' }), 10000);
+    const snap = await withTimeout(getDocFromServer(ref), 10000);
     if (!snap.exists()) return null;
     return { id: snap.id, ...(snap.data() as Omit<OwnerSecurityConfig, 'id'>) };
   } catch (err) {
