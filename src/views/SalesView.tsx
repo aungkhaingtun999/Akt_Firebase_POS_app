@@ -103,15 +103,6 @@ export function SalesView({
     });
   }, [sales, search, statusFilter, saleTypeFilter]);
 
-  const openRefund = (sale: Sale) => {
-    const initial: Record<string, number> = {};
-    for (const item of sale.items) initial[item.productId] = item.qty;
-    setRefundQty(initial);
-    setRestock(true);
-    setReason('');
-    setRefundTarget(sale);
-  };
-
   const refundStateBySaleId = useMemo(() => {
     const map = new Map<string, ReturnType<typeof computeSaleRefundState>>();
     for (const s of sales) {
