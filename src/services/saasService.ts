@@ -252,11 +252,8 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     if (input.isEdit) {
       batch.update(ref, base);
     } else {
-      const ownerEmailLockId = tenantEmailLockId(normalizedEmail);
-      if (!ownerEmailLockId) throw new Error('A valid owner email is required for a tenant lock.');
       batch.set(ref, {
         storeId: cleanStoreId,
-        ownerEmailLockId,
         ...base,
         createdAt: serverTimestamp(),
       });
