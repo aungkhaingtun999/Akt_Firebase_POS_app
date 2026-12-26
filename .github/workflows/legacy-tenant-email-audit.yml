@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - staging/firebase-isolation-20261225
       - feature/trial-email-lock-backend-20261219
   push:
     branches:

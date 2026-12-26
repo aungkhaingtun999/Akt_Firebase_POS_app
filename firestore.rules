@@ -48,6 +48,17 @@ service cloud.firestore {
       return /databases/$(database)/documents/tenantLicenses/$(storeId);
     }
 
+    function tenantEmailLockPath(emailKey) {
+      return /databases/$(database)/documents/tenantLicenseEmailLocks/$(emailKey);
+    }
+
+    function isValidTenantEmailKey(emailKey) {
+      return emailKey is string
+        && emailKey.size() >= 5
+        && emailKey.size() <= 120
+        && emailKey.matches('^[^@\\s/]+@[^@\\s/]+\\.[^@\\s/]+$')
+        && emailKey == emailKey.lower();
+    }
     function trialPlanPath() {
       return /databases/$(database)/documents/saasPlans/trial;
     }
@@ -238,7 +249,9 @@ service cloud.firestore {
 
     function isValidTenantLicense(data, storeId) {
       return data.keys().hasAll(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'ownerEmail', 'ownerEmailNormalized', 'ownerEmailLockId', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
+        && (!('ownerEmailNormalized' in data) || (data.ownerEmailNormalized is string && data.ownerEmailNormalized == data.ownerEmail.lower()))
+        && (!('ownerEmailLockId' in data) || (data.ownerEmailLockId is string && data.ownerEmailLockId == data.ownerEmail.lower()))
         && data.storeId == storeId
         && isValidId(data.storeId)
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120
@@ -774,17 +787,14 @@ service cloud.firestore {
         && isValidTenantLicense(incoming(), storeId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            isStoreOwner(storeId)
-            && incoming().plan == 'trial'
-            && incoming().status == 'trial'
-            && incoming().monthlyFee == 0
-            && (!('syncEnabled' in incoming()) || incoming().syncEnabled == false)
-            && isWithinTrialLimits(incoming())
-          )
-        );
+        && isPlatformAdmin()
+        // Every new license must claim its canonical normalized email lock.
+        && incoming().ownerEmailLockId == incoming().ownerEmail.lower()
+        && isValidTenantEmailKey(incoming().ownerEmailLockId)
+        && !exists(tenantEmailLockPath(incoming().ownerEmailLockId))
+        && existsAfter(tenantEmailLockPath(incoming().ownerEmailLockId))
+        && getAfter(tenantEmailLockPath(incoming().ownerEmailLockId)).data.ownerEmail == incoming().ownerEmail.lower()
+        && getAfter(tenantEmailLockPath(incoming().ownerEmailLockId)).data.storeId == storeId;
       allow update: if isValidTenantLicense(incoming(), storeId)
         && isValidId(storeId)
         && isPlatformAdmin()
@@ -798,25 +808,33 @@ service cloud.firestore {
       allow delete: if isValidId(storeId) && isPlatformAdmin();
     }
 
-    // Unique Email -> Tenant Store lock index (guarantees max 1 tenant per email)
+    // Legacy email locks are retained for audit only. New writes must use
+    // tenantLicenseEmailLocks; legacy records are never migrated or deleted here.
     match /tenantEmails/{emailKey} {
-      allow get: if isValidId(emailKey) && (isPlatformAdmin() || (hasAuthEmail() && emailKey == authEmailKey()));
+      allow get: if isValidId(emailKey) && isPlatformAdmin();
       allow list: if isPlatformAdmin();
-      allow create: if isValidId(emailKey)
+      allow create, update, delete: if false;
+    }
+
+    // Canonical immutable owner-email lock. New licenses and this lock must
+    // be created in one atomic batch by the Platform Admin.
+    match /tenantLicenseEmailLocks/{emailKey} {
+      allow get: if isPlatformAdmin();
+      allow list: if false;
+      allow create: if isPlatformAdmin()
+        && emailKey is string
+        && emailKey.size() >= 5
+        && emailKey.size() <= 120
+        && emailKey == emailKey.lower()
         && isValidTenantEmail(incoming())
+        && incoming().ownerEmail == emailKey
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            hasAuthEmail()
-            && emailKey == authEmailKey()
-            && incoming().ownerEmail == authEmailLower()
-            && incoming().storeId == request.auth.uid
-          )
-        );
-      allow update: if false;
-      allow delete: if isValidId(emailKey) && isPlatformAdmin();
+        && !exists(tenantEmailLockPath(emailKey))
+        && existsAfter(licensePath(incoming().storeId))
+        && getAfter(licensePath(incoming().storeId)).data.ownerEmail == emailKey
+        && getAfter(licensePath(incoming().storeId)).data.ownerEmailLockId == emailKey;
+      allow update, delete: if false;
     }
 
     // Immutable SaaS Rental Payment Ledger

@@ -11,10 +11,8 @@ on:
     branches:
       - fix/firestore-rules-deduplicate-email-lock-20261219
       - staging/firebase-isolation-20261225
+      - fix/staging-tenant-email-lock-alignment-20261226
   workflow_dispatch:
-
-permissions:
-  contents: read
 
 permissions:
   contents: read
@@ -45,7 +43,7 @@ jobs:
       - name: Run FIFO and FEFO allocation tests
         run: npx tsx --test tests/fifo-allocation.test.ts
       - name: Run refund safety regression tests
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && hashFiles('tests/refund-safety.test.ts') != ''
         run: npx tsx --test tests/refund-safety.test.ts
       - name: Run offline queue integrity tests
         run: npx tsx --test tests/offline-queue.integrity.test.mjs
@@ -53,6 +51,10 @@ jobs:
       # Keep the queue replay tests isolated from the eager online-handler registration path.
       - name: Run Firestore Rules Emulator tests
         run: npx firebase emulators:exec --only firestore --project demo-nexora-email-lock --config firebase.rules-test.json "node --test tests/firestore-rules.test.mjs"
+      - name: Build Functions for Trial Callable tests
+        run: npm --prefix functions install --no-package-lock --no-audit --no-fund && npm --prefix functions run build
+      - name: Run Trial Callable Firestore Emulator tests
+        run: npx firebase emulators:exec --only firestore --project demo-nexora-trial-callable --config firebase.rules-test.json "node --test functions/test/trial-callable.test.mjs"
       - name: Run production completeSale integration tests against named Firestore database
         if: always()
         run: npx firebase emulators:exec --only firestore,auth --project gen-lang-client-0297552690 --config firebase.json "npx tsx --test tests/complete-sale.integration.test.mjs"

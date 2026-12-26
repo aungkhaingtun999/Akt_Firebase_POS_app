@@ -2,19 +2,16 @@
 "use strict";
 
 /**
- * Read-only audit of legacy tenant owner email locks.
- *
- * Uses Application Default Credentials (for example, a locally authenticated
- * Firebase CLI/service account). This script ONLY reads Firestore and writes
- * its report to a local JSON file. It never creates, updates, or deletes
- * Firestore documents.
+ * Staging-only, read-only audit of tenant owner email and lock integrity.
+ * Firestore access is read-only; the JSON report is written locally only.
  */
 const fs = require("node:fs");
 const path = require("node:path");
 const { initializeApp, applicationDefault } = require("firebase-admin/app");
 const { FieldPath, getFirestore } = require("firebase-admin/firestore");
 
-const DATABASE_ID = "ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa";
+const PROJECT_ID = "akt-firebase-pos-staging";
+const DATABASE_ID = "(default)";
 const COLLECTION = "tenantLicenses";
 const DEFAULT_PAGE_SIZE = 200;
 
@@ -22,10 +19,17 @@ function normalizeEmail(value) {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
 
+// Canonical IDs are normalized email strings (same contract as tenantEmailLockId).
 function lockIdFor(normalizedEmail) {
-  return Array.from(Buffer.from(normalizedEmail, "utf8"), (byte) =>
+  return normalizedEmail;
+}
+
+function legacyLockIds(normalizedEmail) {
+  const underscore = normalizedEmail.replace(/[^a-z0-9]/g, "_").slice(0, 120);
+  const hex = Array.from(Buffer.from(normalizedEmail, "utf8"), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
+  return [...new Set([underscore, hex].filter((id) => id && id !== normalizedEmail))];
 }
 
 function validEmail(value) {
@@ -37,54 +41,64 @@ function argValue(name) {
   return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
+async function getAllInChunks(db, refs) {
+  const snapshots = [];
+  for (let index = 0; index < refs.length; index += 100) {
+    snapshots.push(...await db.getAll(...refs.slice(index, index + 100)));
+  }
+  return snapshots;
+}
+
 async function main() {
   const pageSizeArg = Number(argValue("--page-size") || DEFAULT_PAGE_SIZE);
-  const pageSize = Number.isInteger(pageSizeArg)
-    ? Math.max(1, Math.min(pageSizeArg, 400))
-    : DEFAULT_PAGE_SIZE;
+  const pageSize = Number.isInteger(pageSizeArg) ? Math.max(1, Math.min(pageSizeArg, 400)) : DEFAULT_PAGE_SIZE;
   const outputArg = argValue("--output");
-  const outputPath = path.resolve(
-    outputArg || `legacy-tenant-email-audit-${new Date().toISOString().replace(/[:.]/g, "-")}.json`,
-  );
+  const outputPath = path.resolve(outputArg || `legacy-tenant-email-audit-${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
 
-  const app = initializeApp({ credential: applicationDefault() });
+  const app = initializeApp({ projectId: PROJECT_ID, credential: applicationDefault() });
   const db = getFirestore(app, DATABASE_ID);
   const groups = new Map();
   const records = [];
   let scanned = 0;
   let lastDoc = null;
 
-  console.log(`Read-only audit started. database=${DATABASE_ID}, pageSize=${pageSize}`);
+  console.log(`Read-only audit started. project=${PROJECT_ID}, database=${DATABASE_ID}, pageSize=${pageSize}`);
 
   try {
     while (true) {
-      let query = db.collection(COLLECTION)
-        .orderBy(FieldPath.documentId())
-        .limit(pageSize);
+      let query = db.collection(COLLECTION).orderBy(FieldPath.documentId()).limit(pageSize);
       if (lastDoc) query = query.startAfter(lastDoc);
-
       const snapshot = await query.get();
       if (snapshot.empty) break;
 
-      const lockIds = [...new Set(snapshot.docs
-        .map((doc) => lockIdFor(normalizeEmail(doc.get("ownerEmail"))))
-        .filter(Boolean))];
-      const lockRefs = lockIds.map((id) =>
-        db.collection("tenantLicenseEmailLocks").doc(id),
-      );
-      // Keep each Admin SDK batchGet request comfortably bounded.
-      const lockSnapshots = [];
-      for (let index = 0; index < lockRefs.length; index += 100) {
-        lockSnapshots.push(...await db.getAll(...lockRefs.slice(index, index + 100)));
-      }
-      const lockById = new Map(lockSnapshots.map((doc) => [doc.id, doc]));
+      const emails = snapshot.docs.map((doc) => normalizeEmail(doc.get("ownerEmail"))).filter(Boolean);
+      const canonicalIds = [...new Set(emails.map(lockIdFor))];
+      const legacyIds = [...new Set(emails.flatMap(legacyLockIds))];
+      const canonicalRefs = canonicalIds.map((id) => db.collection("tenantLicenseEmailLocks").doc(id));
+      const legacyRefs = legacyIds.map((id) => db.collection("tenantLicenseEmailLocks").doc(id));
+      const legacyTenantEmailRefs = [...new Set(emails.map((email) =>
+        email.replace(/[^a-z0-9]/g, "_").slice(0, 120),
+      ))].map((id) => db.collection("tenantEmails").doc(id));
+
+      const [canonicalSnapshots, legacySnapshots, legacyTenantEmailSnapshots] = await Promise.all([
+        getAllInChunks(db, canonicalRefs),
+        getAllInChunks(db, legacyRefs),
+        getAllInChunks(db, legacyTenantEmailRefs),
+      ]);
+      const canonicalById = new Map(canonicalSnapshots.map((doc) => [doc.id, doc]));
+      const legacyLockById = new Map(legacySnapshots.map((doc) => [doc.id, doc]));
+      const legacyTenantEmailById = new Map(legacyTenantEmailSnapshots.map((doc) => [doc.id, doc]));
 
       for (const doc of snapshot.docs) {
         const data = doc.data();
         const rawEmail = typeof data.ownerEmail === "string" ? data.ownerEmail : "";
         const normalized = normalizeEmail(rawEmail);
         const expectedLockId = normalized ? lockIdFor(normalized) : "";
-        const lock = expectedLockId ? lockById.get(expectedLockId) : undefined;
+        const canonicalLock = expectedLockId ? canonicalById.get(expectedLockId) : undefined;
+        const legacyIdsForEmail = normalized ? legacyLockIds(normalized) : [];
+        const foundLegacyLocks = legacyIdsForEmail.filter((id) => legacyLockById.get(id)?.exists);
+        const legacyTenantEmailId = normalized ? normalized.replace(/[^a-z0-9]/g, "_").slice(0, 120) : "";
+        const legacyTenantEmail = legacyTenantEmailId ? legacyTenantEmailById.get(legacyTenantEmailId) : undefined;
         const issues = [];
 
         if (!normalized || !validEmail(normalized)) issues.push("missing_or_malformed_owner_email");
@@ -92,25 +106,30 @@ async function main() {
         if (normalized && data.ownerEmailNormalized !== normalized) {
           issues.push(data.ownerEmailNormalized ? "normalized_email_mismatch" : "missing_normalized_email");
         }
-        if (normalized && !lock?.exists) issues.push("missing_email_lock");
-        if (lock?.exists) {
-          const lockData = lock.data();
+        if (normalized && !canonicalLock?.exists) issues.push("missing_canonical_email_lock");
+        if (canonicalLock?.exists) {
+          const lockData = canonicalLock.data();
           if (normalizeEmail(lockData.ownerEmail) !== normalized || lockData.storeId !== doc.id) {
-            issues.push("email_lock_owner_or_store_mismatch");
+            issues.push("canonical_lock_owner_or_store_mismatch");
           }
         }
+        if (foundLegacyLocks.length || legacyTenantEmail?.exists) {
+          issues.push("legacy_email_lock_present_manual_review");
+        }
 
-        const record = {
+        records.push({
           storeId: doc.id,
           ownerEmail: rawEmail,
           normalizedEmail: normalized,
           ownerEmailNormalized: data.ownerEmailNormalized ?? null,
-          expectedLockId: expectedLockId || null,
-          lockExists: Boolean(lock?.exists),
-          lockStoreId: lock?.exists ? lock.get("storeId") ?? null : null,
+          expectedCanonicalLockId: expectedLockId || null,
+          canonicalLockExists: Boolean(canonicalLock?.exists),
+          canonicalLockStoreId: canonicalLock?.exists ? canonicalLock.get("storeId") ?? null : null,
+          legacyLockIdsFound: foundLegacyLocks,
+          legacyTenantEmailLockExists: Boolean(legacyTenantEmail?.exists),
           issues,
-        };
-        records.push(record);
+        });
+
         if (normalized) {
           const group = groups.get(normalized) || [];
           group.push(doc.id);
@@ -127,16 +146,14 @@ async function main() {
     const duplicateEmailGroups = [...groups.entries()]
       .filter(([, storeIds]) => storeIds.length > 1)
       .map(([normalizedEmail, storeIds]) => ({ normalizedEmail, storeIds }));
-
     const issueCounts = {};
     for (const record of records) {
-      for (const issue of record.issues) {
-        issueCounts[issue] = (issueCounts[issue] || 0) + 1;
-      }
+      for (const issue of record.issues) issueCounts[issue] = (issueCounts[issue] || 0) + 1;
     }
 
     const report = {
       generatedAt: new Date().toISOString(),
+      projectId: PROJECT_ID,
       databaseId: DATABASE_ID,
       collection: COLLECTION,
       mode: "READ_ONLY_NO_FIRESTORE_WRITES",
@@ -168,4 +185,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { normalizeEmail, lockIdFor, validEmail };
+module.exports = { normalizeEmail, lockIdFor, legacyLockIds, validEmail };
