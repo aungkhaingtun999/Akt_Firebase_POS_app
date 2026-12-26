@@ -664,6 +664,59 @@ async function readRefundResult(storeId, saleId) {
   };
 }
 
+test('production processRefund() preserves USD cents across sequential partial refunds', async () => {
+  const scenario = await seedScenario('rf_usd_sequential_partial', [
+    { id: 'refund_usd_lot_seed', unitCost: 0.25, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: Date.now() - 1000 },
+  ], { currency: 'USD', retailPrice: 5.25, wholesalePrice: 5, lastCost: 0.25 });
+  const saleResult = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'rf_usd_sequential_sale',
+    currency: 'USD',
+    qty: 2,
+    unitPrice: 5.25,
+    cashReceived: 10.50,
+  }));
+  const saleSnap = await adminDb.doc(`stores/${scenario.storeId}/sales/${saleResult.id}`).get();
+  assert.equal(saleSnap.exists, true);
+  const sale = { id: saleSnap.id, ...saleSnap.data() };
+  assert.equal(sale.total, 10.50);
+
+  const first = await runProcessRefund({
+    ...makeRefundParams(scenario, sale, 'rf_usd_partial_a'),
+    currency: 'USD',
+    refundItems: [{ productId: scenario.product.id, name: scenario.product.name, qty: 1, unitPrice: 5.25, amount: 5.25 }],
+  });
+  assert.equal(first.refundAmount, 5.25);
+  assert.equal(first.newRefundedAmount, 5.25);
+  assert.equal(first.newStatus, 'partial_refund');
+
+  const second = await runProcessRefund({
+    ...makeRefundParams(scenario, sale, 'rf_usd_partial_b'),
+    currency: 'USD',
+    refundItems: [{ productId: scenario.product.id, name: scenario.product.name, qty: 1, unitPrice: 5.25, amount: 5.25 }],
+  });
+  assert.equal(second.refundAmount, 5.25);
+  assert.equal(second.newRefundedAmount, 10.50);
+  assert.equal(second.newStatus, 'refunded');
+
+  await assert.rejects(
+    runProcessRefund({
+      ...makeRefundParams(scenario, sale, 'rf_usd_partial_over'),
+      currency: 'USD',
+      refundItems: [{ productId: scenario.product.id, name: scenario.product.name, qty: 1, unitPrice: 5.25, amount: 5.25 }],
+    }),
+    /remaining|refundable|over|refunded/i,
+  );
+
+  const state = await readRefundResult(scenario.storeId, sale.id);
+  assert.equal(state.refunds, 2);
+  assert.equal(state.sale?.refundedAmount, 10.50);
+  assert.equal(state.sale?.status, 'refunded');
+  assert.equal(state.stock, 2);
+  assert.equal(state.refundLots, 2);
+  assert.equal(state.refundMovements, 2);
+  assert.equal(state.refundAudits, 2);
+});
+
 test('production processRefund() concurrent distinct keys cannot refund and restock the same unit twice', async () => {
   const { scenario, sale } = await prepareRefundSale('rf_concurrent_distinct');
   const results = await Promise.allSettled([
