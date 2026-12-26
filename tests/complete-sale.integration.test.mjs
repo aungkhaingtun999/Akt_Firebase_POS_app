@@ -21,7 +21,7 @@ import { initializeApp as initializeAdminApp } from 'firebase-admin/app';
 import { getFirestore as getAdminFirestore, Timestamp } from 'firebase-admin/firestore';
 
 const firebaseConfig = JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8'));
-const PROJECT_ID = 'gen-lang-client-0297552690';
+const PROJECT_ID = 'demo-akt-refund-isolated';
 const DATABASE_ID = 'ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa';
 const FIRESTORE_HOST = '127.0.0.1';
 const FIRESTORE_PORT = 8080;
