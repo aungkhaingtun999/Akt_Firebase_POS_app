@@ -45,6 +45,12 @@ import {
 } from '../lib/cfdChannel';
 import { summarizeExpiryAlerts } from '../lib/expiry';
 import {
+  calculateDiscountAndTax,
+  formatTaxDisplayLabel,
+  validateDiscountAndTaxInput,
+  type DiscountType,
+} from '../lib/discount-tax';
+import {
   PAYMENT_METHOD_LABELS,
   buildPaymentQrPayload,
   formatMoney,
@@ -136,6 +142,10 @@ interface HeldOrder {
   customerId: string;
   lines: { productId: string; qty: number; manualDiscount: number; overridePrice?: number }[];
   orderDiscount: number;
+  orderDiscountType?: DiscountType;
+  discountReason?: string;
+  taxExempt?: boolean;
+  taxExemptReason?: string;
   heldAt: string;
   pendingApprovalId?: string;
 }
@@ -199,6 +209,10 @@ export function PosView({
     { product: Product; qty: number; manualDiscount: number; overridePrice?: number }[]
   >([]);
   const [orderDiscount, setOrderDiscount] = useState<number>(0);
+  const [orderDiscountType, setOrderDiscountType] = useState<DiscountType>('amount');
+  const [discountReason, setDiscountReason] = useState<string>('');
+  const [taxExempt, setTaxExempt] = useState<boolean>(false);
+  const [taxExemptReason, setTaxExemptReason] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [cashReceivedInput, setCashReceivedInput] = useState<string>('');
   const [paymentRef, setPaymentRef] = useState<string>('');
@@ -366,10 +380,55 @@ export function PosView({
     () => evaluatedCart.reduce((acc, l) => acc + l.netLineTotal, 0),
     [evaluatedCart],
   );
-  const safeDiscount = Math.min(subtotal, Math.max(0, orderDiscount));
-  const taxable = Math.max(0, subtotal - safeDiscount);
-  const taxAmount = Math.round((taxable * Math.max(0, store.taxRate)) / 100);
-  const grandTotal = Math.round(taxable + taxAmount);
+  const dtCalc = useMemo(
+    () =>
+      calculateDiscountAndTax({
+        subtotal,
+        items: evaluatedCart.map((l) => ({
+          unitPrice: l.effectiveUnitPrice,
+          qty: l.qty,
+          discount: l.totalLineDiscount,
+        })),
+        orderDiscountValue: orderDiscount,
+        orderDiscountType,
+        discountReason,
+        taxRate: store.taxRate,
+        taxMode: store.taxMode,
+        taxLabel: store.taxLabel,
+        taxExempt,
+        taxExemptReason,
+      }),
+    [subtotal, evaluatedCart, orderDiscount, orderDiscountType, discountReason, store.taxRate, store.taxMode, store.taxLabel, taxExempt, taxExemptReason],
+  );
+  const dtValidation = useMemo(
+    () =>
+      validateDiscountAndTaxInput({
+        subtotal,
+        items: evaluatedCart.map((l) => ({
+          unitPrice: l.effectiveUnitPrice,
+          qty: l.qty,
+          discount: l.totalLineDiscount,
+        })),
+        orderDiscountValue: orderDiscount,
+        orderDiscountType,
+        discountReason,
+        taxRate: store.taxRate,
+        taxMode: store.taxMode,
+        taxLabel: store.taxLabel,
+        taxExempt,
+        taxExemptReason,
+      }),
+    [subtotal, evaluatedCart, orderDiscount, orderDiscountType, discountReason, store.taxRate, store.taxMode, store.taxLabel, taxExempt, taxExemptReason],
+  );
+  const safeDiscount = dtCalc.orderDiscountAmount;
+  const taxAmount = dtCalc.taxAmount;
+  const grandTotal = dtCalc.total;
+  const taxDisplayLabel = formatTaxDisplayLabel({
+    taxLabel: dtCalc.taxLabel,
+    taxRate: dtCalc.effectiveTaxRate,
+    taxMode: dtCalc.taxMode,
+    taxExempt: dtCalc.taxExempt,
+  });
 
   const parsedSplitParts: SplitPaymentPart[] = useMemo(
     () =>
@@ -677,12 +736,20 @@ export function PosView({
         ...(typeof l.overridePrice === 'number' ? { overridePrice: l.overridePrice } : {}),
       })),
       orderDiscount,
+      orderDiscountType,
+      discountReason,
+      taxExempt,
+      taxExemptReason,
       heldAt: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
       ...(pendingApprovalId ? { pendingApprovalId } : {}),
     };
     setHeldOrders((prev) => [held, ...prev]);
     setCart([]);
     setOrderDiscount(0);
+    setOrderDiscountType('amount');
+    setDiscountReason('');
+    setTaxExempt(false);
+    setTaxExemptReason('');
     resetToRetailMode();
   };
 
@@ -708,6 +775,10 @@ export function PosView({
     setPricingTier(held.pricingTier);
     setSelectedCustomerId(held.customerId);
     setOrderDiscount(held.orderDiscount);
+    setOrderDiscountType(held.orderDiscountType || 'amount');
+    setDiscountReason(held.discountReason || '');
+    setTaxExempt(Boolean(held.taxExempt));
+    setTaxExemptReason(held.taxExemptReason || '');
     const cust = customers.find((c) => c.id === held.customerId);
     setManualModeOverride(
       (held.pricingTier === 'wholesale' && cust?.tier !== 'wholesale') ||
@@ -739,7 +810,13 @@ export function PosView({
           discount: line.discount,
         })),
         orderDiscount: safeDiscount,
-        taxRate: store.taxRate,
+        orderDiscountType,
+        orderDiscountValue: dtCalc.discountValue,
+        discountReason: dtCalc.discountReason,
+        taxRate: dtCalc.effectiveTaxRate,
+        taxMode: dtCalc.taxMode,
+        taxExempt: dtCalc.taxExempt,
+        taxExemptReason: dtCalc.taxExemptReason,
         paymentMethod,
         splitPayments: paymentMethod === 'split' ? parsedSplitParts : null,
         paymentRef: paymentMethod === 'split' ? null : paymentRef.trim(),
@@ -867,12 +944,21 @@ export function PosView({
           storeId: store.id,
           warehouse: activeWarehouse,
           customer: activeCustomer,
+          cashierName: maker?.name,
+          cashierEmail: maker?.email,
           pricingTier,
           cart: checkoutLines,
           fifoLots,
           stockMethod,
           orderDiscount: safeDiscount,
+          orderDiscountType,
+          orderDiscountValue: orderDiscount,
+          discountReason: discountReason.trim() || undefined,
           taxRate: store.taxRate,
+          taxMode: store.taxMode,
+          taxLabel: store.taxLabel,
+          taxExempt,
+          taxExemptReason: taxExempt ? taxExemptReason.trim() : undefined,
           paymentMethod,
           splitPayments: paymentMethod === 'split' ? parsedSplitParts : undefined,
           paymentRef: paymentMethod === 'split' ? undefined : paymentRef.trim() || undefined,
@@ -971,6 +1057,10 @@ export function PosView({
       checkoutIdempotencyRef.current = null;
       setCart([]);
       setOrderDiscount(0);
+      setOrderDiscountType('amount');
+      setDiscountReason('');
+      setTaxExempt(false);
+      setTaxExemptReason('');
       setCashReceivedInput('');
       setPaymentRef('');
       setShowQrPreview(false);
@@ -1004,6 +1094,10 @@ export function PosView({
     setError(null);
     setNotice(null);
     if (evaluatedCart.length === 0) return;
+    if (!dtValidation.valid) {
+      setError(dtValidation.errors[0]);
+      return;
+    }
     if (!activeWarehouse) {
       setError('Please configure at least one warehouse in Settings.');
       return;
@@ -2039,22 +2133,33 @@ export function PosView({
               <span>{t(lang, 'pos.subtotal')}</span>
               <span className="font-mono">{formatMoney(subtotal, store.currency)}</span>
             </div>
-            <div className="flex items-center justify-between text-slate-600">
-              <span>{t(lang, 'pos.discount')}</span>
-              <input
-                type="number"
-                min={0}
-                value={orderDiscount || ''}
-                onChange={(e) => setOrderDiscount(Math.max(0, Number(e.target.value) || 0))}
-                placeholder="0"
-                className="w-24 px-2 py-1 text-right font-mono text-xs bg-white border border-slate-200 rounded"
-              />
+            {dtCalc.lineDiscountTotal > 0 && (
+              <div className="flex justify-between text-emerald-700 font-medium">
+                <span>Item / Rule Discounts</span>
+                <span className="font-mono">-{formatMoney(dtCalc.lineDiscountTotal, store.currency)}</span>
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-slate-600">
+                <span>{t(lang, 'pos.discount')}</span>
+                <div className="flex items-center gap-1">
+                  <div className="inline-flex rounded border border-slate-200 bg-white overflow-hidden">
+                    <button type="button" onClick={() => setOrderDiscountType('amount')} className={`px-1.5 py-1 text-[10px] font-medium ${orderDiscountType === 'amount' ? 'bg-teal-700 text-white' : 'text-slate-600 hover:bg-slate-50'}`}>{store.currency}</button>
+                    <button type="button" onClick={() => setOrderDiscountType('percent')} className={`px-1.5 py-1 text-[10px] font-medium ${orderDiscountType === 'percent' ? 'bg-teal-700 text-white' : 'text-slate-600 hover:bg-slate-50'}`}>%</button>
+                  </div>
+                  <input type="number" min={0} max={orderDiscountType === 'percent' ? 100 : undefined} step={orderDiscountType === 'percent' ? '0.5' : '1'} value={orderDiscount || ''} onChange={(e) => { const v = Math.max(0, Number(e.target.value) || 0); setOrderDiscount(orderDiscountType === 'percent' ? Math.min(100, v) : v); }} placeholder="0" className="w-20 px-2 py-1 text-right font-mono text-xs bg-white border border-slate-200 rounded" />
+                </div>
+              </div>
+              {safeDiscount > 0 && <div className="flex items-center gap-2"><input type="text" maxLength={160} value={discountReason} onChange={(e) => setDiscountReason(e.target.value)} placeholder="Discount reason (audit trail)" className="flex-1 px-2 py-1 text-[11px] bg-white border border-slate-200 rounded" /><span className="font-mono text-[11px] text-emerald-700 shrink-0">-{formatMoney(safeDiscount, store.currency)}</span></div>}
             </div>
-            <div className="flex justify-between text-slate-600">
-              <span>
-                {t(lang, 'pos.tax')} ({store.taxRate}%)
-              </span>
-              <span className="font-mono">{formatMoney(taxAmount, store.currency)}</span>
+            <div className="space-y-1.5">
+              {(dtCalc.taxAmount > 0 || dtCalc.taxExempt) && <div className="flex justify-between text-[11px] text-slate-500"><span>Taxable Amount</span><span className="font-mono">{formatMoney(dtCalc.taxableAmount, store.currency)}</span></div>}
+              <div className="flex items-center justify-between text-slate-600">
+                <span className="flex items-center gap-1.5"><span>{taxDisplayLabel}</span><label className="inline-flex items-center gap-1 text-[10px] text-slate-500 cursor-pointer"><input type="checkbox" checked={taxExempt} onChange={(e) => setTaxExempt(e.target.checked)} className="rounded border-slate-300 text-teal-700" />Exempt</label></span>
+                <span className="font-mono">{formatMoney(taxAmount, store.currency)}</span>
+              </div>
+              {taxExempt && <input type="text" maxLength={160} value={taxExemptReason} onChange={(e) => setTaxExemptReason(e.target.value)} placeholder="Required: tax-exemption reason" className={`w-full px-2 py-1 text-[11px] bg-amber-50/70 border rounded ${taxExemptReason.trim() ? 'border-amber-300' : 'border-red-300'}`} />}
+              {!dtValidation.valid && evaluatedCart.length > 0 && <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded px-2 py-1">{dtValidation.errors[0]}</div>}
             </div>
             <div className="flex justify-between text-base font-semibold text-slate-900 pt-2 border-t border-slate-200">
               <span>{t(lang, 'pos.total')}</span>
