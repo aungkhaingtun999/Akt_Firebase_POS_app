@@ -142,6 +142,10 @@ test('offline queue scopes enqueue, statistics and replay to the active tenant',
     storeId: 'offline_queue_other_store',
   });
 
+  const replayed = [];
+  queue.registerHandler('test_sale', async (op) => {
+    replayed.push(op.storeId);
+  });
   queue.setActiveStore('offline_queue_test_store');
   assert.throws(
     () => queue.enqueue({ ...operation('cross-tenant-enqueue'), storeId: 'offline_queue_other_store' }),
@@ -150,10 +154,6 @@ test('offline queue scopes enqueue, statistics and replay to the active tenant',
   assert.equal(queue.getStoreStats('offline_queue_test_store').total, 1);
   assert.equal(queue.getStoreStats('offline_queue_other_store').total, 1);
 
-  const replayed = [];
-  queue.registerHandler('test_sale', async (op) => {
-    replayed.push(op.storeId);
-  });
   const firstFlush = await queue.flush();
   assert.equal(firstFlush.replayed, 1);
   assert.deepEqual(replayed, ['offline_queue_test_store']);
