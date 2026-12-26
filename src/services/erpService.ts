@@ -3062,7 +3062,8 @@ export async function reconcileProductStock(params: {
   // Fetch the full server snapshot first. The browser Firestore Transaction API reads
   // document references (not queries), so pin every known lot/movement document in tx.
   const preAudit = await fetchProductFullStockAudit(storeId, product.id);
-  if (!preAudit.fromServer || !preAudit.product) {
+  const preAuditProduct = preAudit.product;
+  if (!preAudit.fromServer || !preAuditProduct) {
     throw new Error('Cannot reconcile from stale inventory data. Refresh the stock audit and retry online.');
   }
   const lotIds = preAudit.fifoLots.map((lot) => lot.id).filter(Boolean);
@@ -3088,9 +3089,9 @@ export async function reconcileProductStock(params: {
       // A refund/restock bumps product.version in its own atomic transaction.
       // If anything changed after the server snapshot, abort reconciliation instead
       // of using stale lot/ledger data or interfering with the refund.
-      const expectedVersion = Number(preAudit.product.version) || 0;
+      const expectedVersion = Number(preAuditProduct.version) || 0;
       const actualVersion = Number(pData.version) || 0;
-      const expectedStock = Math.max(0, Number(preAudit.product.stock) || 0);
+      const expectedStock = Math.max(0, Number(preAuditProduct.stock) || 0);
       if (actualVersion !== expectedVersion || beforeProduct !== expectedStock) {
         throw new Error('Inventory changed while reconciliation was preparing. Refresh the stock audit and retry; the refund was not modified.');
       }
