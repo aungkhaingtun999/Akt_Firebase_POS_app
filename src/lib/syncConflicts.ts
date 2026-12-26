@@ -103,14 +103,23 @@ class LocalSyncConflictsStore {
     const trimmed = [...items]
       .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
       .slice(0, MAX_CONFLICTS);
-    this.memory.set(storeId, trimmed);
-    try {
-      if (typeof localStorage !== 'undefined') {
+
+    // In the browser, a sync conflict must be durable before callers may
+    // acknowledge the failed sale and allow its queue item to be removed.
+    // Keep the in-memory snapshot unchanged when persistence fails so the
+    // caller can retry without displaying a conflict that would vanish on restart.
+    if (typeof localStorage !== 'undefined') {
+      try {
         localStorage.setItem(this.storageKey(storeId), JSON.stringify(trimmed));
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : 'Storage write failed';
+        throw new Error(
+          `Sync conflict could not be saved safely: ${detail}. Free device storage before retrying sync.`,
+        );
       }
-    } catch {
-      // ignore storage quota errors
     }
+
+    this.memory.set(storeId, trimmed);
     this.emit();
   }
 
