@@ -34,6 +34,7 @@ let adminDb;
 let auth;
 let db;
 let runCompleteSale;
+let runProcessRefund;
 
 before(async () => {
   // Node 24 exposes navigator but does not provide browser connectivity state.
@@ -70,6 +71,7 @@ before(async () => {
   assert.equal(syncManager.isEffectivelyOnline(), true, 'Integration tests must execute the online Firestore transaction path, not the offline queue.');
   const service = await import('../src/services/erpService.ts');
   runCompleteSale = service.completeSale;
+  runProcessRefund = service.processRefund;
 
   const credential = await createUserWithEmailAndPassword(auth, OWNER_EMAIL, OWNER_PASSWORD);
   // Exercise the Auth Emulator's real email-verification flow instead of trying to
@@ -189,13 +191,14 @@ function checkoutParams(scenario, options) {
 
 async function readState(storeId) {
   const root = `stores/${storeId}`;
-  const [productSnap, customerSnap, lotSnaps, sales, movements, audits] = await Promise.all([
+  const [productSnap, customerSnap, lotSnaps, sales, movements, audits, refunds] = await Promise.all([
     adminDb.doc(`${root}/products/tea_001`).get(),
     adminDb.doc(`${root}/customers/customer_001`).get(),
     adminDb.collection(`${root}/fifoLots`).get(),
     adminDb.collection(`${root}/sales`).get(),
     adminDb.collection(`${root}/inventoryMovements`).get(),
     adminDb.collection(`${root}/auditLogs`).get(),
+    adminDb.collection(`${root}/refunds`).get(),
   ]);
   return {
     product: productSnap.data(), customer: customerSnap.data(),
@@ -203,6 +206,7 @@ async function readState(storeId) {
     sales: sales.docs.map((snapshot) => ({ id: snapshot.id, ...snapshot.data() })),
     movements: movements.docs.map((snapshot) => snapshot.data()),
     audits: audits.docs.map((snapshot) => snapshot.data()),
+    refunds: refunds.docs.map((snapshot) => ({ id: snapshot.id, ...snapshot.data() })),
   };
 }
 
@@ -468,4 +472,162 @@ test('production completeSale() uses FEFO expiry ordering for the actual transac
   assert.equal(state.sales.length, 1);
   assert.equal(state.movements.length, 1);
   assert.equal(state.audits.length, 1);
+});
+
+
+test('processRefund() is atomic and idempotent: duplicate full refund cannot restock twice', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('rf_full_duplicate', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'rf_full_duplicate_sale',
+    qty: 2,
+  }));
+  const params = {
+    storeId: scenario.storeId,
+    sale,
+    products: [scenario.product],
+    refundItems: [{
+      productId: scenario.product.id,
+      name: scenario.product.name,
+      qty: 2,
+      unitPrice: 100,
+      amount: 200,
+    }],
+    restock: true,
+    reason: 'Emulator full refund duplicate test',
+    idempotencyKey: 'rf_full_duplicate_key',
+  };
+
+  const first = await runProcessRefund(params);
+  const second = await runProcessRefund(params);
+  assert.equal(first.alreadyProcessed, false);
+  assert.equal(second.alreadyProcessed, true);
+  assert.equal(first.refundId, second.refundId);
+
+  await assert.rejects(
+    runProcessRefund({ ...params, idempotencyKey: 'rf_full_duplicate_new_key' }),
+    /already been refunded|fully refunded|no remaining refundable/i,
+  );
+
+  const state = await readState(scenario.storeId);
+  assert.equal(state.sales.length, 1);
+  assert.equal(state.sales[0].status, 'refunded');
+  assert.equal(state.sales[0].refundedAmount, 200);
+  assert.equal(state.product.stock, 2);
+  assert.equal(state.refunds.length, 1);
+  assert.equal(state.movements.length, 2);
+  assert.equal(state.movements.reduce((sum, movement) => sum + movement.qtyChange, 0), 0);
+  assert.equal(state.audits.filter((entry) => entry.action === 'REFUND').length, 1);
+});
+
+test('processRefund() supports partial then remaining full refund and blocks over-refund', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('rf_partial_then_full', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'rf_partial_then_full_sale',
+    qty: 2,
+  }));
+  const base = {
+    storeId: scenario.storeId,
+    sale,
+    products: [scenario.product],
+    restock: true,
+    reason: 'Emulator partial refund test',
+  };
+  const partial = await runProcessRefund({
+    ...base,
+    idempotencyKey: 'rf_partial_key',
+    refundItems: [{
+      productId: scenario.product.id,
+      name: scenario.product.name,
+      qty: 1,
+      unitPrice: 100,
+      amount: 100,
+    }],
+  });
+  assert.equal(partial.newStatus, 'partial_refund');
+  assert.equal(partial.newRefundedAmount, 100);
+
+  const final = await runProcessRefund({
+    ...base,
+    idempotencyKey: 'rf_remaining_key',
+    refundItems: [{
+      productId: scenario.product.id,
+      name: scenario.product.name,
+      qty: 1,
+      unitPrice: 100,
+      amount: 100,
+    }],
+  });
+  assert.equal(final.newStatus, 'refunded');
+  assert.equal(final.newRefundedAmount, 200);
+
+  await assert.rejects(
+    runProcessRefund({
+      ...base,
+      idempotencyKey: 'rf_over_refund_key',
+      refundItems: [{
+        productId: scenario.product.id,
+        name: scenario.product.name,
+        qty: 1,
+        unitPrice: 100,
+        amount: 100,
+      }],
+    }),
+    /already been refunded|fully refunded|no remaining refundable/i,
+  );
+
+  const state = await readState(scenario.storeId);
+  assert.equal(state.sales[0].status, 'refunded');
+  assert.equal(state.sales[0].refundedAmount, 200);
+  assert.equal(state.product.stock, 2);
+  assert.equal(state.refunds.length, 2);
+  assert.equal(state.movements.length, 3);
+  assert.equal(state.movements.reduce((sum, movement) => sum + movement.qtyChange, 0), 0);
+  assert.equal(state.audits.filter((entry) => entry.action === 'REFUND').length, 2);
+});
+
+test('processRefund() concurrent duplicate requests commit only one refund and one restock', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('rf_concurrent_duplicate', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 1, qtyRemaining: 1, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'rf_concurrent_duplicate_sale',
+    qty: 1,
+  }));
+  const refundItems = [{
+    productId: scenario.product.id,
+    name: scenario.product.name,
+    qty: 1,
+    unitPrice: 100,
+    amount: 100,
+  }];
+  const outcomes = await Promise.allSettled([
+    runProcessRefund({
+      storeId: scenario.storeId, sale, products: [scenario.product],
+      refundItems, restock: true, reason: 'Concurrent refund A',
+      idempotencyKey: 'rf_concurrent_a',
+    }),
+    runProcessRefund({
+      storeId: scenario.storeId, sale, products: [scenario.product],
+      refundItems, restock: true, reason: 'Concurrent refund B',
+      idempotencyKey: 'rf_concurrent_b',
+    }),
+  ]);
+  assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1, JSON.stringify(outcomes));
+  assert.equal(outcomes.filter((outcome) => outcome.status === 'rejected').length, 1, JSON.stringify(outcomes));
+
+  const state = await readState(scenario.storeId);
+  assert.equal(state.sales[0].status, 'refunded');
+  assert.equal(state.sales[0].refundedAmount, 100);
+  assert.equal(state.product.stock, 1);
+  assert.equal(state.refunds.length, 1);
+  assert.equal(state.movements.length, 2);
+  assert.equal(state.movements.reduce((sum, movement) => sum + movement.qtyChange, 0), 0);
+  assert.equal(state.audits.filter((entry) => entry.action === 'REFUND').length, 1);
 });

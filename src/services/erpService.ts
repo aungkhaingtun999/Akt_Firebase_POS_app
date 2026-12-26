@@ -41,6 +41,11 @@ import { isPlatformAdminEmail } from '../lib/saas';
 import { generateDocCode, todayIsoDate } from '../lib/format';
 import { isValidIsoDateString, normalizeDateInput, sortLotsByMethod } from '../lib/expiry';
 import { buildSaleArtifactsFromLotMap } from '../lib/stock-allocation';
+import {
+  computeSaleRefundState,
+  resolveRefundDocId,
+  validateRefundSubmission,
+} from '../lib/refund';
 import type {
   Category,
   Customer,
@@ -51,6 +56,7 @@ import type {
   Product,
   PurchaseItem,
   PurchasePaymentStatus,
+  Refund,
   RefundItem,
   Sale,
   SaleItem,
@@ -3053,54 +3059,50 @@ export async function reconcileProductStock(params: {
   const recAuditRef = doc(subCol(storeId, 'auditLogs'), recAuditId);
   const productRef = doc(subCol(storeId, 'products'), product.id);
 
-  // Load authoritative live lot IDs and movement ledger before opening the transaction
+  // Fetch the full server snapshot first. The browser Firestore Transaction API reads
+  // document references (not queries), so pin every known lot/movement document in tx.
   const preAudit = await fetchProductFullStockAudit(storeId, product.id);
-  const lotIds = Array.from(
-    new Set([
-      ...fifoLots
-        .filter((l) => l.ownerId === storeId && l.productId === product.id && l.id)
-        .map((l) => l.id),
-      ...preAudit.fifoLots.map((l) => l.id),
-    ]),
-  );
-  const liveLedgerNet =
-    Math.round(
-      preAudit.movements.reduce((sum, m) => sum + (Number(m.qtyChange) || 0), 0) * 1000000,
-    ) / 1000000;
+  const preAuditProduct = preAudit.product;
+  if (!preAudit.fromServer || !preAuditProduct) {
+    throw new Error('Cannot reconcile from stale inventory data. Refresh the stock audit and retry online.');
+  }
+  const lotIds = preAudit.fifoLots.map((lot) => lot.id).filter(Boolean);
+  const movementIds = preAudit.movements.map((movement) => movement.id).filter(Boolean);
 
   let txResult: ReconcileProductStockResult;
   try {
     txResult = await runTransaction(db, async (tx) => {
-      // 1. Idempotency check: prevent duplicate reconciliation on double-click/retry
+      // Read the idempotency marker and all stock sources from the same transaction snapshot.
       const existingAudit = await tx.get(recAuditRef);
-      if (existingAudit.exists()) {
-        return {
-          changed: false,
-          duplicate: true,
-          refNo: recRefNo,
-          beforeProduct: Number(product.stock) || 0,
-          beforeLots: 0,
-          beforeLedger: liveLedgerNet,
-          afterProduct: Number(product.stock) || 0,
-          afterLots: 0,
-          afterLedger: liveLedgerNet,
-          verifiedProduct: Number(product.stock) || 0,
-          verifiedLots: 0,
-          verifiedLedger: liveLedgerNet,
-          allThreeMatched: false,
-        };
-      }
-
-      // 2. Read live product + every FIFO lot inside transaction
       const pSnap = await tx.get(productRef);
       if (!pSnap.exists()) {
         throw new Error(`Product ${product.name} no longer exists.`);
       }
       const pData = pSnap.data();
       const beforeProduct = Math.max(0, Number(pData.stock) || 0);
-      const lotSnaps = await Promise.all(
-        lotIds.map((id) => tx.get(doc(subCol(storeId, 'fifoLots'), id))),
-      );
+
+      const [lotSnaps, movementSnaps] = await Promise.all([
+        Promise.all(lotIds.map((id) => tx.get(doc(subCol(storeId, 'fifoLots'), id)))),
+        Promise.all(movementIds.map((id) => tx.get(doc(subCol(storeId, 'inventoryMovements'), id)))),
+      ]);
+
+      // A refund/restock bumps product.version in its own atomic transaction.
+      // If anything changed after the server snapshot, abort reconciliation instead
+      // of using stale lot/ledger data or interfering with the refund.
+      const expectedVersion = Number(preAuditProduct.version) || 0;
+      const actualVersion = Number(pData.version) || 0;
+      const expectedStock = Math.max(0, Number(preAuditProduct.stock) || 0);
+      if (actualVersion !== expectedVersion || beforeProduct !== expectedStock) {
+        throw new Error('Inventory changed while reconciliation was preparing. Refresh the stock audit and retry; the refund was not modified.');
+      }
+
+      const liveLedgerNet =
+        Math.round(
+          movementSnaps.reduce(
+            (sum, movement) => sum + (movement.exists() ? Number(movement.data().qtyChange) || 0 : 0),
+            0,
+          ) * 1000000,
+        ) / 1000000;
 
       const liveLots: Array<{
         id: string;
@@ -3110,7 +3112,6 @@ export async function reconcileProductStock(params: {
       }> = [];
       let beforeLots = 0;
       for (const ls of lotSnaps) {
-        if (!ls.exists()) continue;
         const ld = ls.data() as unknown as FifoLot & { version?: unknown };
         const rem = Math.max(0, Number(ld.qtyRemaining) || 0);
         const init = Math.max(rem, Number(ld.qtyInitial) || 0);
@@ -3123,6 +3124,26 @@ export async function reconcileProductStock(params: {
             qtyInitial: init,
           });
         }
+      }
+
+      if (existingAudit.exists()) {
+        return {
+          changed: false,
+          duplicate: true,
+          refNo: recRefNo,
+          beforeProduct,
+          beforeLots,
+          beforeLedger: liveLedgerNet,
+          afterProduct: beforeProduct,
+          afterLots: beforeLots,
+          afterLedger: liveLedgerNet,
+          verifiedProduct: beforeProduct,
+          verifiedLots: beforeLots,
+          verifiedLedger: liveLedgerNet,
+          allThreeMatched:
+            Math.abs(beforeProduct - beforeLots) <= 0.000001 &&
+            Math.abs(beforeProduct - liveLedgerNet) <= 0.000001,
+        };
       }
 
       // 3. Determine authoritative target stock
@@ -3164,6 +3185,13 @@ export async function reconcileProductStock(params: {
       if (Math.abs(deltaProduct) >= 0.000001) {
         tx.update(productRef, {
           stock: resolvedTarget,
+          version: nextDocVersion(pData.version),
+          updatedAt: serverTimestamp(),
+        });
+      } else if (Math.abs(deltaLots) >= 0.000001 || Math.abs(deltaLedger) >= 0.000001) {
+        // Serialize reconciliation-only lot/ledger repairs against refunds that also
+        // update the product version, even when product.stock itself is already correct.
+        tx.update(productRef, {
           version: nextDocVersion(pData.version),
           updatedAt: serverTimestamp(),
         });
@@ -3289,7 +3317,25 @@ export async function reconcileProductStock(params: {
   };
 }
 
-// Refund Processing
+function withRefundTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s. Please check connection and retry.`));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+// Refund Processing (strictly transactional, idempotent, double-refund safe)
 export async function processRefund(params: {
   storeId: string;
   sale: Sale;
@@ -3297,116 +3343,133 @@ export async function processRefund(params: {
   refundItems: RefundItem[];
   restock: boolean;
   reason: string;
-}) {
+  idempotencyKey?: string;
+}): Promise<{
+  refundId: string;
+  alreadyProcessed: boolean;
+  refundAmount: number;
+  newRefundedAmount: number;
+  newStatus: 'partial_refund' | 'refunded';
+}> {
   const { storeId, sale, products, refundItems, restock, reason } = params;
-  const totalRefund = Math.round(refundItems.reduce((acc, i) => acc + i.amount, 0));
-  if (totalRefund <= 0) return;
   assertTenantScope(storeId);
-
-  const saleRef = doc(subCol(storeId, 'sales'), sale.id);
-  const qtyByProduct = new Map<string, number>();
-  if (restock) {
-    for (const ri of refundItems) {
-      qtyByProduct.set(ri.productId, (qtyByProduct.get(ri.productId) ?? 0) + Math.max(0, Math.floor(ri.qty)));
-    }
+  if (sale.ownerId && sale.ownerId !== storeId) {
+    throw new Error('Cross-tenant refund blocked.');
+  }
+  if (!Array.isArray(refundItems) || refundItems.length === 0) {
+    throw new Error('Select at least one item to refund.');
+  }
+  if (!syncManager.isEffectivelyOnline()) {
+    throw new Error(
+      'Internet connection is required to process a refund safely and prevent duplicate refunds.',
+    );
   }
 
-  const writeRefundDocs = (
-    writer: { set: (ref: ReturnType<typeof doc>, data: Record<string, unknown>) => unknown },
-  ) => {
-    writer.set(doc(subCol(storeId, 'refunds')), {
-      ownerId: storeId,
-      saleId: sale.id,
-      invoiceNo: sale.invoiceNo,
-      items: refundItems,
-      refundAmount: totalRefund,
-      restock,
-      reason: reason.trim().slice(0, 240) || 'Customer return',
-      createdAt: serverTimestamp(),
-    });
+  const { idempotencyKey, refundDocId } = resolveRefundDocId(params.idempotencyKey);
+  const saleRef = doc(subCol(storeId, 'sales'), sale.id);
+  const refundRef = doc(subCol(storeId, 'refunds'), refundDocId);
 
-    if (restock) {
-      for (const ri of refundItems) {
-        const prod = products.find((p) => p.id === ri.productId);
-        const origLine = sale.items.find((l) => l.productId === ri.productId);
-        const unitCost = origLine?.unitCogs ?? prod?.lastCost ?? 0;
-        writer.set(doc(subCol(storeId, 'fifoLots')), {
-          ownerId: storeId,
-          productId: ri.productId,
-          warehouseId: sale.warehouseId,
-          sourceType: 'refund',
-          sourceRef: sale.invoiceNo,
-          unitCost,
-          qtyInitial: ri.qty,
-          qtyRemaining: ri.qty,
-          receivedAtMs: Date.now(),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        writer.set(doc(subCol(storeId, 'inventoryMovements')), {
-          ownerId: storeId,
-          productId: ri.productId,
-          productName: ri.name.slice(0, 140),
-          warehouseId: sale.warehouseId,
-          type: 'refund',
-          qtyChange: ri.qty,
-          unitCost,
-          refNo: sale.invoiceNo,
-          note: `Refund restock: ${reason.trim().slice(0, 120)}`,
-          ...makeMovementMeta({
-            idempotencyKey: `REF:${sale.id}:${ri.productId}`,
-          }),
-          createdAt: serverTimestamp(),
-        });
-      }
-    }
-
-    writer.set(
-      doc(subCol(storeId, 'auditLogs')),
-      makeAuditPayload(
-        storeId,
-        'REFUND',
-        'sale',
-        `Refunded ${totalRefund} on ${sale.invoiceNo} (restock: ${restock ? 'yes' : 'no'})`,
-        sale.invoiceNo,
-      ),
-    );
+  const loadPriorRefundsFromServer = async (): Promise<Refund[]> => {
+    const q = query(subCol(storeId, 'refunds'), where('saleId', '==', sale.id));
+    // Never fall back to an offline cache for financial authorization.
+    // A stale refund list could permit an over-refund even while the sale document looks current.
+    const snap = await withRefundTimeout(getDocsFromServer(q), 10000, 'Loading prior refunds');
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<Refund, 'id'>) }))
+      .filter((r) => r.ownerId === storeId && r.saleId === sale.id);
   };
 
   try {
-    if (syncManager.isEffectivelyOnline()) {
-      await syncManager.awaitNetworkReady();
-      await retryWithBackoff(
-        () =>
+    await withRefundTimeout(syncManager.awaitNetworkReady(), 6000, 'Network sync check');
+
+    const { value } = await retryWithBackoff(
+      async () => {
+        // Query prior refunds OUTSIDE runTransaction so we never mix external queries with tx.get()
+        const [preSaleSnap, priorRefunds] = await Promise.all([
+          withRefundTimeout(getDoc(saleRef), 8000, 'Loading sale').catch(() => null),
+          loadPriorRefundsFromServer(),
+        ]);
+        const expectedRefundedAmount = preSaleSnap?.exists()
+          ? Math.max(0, Number(preSaleSnap.data().refundedAmount) || 0)
+          : Math.max(0, Number(sale.refundedAmount) || 0);
+
+        return withRefundTimeout(
           runTransaction(db, async (tx) => {
-            const productEntries = Array.from(qtyByProduct.entries());
-            const productRefs = productEntries.map(([pid]) => doc(subCol(storeId, 'products'), pid));
-            const [saleSnap, productSnaps] = await Promise.all([
+            // 1. Idempotency check FIRST so retries never create duplicate refunds or double-restock
+            const [existingRefundSnap, saleSnap] = await Promise.all([
+              tx.get(refundRef),
               tx.get(saleRef),
-              Promise.all(productRefs.map((r) => tx.get(r))),
             ]);
+
+            if (existingRefundSnap.exists()) {
+              const existingData = existingRefundSnap.data();
+              if (existingData.ownerId !== storeId) {
+                throw new Error('Cross-tenant refund conflict blocked.');
+              }
+              const liveData = saleSnap.exists() ? saleSnap.data() : {};
+              const liveTotal = Math.max(0, Number(liveData.total) || sale.total);
+              const liveRefunded = Math.max(
+                0,
+                Number(liveData.refundedAmount) || Number(existingData.refundAmount) || 0,
+              );
+              return {
+                refundId: refundDocId,
+                alreadyProcessed: true,
+                refundAmount: Math.max(0, Number(existingData.refundAmount) || 0),
+                newRefundedAmount: liveRefunded,
+                newStatus: (liveRefunded >= liveTotal ? 'refunded' : 'partial_refund') as
+                  | 'partial_refund'
+                  | 'refunded',
+              };
+            }
+
             if (!saleSnap.exists()) {
               throw new Error(`Sale ${sale.invoiceNo} no longer exists.`);
             }
-            const liveSale = saleSnap.data();
-            if (liveSale.status === 'refunded' || liveSale.status === 'voided') {
-              throw new Error(`Sale ${sale.invoiceNo} has already been ${String(liveSale.status)}.`);
+            const liveSaleRaw = saleSnap.data() as Omit<Sale, 'id'>;
+            if (liveSaleRaw.ownerId !== storeId) {
+              throw new Error('Cross-tenant refund blocked.');
             }
-            const liveTotal = Math.max(0, Number(liveSale.total) || sale.total);
-            const liveRefunded = Math.max(0, Number(liveSale.refundedAmount) || 0);
-            const newRefunded = Math.min(liveTotal, liveRefunded + totalRefund);
-            const newStatus = newRefunded >= liveTotal ? 'refunded' : 'partial_refund';
 
+            const liveRefundedNow = Math.max(0, Number(liveSaleRaw.refundedAmount) || 0);
+            if (liveRefundedNow !== expectedRefundedAmount) {
+              // Another refund committed between pre-read and tx; force retry with fresh priorRefunds
+              const conflictErr = new Error('Concurrent refund detected — retrying with latest server state.');
+              (conflictErr as Error & { code?: string }).code = 'aborted';
+              throw conflictErr;
+            }
+
+            const liveSale: Sale = {
+              ...liveSaleRaw,
+              id: sale.id,
+            };
+
+            // 2. Validate against BOTH live sale doc AND all committed prior refund docs
+            const refundState = computeSaleRefundState(liveSale, priorRefunds);
+            const plan = validateRefundSubmission(refundState, refundItems);
+
+            // 3. Pre-read all affected product docs before issuing writes (Firestore tx requirement)
+            const productEntries = restock ? Array.from(plan.qtyByProduct.entries()) : [];
+            const productRefs = productEntries.map(([pid]) => doc(subCol(storeId, 'products'), pid));
+            const productSnaps = await Promise.all(productRefs.map((r) => tx.get(r)));
+
+            // 4. Commit sale update + restock + immutable refund + FIFO lot + movement + audit atomically
             tx.update(saleRef, {
-              refundedAmount: newRefunded,
-              status: newStatus,
+              refundedAmount: plan.newRefundedAmount,
+              status: plan.newStatus,
               updatedAt: serverTimestamp(),
             });
 
             for (let i = 0; i < productEntries.length; i += 1) {
               const pSnap = productSnaps[i];
-              if (!pSnap.exists()) continue;
+              const productId = productEntries[i][0];
+              if (!pSnap.exists()) {
+                throw new Error(`Cannot restock refund item: product ${productId} no longer exists.`);
+              }
               const pData = pSnap.data();
+              if (pData.ownerId !== storeId) {
+                throw new Error(`Cannot restock refund item: product ${productId} is outside this store.`);
+              }
               const addQty = productEntries[i][1];
               if (addQty <= 0) continue;
               tx.update(productRefs[i], {
@@ -3416,35 +3479,90 @@ export async function processRefund(params: {
               });
             }
 
-            writeRefundDocs({
-              set: (ref, data) => tx.set(ref, data),
+            tx.set(refundRef, {
+              ownerId: storeId,
+              saleId: sale.id,
+              invoiceNo: liveSale.invoiceNo,
+              items: plan.items,
+              refundAmount: plan.totalRefund,
+              restock,
+              reason: reason.trim().slice(0, 240) || 'Customer return',
+              createdAt: serverTimestamp(),
             });
+
+            if (restock) {
+              for (const ri of plan.items) {
+                const prod = products.find((p) => p.id === ri.productId);
+                const lineMeta = refundState.lineMap.get(ri.productId);
+                const unitCost = Math.max(0, lineMeta?.unitCogs ?? prod?.lastCost ?? 0);
+                const lotDocId = toSafeDocId(`${idempotencyKey}_${ri.productId}`, 'lot');
+                const movDocId = toSafeDocId(`${idempotencyKey}_${ri.productId}`, 'mov');
+
+                tx.set(doc(subCol(storeId, 'fifoLots'), lotDocId), {
+                  ownerId: storeId,
+                  productId: ri.productId,
+                  warehouseId: liveSale.warehouseId,
+                  sourceType: 'refund',
+                  sourceRef: liveSale.invoiceNo,
+                  unitCost,
+                  qtyInitial: ri.qty,
+                  qtyRemaining: ri.qty,
+                  receivedAtMs: Date.now(),
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+                tx.set(doc(subCol(storeId, 'inventoryMovements'), movDocId), {
+                  ownerId: storeId,
+                  productId: ri.productId,
+                  productName: ri.name.slice(0, 140),
+                  warehouseId: liveSale.warehouseId,
+                  type: 'refund',
+                  qtyChange: ri.qty,
+                  unitCost,
+                  refNo: liveSale.invoiceNo,
+                  note: `Refund restock: ${reason.trim().slice(0, 120)}`,
+                  ...makeMovementMeta({
+                    idempotencyKey: `REF:${idempotencyKey}:${ri.productId}`.slice(0, 128),
+                  }),
+                  createdAt: serverTimestamp(),
+                });
+              }
+            }
+
+            const auditDocId = toSafeDocId(`${idempotencyKey}_audit`, 'aud');
+            tx.set(
+              doc(subCol(storeId, 'auditLogs'), auditDocId),
+              makeAuditPayload(
+                storeId,
+                'REFUND',
+                'sale',
+                `Refunded ${plan.totalRefund} on ${liveSale.invoiceNo} (restock: ${restock ? 'yes' : 'no'}, status: ${plan.newStatus})`,
+                liveSale.invoiceNo,
+              ),
+            );
+
+            return {
+              refundId: refundDocId,
+              alreadyProcessed: false,
+              refundAmount: plan.totalRefund,
+              newRefundedAmount: plan.newRefundedAmount,
+              newStatus: plan.newStatus,
+            };
           }),
-        { maxAttempts: 3, baseDelayMs: 120, label: 'processRefund' },
-      );
-    } else {
-      const newRefunded = Math.min(sale.total, sale.refundedAmount + totalRefund);
-      const newStatus = newRefunded >= sale.total ? 'refunded' : 'partial_refund';
-      const batch = writeBatch(db);
-      batch.update(saleRef, {
-        refundedAmount: newRefunded,
-        status: newStatus,
-        updatedAt: serverTimestamp(),
-      });
-      for (const [pid, addQty] of qtyByProduct.entries()) {
-        const prod = products.find((p) => p.id === pid);
-        if (!prod || addQty <= 0) continue;
-        batch.update(doc(subCol(storeId, 'products'), prod.id), {
-          stock: Math.max(0, Number(prod.stock) || 0) + addQty,
-          updatedAt: serverTimestamp(),
-        });
-      }
-      writeRefundDocs({
-        set: (ref, data) => batch.set(ref, data),
-      });
-      await commitOfflineSafe(batch.commit(), `Refund ${sale.invoiceNo}`);
-    }
+          15000,
+          'Refund transaction',
+        );
+      },
+      { maxAttempts: 3, baseDelayMs: 120, label: 'processRefund' },
+    );
+
+    return value;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/sales/${sale.id}`);
+    // Re-throw business/validation errors cleanly so UI displays exact double-refund warnings
+    const code = extractErrorCode(error);
+    if (code === 'permission-denied' || code === 'unauthenticated') {
+      handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/sales/${sale.id}`);
+    }
+    throw error;
   }
 }

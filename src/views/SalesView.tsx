@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Ban, Clock, Download, Printer, RotateCcw, Search, X } from 'lucide-react';
 import { ApprovalPinModal } from '../components/ApprovalPinModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
@@ -15,6 +15,8 @@ import {
   formatTimestamp,
 } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
+import { buildRefundPlanFromQuantities, computeSaleRefundState } from '../lib/refund';
+import { createDoubleTapGuard, generateIdempotencyKey } from '../lib/resilience';
 import { executeInlinePinVoid } from '../services/approvalService';
 import { processRefund } from '../services/erpService';
 import type {
@@ -22,7 +24,6 @@ import type {
   ApprovalRequest,
   Product,
   Refund,
-  RefundItem,
   Sale,
   StoreMember,
   StoreSettings,
@@ -63,6 +64,12 @@ export function SalesView({
   const [restock, setRestock] = useState(true);
   const [reason, setReason] = useState('');
   const [processing, setProcessing] = useState(false);
+  const [refundError, setRefundError] = useState<string | null>(null);
+  const [hasCachedApproval, setHasCachedApproval] = useState(false);
+  const refundLockRef = useRef(false);
+  const refundTapGuardRef = useRef(createDoubleTapGuard(400));
+  const refundIdempotencyKeyRef = useRef<string | null>(null);
+  const approvedRefundRef = useRef<{ fingerprint: string; comment: string } | null>(null);
 
   const [voidDraft, setVoidDraft] = useState<{ sale: Sale; restock: boolean; reason: string } | null>(null);
   const [voidApprovalTarget, setVoidApprovalTarget] = useState<{
@@ -98,72 +105,164 @@ export function SalesView({
     });
   }, [sales, search, statusFilter, saleTypeFilter]);
 
+  const refundStateBySaleId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeSaleRefundState>>();
+    for (const s of sales) {
+      map.set(s.id, computeSaleRefundState(s, refunds));
+    }
+    return map;
+  }, [sales, refunds]);
+
+  const liveRefundTarget = useMemo(() => {
+    if (!refundTarget) return null;
+    return sales.find((s) => s.id === refundTarget.id) ?? refundTarget;
+  }, [refundTarget, sales]);
+
+  const activeRefundState = useMemo(() => {
+    if (!liveRefundTarget) return null;
+    return refundStateBySaleId.get(liveRefundTarget.id) ?? computeSaleRefundState(liveRefundTarget, refunds);
+  }, [liveRefundTarget, refundStateBySaleId, refunds]);
+
+  const formatRefundErrorMessage = (err: unknown): string => {
+    const raw = err instanceof Error ? err.message : String(err ?? 'Refund failed. Please try again.');
+    try {
+      const parsed = JSON.parse(raw) as { error?: string; path?: string };
+      if (parsed && typeof parsed.error === 'string') {
+        return parsed.path ? `${parsed.error} (${parsed.path})` : parsed.error;
+      }
+    } catch {
+      // Plain error message
+    }
+    return raw;
+  };
+
+  const resetApprovedRefund = () => {
+    approvedRefundRef.current = null;
+    setHasCachedApproval(false);
+    refundIdempotencyKeyRef.current = generateIdempotencyKey('ref');
+  };
+
+  const closeRefundModal = () => {
+    if (refundLockRef.current) return;
+    setRefundTarget(null);
+    setRefundError(null);
+    approvedRefundRef.current = null;
+    setHasCachedApproval(false);
+    refundIdempotencyKeyRef.current = null;
+  };
+
   const openRefund = (sale: Sale) => {
+    if (pendingVoidSaleIds.has(sale.id)) {
+      setToast(`Cannot refund ${sale.invoiceNo} while a Void approval request is pending.`);
+      return;
+    }
+    const state = refundStateBySaleId.get(sale.id) ?? computeSaleRefundState(sale, refunds);
+    if (!state.canRefund) {
+      setToast(`${sale.invoiceNo} has no remaining refundable balance or items.`);
+      return;
+    }
     const initial: Record<string, number> = {};
-    for (const item of sale.items) initial[item.productId] = item.qty;
+    for (const line of state.lines) {
+      initial[line.productId] = line.remainingQty;
+    }
+    refundIdempotencyKeyRef.current = generateIdempotencyKey('ref');
+    approvedRefundRef.current = null;
+    setHasCachedApproval(false);
     setRefundQty(initial);
     setRestock(true);
     setReason('');
+    setRefundError(null);
     setRefundTarget(sale);
   };
 
-  const refundTotalPreview = useMemo(() => {
-    if (!refundTarget) return 0;
-    return refundTarget.items.reduce((acc, item) => {
-      const q = Math.min(item.qty, Math.max(0, refundQty[item.productId] ?? 0));
-      const perUnit = item.qty > 0 ? item.lineTotal / item.qty : item.unitPrice;
-      return acc + q * perUnit;
-    }, 0);
-  }, [refundTarget, refundQty]);
+  const refundPlan = useMemo(() => {
+    if (!activeRefundState) return null;
+    return buildRefundPlanFromQuantities(activeRefundState, refundQty);
+  }, [activeRefundState, refundQty]);
+
+  const refundTotalPreview = refundPlan?.totalRefund ?? 0;
 
   const handleRefundSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (readOnly || !refundTarget) return;
-    const items: RefundItem[] = refundTarget.items
-      .map((item) => {
-        const q = Math.min(item.qty, Math.max(0, refundQty[item.productId] ?? 0));
-        if (q <= 0) return null;
-        const perUnit = item.qty > 0 ? item.lineTotal / item.qty : item.unitPrice;
-        return {
-          productId: item.productId,
-          name: item.name,
-          qty: q,
-          unitPrice: Math.round(perUnit),
-          amount: Math.round(q * perUnit),
-        };
-      })
-      .filter((x): x is RefundItem => x !== null);
+    if (readOnly || !liveRefundTarget || !activeRefundState) return;
+    if (refundLockRef.current || !refundTapGuardRef.current.tryAcquire()) return;
 
-    if (items.length === 0) return;
-    const totalRefundAmount = items.reduce((acc, i) => acc + i.amount, 0);
-    const check = await confirmAction({
-      severity: 'critical',
-      title: `Issue Refund: ${refundTarget.invoiceNo}`,
-      description: 'Refunding reverses revenue and gross profit permanently and records a refund entry in the immutable audit log.',
-      target: `${refundTarget.invoiceNo} (${items.length} item${items.length === 1 ? '' : 's'})`,
-      action: 'PROCESS_REFUND',
-      entity: 'sale',
-      storeId: store.id,
-      beforeAfter: `refund=${formatMoney(totalRefundAmount, store.currency)}, restock=${restock ? 'yes' : 'no'}`,
-      requireKeyword: 'REFUND',
-      confirmLabel: 'Approve Refund',
+    if (pendingVoidSaleIds.has(liveRefundTarget.id)) {
+      setRefundError('Cannot refund this sale while a Void approval request is pending.');
+      return;
+    }
+    if (!activeRefundState.canRefund) {
+      setRefundError('This sale has already been fully refunded or voided.');
+      return;
+    }
+    if (!refundPlan || refundPlan.items.length === 0 || refundPlan.totalRefund <= 0) {
+      setRefundError('Select at least one remaining item to refund.');
+      return;
+    }
+
+    const totalRefundAmount = refundPlan.totalRefund;
+    const fingerprint = JSON.stringify({
+      saleId: liveRefundTarget.id,
+      items: refundPlan.items.map((i) => [i.productId, i.qty, i.amount]),
+      restock,
+      reason: reason.trim(),
     });
-    if (!check.confirmed) return;
+    refundLockRef.current = true;
+    setRefundError(null);
 
-    const finalReason = reason.trim() ? `${reason.trim()} — ${check.comment}` : check.comment;
-    setProcessing(true);
     try {
-      await processRefund({
+      let approvalComment: string;
+      if (approvedRefundRef.current && approvedRefundRef.current.fingerprint === fingerprint) {
+        approvalComment = approvedRefundRef.current.comment;
+      } else {
+        const check = await confirmAction({
+          severity: 'critical',
+          title: `Issue Refund: ${liveRefundTarget.invoiceNo}`,
+          description:
+            'Refunding reverses revenue and gross profit permanently and records a refund entry in the immutable audit log.',
+          target: `${liveRefundTarget.invoiceNo} (${refundPlan.items.length} item${refundPlan.items.length === 1 ? '' : 's'})`,
+          action: 'PROCESS_REFUND',
+          entity: 'sale',
+          storeId: store.id,
+          beforeAfter: `refund=${formatMoney(totalRefundAmount, store.currency)}, restock=${restock ? 'yes' : 'no'}, status=${refundPlan.newStatus}`,
+          requireKeyword: 'REFUND',
+          confirmLabel: 'Approve Refund',
+        });
+        if (!check.confirmed) return;
+        approvalComment = check.comment;
+        approvedRefundRef.current = { fingerprint, comment: approvalComment };
+        setHasCachedApproval(true);
+      }
+
+      const finalReason = reason.trim() ? `${reason.trim()} — ${approvalComment}` : approvalComment;
+      const idempotencyKey = refundIdempotencyKeyRef.current ?? generateIdempotencyKey('ref');
+      refundIdempotencyKeyRef.current = idempotencyKey;
+
+      setProcessing(true);
+      const result = await processRefund({
         storeId: store.id,
-        sale: refundTarget,
+        sale: liveRefundTarget,
         products,
-        refundItems: items,
+        refundItems: refundPlan.items,
         restock,
         reason: finalReason,
+        idempotencyKey,
       });
       setRefundTarget(null);
+      setRefundError(null);
+      approvedRefundRef.current = null;
+      setHasCachedApproval(false);
+      refundIdempotencyKeyRef.current = null;
+      setToast(
+        result.alreadyProcessed
+          ? `Refund for ${liveRefundTarget.invoiceNo} was already processed (duplicate blocked).`
+          : `Refunded ${formatMoney(result.refundAmount, store.currency)} on ${liveRefundTarget.invoiceNo} (${result.newStatus === 'refunded' ? 'Fully Refunded' : 'Partial Refund'}).`,
+      );
+    } catch (err) {
+      setRefundError(formatRefundErrorMessage(err));
     } finally {
       setProcessing(false);
+      refundLockRef.current = false;
     }
   };
 
@@ -427,47 +526,79 @@ export function SalesView({
         </div>
       )}
 
-      {refundTarget && (
+      {liveRefundTarget && activeRefundState && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form
             onSubmit={handleRefundSubmit}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-md overflow-hidden"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-md max-h-[90vh] flex flex-col overflow-hidden"
           >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between shrink-0">
               <h3 className="text-sm font-semibold text-slate-900">
-                Refund {refundTarget.invoiceNo}
+                Refund {liveRefundTarget.invoiceNo}
               </h3>
               <button
                 type="button"
-                onClick={() => setRefundTarget(null)}
-                className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+                onClick={closeRefundModal}
+                disabled={processing}
+                className="p-1 text-slate-500 hover:text-slate-900 disabled:opacity-40 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 space-y-4 text-xs">
-              <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
-                {refundTarget.items.map((item) => (
-                  <div key={item.productId} className="p-3 flex items-center justify-between gap-3">
+            <div className="p-5 space-y-4 text-xs overflow-y-auto flex-1">
+              <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-slate-600">
+                <span>
+                  Sale: <strong className="font-mono text-slate-900">{formatMoney(activeRefundState.saleTotal, store.currency)}</strong>
+                  {activeRefundState.effectiveRefundedAmount > 0 && (
+                    <> · Already refunded: <strong className="font-mono text-amber-700">{formatMoney(activeRefundState.effectiveRefundedAmount, store.currency)}</strong></>
+                  )}
+                </span>
+                <span className="font-mono font-semibold text-slate-900">
+                  Left: {formatMoney(activeRefundState.remainingAmount, store.currency)}
+                </span>
+              </div>
+
+              {!activeRefundState.canRefund && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-amber-900">
+                  This invoice has already been fully refunded or voided and cannot be refunded again.
+                </div>
+              )}
+
+              <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg max-h-60 overflow-y-auto">
+                {activeRefundState.lines.map((line) => (
+                  <div key={line.productId} className="p-3 flex items-center justify-between gap-3">
                     <div>
-                      <div className="font-medium text-slate-900">{item.name}</div>
-                      <div className="text-slate-500">Sold qty: {item.qty}</div>
+                      <div className="font-medium text-slate-900">{line.name}</div>
+                      <div className="text-slate-500">
+                        Sold: {line.soldQty}
+                        {line.alreadyRefundedQty > 0 && (
+                          <span className="text-amber-700"> · Refunded: {line.alreadyRefundedQty}</span>
+                        )}
+                        {' · '}Remaining:{' '}
+                        <span className={line.remainingQty > 0 ? 'font-semibold text-slate-800' : 'text-red-600'}>
+                          {line.remainingQty}
+                        </span>
+                      </div>
                     </div>
                     <input
                       type="number"
                       min={0}
-                      max={item.qty}
-                      value={refundQty[item.productId] ?? 0}
-                      onChange={(e) =>
+                      max={line.remainingQty}
+                      step={1}
+                      disabled={line.remainingQty <= 0 || processing || !activeRefundState.canRefund}
+                      value={line.remainingQty <= 0 ? 0 : Math.min(line.remainingQty, refundQty[line.productId] ?? 0)}
+                      onChange={(e) => {
+                        setRefundError(null);
+                        if (approvedRefundRef.current) resetApprovedRefund();
                         setRefundQty({
                           ...refundQty,
-                          [item.productId]: Math.min(
-                            item.qty,
-                            Math.max(0, Number(e.target.value) || 0),
+                          [line.productId]: Math.min(
+                            line.remainingQty,
+                            Math.max(0, Math.floor(Number(e.target.value) || 0)),
                           ),
-                        })
-                      }
-                      className="w-16 px-2 py-1 text-right font-mono bg-slate-50 border border-slate-200 rounded"
+                        });
+                      }}
+                      className="w-16 px-2 py-1 text-right font-mono bg-slate-50 border border-slate-200 rounded disabled:opacity-50"
                     />
                   </div>
                 ))}
@@ -476,7 +607,12 @@ export function SalesView({
                 <input
                   type="checkbox"
                   checked={restock}
-                  onChange={(e) => setRestock(e.target.checked)}
+                  disabled={processing}
+                  onChange={(e) => {
+                    setRefundError(null);
+                    if (approvedRefundRef.current) resetApprovedRefund();
+                    setRestock(e.target.checked);
+                  }}
                 />
                 <span>Return refunded quantities back into FIFO inventory</span>
               </label>
@@ -486,33 +622,57 @@ export function SalesView({
                 </label>
                 <input
                   value={reason}
-                  onChange={(e) => setReason(e.target.value)}
+                  disabled={processing}
+                  onChange={(e) => {
+                    setRefundError(null);
+                    if (approvedRefundRef.current) resetApprovedRefund();
+                    setReason(e.target.value);
+                  }}
                   placeholder="Damaged item, wrong size, customer changed mind..."
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg disabled:opacity-50"
                 />
               </div>
               <div className="flex justify-between items-center pt-2 border-t border-slate-200 font-semibold text-sm">
-                <span>Refund Amount</span>
+                <span>
+                  Refund Amount
+                  {refundPlan && (
+                    <span className="ml-2 text-[10px] font-medium uppercase tracking-wide text-slate-500">
+                      ({refundPlan.newStatus === 'refunded' ? 'Full final refund' : 'Partial'})
+                    </span>
+                  )}
+                </span>
                 <span className="font-mono text-red-700">
                   {formatMoney(refundTotalPreview, store.currency)}
                 </span>
               </div>
             </div>
-            <div className="px-5 py-3.5 border-t border-slate-200 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setRefundTarget(null)}
-                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={processing || refundTotalPreview <= 0}
-                className="px-4 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg cursor-pointer"
-              >
-                {processing ? 'Processing...' : 'Confirm Refund'}
-              </button>
+            <div className="px-5 py-3.5 border-t border-slate-200 space-y-2">
+              {refundError && (
+                <div className="px-3 py-2 text-[11px] bg-red-50 border border-red-200 rounded-lg text-red-800 break-words">
+                  {refundError}
+                </div>
+              )}
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={closeRefundModal}
+                  disabled={processing}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg disabled:opacity-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={processing || !activeRefundState.canRefund || refundTotalPreview <= 0}
+                  className="px-4 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg cursor-pointer"
+                >
+                  {processing
+                    ? 'Processing...'
+                    : hasCachedApproval
+                      ? 'Retry Refund'
+                      : 'Confirm Refund'}
+                </button>
+              </div>
             </div>
           </form>
         </div>
