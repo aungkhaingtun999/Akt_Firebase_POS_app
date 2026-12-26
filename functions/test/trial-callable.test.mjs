@@ -127,3 +127,33 @@ test("legacy tenantLicenseEmailLocks IDs block Trial re-enrollment", async () =>
   );
   assert.equal((await db.collection("tenantLicenses").get()).size, 0);
 });
+
+
+test("same-UID legacy Trial license is adopted with canonical lock references", async () => {
+  const uid = "legacy-trial-owner";
+  const email = "legacy.adopt@example.com";
+  await db.collection("tenantLicenses").doc(uid).set({
+    storeId: uid,
+    ownerEmail: email,
+    storeName: "Legacy Shop",
+    plan: "trial",
+    status: "trial",
+    monthlyFee: 0,
+    maxProducts: 200,
+    maxUsers: 3,
+    expiresAtMs: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    syncEnabled: false,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+
+  const result = await invoke(request(uid, email));
+  assert.equal(result.created, false);
+  assert.equal(result.license.ownerEmail, email);
+  const adopted = await db.collection("tenantLicenses").doc(uid).get();
+  assert.equal(adopted.get("ownerEmailNormalized"), email);
+  assert.equal(adopted.get("ownerEmailLockId"), email);
+  const lock = await db.collection("tenantLicenseEmailLocks").doc(email).get();
+  assert.equal(lock.exists, true);
+  assert.equal(lock.get("storeId"), uid);
+});
