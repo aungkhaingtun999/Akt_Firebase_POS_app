@@ -722,7 +722,7 @@ export function ReportsView({
           ['Net Margin %', Number(pnl.netMarginPct.toFixed(1))],
           ['Item / Rule Discounts', taxDiscountReport.lineDiscountTotal],
           ['Order Discounts', taxDiscountReport.orderDiscountTotal],
-          ['Total Discounts Granted', pnl.totalDiscounts],
+          ['Total Discounts Granted', taxDiscountReport.totalDiscountsGranted],
           ['Taxable Net Sales', taxDiscountReport.taxableSales],
           ['Tax-Exempt Sales', taxDiscountReport.taxExemptSales],
           ['Tax Collected', pnl.totalTax],
