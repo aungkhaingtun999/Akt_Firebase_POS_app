@@ -23,7 +23,11 @@ test("audit source uses pagination and contains no Firestore mutation calls", ()
   assert.match(source, /\.orderBy\(FieldPath\.documentId\(\)\)/);
   assert.match(source, /\.startAfter\(lastDoc\)/);
   assert.match(source, /\.limit\(pageSize\)/);
-  assert.match(source, /const PROJECT_ID = "akt-firebase-pos-staging"/);\n  assert.match(source, /const DATABASE_ID = "\(default\)"/);\n  assert.match(source, /projectId: PROJECT_ID/);\n  assert.doesNotMatch(source, /ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa/);\n  assert.match(source, /mode: "READ_ONLY_NO_FIRESTORE_WRITES"/);
+  assert.match(source, /const PROJECT_ID = "akt-firebase-pos-staging"/);
+  assert.match(source, /const DATABASE_ID = "\(default\)"/);
+  assert.match(source, /projectId: PROJECT_ID/);
+  assert.doesNotMatch(source, /ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa/);
+  assert.match(source, /mode: "READ_ONLY_NO_FIRESTORE_WRITES"/);
   assert.doesNotMatch(source, /(?:db|lockRef|docRef|batch)\.(?:set|create|update|delete)\s*\(/);
   assert.doesNotMatch(source, /\.collection\([^)]*\)\.doc\([^)]*\)\.(?:set|create|update|delete)\s*\(/);
 });
