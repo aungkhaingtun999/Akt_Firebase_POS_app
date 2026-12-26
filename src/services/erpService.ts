@@ -3402,6 +3402,8 @@ export async function processRefund(params: {
           // 4. Commit sale update + restock + immutable refund + FIFO lot + movement + audit atomically
           tx.update(saleRef, {
             refundedAmount: plan.newRefundedAmount,
+            lastRefundId: refundDocId,
+            lastRefundAmount: plan.totalRefund,
             status: plan.newStatus,
             updatedAt: serverTimestamp(),
           });
