@@ -47,6 +47,7 @@ import { summarizeExpiryAlerts } from '../lib/expiry';
 import {
   calculateDiscountAndTax,
   formatTaxDisplayLabel,
+  roundCurrencyAmount,
   validateDiscountAndTaxInput,
   type DiscountType,
 } from '../lib/discount-tax';
@@ -322,7 +323,7 @@ export function PosView({
         line.overridePrice >= 0 &&
         line.overridePrice !== evalPrice.baseUnitPrice;
       const effectiveUnitPrice = hasManualOverride
-        ? Math.round(line.overridePrice!)
+        ? roundCurrencyAmount(line.overridePrice!, store.currency)
         : evalPrice.baseUnitPrice;
       const isBelowCost =
         line.product.lastCost > 0 && effectiveUnitPrice < line.product.lastCost;
@@ -436,7 +437,7 @@ export function PosView({
       splitRows
         .map((r) => ({
           method: r.method,
-          amount: Math.round(Math.max(0, Number(r.amount) || 0)),
+          amount: roundCurrencyAmount(Math.max(0, Number(r.amount) || 0), store.currency),
           ...(r.ref.trim() ? { ref: r.ref.trim().slice(0, 80) } : {}),
         }))
         .filter((r) => r.amount > 0),
@@ -642,7 +643,7 @@ export function PosView({
         Number.isFinite(line.overridePrice) &&
         line.overridePrice >= 0 &&
         line.overridePrice !== ep.baseUnitPrice;
-      const unitP = hasOverride ? Math.round(line.overridePrice!) : ep.baseUnitPrice;
+      const unitP = hasOverride ? roundCurrencyAmount(line.overridePrice!, store.currency) : ep.baseUnitPrice;
       const autoDisc = hasOverride ? 0 : ep.totalAutoDiscount;
       const net = Math.max(0, unitP * line.qty - (autoDisc + Math.max(0, line.manualDiscount)));
       sub += net;
@@ -1209,8 +1210,9 @@ export function PosView({
           (acc, l) => acc + l.evalPrice.baseUnitPrice * l.qty,
           0,
         );
-        const origTotal = Math.round(
+        const origTotal = roundCurrencyAmount(
           origSub * (1 + Math.max(0, store.taxRate) / 100),
+          store.currency,
         );
         const snap: PriceOverridePayloadSnapshot = {
           kind: 'PRICE_OVERRIDE',
@@ -1248,8 +1250,9 @@ export function PosView({
         payloadJson = JSON.stringify(snap);
         summary = `Price override on ${priceOverrideLines.length} item(s) · ${formatMoney(grandTotal, store.currency)}`;
       } else {
-        const origTotal = Math.round(
+        const origTotal = roundCurrencyAmount(
           grossBeforeManual * (1 + Math.max(0, store.taxRate) / 100),
+          store.currency,
         );
         const snap: DiscountPayloadSnapshot = {
           kind: 'DISCOUNT',
@@ -2229,7 +2232,7 @@ export function PosView({
                     0,
                   );
                   if (currentSum === 0 && grandTotal > 0) {
-                    const half = Math.round(grandTotal / 2);
+                    const half = roundCurrencyAmount(grandTotal / 2, store.currency);
                     setSplitRows([
                       { id: 'sp_1', method: 'cash', amount: String(half), ref: '' },
                       { id: 'sp_2', method: 'kbzpay', amount: String(grandTotal - half), ref: '' },
@@ -2321,7 +2324,7 @@ export function PosView({
 
                 <div className="space-y-1.5">
                   {splitRows.map((row) => {
-                    const rowAmt = Math.round(Math.max(0, Number(row.amount) || 0));
+                    const rowAmt = roundCurrencyAmount(Math.max(0, Number(row.amount) || 0), store.currency);
                     const otherSum = splitPaidTotal - rowAmt;
                     const rowRemaining = Math.max(0, grandTotal - otherSum);
                     const rowAccount = store.paymentAccounts?.[row.method];
