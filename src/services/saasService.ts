@@ -95,27 +95,20 @@ export async function ensureTenantTrialLicense(params: {
   const normalizedEmail = ownerEmail.trim().toLowerCase().slice(0, 120);
   const ref = licenseRef(storeId);
   try {
-    // Preserve cached license access for already-enrolled tenants while offline.
-    let snap = null;
-    if (!syncManager.isEffectivelyOnline()) {
-      try {
-        snap = await withTimeout(getDocFromCache(ref), 2500);
-      } catch {
+    // Use cached license data only when the app is genuinely offline.
+    // An online server-read failure must fail closed rather than authorize stale cache.
+    const snap = !syncManager.isEffectivelyOnline()
+      ? await withTimeout(getDocFromCache(ref), 2500)
+      : await withTimeout(getDocFromServer(ref), 5000);
+    if (snap.exists()) {
+      const data = snap.data() as Omit<TenantLicense, 'id'>;
+      const licenseEmail = String(data.ownerEmail ?? '').trim().toLowerCase();
+      const licenseStoreId = String(data.storeId ?? '').trim();
+      if (snap.id !== storeId || licenseStoreId !== storeId || licenseEmail !== normalizedEmail) {
+        console.warn('Tenant license identity mismatch; refusing workspace authorization.');
         return null;
       }
-    } else {
-      try {
-        snap = await withTimeout(getDoc(ref), 5000);
-      } catch {
-        try {
-          snap = await withTimeout(getDocFromCache(ref), 2500);
-        } catch {
-          snap = null;
-        }
-      }
-    }
-    if (snap && snap.exists()) {
-      return { id: snap.id, ...(snap.data() as Omit<TenantLicense, 'id'>) };
+      return { id: snap.id, ...data };
     }
     if (isPlatformAdminEmail(normalizedEmail)) return null;
 
@@ -546,16 +539,25 @@ export async function findPreApprovedLicenseByEmail(
       where('ownerEmail', '==', email),
       limit(1),
     );
-    const snap =
-      typeof navigator !== 'undefined' && navigator.onLine
-        ? await withTimeout(
-            syncManager.runWithTemporaryNetwork(() => getDocsFromServer(q)),
-            6000,
-          ).catch(() => withTimeout(getDocs(q), 3000))
-        : await withTimeout(getDocs(q), 3000);
+    // Online authorization must be based on a server-confirmed license.
+    // Cache is consulted only while effectively offline; callers separately gate
+    // offline workspace use and sync authorization.
+    const snap = syncManager.isEffectivelyOnline()
+      ? await withTimeout(
+          syncManager.runWithTemporaryNetwork(() => getDocsFromServer(q)),
+          6000,
+        )
+      : await withTimeout(getDocs(q), 3000);
     if (snap.empty) return null;
     const d = snap.docs[0];
-    return { id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) };
+    const data = d.data() as Omit<TenantLicense, 'id'>;
+    const licenseEmail = String(data.ownerEmail ?? '').trim().toLowerCase();
+    const licenseStoreId = String(data.storeId ?? '').trim();
+    if (licenseEmail !== email || !licenseStoreId || d.id !== licenseStoreId) {
+      console.warn('Pre-approved tenant license identity mismatch; refusing authorization.');
+      return null;
+    }
+    return { id: d.id, ...data };
   } catch (error) {
     console.warn('Could not check pre-approved license:', error);
     return null;
