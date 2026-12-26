@@ -509,6 +509,20 @@ test('processRefund() is atomic and idempotent: duplicate full refund cannot res
   assert.equal(first.refundId, second.refundId);
 
   await assert.rejects(
+    runProcessRefund({
+      ...params,
+      refundItems: [{
+        productId: scenario.product.id,
+        name: scenario.product.name,
+        qty: 1,
+        unitPrice: 100,
+        amount: 100,
+      }],
+    }),
+    /idempotency key was already used for a different refund request/i,
+  );
+
+  await assert.rejects(
     runProcessRefund({ ...params, idempotencyKey: 'rf_full_duplicate_new_key' }),
     /already been refunded|fully refunded|no remaining refundable/i,
   );
