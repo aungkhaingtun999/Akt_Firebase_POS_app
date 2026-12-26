@@ -45,7 +45,7 @@ jobs:
         env:
           VITE_FIREBASE_TARGET: staging
           VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY || 'AIzaSyCLWfdJWyZRRBhols0fqtP0UEZKc16XaAk' }}
-          VITE_FIREBASE_AUTH_DOMAIN: akt-firebase-pos-staging.firebaseapp.com
+          VITE_FIREBASE_AUTH_DOMAIN: akt-firebase-pos-staging.web.app
           VITE_FIREBASE_PROJECT_ID: akt-firebase-pos-staging
           VITE_FIREBASE_APP_ID: 1:19094174085:web:90a7a6bc1bdccb20f26cec
           VITE_FIREBASE_STORAGE_BUCKET: akt-firebase-pos-staging.firebasestorage.app
