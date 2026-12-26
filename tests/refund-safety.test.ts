@@ -316,3 +316,750 @@ test('firestore.rules enforces monotonic refundedAmount, exact status transition
   }
   assert.equal(depth, 0, 'Unbalanced opening brace in firestore.rules');
 });
+
+// ---------------------------------------------------------------------------
+// Mandatory P0 Regression Suite — Transactional Refund & Rules Simulator
+// ---------------------------------------------------------------------------
+
+type SimDoc = Record<string, unknown>;
+
+interface SimAuth {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+}
+
+interface SimLicense {
+  storeId: string;
+  ownerEmail: string;
+  status: 'trial' | 'active' | 'expired' | 'suspended';
+  syncEnabled: boolean;
+  expiresAtMs: number;
+}
+
+interface SimMember {
+  role: 'admin' | 'manager' | 'cashier' | 'warehouse' | 'viewer';
+  status: 'active' | 'suspended';
+}
+
+const PLATFORM_ADMIN_EMAIL = 'aungkhaingtun.999@gmail.com';
+const STORE_ID = 'store_aayz2e_t2gi0z';
+const OWNER_EMAIL = 'aungkhaingtun.agdb@gmail.com';
+
+function evalRefundRulesAuth(params: {
+  storeId: string;
+  auth: SimAuth | null;
+  license: SimLicense | null;
+  member: SimMember | null;
+  roles: string[];
+  nowMs: number;
+}): boolean {
+  const { storeId, auth, license, member, roles, nowMs } = params;
+  if (!auth || !auth.emailVerified || !auth.email || auth.email.length < 3) return false;
+  const emailLower = auth.email.toLowerCase();
+  if (emailLower === PLATFORM_ADMIN_EMAIL) return false; // platform admin never mutates store ops
+  if (!license) return false;
+  const licenseActive =
+    license.syncEnabled === true &&
+    (license.status === 'trial' || license.status === 'active') &&
+    license.expiresAtMs > nowMs;
+  if (!licenseActive) return false;
+  const isOwner =
+    auth.uid === storeId || (license.ownerEmail && license.ownerEmail.toLowerCase() === emailLower);
+  if (isOwner) return true;
+  if (member && member.status === 'active' && roles.includes(member.role)) return true;
+  return false;
+}
+
+class InMemoryRefundStore {
+  docs = new Map<string, { data: SimDoc; version: number }>();
+  failNextCommitTimes = 0;
+  readonly nowMs = Date.now();
+  license: SimLicense | null;
+  members = new Map<string, SimMember>();
+
+  constructor(storeId = STORE_ID) {
+    this.license = {
+      storeId,
+      ownerEmail: OWNER_EMAIL,
+      status: 'active',
+      syncEnabled: true,
+      expiresAtMs: this.nowMs + 24 * 86400 * 1000,
+    };
+  }
+
+  seed(path: string, data: SimDoc): void {
+    this.docs.set(path, { data: structuredClone(data), version: 1 });
+  }
+
+  getDoc(path: string): SimDoc | null {
+    const entry = this.docs.get(path);
+    return entry ? structuredClone(entry.data) : null;
+  }
+
+  listPrefix(prefix: string): Array<{ id: string; data: SimDoc }> {
+    const out: Array<{ id: string; data: SimDoc }> = [];
+    for (const [k, v] of this.docs.entries()) {
+      if (k.startsWith(prefix)) {
+        out.push({ id: k.slice(prefix.length), data: structuredClone(v.data) });
+      }
+    }
+    return out;
+  }
+
+  async runRefundTx(params: {
+    storeId: string;
+    saleId: string;
+    refundItems: Array<{ productId: string; name: string; qty: number; unitPrice: number; amount: number }>;
+    restock: boolean;
+    reason: string;
+    idempotencyKey?: string;
+    auth: SimAuth | null;
+    beforeCommitHook?: () => Promise<void>;
+  }): Promise<{
+    refundId: string;
+    alreadyProcessed: boolean;
+    refundAmount: number;
+    newRefundedAmount: number;
+    newStatus: 'partial_refund' | 'refunded';
+    attempts: number;
+  }> {
+    const { storeId, saleId, refundItems, restock, reason, auth, beforeCommitHook } = params;
+    const { idempotencyKey, refundDocId } = resolveRefundDocId(params.idempotencyKey);
+    const salePath = `stores/${storeId}/sales/${saleId}`;
+    const refundPath = `stores/${storeId}/refunds/${refundDocId}`;
+
+    const memberKey = auth?.email ? auth.email.toLowerCase().replace(/[^a-z0-9]/g, '_') : '';
+    const member = this.members.get(`${storeId}:${memberKey}`) ?? null;
+    const canRefund = evalRefundRulesAuth({
+      storeId,
+      auth,
+      license: this.license?.storeId === storeId ? this.license : null,
+      member,
+      roles: ['admin', 'manager', 'cashier'],
+      nowMs: this.nowMs,
+    });
+    if (!canRefund) {
+      const err = new Error(`Missing or insufficient permissions. (${salePath})`);
+      (err as Error & { code?: string }).code = 'permission-denied';
+      throw err;
+    }
+
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      // Snapshot versions read by this transaction (optimistic concurrency)
+      const readVersions = new Map<string, number>();
+      const read = (path: string): SimDoc | null => {
+        const entry = this.docs.get(path);
+        readVersions.set(path, entry?.version ?? 0);
+        return entry ? structuredClone(entry.data) : null;
+      };
+
+      const priorRefunds = this.listPrefix(`stores/${storeId}/refunds/`)
+        .map((r) => ({ id: r.id, ...(r.data as Omit<Refund, 'id'>) }))
+        .filter((r) => r.ownerId === storeId && r.saleId === saleId);
+
+      const existingRefund = read(refundPath);
+      const saleRaw = read(salePath);
+
+      if (existingRefund) {
+        const liveTotal = Number(saleRaw?.total ?? 0);
+        const liveRefunded = Number(saleRaw?.refundedAmount ?? existingRefund.refundAmount ?? 0);
+        return {
+          refundId: refundDocId,
+          alreadyProcessed: true,
+          refundAmount: Number(existingRefund.refundAmount ?? 0),
+          newRefundedAmount: liveRefunded,
+          newStatus: liveRefunded >= liveTotal ? 'refunded' : 'partial_refund',
+          attempts: attempt,
+        };
+      }
+
+      if (!saleRaw) throw new Error(`Sale ${saleId} not found.`);
+      if (saleRaw.ownerId !== storeId) throw new Error('Cross-tenant refund blocked.');
+
+      const liveSale = { ...(saleRaw as Omit<Sale, 'id'>), id: saleId };
+      const state = computeSaleRefundState(liveSale, priorRefunds);
+      const plan = validateRefundSubmission(state, refundItems);
+
+      // Enforce sales:update rule invariants before commit
+      if (saleRaw.status === 'refunded' || saleRaw.status === 'voided') {
+        throw new Error('Missing or insufficient permissions. (terminal sale state)');
+      }
+      if (plan.newRefundedAmount <= Number(saleRaw.refundedAmount || 0) || plan.newRefundedAmount > liveSale.total) {
+        throw new Error('Missing or insufficient permissions. (invalid refundedAmount transition)');
+      }
+
+      const writes = new Map<string, SimDoc>();
+      writes.set(salePath, {
+        ...saleRaw,
+        refundedAmount: plan.newRefundedAmount,
+        status: plan.newStatus,
+      });
+
+      if (restock) {
+        for (const [pid, addQty] of plan.qtyByProduct.entries()) {
+          const prodPath = `stores/${storeId}/products/${pid}`;
+          const pData = read(prodPath);
+          if (!pData || pData.ownerId !== storeId) continue;
+          writes.set(prodPath, {
+            ...pData,
+            stock: Number(pData.stock || 0) + addQty,
+          });
+        }
+      }
+
+      writes.set(refundPath, {
+        ownerId: storeId,
+        saleId,
+        invoiceNo: liveSale.invoiceNo,
+        items: plan.items,
+        refundAmount: plan.totalRefund,
+        restock,
+        reason: reason.trim() || 'Customer return',
+      });
+
+      if (restock) {
+        for (const ri of plan.items) {
+          const lineMeta = state.lineMap.get(ri.productId);
+          const unitCost = Math.max(0, Number(lineMeta?.unitCogs ?? 0));
+          writes.set(`stores/${storeId}/fifoLots/lot_${idempotencyKey}_${ri.productId}`, {
+            ownerId: storeId,
+            productId: ri.productId,
+            warehouseId: liveSale.warehouseId,
+            sourceType: 'refund',
+            sourceRef: liveSale.invoiceNo,
+            unitCost,
+            qtyInitial: ri.qty,
+            qtyRemaining: ri.qty,
+          });
+          writes.set(`stores/${storeId}/inventoryMovements/mov_${idempotencyKey}_${ri.productId}`, {
+            ownerId: storeId,
+            productId: ri.productId,
+            type: 'refund',
+            qtyChange: ri.qty,
+            unitCost,
+          });
+        }
+      }
+
+      writes.set(`stores/${storeId}/auditLogs/aud_${idempotencyKey}`, {
+        ownerId: storeId,
+        action: 'REFUND',
+        entity: 'sale',
+        entityRef: liveSale.invoiceNo,
+      });
+
+      if (beforeCommitHook && attempt === 1) {
+        await beforeCommitHook();
+      }
+
+      // Yield microtask so concurrent callers truly interleave
+      await Promise.resolve();
+
+      // Optimistic conflict detection
+      let conflicted = false;
+      for (const [p, v] of readVersions.entries()) {
+        const curVersion = this.docs.get(p)?.version ?? 0;
+        if (curVersion !== v) {
+          conflicted = true;
+          break;
+        }
+      }
+      if (conflicted) continue;
+
+      if (this.failNextCommitTimes > 0) {
+        this.failNextCommitTimes -= 1;
+        const err = new Error('Simulated transient Firestore commit failure');
+        (err as Error & { code?: string }).code = 'unavailable';
+        throw err;
+      }
+
+      // Atomic commit
+      for (const [p, d] of writes.entries()) {
+        const cur = this.docs.get(p)?.version ?? 0;
+        this.docs.set(p, { data: structuredClone(d), version: cur + 1 });
+      }
+
+      return {
+        refundId: refundDocId,
+        alreadyProcessed: false,
+        refundAmount: plan.totalRefund,
+        newRefundedAmount: plan.newRefundedAmount,
+        newStatus: plan.newStatus,
+        attempts: attempt,
+      };
+    }
+
+    throw new Error('Transaction aborted after max retries');
+  }
+}
+
+function seedInv5687(store: InMemoryRefundStore) {
+  const saleId = 'possale_06d7b80f4c75402aa93c3805e9d771ec';
+  store.seed(`stores/${STORE_ID}/products/prod_oil`, {
+    ownerId: STORE_ID,
+    name: 'Cold-Pressed Sesame Oil 500ml',
+    stock: 10,
+  });
+  store.seed(`stores/${STORE_ID}/products/prod_tea`, {
+    ownerId: STORE_ID,
+    name: 'Shan Green Tea 50g',
+    stock: 20,
+  });
+  store.seed(`stores/${STORE_ID}/sales/${saleId}`, {
+    ownerId: STORE_ID,
+    invoiceNo: 'INV-261225-5687',
+    warehouseId: 'wh_main',
+    pricingTier: 'retail',
+    items: [
+      {
+        productId: 'prod_oil',
+        sku: 'OIL-500',
+        name: 'Cold-Pressed Sesame Oil 500ml',
+        qty: 1,
+        unitPrice: 15225,
+        discount: 0,
+        lineTotal: 15225,
+        unitCogs: 9500,
+        lineCogs: 9500,
+      },
+      {
+        productId: 'prod_tea',
+        sku: 'TEA-50',
+        name: 'Shan Green Tea 50g',
+        qty: 1,
+        unitPrice: 4725,
+        discount: 0,
+        lineTotal: 4725,
+        unitCogs: 2600,
+        lineCogs: 2600,
+      },
+    ],
+    subtotal: 19950,
+    discountAmount: 0,
+    taxAmount: 0,
+    total: 19950,
+    totalCogs: 12100,
+    grossProfit: 7850,
+    refundedAmount: 0,
+    paymentMethod: 'cash',
+    status: 'completed',
+    saleDate: '2026-12-25',
+  });
+  return saleId;
+}
+
+const ownerAuth: SimAuth = {
+  uid: 'uid_owner_agdb',
+  email: OWNER_EMAIL,
+  emailVerified: true,
+};
+
+test('P0-1 & P0-5: valid full refund (INV-261225-5687, 2 items) restores FIFO stock exactly once', async () => {
+  const store = new InMemoryRefundStore();
+  const saleId = seedInv5687(store);
+
+  const res = await store.runRefundTx({
+    storeId: STORE_ID,
+    saleId,
+    refundItems: [
+      { productId: 'prod_oil', name: 'Cold-Pressed Sesame Oil 500ml', qty: 1, unitPrice: 15225, amount: 15225 },
+      { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+    ],
+    restock: true,
+    reason: 'Full return',
+    idempotencyKey: 'ref_inv5687_full',
+    auth: ownerAuth,
+  });
+
+  assert.equal(res.alreadyProcessed, false);
+  assert.equal(res.refundAmount, 19950);
+  assert.equal(res.newRefundedAmount, 19950);
+  assert.equal(res.newStatus, 'refunded');
+
+  const saleAfter = store.getDoc(`stores/${STORE_ID}/sales/${saleId}`);
+  assert.equal(saleAfter?.status, 'refunded');
+  assert.equal(saleAfter?.refundedAmount, 19950);
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_oil`)?.stock, 11);
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_tea`)?.stock, 21);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/refunds/`).length, 1);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/fifoLots/`).length, 2);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/inventoryMovements/`).length, 2);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/auditLogs/`).length, 1);
+});
+
+test('P0-2: valid partial refund then final refund updates status and stock accurately', async () => {
+  const store = new InMemoryRefundStore();
+  const saleId = seedInv5687(store);
+
+  const r1 = await store.runRefundTx({
+    storeId: STORE_ID,
+    saleId,
+    refundItems: [
+      { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+    ],
+    restock: true,
+    reason: 'Returned tea only',
+    idempotencyKey: 'ref_inv5687_part1',
+    auth: ownerAuth,
+  });
+  assert.equal(r1.newStatus, 'partial_refund');
+  assert.equal(r1.newRefundedAmount, 4725);
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_oil`)?.stock, 10);
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_tea`)?.stock, 21);
+
+  const r2 = await store.runRefundTx({
+    storeId: STORE_ID,
+    saleId,
+    refundItems: [
+      { productId: 'prod_oil', name: 'Cold-Pressed Sesame Oil 500ml', qty: 1, unitPrice: 15225, amount: 15225 },
+    ],
+    restock: true,
+    reason: 'Returned oil later',
+    idempotencyKey: 'ref_inv5687_part2',
+    auth: ownerAuth,
+  });
+  assert.equal(r2.newStatus, 'refunded');
+  assert.equal(r2.newRefundedAmount, 19950);
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_oil`)?.stock, 11);
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_tea`)?.stock, 21);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/refunds/`).length, 2);
+});
+
+test('P0-3: duplicate refund attempt is safely rejected', async () => {
+  const store = new InMemoryRefundStore();
+  const saleId = seedInv5687(store);
+
+  await store.runRefundTx({
+    storeId: STORE_ID,
+    saleId,
+    refundItems: [
+      { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+    ],
+    restock: true,
+    reason: 'First tea return',
+    idempotencyKey: 'ref_dup_1',
+    auth: ownerAuth,
+  });
+
+  // Attempting to refund the same tea item again with a NEW idempotency key must fail
+  await assert.rejects(
+    () =>
+      store.runRefundTx({
+        storeId: STORE_ID,
+        saleId,
+        refundItems: [
+          { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+        ],
+        restock: true,
+        reason: 'Duplicate tea return',
+        idempotencyKey: 'ref_dup_2',
+        auth: ownerAuth,
+      }),
+    /already been fully refunded/i,
+  );
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_tea`)?.stock, 21);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/refunds/`).length, 1);
+});
+
+test('P0-4: concurrent refund attempts never double-refund or double-restock', async () => {
+  // Case A: Same idempotency key racing -> 1 commits, 1 returns alreadyProcessed=true
+  const storeA = new InMemoryRefundStore();
+  const saleA = seedInv5687(storeA);
+  const [resA1, resA2] = await Promise.all([
+    storeA.runRefundTx({
+      storeId: STORE_ID,
+      saleId: saleA,
+      refundItems: [
+        { productId: 'prod_oil', name: 'Cold-Pressed Sesame Oil 500ml', qty: 1, unitPrice: 15225, amount: 15225 },
+        { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+      ],
+      restock: true,
+      reason: 'Double click same key',
+      idempotencyKey: 'ref_race_same',
+      auth: ownerAuth,
+    }),
+    storeA.runRefundTx({
+      storeId: STORE_ID,
+      saleId: saleA,
+      refundItems: [
+        { productId: 'prod_oil', name: 'Cold-Pressed Sesame Oil 500ml', qty: 1, unitPrice: 15225, amount: 15225 },
+        { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+      ],
+      restock: true,
+      reason: 'Double click same key',
+      idempotencyKey: 'ref_race_same',
+      auth: ownerAuth,
+    }),
+  ]);
+  const processedFlags = [resA1.alreadyProcessed, resA2.alreadyProcessed].sort();
+  assert.deepEqual(processedFlags, [false, true]);
+  assert.equal(storeA.getDoc(`stores/${STORE_ID}/products/prod_oil`)?.stock, 11);
+  assert.equal(storeA.getDoc(`stores/${STORE_ID}/products/prod_tea`)?.stock, 21);
+  assert.equal(storeA.listPrefix(`stores/${STORE_ID}/refunds/`).length, 1);
+
+  // Case B: Distinct idempotency keys racing -> 1 succeeds, 1 rejects cleanly
+  const storeB = new InMemoryRefundStore();
+  const saleB = seedInv5687(storeB);
+  const settled = await Promise.allSettled([
+    storeB.runRefundTx({
+      storeId: STORE_ID,
+      saleId: saleB,
+      refundItems: [
+        { productId: 'prod_oil', name: 'Cold-Pressed Sesame Oil 500ml', qty: 1, unitPrice: 15225, amount: 15225 },
+        { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+      ],
+      restock: true,
+      reason: 'Tab 1',
+      idempotencyKey: 'ref_race_tab1',
+      auth: ownerAuth,
+    }),
+    storeB.runRefundTx({
+      storeId: STORE_ID,
+      saleId: saleB,
+      refundItems: [
+        { productId: 'prod_oil', name: 'Cold-Pressed Sesame Oil 500ml', qty: 1, unitPrice: 15225, amount: 15225 },
+        { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+      ],
+      restock: true,
+      reason: 'Tab 2',
+      idempotencyKey: 'ref_race_tab2',
+      auth: ownerAuth,
+    }),
+  ]);
+  assert.equal(settled.filter((s) => s.status === 'fulfilled').length, 1);
+  assert.equal(settled.filter((s) => s.status === 'rejected').length, 1);
+  assert.equal(storeB.getDoc(`stores/${STORE_ID}/products/prod_oil`)?.stock, 11);
+  assert.equal(storeB.getDoc(`stores/${STORE_ID}/products/prod_tea`)?.stock, 21);
+  assert.equal(storeB.listPrefix(`stores/${STORE_ID}/refunds/`).length, 1);
+});
+
+test('P0-6: refund without inventory restoration leaves stock, FIFO lots, and movements untouched', async () => {
+  const store = new InMemoryRefundStore();
+  const saleId = seedInv5687(store);
+
+  const res = await store.runRefundTx({
+    storeId: STORE_ID,
+    saleId,
+    refundItems: [
+      { productId: 'prod_oil', name: 'Cold-Pressed Sesame Oil 500ml', qty: 1, unitPrice: 15225, amount: 15225 },
+    ],
+    restock: false,
+    reason: 'Damaged bottle — do not restock',
+    idempotencyKey: 'ref_no_restock',
+    auth: ownerAuth,
+  });
+
+  assert.equal(res.newStatus, 'partial_refund');
+  assert.equal(res.refundAmount, 15225);
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_oil`)?.stock, 10);
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_tea`)?.stock, 20);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/fifoLots/`).length, 0);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/inventoryMovements/`).length, 0);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/refunds/`).length, 1);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/auditLogs/`).length, 1);
+});
+
+test('P0-7: unauthorized users, cross-tenant actors, platform admin, and invalid licenses are rejected', async () => {
+  const store = new InMemoryRefundStore();
+  const saleId = seedInv5687(store);
+  store.members.set(`${STORE_ID}:viewer_test_com`, { role: 'viewer', status: 'active' });
+  store.members.set(`${STORE_ID}:wh_test_com`, { role: 'warehouse', status: 'active' });
+  store.members.set(`${STORE_ID}:susp_test_com`, { role: 'cashier', status: 'suspended' });
+  store.members.set(`${STORE_ID}:cashier_test_com`, { role: 'cashier', status: 'active' });
+
+  const deniedUsers: SimAuth[] = [
+    { uid: 'u1', email: 'viewer@test.com', emailVerified: true },
+    { uid: 'u2', email: 'wh@test.com', emailVerified: true },
+    { uid: 'u3', email: 'susp@test.com', emailVerified: true },
+    { uid: 'u4', email: 'cashier@test.com', emailVerified: false },
+    { uid: 'u5', email: 'attacker@otherstore.com', emailVerified: true },
+    { uid: 'u6', email: PLATFORM_ADMIN_EMAIL, emailVerified: true },
+  ];
+
+  for (const auth of deniedUsers) {
+    await assert.rejects(
+      () =>
+        store.runRefundTx({
+          storeId: STORE_ID,
+          saleId,
+          refundItems: [
+            { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+          ],
+          restock: true,
+          reason: 'Unauthorized attempt',
+          idempotencyKey: `ref_denied_${auth.uid}`,
+          auth,
+        }),
+      /permission/i,
+    );
+  }
+
+  // Disabled sync license blocks even the store owner
+  store.license = { ...store.license!, syncEnabled: false };
+  await assert.rejects(
+    () =>
+      store.runRefundTx({
+        storeId: STORE_ID,
+        saleId,
+        refundItems: [
+          { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+        ],
+        restock: true,
+        reason: 'Sync off',
+        idempotencyKey: 'ref_sync_off',
+        auth: ownerAuth,
+      }),
+    /permission/i,
+  );
+
+  // Restore active license: active cashier succeeds
+  store.license = { ...store.license!, syncEnabled: true };
+  const cashierRes = await store.runRefundTx({
+    storeId: STORE_ID,
+    saleId,
+    refundItems: [
+      { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+    ],
+    restock: true,
+    reason: 'Authorized cashier return',
+    idempotencyKey: 'ref_cashier_ok',
+    auth: { uid: 'u4', email: 'cashier@test.com', emailVerified: true },
+  });
+  assert.equal(cashierRes.newStatus, 'partial_refund');
+});
+
+test('P0-8: retry after simulated transient failure rolls back cleanly and never duplicates', async () => {
+  const store = new InMemoryRefundStore();
+  const saleId = seedInv5687(store);
+  store.failNextCommitTimes = 1;
+
+  // First attempt fails at commit -> 100% rolled back
+  await assert.rejects(
+    () =>
+      store.runRefundTx({
+        storeId: STORE_ID,
+        saleId,
+        refundItems: [
+          { productId: 'prod_oil', name: 'Cold-Pressed Sesame Oil 500ml', qty: 1, unitPrice: 15225, amount: 15225 },
+          { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+        ],
+        restock: true,
+        reason: 'Transient failure test',
+        idempotencyKey: 'ref_retry_1',
+        auth: ownerAuth,
+      }),
+    /Simulated transient/i,
+  );
+  assert.equal(store.getDoc(`stores/${STORE_ID}/sales/${saleId}`)?.status, 'completed');
+  assert.equal(store.getDoc(`stores/${STORE_ID}/sales/${saleId}`)?.refundedAmount, 0);
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_oil`)?.stock, 10);
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_tea`)?.stock, 20);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/refunds/`).length, 0);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/fifoLots/`).length, 0);
+
+  // Retry with the same idempotencyKey commits once cleanly
+  const retryOk = await store.runRefundTx({
+    storeId: STORE_ID,
+    saleId,
+    refundItems: [
+      { productId: 'prod_oil', name: 'Cold-Pressed Sesame Oil 500ml', qty: 1, unitPrice: 15225, amount: 15225 },
+      { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+    ],
+    restock: true,
+    reason: 'Transient failure test',
+    idempotencyKey: 'ref_retry_1',
+    auth: ownerAuth,
+  });
+  assert.equal(retryOk.alreadyProcessed, false);
+  assert.equal(retryOk.newStatus, 'refunded');
+
+  // Re-sending after commit (e.g. lost ACK) is an idempotent no-op
+  const replay = await store.runRefundTx({
+    storeId: STORE_ID,
+    saleId,
+    refundItems: [
+      { productId: 'prod_oil', name: 'Cold-Pressed Sesame Oil 500ml', qty: 1, unitPrice: 15225, amount: 15225 },
+      { productId: 'prod_tea', name: 'Shan Green Tea 50g', qty: 1, unitPrice: 4725, amount: 4725 },
+    ],
+    restock: true,
+    reason: 'Transient failure test',
+    idempotencyKey: 'ref_retry_1',
+    auth: ownerAuth,
+  });
+  assert.equal(replay.alreadyProcessed, true);
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_oil`)?.stock, 11);
+  assert.equal(store.getDoc(`stores/${STORE_ID}/products/prod_tea`)?.stock, 21);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/refunds/`).length, 1);
+  assert.equal(store.listPrefix(`stores/${STORE_ID}/fifoLots/`).length, 2);
+});
+
+test('P0-9: firestore.rules refund write paths use single-fetch license lookups without weakening security', () => {
+  const rules = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf8');
+
+  const extractRule = (header: string, nextHeader: string): string => {
+    const start = rules.indexOf(header);
+    assert.ok(start !== -1, `Missing rules section: ${header}`);
+    const end = rules.indexOf(nextHeader, start + header.length);
+    assert.ok(end !== -1, `Missing end marker: ${nextHeader}`);
+    return rules.slice(start, end);
+  };
+
+  const extractClause = (block: string, clause: string, nextClause: string): string => {
+    const start = block.indexOf(clause);
+    assert.ok(start !== -1, `Missing clause: ${clause}`);
+    const end = block.indexOf(nextClause, start + clause.length);
+    assert.ok(end !== -1, `Missing next clause: ${nextClause}`);
+    return block.slice(start, end);
+  };
+
+  const fifoBlock = extractRule('match /fifoLots/{lotId}', 'match /customers/{customerId}');
+  const fifoCreate = extractClause(fifoBlock, 'allow create:', 'allow update:');
+  assert.equal((fifoCreate.match(/exists\(licensePath\(storeId\)\)/g) ?? []).length, 1);
+  assert.match(fifoCreate, /isSyncAndOwnerOrRole\(storeId, get\(licensePath\(storeId\)\)\.data, \['admin', 'manager', 'warehouse', 'cashier'\]\)/);
+  assert.doesNotMatch(fifoCreate, /isTenantSyncAuthorized|canManageStock|canSell|isManagerUp/);
+
+  const salesBlock = extractRule('match /sales/{saleId}', 'match /purchases/{purchaseId}');
+  const salesUpdate = extractClause(salesBlock, 'allow update:', 'allow delete:');
+  assert.equal((salesUpdate.match(/exists\(licensePath\(storeId\)\)/g) ?? []).length, 1);
+  assert.match(salesUpdate, /isDocInTenant\(storeId\)/);
+  assert.match(salesUpdate, /isSyncAndOwnerOrRole\(storeId, get\(licensePath\(storeId\)\)\.data, \['admin', 'manager', 'cashier'\]\)/);
+  assert.match(salesUpdate, /isSyncAndOwnerOrRole\(storeId, get\(licensePath\(storeId\)\)\.data, \['admin', 'manager'\]\)/);
+  assert.doesNotMatch(salesUpdate, /isTenantSyncAuthorized|canManageStock|canSell|isManagerUp/);
+
+  const refundsBlock = extractRule('match /refunds/{refundId}', 'match /inventoryMovements/{movementId}');
+  const refundsCreate = extractClause(refundsBlock, 'allow create:', 'allow update:');
+  assert.equal((refundsCreate.match(/exists\(licensePath\(storeId\)\)/g) ?? []).length, 1);
+  assert.match(refundsCreate, /isSyncAndOwnerOrRole\(storeId, get\(licensePath\(storeId\)\)\.data, \['admin', 'manager', 'cashier'\]\)/);
+  assert.match(refundsBlock, /allow update:\s*if false;/);
+  assert.doesNotMatch(refundsCreate, /isTenantSyncAuthorized|canManageStock|canSell|isManagerUp/);
+});
+
+test('P0-10: EVERY operational create/update rule under /stores/{storeId} stays single-fetch (no lookup bombs)', () => {
+  const rules = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf8');
+  const storesStart = rules.indexOf('match /stores/{storeId}');
+  assert.ok(storesStart !== -1, 'Missing match /stores/{storeId}');
+  const storesBody = rules.slice(storesStart);
+
+  // Extract every allow create / allow update clause in /stores/{storeId}
+  const clauseRegex = /allow (create|update):[\s\S]*?;/g;
+  const matches = storesBody.match(clauseRegex) ?? [];
+  assert.ok(matches.length >= 25, `Expected >=25 store create/update clauses, found ${matches.length}`);
+
+  for (const clause of matches) {
+    // Skip pure immutable denies (allow update: if false;) and initial store doc create (no license yet)
+    if (/allow update:\s*if false;/.test(clause)) continue;
+    if (/isValidStore\(incoming\(\), storeId\)/.test(clause) && /allow create:/.test(clause)) continue;
+    // Skip remote scan capability-token events (use licenseIsSyncActive directly)
+    if (/isValidRemoteScanEvent/.test(clause)) continue;
+
+    assert.doesNotMatch(
+      clause,
+      /\bisTenantSyncAuthorized\b|\bisTenantOperational\b|\bcanSell\b|\bcanManageStock\b|\bisManagerUp\b|\bisStoreOwnerOrAdmin\b|\bisStoreWriter\b/,
+      `Stacked license/role helper found in store write rule:\n${clause}`,
+    );
+    const existsCount = (clause.match(/exists\(licensePath\(storeId\)\)/g) ?? []).length;
+    assert.equal(existsCount, 1, `Expected exactly 1 exists(licensePath(storeId)) in:\n${clause}`);
+  }
+});
+

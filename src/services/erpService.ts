@@ -3856,7 +3856,13 @@ export async function processRefund(params: {
   const saleRef = doc(subCol(storeId, 'sales'), sale.id);
   const refundRef = doc(subCol(storeId, 'refunds'), refundDocId);
 
+  let failingPath = `stores/${storeId}/sales/${sale.id}`;
+  let failingOp: OperationType = OperationType.WRITE;
+  let txOps: string[] = [];
+
   const loadPriorRefundsFromServer = async (): Promise<Refund[]> => {
+    failingPath = `stores/${storeId}/refunds [saleId: ${sale.id}]`;
+    failingOp = OperationType.LIST;
     const q = query(subCol(storeId, 'refunds'), where('saleId', '==', sale.id));
     let snap;
     try {
@@ -3875,6 +3881,13 @@ export async function processRefund(params: {
 
   try {
     await withRefundTimeout(syncManager.awaitNetworkReady(), 6000, 'Network sync check');
+    if (auth.currentUser) {
+      try {
+        await auth.currentUser.getIdToken(false);
+      } catch {
+        // Firestore Rules remain authoritative if token refresh fails offline.
+      }
+    }
 
     const { value } = await retryWithBackoff(
       async () => {
@@ -3889,6 +3902,9 @@ export async function processRefund(params: {
 
         return withRefundTimeout(
           runTransaction(db, async (tx) => {
+            txOps = [];
+            failingPath = `stores/${storeId}/refunds/${refundDocId}`;
+            failingOp = OperationType.GET;
             // 1. Idempotency check FIRST so retries never create duplicate refunds or double-restock
             const [existingRefundSnap, saleSnap] = await Promise.all([
               tx.get(refundRef),
@@ -3945,9 +3961,15 @@ export async function processRefund(params: {
             // 3. Pre-read all affected product docs before issuing writes (Firestore tx requirement)
             const productEntries = restock ? Array.from(plan.qtyByProduct.entries()) : [];
             const productRefs = productEntries.map(([pid]) => doc(subCol(storeId, 'products'), pid));
+            failingPath = `stores/${storeId}/products [refund read]`;
+            failingOp = OperationType.GET;
             const productSnaps = await Promise.all(productRefs.map((r) => tx.get(r)));
 
             // 4. Commit sale update + restock + immutable refund + FIFO lot + movement + audit atomically
+            failingPath = `stores/${storeId}/sales/${sale.id}`;
+            failingOp = OperationType.WRITE;
+
+            txOps.push(`sales/${sale.id}:update`);
             tx.update(saleRef, {
               refundedAmount: plan.newRefundedAmount,
               status: plan.newStatus,
@@ -3961,13 +3983,19 @@ export async function processRefund(params: {
               if (pData.ownerId !== storeId) continue;
               const addQty = productEntries[i][1];
               if (addQty <= 0) continue;
+              const versionPatch =
+                pData.version === undefined || pData.version === null
+                  ? {}
+                  : { version: nextDocVersion(pData.version) };
+              txOps.push(`products/${productEntries[i][0]}:update`);
               tx.update(productRefs[i], {
                 stock: Math.max(0, Number(pData.stock) || 0) + addQty,
-                version: nextDocVersion(pData.version),
+                ...versionPatch,
                 updatedAt: serverTimestamp(),
               });
             }
 
+            txOps.push(`refunds/${refundDocId}:create`);
             tx.set(refundRef, {
               ownerId: storeId,
               saleId: sale.id,
@@ -3983,10 +4011,11 @@ export async function processRefund(params: {
               for (const ri of plan.items) {
                 const prod = products.find((p) => p.id === ri.productId);
                 const lineMeta = refundState.lineMap.get(ri.productId);
-                const unitCost = Math.max(0, lineMeta?.unitCogs ?? prod?.lastCost ?? 0);
+                const unitCost = Math.max(0, Number(lineMeta?.unitCogs ?? prod?.lastCost ?? 0) || 0);
                 const lotDocId = toSafeDocId(`${idempotencyKey}_${ri.productId}`, 'lot');
                 const movDocId = toSafeDocId(`${idempotencyKey}_${ri.productId}`, 'mov');
 
+                txOps.push(`fifoLots/${lotDocId}:create`);
                 tx.set(doc(subCol(storeId, 'fifoLots'), lotDocId), {
                   ownerId: storeId,
                   productId: ri.productId,
@@ -4000,10 +4029,11 @@ export async function processRefund(params: {
                   createdAt: serverTimestamp(),
                   updatedAt: serverTimestamp(),
                 });
+                txOps.push(`inventoryMovements/${movDocId}:create`);
                 tx.set(doc(subCol(storeId, 'inventoryMovements'), movDocId), {
                   ownerId: storeId,
                   productId: ri.productId,
-                  productName: ri.name.slice(0, 140),
+                  productName: (ri.name || prod?.name || ri.productId).slice(0, 140),
                   warehouseId: liveSale.warehouseId,
                   type: 'refund',
                   qtyChange: ri.qty,
@@ -4019,6 +4049,7 @@ export async function processRefund(params: {
             }
 
             const auditDocId = toSafeDocId(`${idempotencyKey}_audit`, 'aud');
+            txOps.push(`auditLogs/${auditDocId}:create`);
             tx.set(
               doc(subCol(storeId, 'auditLogs'), auditDocId),
               makeAuditPayload(
@@ -4050,7 +4081,8 @@ export async function processRefund(params: {
     // Re-throw business/validation errors cleanly so UI displays exact double-refund warnings
     const code = extractErrorCode(error);
     if (code === 'permission-denied' || code === 'unauthenticated') {
-      handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/sales/${sale.id}`);
+      const detail = txOps.length > 0 ? `${failingPath} [tx: ${txOps.join(', ')}]` : failingPath;
+      handleFirestoreError(error, failingOp, detail);
     }
     throw error;
   }

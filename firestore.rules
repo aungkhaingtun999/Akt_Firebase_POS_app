@@ -1025,16 +1025,16 @@ service cloud.firestore {
       allow update: if isValidStore(incoming(), storeId)
         && isValidId(storeId)
         && isDocInTenant(storeId)
-        && isTenantSyncAuthorized(storeId)
         && incoming().ownerId == storeId
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && exists(licensePath(storeId))
         && (
-          (isStoreOwnerOrAdmin(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'approvalPolicy', 'updatedAt']))
-          || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['adminPinHash', 'adminPinSalt', 'lockEnabled', 'updatedAt']))
-          || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['lockEnabled', 'updatedAt']))
-          || (isStoreWriter(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sampleSeeded', 'updatedAt']))
+          (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin']) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameMm', 'phone', 'address', 'currency', 'taxRate', 'lowStockThreshold', 'stockMethod', 'expiryAlertDays', 'receiptFooter', 'language', 'paymentAccounts', 'approvalPolicy', 'updatedAt']))
+          || (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []) && incoming().diff(existing()).affectedKeys().hasOnly(['adminPinHash', 'adminPinSalt', 'lockEnabled', 'updatedAt']))
+          || (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []) && incoming().diff(existing()).affectedKeys().hasOnly(['lockEnabled', 'updatedAt']))
+          || (isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []) && incoming().diff(existing()).affectedKeys().hasOnly(['sampleSeeded', 'updatedAt']))
         );
       allow delete: if isValidId(storeId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
 
@@ -1046,19 +1046,18 @@ service cloud.firestore {
         allow list: if isStoreOwnerOrAdmin(storeId) || isPlatformAdmin();
         allow create: if isValidId(memberId)
           && isValidStoreMember(incoming(), storeId)
-          && isStoreOwnerOrAdmin(storeId)
-          && isTenantOperational(storeId)
-          && isTenantSyncAuthorized(storeId)
-          && (incoming().role != 'admin' || isStoreWriter(storeId))
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin'])
+          && (incoming().role != 'admin' || isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []))
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidStoreMember(incoming(), storeId)
           && isValidId(memberId)
           && isDocInTenant(storeId)
-          && isStoreOwnerOrAdmin(storeId)
-          && isTenantSyncAuthorized(storeId)
-          && (existing().role != 'admin' || isStoreWriter(storeId))
-          && (incoming().role != 'admin' || isStoreWriter(storeId))
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin'])
+          && (existing().role != 'admin' || isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []))
+          && (incoming().role != 'admin' || isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []))
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
           && incoming().email == existing().email
@@ -1083,20 +1082,20 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(categoryId)
           && isValidCategory(incoming(), storeId)
-          && canManageStock(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
         allow update: if isValidCategory(incoming(), storeId)
           && isValidId(categoryId)
           && isDocInTenant(storeId)
-          && canManageStock(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameMm', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameMm', 'updatedAt'])
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
         allow delete: if isValidId(categoryId)
           && isDocInTenant(storeId)
           && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
@@ -1108,20 +1107,20 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(warehouseId)
           && isValidWarehouse(incoming(), storeId)
-          && isStoreOwnerOrAdmin(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin']);
         allow update: if isValidWarehouse(incoming(), storeId)
           && isValidId(warehouseId)
           && isDocInTenant(storeId)
-          && isStoreOwnerOrAdmin(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'location', 'isDefault', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'location', 'isDefault', 'updatedAt'])
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin']);
         allow delete: if isValidId(warehouseId)
           && isDocInTenant(storeId)
           && ((isStoreOwnerOrAdmin(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
@@ -1133,11 +1132,10 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(productId)
           && isValidProduct(incoming(), storeId)
-          && canManageStock(storeId)
-          && isTenantOperational(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
         allow update: if isValidId(productId)
           && isDocInTenant(storeId)
           && isValidVersionBump()
@@ -1169,10 +1167,10 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(lotId)
           && isValidFifoLot(incoming(), storeId)
-          && (canManageStock(storeId) || canSell(storeId))
-          && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier']);
         allow update: if isValidId(lotId)
           && isDocInTenant(storeId)
           && isValidVersionBump()
@@ -1196,10 +1194,10 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(customerId)
           && isValidCustomer(incoming(), storeId)
-          && canSell(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
         allow update: if isValidId(customerId)
           && isDocInTenant(storeId)
           && isValidVersionBump()
@@ -1225,15 +1223,13 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(supplierId)
           && isValidSupplier(incoming(), storeId)
-          && canManageStock(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
         allow update: if isValidSupplier(incoming(), storeId)
           && isValidId(supplierId)
           && isDocInTenant(storeId)
-          && canManageStock(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
@@ -1244,7 +1240,9 @@ service cloud.firestore {
             || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalPurchased', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'creditBalance', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'updatedAt'])
-          );
+          )
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
         allow delete: if isValidId(supplierId)
           && isDocInTenant(storeId)
           && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
@@ -1265,7 +1263,6 @@ service cloud.firestore {
         allow update: if isValidSale(incoming(), storeId)
           && isValidId(saleId)
           && isDocInTenant(storeId)
-          && isTenantSyncAuthorized(storeId)
           && !(existing().status in ['refunded', 'voided'])
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
@@ -1273,19 +1270,20 @@ service cloud.firestore {
           && incoming().total == existing().total
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
           && (
-            (canSell(storeId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'updatedAt'])
+            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'updatedAt'])
               && incoming().refundedAmount > existing().refundedAmount
               && incoming().refundedAmount <= existing().total
               && (incoming().refundedAmount >= existing().total
                 ? incoming().status == 'refunded'
-                : incoming().status == 'partial_refund'))
-            || (isManagerUp(storeId)
-              && incoming().status == 'voided'
+                : incoming().status == 'partial_refund')
+              && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']))
+            || (incoming().status == 'voided'
               && incoming().refundedAmount >= existing().refundedAmount
               && incoming().refundedAmount <= existing().total
-              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'updatedAt']))
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'updatedAt'])
+              && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']))
           );
         allow delete: if isValidId(saleId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
@@ -1296,15 +1294,13 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(purchaseId)
           && isValidPurchase(incoming(), storeId)
-          && canManageStock(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
         allow update: if isValidPurchase(incoming(), storeId)
           && isValidId(purchaseId)
           && isDocInTenant(storeId)
-          && canManageStock(storeId)
-          && isTenantSyncAuthorized(storeId)
           && existing().status != 'cancelled'
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
@@ -1315,7 +1311,9 @@ service cloud.firestore {
           && (
             incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount', 'paymentStatus', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-          );
+          )
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
         allow delete: if isValidId(purchaseId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
 
@@ -1325,9 +1323,9 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(refundId)
           && isValidRefund(incoming(), storeId)
-          && canSell(storeId)
-          && isTenantSyncAuthorized(storeId)
-          && incoming().createdAt == request.time;
+          && incoming().createdAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
         allow update: if false;
         allow delete: if isValidId(refundId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
@@ -1395,20 +1393,20 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(ruleId)
           && isValidPricingRule(incoming(), storeId)
-          && isManagerUp(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']);
         allow update: if isValidPricingRule(incoming(), storeId)
           && isValidId(ruleId)
           && isDocInTenant(storeId)
-          && isManagerUp(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'ruleType', 'scope', 'targetId', 'customerTier', 'minQty', 'discountType', 'discountValue', 'startDate', 'endDate', 'priority', 'isActive', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'ruleType', 'scope', 'targetId', 'customerTier', 'minQty', 'discountType', 'discountValue', 'startDate', 'endDate', 'priority', 'isActive', 'updatedAt'])
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']);
         allow delete: if isValidId(ruleId)
           && isDocInTenant(storeId)
           && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
@@ -1420,20 +1418,20 @@ service cloud.firestore {
         allow list: if isManagerUp(storeId) || isPlatformAdmin();
         allow create: if isValidId(expenseId)
           && isValidExpense(incoming(), storeId)
-          && isManagerUp(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']);
         allow update: if isValidExpense(incoming(), storeId)
           && isValidId(expenseId)
           && isDocInTenant(storeId)
-          && isManagerUp(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'amount', 'expenseDate', 'paymentMethod', 'note', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'amount', 'expenseDate', 'paymentMethod', 'note', 'updatedAt'])
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']);
         allow delete: if isValidId(expenseId)
           && isDocInTenant(storeId)
           && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
@@ -1445,16 +1443,14 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(shiftId)
           && isValidShift(incoming(), storeId)
-          && canSell(storeId)
-          && isTenantSyncAuthorized(storeId)
           && incoming().status == 'open'
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
         allow update: if isValidShift(incoming(), storeId)
           && isValidId(shiftId)
           && isDocInTenant(storeId)
-          && canSell(storeId)
-          && isTenantSyncAuthorized(storeId)
           && existing().status == 'open'
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
@@ -1470,7 +1466,9 @@ service cloud.firestore {
             || incoming().diff(existing()).affectedKeys().hasOnly(['payOutOtherCash', 'expectedCash', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cashSalesTotal', 'payInTotal', 'payOutSupplierCash', 'payOutExpensesCash', 'payOutOtherCash', 'expectedCash', 'actualCash', 'variance', 'closedAtMs', 'note', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cashSalesTotal', 'expectedCash', 'actualCash', 'variance', 'closedAtMs', 'note', 'updatedAt'])
-          );
+          )
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
         allow delete: if isValidId(shiftId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
 
@@ -1480,18 +1478,17 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(paymentId)
           && isValidSupplierPayment(incoming(), storeId)
-          && (isManagerUp(storeId) || canManageStock(storeId) || (canSell(storeId) && ('approvalRequestId' in incoming())))
-          && !isPlatformAdmin()
-          && isTenantSyncAuthorized(storeId)
           && incoming().status == 'posted'
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && (
+            isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse'])
+            || (('approvalRequestId' in incoming()) && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']))
+          );
         allow update: if isValidId(paymentId)
           && isDocInTenant(storeId)
           && isValidSupplierPayment(incoming(), storeId)
-          && isManagerUp(storeId)
-          && !isPlatformAdmin()
-          && isTenantSyncAuthorized(storeId)
           && existing().status == 'posted'
           && incoming().status == 'voided'
           && incoming().ownerId == storeId
@@ -1502,7 +1499,9 @@ service cloud.firestore {
           && incoming().idempotencyKey == existing().idempotencyKey
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'voidReason', 'voidedAtMs', 'voidedBy', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'voidReason', 'voidedAtMs', 'voidedBy', 'updatedAt'])
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']);
         allow delete: if isValidId(paymentId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
 
@@ -1512,10 +1511,9 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(txId)
           && isValidCashDrawerTx(incoming(), storeId)
-          && (canSell(storeId) || canManageStock(storeId))
-          && !isPlatformAdmin()
-          && isTenantSyncAuthorized(storeId)
-          && incoming().createdAt == request.time;
+          && incoming().createdAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier']);
         allow update: if false;
         allow delete: if isValidId(txId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
@@ -1526,17 +1524,16 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(requestId)
           && isValidApprovalRequest(incoming(), storeId)
-          && !isPlatformAdmin()
-          && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
           && (
             (
-              (canSell(storeId) || canManageStock(storeId))
+              isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier'])
               && incoming().status == 'PENDING'
             )
             || (
-              isManagerUp(storeId)
+              isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager'])
               && incoming().status == 'APPROVED'
               && incoming().approvalMode == 'pin'
               && ('checkerUserId' in incoming())
@@ -1550,8 +1547,6 @@ service cloud.firestore {
         allow update: if isValidId(requestId)
           && isDocInTenant(storeId)
           && isValidApprovalRequest(incoming(), storeId)
-          && !isPlatformAdmin()
-          && isTenantSyncAuthorized(storeId)
           && existing().status == 'PENDING'
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
@@ -1569,10 +1564,11 @@ service cloud.firestore {
           && incoming().createdAtMs == existing().createdAtMs
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
           && (
             (
               incoming().status in ['APPROVED', 'REJECTED']
-              && isManagerUp(storeId)
+              && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager'])
               && ('checkerUserId' in incoming())
               && incoming().checkerUserId is string
               && incoming().checkerUserId.size() >= 1
@@ -1585,12 +1581,13 @@ service cloud.firestore {
             )
             || (
               incoming().status == 'CANCELLED'
-              && (existing().makerUserId == request.auth.uid || isManagerUp(storeId))
+              && isSyncAndStoreMember(storeId, get(licensePath(storeId)).data)
+              && (existing().makerUserId == request.auth.uid || isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']))
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkerNote', 'decidedAtMs', 'updatedAt'])
             )
             || (
               incoming().status == 'EXPIRED'
-              && isStoreMember(storeId)
+              && isSyncAndStoreMember(storeId, get(licensePath(storeId)).data)
               && existing().expiresAtMs <= request.time.toMillis()
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decidedAtMs', 'updatedAt'])
             )
@@ -1630,19 +1627,17 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(terminalId)
           && isValidCustomerDisplay(incoming(), storeId)
-          && canSell(storeId)
-          && !isPlatformAdmin()
-          && isTenantSyncAuthorized(storeId)
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
         allow update: if isValidId(terminalId)
           && isDocInTenant(storeId)
           && isValidCustomerDisplay(incoming(), storeId)
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
-          && canSell(storeId)
-          && !isPlatformAdmin()
-          && isTenantSyncAuthorized(storeId)
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
         allow delete: if isValidId(terminalId)
           && isDocInTenant(storeId)
           && (isManagerUp(storeId) || canPlatformAdminPurgeStore(storeId));
@@ -1683,20 +1678,16 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(sessionId)
           && isValidRemoteScanner(incoming(), storeId)
-          && canSell(storeId)
-          && !isPlatformAdmin()
-          && isTenantSyncAuthorized(storeId)
           && incoming().status == 'waiting'
           && incoming().expiresAtMs > request.time.toMillis()
           && incoming().expiresAtMs <= request.time.toMillis() + 86400000
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
         allow update: if isValidId(sessionId)
           && isDocInTenant(storeId)
           && isValidRemoteScanner(incoming(), storeId)
-          && canSell(storeId)
-          && !isPlatformAdmin()
-          && isTenantSyncAuthorized(storeId)
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
           && incoming().terminalId == existing().terminalId
@@ -1705,7 +1696,9 @@ service cloud.firestore {
           && incoming().expiresAtMs == existing().expiresAtMs
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
         allow delete: if isValidId(sessionId)
           && isDocInTenant(storeId)
           && (canSell(storeId) || canPlatformAdminPurgeStore(storeId));
