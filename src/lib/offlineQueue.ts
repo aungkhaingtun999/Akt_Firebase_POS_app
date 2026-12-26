@@ -206,7 +206,8 @@ export class DurableOfflineQueue {
   }
 
   retryDeadLetters(storeId?: string): void {
-    const scopeStoreId = storeId ?? this.activeStoreId ?? undefined;
+    const scopeStoreId = this.activeStoreId;
+    if (!scopeStoreId || (storeId && storeId !== scopeStoreId)) return;
     let changed = false;
     for (const item of this.items) {
       if (item.status === 'dead_letter' && (!scopeStoreId || item.storeId === scopeStoreId)) {
