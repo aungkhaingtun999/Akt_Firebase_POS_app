@@ -233,6 +233,36 @@ describe('syncConflicts classification & store', () => {
     );
   });
 
+  it('fails closed when local conflict persistence fails without caching an undurable conflict', () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const failingStorage = {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+      removeItem: () => undefined,
+    };
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: failingStorage,
+    });
+
+    try {
+      assert.throws(
+        () => syncConflictsStore.upsertLocalConflict(makeConflict({ id: 'cnf_storage_failure', localOnly: true })),
+        /Sync conflict could not be saved safely.*QuotaExceededError/i,
+      );
+      assert.equal(
+        syncConflictsStore.getConflicts(STORE_ID).some((conflict) => conflict.id === 'cnf_storage_failure'),
+        false,
+        'an undurable conflict must not be exposed as safely recorded',
+      );
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'localStorage', original);
+      else Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  });
+
   it('deduplicates and prefers resolved cloud state over stale open local conflict', () => {
     syncConflictsStore.upsertLocalConflict(makeConflict({ id: 'cnf_1', status: 'open', localOnly: true }));
     syncConflictsStore.upsertLocalConflict(makeConflict({ id: 'cnf_local', status: 'open', localOnly: true }));
