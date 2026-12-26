@@ -127,9 +127,140 @@ test("tenant email locks are immutable and cannot be overwritten", async () => {
   }));
 });
 
-test("Platform Admin can create a valid tenant license without obsolete lock fields", async () => {
+test("Platform Admin can create a valid tenant license without optional lock metadata", async () => {
   const db = adminDb();
   await assertSucceeds(setDoc(doc(db, "tenantLicenses", "shop_one"), license("shop_one")));
+});
+
+test("Platform Admin can atomically create a tenant license with its canonical email lock", async () => {
+  const db = adminDb();
+  const batch = writeBatch(db);
+  batch.set(doc(db, "tenantLicenses", "shop_with_email_lock"), {
+    ...license("shop_with_email_lock"),
+    ownerEmailLockId: "owner_example_com"
+  });
+  batch.set(doc(db, "tenantEmails", "owner_example_com"), {
+    ownerEmail: OWNER_EMAIL,
+    storeId: "shop_with_email_lock",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+
+  await assertSucceeds(batch.commit());
+});
+
+test("Platform Admin can approve the Staging 14-day tenant trial with Cloud Sync", async () => {
+  const db = adminDb();
+  const storeId = "store_lzb8ny_yqg0i2";
+  const ownerEmail = "aungkhaingtun.agdb@gmail.com";
+  const ownerEmailLockId = ownerEmail.replace(/[^a-z0-9]/g, "_");
+  const batch = writeBatch(db);
+
+  batch.set(doc(db, "tenantLicenses", storeId), {
+    storeId,
+    ownerEmail,
+    storeName: "Staging Verification Tenant",
+    plan: "trial",
+    status: "trial",
+    monthlyFee: 0,
+    maxProducts: 200,
+    maxUsers: 3,
+    expiresAtMs: Date.now() + 14 * 86400000,
+    syncEnabled: true,
+    contactPhone: "",
+    note: "",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  batch.set(doc(db, "tenantEmails", ownerEmailLockId), {
+    storeId,
+    ownerEmail,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+
+  await assertSucceeds(batch.commit());
+});
+
+test("Platform Admin atomically creates a tenant license, email lock, and approves its signup request", async () => {
+  const requestId = "new_owner_example_com";
+  const storeId = "shop_atomic_approval";
+  const ownerEmail = "new.owner@example.com";
+  const lockId = ownerEmail.replace(/[^a-z0-9]/g, "_");
+  const createdAt = Timestamp.now();
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "signupRequests", requestId), {
+      storeName: "Atomic Approval Shop",
+      ownerEmail,
+      status: "pending",
+      createdAt,
+      updatedAt: createdAt
+    });
+  });
+
+  const db = adminDb();
+  const batch = writeBatch(db);
+  batch.set(doc(db, "tenantLicenses", storeId), {
+    ...license(storeId),
+    ownerEmail,
+    status: "trial",
+    plan: "trial",
+    monthlyFee: 0,
+    maxProducts: 200,
+    maxUsers: 3,
+    syncEnabled: true
+  });
+  batch.set(doc(db, "tenantEmails", lockId), {
+    storeId,
+    ownerEmail,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  batch.update(doc(db, "signupRequests", requestId), {
+    status: "approved",
+    assignedPlan: "trial",
+    assignedStoreId: storeId,
+    note: "Approved for trial",
+    updatedAt: serverTimestamp()
+  });
+
+  await assertSucceeds(batch.commit());
+});
+
+test("failed signup approval leaves no tenant license or email lock behind", async () => {
+  const db = adminDb();
+  const storeId = "shop_missing_signup_request";
+  const ownerEmail = "missing.request@example.com";
+  const lockId = ownerEmail.replace(/[^a-z0-9]/g, "_");
+  const batch = writeBatch(db);
+  batch.set(doc(db, "tenantLicenses", storeId), {
+    ...license(storeId),
+    ownerEmail
+  });
+  batch.set(doc(db, "tenantEmails", lockId), {
+    storeId,
+    ownerEmail,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  batch.update(doc(db, "signupRequests", "missing_request"), {
+    status: "approved",
+    assignedPlan: "starter",
+    assignedStoreId: storeId,
+    updatedAt: serverTimestamp()
+  });
+
+  await assertFails(batch.commit());
+  assert.equal((await assertSucceeds(getDoc(doc(db, "tenantLicenses", storeId)))).exists(), false);
+  assert.equal((await assertSucceeds(getDoc(doc(db, "tenantEmails", lockId)))).exists(), false);
+});
+
+test("Platform Admin cannot attach a tenant license to a mismatched email lock", async () => {
+  const db = adminDb();
+  await assertFails(setDoc(doc(db, "tenantLicenses", "shop_bad_email_lock"), {
+    ...license("shop_bad_email_lock"),
+    ownerEmailLockId: "someone_else_example_com"
+  }));
 });
 
 test("verified store owner can create a Trial license only within configured trial limits", async () => {

@@ -1,0 +1,76 @@
+name: Deploy Complete Sale Fix to Firebase Staging
+
+on:
+  push:
+    branches:
+      - fix/complete-sale-emulator-project-isolation-20261225
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: akt-firebase-pos-staging-hosting
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy-staging:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run lint
+
+      - name: Build Staging app
+        env:
+          VITE_FIREBASE_TARGET: staging
+          VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY || 'AIzaSyCLWfdJWyZRRBhols0fqtP0UEZKc16XaAk' }}
+          VITE_FIREBASE_AUTH_DOMAIN: akt-firebase-pos-staging.firebaseapp.com
+          VITE_FIREBASE_PROJECT_ID: akt-firebase-pos-staging
+          VITE_FIREBASE_APP_ID: 1:19094174085:web:90a7a6bc1bdccb20f26cec
+          VITE_FIREBASE_STORAGE_BUCKET: akt-firebase-pos-staging.firebasestorage.app
+          VITE_FIREBASE_MESSAGING_SENDER_ID: "19094174085"
+          VITE_FIRESTORE_DATABASE_ID: (default)
+        run: npm run build
+
+      - name: Verify Hosting-only Staging target
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const config = JSON.parse(fs.readFileSync('firebase.staging.json', 'utf8'));
+          if (config.hosting?.site !== 'akt-firebase-pos-staging') throw new Error('Wrong Firebase Hosting site');
+          if ('firestore' in config || 'functions' in config) throw new Error('Refusing non-Hosting deployment');
+          if (!fs.existsSync('dist/index.html')) throw new Error('Staging build output missing');
+          console.log('PASS: Hosting-only config targets the Staging site.');
+          NODE
+
+      - name: Require dedicated Staging service account
+        env:
+          FIREBASE_STAGING_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_STAGING_SERVICE_ACCOUNT }}
+        run: |
+          if [ -z "$FIREBASE_STAGING_SERVICE_ACCOUNT" ]; then
+            echo "::error::Missing FIREBASE_STAGING_SERVICE_ACCOUNT repository secret. No deployment was attempted."
+            exit 1
+          fi
+
+      - name: Deploy Hosting only to Staging
+        env:
+          FIREBASE_STAGING_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_STAGING_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          CREDENTIALS_FILE="$RUNNER_TEMP/firebase-staging-service-account.json"
+          printf '%s' "$FIREBASE_STAGING_SERVICE_ACCOUNT" > "$CREDENTIALS_FILE"
+          chmod 600 "$CREDENTIALS_FILE"
+          trap 'rm -f "$CREDENTIALS_FILE"' EXIT
+          export GOOGLE_APPLICATION_CREDENTIALS="$CREDENTIALS_FILE"
+          npx --yes firebase-tools@latest deploy --only hosting --config firebase.staging.json --project akt-firebase-pos-staging --non-interactive

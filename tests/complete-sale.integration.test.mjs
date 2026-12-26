@@ -1,31 +1,26 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import { initializeApp } from 'firebase/app';
 import {
-  connectAuthEmulator,
   createUserWithEmailAndPassword,
   deleteUser,
-  getAuth,
   applyActionCode,
   reload,
   sendEmailVerification,
   signOut,
 } from 'firebase/auth';
-import {
-  connectFirestoreEmulator,
-  initializeFirestore,
-  memoryLocalCache,
-} from 'firebase/firestore';
 import { initializeApp as initializeAdminApp } from 'firebase-admin/app';
 import { getFirestore as getAdminFirestore, Timestamp } from 'firebase-admin/firestore';
 
-const firebaseConfig = JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8'));
-const PROJECT_ID = 'gen-lang-client-0297552690';
-const DATABASE_ID = 'ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa';
+const PROJECT_ID = 'demo-akt-pos-complete-sale';
+const DATABASE_ID = '(default)';
+// Override only this isolated Node test process; firebase.ts reads the same
+// explicit emulator project ID before its default app is initialized.
+process.env.AKT_FIREBASE_EMULATOR_PROJECT_ID = PROJECT_ID;
 const FIRESTORE_HOST = '127.0.0.1';
-const FIRESTORE_PORT = 8080;
+const FIRESTORE_PORT = 8085;
 const AUTH_URL = 'http://127.0.0.1:9099';
+process.env.AKT_FIREBASE_EMULATOR_FIRESTORE_HOST = `${FIRESTORE_HOST}:${FIRESTORE_PORT}`;
+process.env.AKT_FIREBASE_EMULATOR_AUTH_URL = AUTH_URL;
 const OWNER_EMAIL = 'complete-sale-emulator-owner@example.com';
 const OWNER_PASSWORD = 'EmulatorOnly-Checkout-2026!';
 
@@ -36,6 +31,21 @@ let db;
 let runCompleteSale;
 
 before(async () => {
+  // Provide browser-like durable storage for the queue's eager online-handler
+  // registration during this Node integration test. This is test-only memory
+  // storage; no sale fixture or queue data can reach a real browser profile.
+  if (typeof globalThis.localStorage === 'undefined') {
+    const values = new Map();
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (key) => values.has(String(key)) ? values.get(String(key)) : null,
+        setItem: (key, value) => values.set(String(key), String(value)),
+        removeItem: (key) => values.delete(String(key)),
+        clear: () => values.clear(),
+      },
+    });
+  }
   // Node 24 exposes navigator but does not provide browser connectivity state.
   // Mark this isolated emulator process online BEFORE importing SyncManager,
   // otherwise production completeSale() correctly selects its offline queue path.
@@ -48,22 +58,19 @@ before(async () => {
     });
   }
 
-  // Initialize the same default Firebase app and named database used by production code.
-  // Connect both SDK clients to emulators BEFORE importing erpService.ts, whose module setup
-  // registers Firestore listeners and must never initialize a production network connection.
-  const app = initializeApp(firebaseConfig);
-  db = initializeFirestore(app, { localCache: memoryLocalCache() }, DATABASE_ID);
-  auth = getAuth(app);
-  connectFirestoreEmulator(db, FIRESTORE_HOST, FIRESTORE_PORT);
-  connectAuthEmulator(auth, AUTH_URL, { disableWarnings: true });
+  // Import the application's own Firebase singleton after setting the isolated project override.
+  // Do not initialize a second default app in the test: Firebase rejects different options for
+  // the same [DEFAULT] app, and a second Firestore instance would bypass the app's emulator setup.
+  const serviceFirebase = await import('../src/lib/firebase.ts');
+  db = serviceFirebase.db;
+  auth = serviceFirebase.auth;
+  // firebase.ts routes both SDK singletons to the emulators before registering listeners.
 
-  // Use Admin SDK only for fixture setup/readback in the exact named emulator DB.
-  // RulesTestContext.firestore() takes Firestore settings, not a database ID.
-  // Production completeSale() still runs through the authenticated client SDK and Rules.
+  // Use Admin SDK only for fixture setup/readback in the isolated default emulator database.
+  // Production completeSale() still runs through the authenticated application singleton and Rules.
   adminApp = initializeAdminApp({ projectId: PROJECT_ID }, `complete-sale-test-${process.pid}`);
   adminDb = getAdminFirestore(adminApp, DATABASE_ID);
 
-  const serviceFirebase = await import('../src/lib/firebase.ts');
   assert.equal(serviceFirebase.db, db, 'Test must exercise the exact Firestore singleton used by production code.');
   assert.equal(serviceFirebase.auth, auth, 'Test must exercise the exact Auth singleton used by production code.');
   const { syncManager } = await import('../src/lib/syncManager.ts');

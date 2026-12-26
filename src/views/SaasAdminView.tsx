@@ -477,6 +477,12 @@ export function SaasAdminView({
       await saveTenantLicense({
         isEdit: Boolean(editing),
         previousOwnerEmail: editing?.ownerEmail,
+        approvalRequest: approvingRequest
+          ? {
+              requestId: approvingRequest.id,
+              note: note.trim() || `Assigned ${activePlans[plan].label}`,
+            }
+          : undefined,
         storeId,
         ownerEmail: normalizedEmail,
         storeName,
@@ -490,15 +496,6 @@ export function SaasAdminView({
         contactPhone,
         note,
       });
-      if (approvingRequest) {
-        await updateSignupRequestStatus({
-          requestId: approvingRequest.id,
-          status: 'approved',
-          assignedPlan: plan,
-          assignedStoreId: storeId.trim(),
-          note: note.trim() || `Assigned ${activePlans[plan].label}`,
-        });
-      }
       setFormOpen(false);
       const wasApproving = Boolean(approvingRequest);
       setApprovingRequest(null);
@@ -513,7 +510,19 @@ export function SaasAdminView({
       if (err instanceof DuplicateTenantEmailError) {
         setErrorMsg(err.message);
       } else {
-        setErrorMsg('Failed to save tenant license. Verify Store ID format (alphanumeric/underscore/dash).');
+        let detail = '';
+        if (err instanceof Error) {
+          try {
+            const info = JSON.parse(err.message) as { error?: unknown };
+            if (typeof info.error === 'string') {
+              detail = info.error.replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, '[email]').slice(0, 180);
+            }
+          } catch {
+            detail = err.message.slice(0, 180);
+          }
+        }
+        const action = approvingRequest ? 'approve the sign-up request' : 'save the tenant license';
+        setErrorMsg(detail ? `Failed to ${action}: ${detail}` : `Failed to ${action}. Check the connection and Firestore permissions.`);
       }
     } finally {
       setSaving(false);

@@ -1,0 +1,62 @@
+name: Validate Firebase Functions for Spark Free Plan (No Deployment)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fix/complete-sale-emulator-project-isolation-20261225
+    paths:
+      - "functions/**"
+      - "firebase.functions.staging.json"
+      - ".github/workflows/deploy-staging-functions.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: akt-firebase-pos-staging-functions
+  cancel-in-progress: false
+
+jobs:
+  validate-only:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Functions dependencies
+        working-directory: functions
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck Functions
+        working-directory: functions
+        run: npm run typecheck
+
+      - name: Build Functions
+        working-directory: functions
+        run: npm run build
+
+      - name: Verify isolated Staging Functions target
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const config = JSON.parse(fs.readFileSync('firebase.functions.staging.json', 'utf8'));
+          if (config.hosting || config.firestore || config.database || config.storage) {
+            throw new Error('Refusing config containing non-Functions Firebase resources.');
+          }
+          if (!Array.isArray(config.functions) || config.functions.length !== 1) {
+            throw new Error('Expected exactly one Functions codebase.');
+          }
+          if (config.functions[0].source !== 'functions') {
+            throw new Error('Unexpected Functions source directory.');
+          }
+          if (!fs.existsSync('functions/lib/index.js')) {
+            throw new Error('Compiled Functions entry point is missing.');
+          }
+          console.log('PASS: Functions-only Firebase config and compiled entry point verified.');
+          NODE

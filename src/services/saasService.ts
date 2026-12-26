@@ -42,7 +42,7 @@ function licenseRef(storeId: string) {
 }
 
 function tenantEmailLockRef(email: string) {
-  return doc(db, 'tenantLicenseEmailLocks', tenantEmailLockId(email));
+  return doc(db, 'tenantEmails', tenantEmailLockId(email));
 }
 
 
@@ -188,6 +188,7 @@ export async function fetchTenantLicense(storeId: string): Promise<TenantLicense
 export interface SaveTenantLicenseInput {
   isEdit?: boolean;
   previousOwnerEmail?: string;
+  approvalRequest?: { requestId: string; note: string };
   storeId: string;
   ownerEmail: string;
   storeName: string;
@@ -212,19 +213,31 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     assertTenantOwnerEmailUnchanged(input.previousOwnerEmail ?? '', normalizedEmail);
   }
 
-  // Check known legacy and canonical licenses before attempting the atomic create.
+  // Verify the canonical lock and existing licenses before attempting the atomic create.
+  if (!input.isEdit) {
+    const ownerEmailLockId = tenantEmailLockId(normalizedEmail);
+    if (!ownerEmailLockId) throw new Error('A valid owner email is required for a tenant lock.');
+    try {
+      const lockSnap = await getDocFromServer(tenantEmailLockRef(normalizedEmail));
+      if (lockSnap.exists()) throw new DuplicateTenantEmailError(normalizedEmail);
+    } catch (error) {
+      if (error instanceof DuplicateTenantEmailError) throw error;
+      handleFirestoreError(error, OperationType.GET, `tenantEmails/${ownerEmailLockId}`);
+    }
+  }
+
   try {
     const dupQuery = query(
       collection(db, 'tenantLicenses'),
       where('ownerEmail', '==', normalizedEmail),
       limit(5),
     );
-    const dupSnap = await getDocs(dupQuery);
+    const dupSnap = await getDocsFromServer(dupQuery);
     const conflicting = dupSnap.docs.find((d) => d.id !== cleanStoreId);
     if (conflicting) throw new DuplicateTenantEmailError(normalizedEmail);
   } catch (err) {
     if (err instanceof DuplicateTenantEmailError) throw err;
-    console.warn('Could not verify duplicate tenant email via query:', err);
+    handleFirestoreError(err, OperationType.LIST, 'tenantLicenses');
   }
 
   try {
@@ -259,7 +272,6 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       if (!ownerEmailLockId) throw new Error('A valid owner email is required for a tenant lock.');
       batch.set(ref, {
         storeId: cleanStoreId,
-        ownerEmailLockId,
         ...base,
         createdAt: serverTimestamp(),
       });
@@ -270,15 +282,23 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
         updatedAt: serverTimestamp(),
       });
     }
+    if (input.approvalRequest) {
+      if (input.isEdit) {
+        throw new Error('A sign-up request can only be approved while creating its tenant license.');
+      }
+      batch.update(doc(db, 'signupRequests', input.approvalRequest.requestId), {
+        status: 'approved',
+        assignedPlan: input.plan,
+        assignedStoreId: cleanStoreId,
+        note: input.approvalRequest.note.trim().slice(0, 240),
+        updatedAt: serverTimestamp(),
+      });
+    }
     await batch.commit();
   } catch (error) {
     if (error instanceof DuplicateTenantEmailError) throw error;
     if (error instanceof Error && error.message.includes('cannot be changed in a normal license edit')) {
       throw error;
-    }
-    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    if (msg.includes('permission') || msg.includes('already exists')) {
-      throw new DuplicateTenantEmailError(normalizedEmail);
     }
     handleFirestoreError(
       error,

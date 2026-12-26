@@ -59,9 +59,8 @@ export async function fetchOwnerSecurity(ownerUid: string): Promise<OwnerSecurit
     if (!snap.exists()) return null;
     return { id: snap.id, ...(snap.data() as Omit<OwnerSecurityConfig, 'id'>) };
   } catch (err) {
-    // Missing document in cache when offline, timeout, or permission-denied returns null cleanly
     console.warn('Could not fetch owner 2FA security config:', err);
-    return null;
+    throw err;
   }
 }
 

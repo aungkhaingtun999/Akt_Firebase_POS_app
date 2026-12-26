@@ -257,6 +257,7 @@ function NexoraWorkspace() {
   const [signupRequests, setSignupRequests] = useState<SignupRequest[]>([]);
   const [ownerSecurity, setOwnerSecurity] = useState<OwnerSecurityConfig | null>(null);
   const [ownerSecurityReady, setOwnerSecurityReady] = useState(false);
+  const [ownerSecurityError, setOwnerSecurityError] = useState<string | null>(null);
   const [twoFactorVerified, setTwoFactorVerified] = useState(false);
   const [enroll2FAOpen, setEnroll2FAOpen] = useState(false);
   const [twoFaBannerDismissed, setTwoFaBannerDismissed] = useState(false);
@@ -398,21 +399,19 @@ function NexoraWorkspace() {
     };
   }, [authReady, uid, userEmail]);
 
-  // Load Owner-only 2FA security configuration (in-memory verification per session)
+  // Load Owner-only 2FA security configuration. Fail closed if Firestore cannot verify it.
   useEffect(() => {
     if (!authReady || !uid) {
       setOwnerSecurity(null);
+      setOwnerSecurityError(null);
       setOwnerSecurityReady(false);
       setTwoFactorVerified(false);
       return;
     }
     let active = true;
     setOwnerSecurityReady(false);
-    const guardTimer = setTimeout(() => {
-      if (!active) return;
-      setOwnerSecurityReady(true);
-      setTwoFactorVerified(true);
-    }, 5500);
+    setOwnerSecurityError(null);
+    setTwoFactorVerified(false);
     const sessionKey = `akt_ass_2fa_ok_${uid}`;
     const hasSessionVerified = () => {
       try {
@@ -424,7 +423,6 @@ function NexoraWorkspace() {
     fetchOwnerSecurity(uid)
       .then((cfg) => {
         if (!active) return;
-        clearTimeout(guardTimer);
         setOwnerSecurity(cfg);
         setOwnerSecurityReady(true);
         if (!cfg?.totpEnabled || hasSessionVerified()) {
@@ -433,16 +431,16 @@ function NexoraWorkspace() {
           setTwoFactorVerified(false);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!active) return;
-        clearTimeout(guardTimer);
+        console.error('Owner security verification could not be completed:', err);
         setOwnerSecurity(null);
+        setOwnerSecurityError('Security settings could not be verified from Firebase. Check the Staging connection and reload; access remains locked until verification succeeds.');
         setOwnerSecurityReady(true);
-        setTwoFactorVerified(true);
+        setTwoFactorVerified(false);
       });
     return () => {
       active = false;
-      clearTimeout(guardTimer);
     };
   }, [authReady, uid]);
 
@@ -1334,6 +1332,24 @@ function NexoraWorkspace() {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
         <div className="text-sm text-slate-500">Checking security verification...</div>
+      </div>
+    );
+  }
+
+  if (ownerSecurityError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] p-6">
+        <div className="max-w-lg rounded-xl border border-amber-200 bg-white p-6 shadow-sm">
+          <div className="font-semibold text-slate-900">Security verification unavailable</div>
+          <p className="mt-2 text-sm text-slate-600">{ownerSecurityError}</p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="mt-4 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white"
+          >
+            Retry security check
+          </button>
+        </div>
       </div>
     );
   }

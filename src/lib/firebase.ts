@@ -2,6 +2,7 @@ import { initializeApp } from 'firebase/app';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import {
   GoogleAuthProvider,
+  connectAuthEmulator,
   getAuth,
   getRedirectResult,
   signInWithPopup,
@@ -16,6 +17,7 @@ import {
   getFirestore,
   initializeFirestore,
   memoryLocalCache,
+  connectFirestoreEmulator,
   onSnapshotsInSync,
   waitForPendingWrites,
   type Firestore,
@@ -24,6 +26,8 @@ import appletConfig from '../../firebase-applet-config.json';
 
 const viteEnv = import.meta.env ?? ({} as ImportMetaEnv);
 const stagingTarget = viteEnv.VITE_FIREBASE_TARGET === 'staging';
+const emulatorProjectId =
+  typeof process !== 'undefined' ? process.env.AKT_FIREBASE_EMULATOR_PROJECT_ID : undefined;
 const firebaseConfig = stagingTarget
   ? {
       apiKey: viteEnv.VITE_FIREBASE_API_KEY,
@@ -35,7 +39,9 @@ const firebaseConfig = stagingTarget
       measurementId: '',
       firestoreDatabaseId: viteEnv.VITE_FIRESTORE_DATABASE_ID || '(default)',
     }
-  : appletConfig;
+  : emulatorProjectId
+    ? { ...appletConfig, projectId: emulatorProjectId, firestoreDatabaseId: '(default)' }
+    : appletConfig;
 
 if (stagingTarget) {
   const requiredStagingConfig = [
@@ -95,6 +101,24 @@ function initDb(): Firestore {
 
 export const db = initDb();
 export const auth = getAuth(app);
+
+// Emulator routing is enabled only by explicit test-process environment variables.
+// Connect before onSnapshotsInSync or any other Firestore/Auth operation starts the SDK.
+const emulatorFirestoreHost =
+  typeof process !== 'undefined' ? process.env.AKT_FIREBASE_EMULATOR_FIRESTORE_HOST : undefined;
+const emulatorAuthUrl =
+  typeof process !== 'undefined' ? process.env.AKT_FIREBASE_EMULATOR_AUTH_URL : undefined;
+if (emulatorProjectId && emulatorFirestoreHost) {
+  const [host, portText] = emulatorFirestoreHost.split(':');
+  const port = Number(portText || '8085');
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Invalid AKT_FIREBASE_EMULATOR_FIRESTORE_HOST value.');
+  }
+  connectFirestoreEmulator(db, host, port);
+}
+if (emulatorProjectId && emulatorAuthUrl) {
+  connectAuthEmulator(auth, emulatorAuthUrl, { disableWarnings: true });
+}
 export const functions = getFunctions(app, 'us-central1');
 
 export async function initializeTenantTrialLicenseCallable(storeName: string) {
