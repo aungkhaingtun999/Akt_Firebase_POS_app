@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocFromCache,
+  getDocFromServer,
   getDocs,
   getDocsFromServer,
   query,
@@ -3799,13 +3800,23 @@ export async function processRefund(params: {
   try {
     await syncManager.awaitNetworkReady();
     const { value } = await retryWithBackoff(
-      () =>
-        runTransaction(db, async (tx) => {
+      async () => {
+        // Read the authoritative sale amount and committed refund ledger BEFORE opening
+        // the transaction. If another refund wins the race, the transaction's live
+        // refundedAmount check below forces an outer retry with a fresh server snapshot.
+        const [preSaleSnap, priorRefunds] = await Promise.all([
+          getDocFromServer(saleRef),
+          loadPriorRefundsFromServer(),
+        ]);
+        const expectedRefundedAmount = preSaleSnap.exists()
+          ? Math.max(0, Number(preSaleSnap.data().refundedAmount) || 0)
+          : Math.max(0, Number(sale.refundedAmount) || 0);
+
+        return runTransaction(db, async (tx) => {
           // 1. Idempotency check FIRST so retries never create duplicate refunds or double-restock
-          const [existingRefundSnap, saleSnap, priorRefunds] = await Promise.all([
+          const [existingRefundSnap, saleSnap] = await Promise.all([
             tx.get(refundRef),
             tx.get(saleRef),
-            loadPriorRefundsFromServer(),
           ]);
 
           if (existingRefundSnap.exists()) {
@@ -3844,6 +3855,13 @@ export async function processRefund(params: {
           const liveSaleRaw = saleSnap.data() as Omit<Sale, 'id'>;
           if (liveSaleRaw.ownerId !== storeId) {
             throw new Error('Cross-tenant refund blocked.');
+          }
+
+          const liveRefundedNow = Math.max(0, Number(liveSaleRaw.refundedAmount) || 0);
+          if (liveRefundedNow !== expectedRefundedAmount) {
+            const conflictErr = new Error('Concurrent refund detected — retrying with latest server state.') as Error & { code?: string };
+            conflictErr.code = 'aborted';
+            throw conflictErr;
           }
 
           const liveSale: Sale = {
@@ -3958,7 +3976,8 @@ export async function processRefund(params: {
             newRefundedAmount: plan.newRefundedAmount,
             newStatus: plan.newStatus,
           };
-        }),
+        });
+      },
       { maxAttempts: 3, baseDelayMs: 120, label: 'processRefund' },
     );
 
