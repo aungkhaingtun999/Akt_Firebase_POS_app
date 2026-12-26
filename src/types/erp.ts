@@ -258,6 +258,8 @@ export interface Sale {
   warehouseId: string;
   customerId?: string;
   customerName?: string;
+  cashierName?: string;
+  cashierEmail?: string;
   pricingTier: PricingTier;
   saleType?: PricingTier;
   manualModeOverride?: boolean;
