@@ -33,6 +33,9 @@ jobs:
       - name: Run refund safety regression tests
         if: github.event_name == 'pull_request'
         run: npm run test:refund
+      - name: Run POS discount, tax and sales analytics tests
+        if: github.event_name == 'pull_request'
+        run: npx tsx --test tests/discount-tax.test.ts tests/sales-analytics.test.ts
       - name: Build frontend with non-production Staging target
         env:
           VITE_FIREBASE_TARGET: staging
