@@ -289,6 +289,17 @@ test('duplicate productId lines aggregate accurately and void restock skips alre
   assert.equal(restockIfNotRestocked[0].qty, 5);
 });
 
+test('client cannot inflate a refund line amount above the live sale calculation', () => {
+  const sale = makeSale();
+  const state = computeSaleRefundState(sale, []);
+  assert.throws(
+    () => validateRefundSubmission(state, [
+      { productId: 'p1', name: 'Jasmine Rice', qty: 1, unitPrice: 9000, amount: 9000 },
+    ]),
+    /does not match the remaining sale balance/i,
+  );
+});
+
 test('resolveRefundDocId produces deterministic safe IDs for idempotency retries', () => {
   const first = resolveRefundDocId('ref_abc-123');
   const second = resolveRefundDocId('ref_abc-123');

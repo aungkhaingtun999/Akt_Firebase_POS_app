@@ -402,6 +402,21 @@ export function validateRefundSubmission(
     });
   }
 
+  // Do not trust client-supplied monetary values. Rebuild the expected plan from
+  // the live sale lines and requested quantities, then require exact per-line amounts.
+  const expectedPlan = buildRefundPlanFromQuantities(
+    state,
+    Object.fromEntries(qtyByProduct.entries()),
+  );
+  if (!expectedPlan) {
+    throw new Error(`Refund plan for ${state.invoiceNo} is no longer valid. Please refresh and try again.`);
+  }
+  const expectedAmounts = new Map(expectedPlan.items.map((item) => [item.productId, item.amount]));
+  for (const item of normalizedItems) {
+    if (expectedAmounts.get(item.productId) !== item.amount) {
+      throw new Error(`Refund amount for "${item.name}" does not match the remaining sale balance. Please refresh and try again.`);
+    }
+  }
   const totalRefund = normalizedItems.reduce((acc, i) => acc + i.amount, 0);
   if (totalRefund <= 0) {
     throw new Error('Refund amount must be greater than zero.');

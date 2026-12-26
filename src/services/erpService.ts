@@ -3349,8 +3349,16 @@ export async function processRefund(params: {
 
           if (existingRefundSnap.exists()) {
             const existingData = existingRefundSnap.data();
-            if (existingData.ownerId !== storeId) {
-              throw new Error('Cross-tenant refund conflict blocked.');
+            if (existingData.ownerId !== storeId || existingData.saleId !== sale.id) {
+              throw new Error('Cross-tenant or cross-sale refund idempotency conflict blocked.');
+            }
+            const existingItems = Array.isArray(existingData.items) ? existingData.items : [];
+            const sameItems = existingItems.length === refundItems.length && existingItems.every((item: RefundItem) =>
+              refundItems.some((requested) => requested.productId === item.productId
+                && requested.qty === item.qty && requested.amount === item.amount),
+            );
+            if (!sameItems || Boolean(existingData.restock) !== restock) {
+              throw new Error('Refund idempotency key was reused with a different refund request.');
             }
             const liveData = saleSnap.exists() ? saleSnap.data() : {};
             const liveTotal = Math.max(0, Number(liveData.total) || sale.total);
