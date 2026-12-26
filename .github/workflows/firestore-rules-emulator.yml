@@ -11,6 +11,7 @@ on:
     branches:
       - fix/firestore-rules-deduplicate-email-lock-20261219
       - staging/firebase-isolation-20261225
+      - fix/staging-tenant-email-lock-alignment-20261226
   workflow_dispatch:
 
 permissions:
