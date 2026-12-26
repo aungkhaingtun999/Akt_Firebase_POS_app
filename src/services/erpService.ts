@@ -3369,6 +3369,30 @@ export async function processRefund(params: {
   const saleRef = doc(subCol(storeId, 'sales'), sale.id);
   const refundRef = doc(subCol(storeId, 'refunds'), refundDocId);
 
+  const buildRefundRequestFingerprint = (
+    targetSaleId: string,
+    items: readonly RefundItem[],
+    shouldRestock: boolean,
+  ): string =>
+    JSON.stringify({
+      saleId: targetSaleId,
+      restock: shouldRestock,
+      items: items
+        .map((item) => ({
+          productId: String(item.productId ?? ''),
+          qty: Math.max(0, Number(item.qty) || 0),
+          unitPrice: Math.max(0, Math.round(Number(item.unitPrice) || 0)),
+          amount: Math.max(0, Math.round(Number(item.amount) || 0)),
+        }))
+        .sort((a, b) =>
+          a.productId.localeCompare(b.productId) ||
+          a.qty - b.qty ||
+          a.unitPrice - b.unitPrice ||
+          a.amount - b.amount,
+        ),
+    });
+  const requestFingerprint = buildRefundRequestFingerprint(sale.id, refundItems, restock);
+
   const loadPriorRefundsFromServer = async (): Promise<Refund[]> => {
     const q = query(subCol(storeId, 'refunds'), where('saleId', '==', sale.id));
     // Never fall back to an offline cache for financial authorization.
@@ -3405,6 +3429,19 @@ export async function processRefund(params: {
               const existingData = existingRefundSnap.data();
               if (existingData.ownerId !== storeId) {
                 throw new Error('Cross-tenant refund conflict blocked.');
+              }
+              // Reusing a key is idempotent only for the exact same sale/items/amount/restock request.
+              // Older refund documents without a stored fingerprint are checked from their saved payload.
+              const existingFingerprint =
+                typeof existingData.requestFingerprint === 'string'
+                  ? existingData.requestFingerprint
+                  : buildRefundRequestFingerprint(
+                      String(existingData.saleId ?? sale.id),
+                      Array.isArray(existingData.items) ? (existingData.items as RefundItem[]) : [],
+                      existingData.restock === true,
+                    );
+              if (existingFingerprint !== requestFingerprint) {
+                throw new Error('Refund idempotency key was already used for a different refund request. Refresh and submit again.');
               }
               const liveData = saleSnap.exists() ? saleSnap.data() : {};
               const liveTotal = Math.max(0, Number(liveData.total) || sale.total);
@@ -3485,6 +3522,7 @@ export async function processRefund(params: {
               invoiceNo: liveSale.invoiceNo,
               items: plan.items,
               refundAmount: plan.totalRefund,
+              requestFingerprint,
               restock,
               reason: reason.trim().slice(0, 240) || 'Customer return',
               createdAt: serverTimestamp(),
