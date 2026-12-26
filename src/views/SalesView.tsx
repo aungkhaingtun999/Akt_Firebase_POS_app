@@ -128,10 +128,10 @@ export function SalesView({
   const refundStateBySaleId = useMemo(() => {
     const map = new Map<string, ReturnType<typeof computeSaleRefundState>>();
     for (const s of sales) {
-      map.set(s.id, computeSaleRefundState(s, refunds));
+      map.set(s.id, computeSaleRefundState(s, refunds, store.currency));
     }
     return map;
-  }, [sales, refunds]);
+  }, [sales, refunds, store.currency]);
 
   const liveRefundTarget = useMemo(() => {
     if (!refundTarget) return null;
@@ -140,8 +140,8 @@ export function SalesView({
 
   const activeRefundState = useMemo(() => {
     if (!liveRefundTarget) return null;
-    return refundStateBySaleId.get(liveRefundTarget.id) ?? computeSaleRefundState(liveRefundTarget, refunds);
-  }, [liveRefundTarget, refundStateBySaleId, refunds]);
+    return refundStateBySaleId.get(liveRefundTarget.id) ?? computeSaleRefundState(liveRefundTarget, refunds, store.currency);
+  }, [liveRefundTarget, refundStateBySaleId, refunds, store.currency]);
 
   const closeRefundModal = () => {
     if (refundLockRef.current) return;
@@ -155,7 +155,7 @@ export function SalesView({
       setToast(`Cannot refund ${sale.invoiceNo} while a Void approval request is pending.`);
       return;
     }
-    const state = refundStateBySaleId.get(sale.id) ?? computeSaleRefundState(sale, refunds);
+    const state = refundStateBySaleId.get(sale.id) ?? computeSaleRefundState(sale, refunds, store.currency);
     if (!state.canRefund) {
       setToast(`${sale.invoiceNo} has no remaining refundable balance or items.`);
       return;
@@ -225,6 +225,7 @@ export function SalesView({
       const result = await processRefund({
         storeId: store.id,
         sale: liveRefundTarget,
+        currency: store.currency,
         products,
         refundItems: refundPlan.items,
         restock,
