@@ -1201,8 +1201,7 @@ service cloud.firestore {
           && incoming().refundedAmount == 0
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isValidSale(incoming(), storeId)
-          && isValidId(saleId)
+        allow update: if isValidId(saleId)
           && isTenantSyncAuthorized(storeId)
           && !(existing().status in ['refunded', 'voided'])
           && incoming().ownerId == existing().ownerId
@@ -1211,16 +1210,23 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
+            // Refund writes are narrowly validated against the existing trusted sale
+            // plus the matching refund document in this same atomic commit. Avoid
+            // re-running the large full-sale schema validator within the transaction.
             (canSell(storeId)
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'lastRefundId', 'lastRefundAmount', 'updatedAt'])
+              && incoming().refundedAmount is number
               && incoming().refundedAmount > existing().refundedAmount
               && incoming().refundedAmount <= existing().total
+              && incoming().lastRefundAmount is number
+              && incoming().lastRefundAmount > 0
               && incoming().refundedAmount - existing().refundedAmount == incoming().lastRefundAmount
               && isMatchingRefundAfter(storeId, saleId, incoming())
               && (incoming().refundedAmount >= existing().total
                 ? incoming().status == 'refunded'
                 : incoming().status == 'partial_refund'))
-            || (isManagerUp(storeId)
+            || (isValidSale(incoming(), storeId)
+              && isManagerUp(storeId)
               && incoming().status == 'voided'
               && incoming().refundedAmount >= existing().refundedAmount
               && incoming().refundedAmount <= existing().total
