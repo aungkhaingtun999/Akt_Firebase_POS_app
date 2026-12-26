@@ -840,17 +840,9 @@ service cloud.firestore {
         && isValidTenantLicense(incoming(), storeId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            isStoreOwner(storeId)
-            && incoming().plan == 'trial'
-            && incoming().status == 'trial'
-            && incoming().monthlyFee == 0
-            && (!('syncEnabled' in incoming()) || incoming().syncEnabled == false)
-            && isWithinTrialLimits(incoming())
-          )
-        );
+        // Tenant licenses are provisioned only by the App Owner after approval.
+        // A verified Google user must never self-create a Trial license directly.
+        && isPlatformAdmin();
       allow update: if isValidTenantLicense(incoming(), storeId)
         && isValidId(storeId)
         && isPlatformAdmin()
