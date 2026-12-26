@@ -793,6 +793,7 @@ function NexoraWorkspace() {
         const myStoreId = ownStoreId || uid;
         if (activeStoreId === myStoreId) {
           // Check license first so ensureStoreExists knows whether subcollection writes are authorized
+          const cachedWorkspace = loadWorkspaceCache(uid, activeStoreId);
           const lic = isPlatformAdmin
             ? null
             : (await findPreApprovedLicenseByEmail(userEmail)) ??
@@ -800,8 +801,19 @@ function NexoraWorkspace() {
                 storeId: activeStoreId,
                 storeName: user?.displayName ? `${user.displayName} Store` : 'Akt_A_SS Store',
                 ownerEmail: userEmail,
-              }));
+              })) ??
+              (cachedWorkspace?.license?.ownerEmail?.trim().toLowerCase() === userEmail
+                ? cachedWorkspace.license
+                : null);
           if (!active) return;
+          if (!isPlatformAdmin && !lic) {
+            setStoreLicense(null);
+            syncManager.setSyncAuthorized(false, 'Tenant approval is required. Contact the App Owner.');
+            setAccessDeniedMsg(
+              'This Google account is not linked to an approved tenant license yet. Submit a sign-up request or contact the App Owner.',
+            );
+            return;
+          }
           const syncAuth = isTenantSyncAuthorized(lic, userEmail);
           setStoreLicense(lic);
           syncManager.setSyncAuthorized(
