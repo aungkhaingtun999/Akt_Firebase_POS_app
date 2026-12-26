@@ -12,12 +12,23 @@ test('normalizes email casing and surrounding whitespace', () => {
   assert.equal(normalizeTenantEmail('  Owner@Example.COM  '), 'owner@example.com');
 });
 
-test('maps casing and whitespace variants to the exact same permanent license lock', () => {
-  const expected = '6f776e6572406578616d706c652e636f6d';
+test('maps casing and whitespace variants to the same canonical normalized email lock', () => {
+  const expected = 'owner@example.com';
   assert.equal(tenantEmailLockId(' Owner@Example.COM '), expected);
   assert.equal(tenantEmailLockId('owner@example.com'), expected);
   assert.equal(tenantEmailLockId('OWNER@EXAMPLE.COM'), expected);
   assert.equal(tenantEmailLockId('  '), '');
+});
+
+test('keeps distinct emails distinct when punctuation would collide in lossy underscore IDs', () => {
+  assert.notEqual(
+    tenantEmailLockId('a.b@example.com'),
+    tenantEmailLockId('a_b@example.com'),
+  );
+});
+
+test('rejects invalid slash-containing values as Firestore document IDs', () => {
+  assert.equal(tenantEmailLockId('bad/name@example.com'), '');
 });
 
 test('counts duplicate requests case-insensitively and across all statuses', () => {

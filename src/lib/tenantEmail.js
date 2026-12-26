@@ -6,10 +6,10 @@ export function normalizeTenantEmail(value) {
 /** Stable Firestore document ID for one normalized email authorization. */
 export function tenantEmailLockId(value) {
   const email = normalizeTenantEmail(value);
-  if (!email) return '';
-  return Array.from(new TextEncoder().encode(email), (byte) =>
-    byte.toString(16).padStart(2, '0'),
-  ).join('');
+  if (!email || email.includes('/') || email.length > 120) return '';
+  // Preserve the normalized email verbatim. Firestore IDs permit @ and dots;
+  // this avoids lossy underscore-key collisions between distinct addresses.
+  return email;
 }
 
 /** Count sign-up requests by normalized email, regardless of request status. */

@@ -24,14 +24,23 @@ function normalizeEmail(value: unknown): string {
 }
 
 /**
- * Compatibility with the existing client lock ID format.
- * NOTE: this is UTF-8 hex encoding, NOT a cryptographic hash.
- * Changing it requires a separately reviewed dual-read migration.
+ * Canonical lock ID shared with src/lib/tenantEmail.ts.
+ * The normalized email is used verbatim because Firestore document IDs
+ * permit dots and @. This avoids lossy underscore-key collisions.
  */
-function legacyCompatibleEmailLockId(normalizedEmail: string): string {
-  return Array.from(new TextEncoder().encode(normalizedEmail), (byte) =>
+function tenantEmailLockId(normalizedEmail: string): string {
+  if (!normalizedEmail || normalizedEmail.includes("/") || normalizedEmail.length > MAX_OWNER_EMAIL_LENGTH) {
+    throw new HttpsError("invalid-argument", "The verified owner email cannot be used as a tenant lock ID.");
+  }
+  return normalizedEmail;
+}
+
+function legacyTenantEmailLockIds(normalizedEmail: string): string[] {
+  const underscoreKey = normalizedEmail.replace(/[^a-z0-9]/g, "_").slice(0, MAX_OWNER_EMAIL_LENGTH);
+  const hexKey = Array.from(new TextEncoder().encode(normalizedEmail), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
+  return [...new Set([underscoreKey, hexKey].filter((key) => key && key !== normalizedEmail))];
 }
 
 function cleanStoreName(value: unknown): string {
@@ -90,7 +99,7 @@ export const initializeTenantTrialLicense = onCall(
     }
 
     const requestedStoreName = cleanStoreName(request.data?.storeName);
-    const emailLockId = legacyCompatibleEmailLockId(verifiedEmail);
+    const emailLockId = tenantEmailLockId(verifiedEmail);
     const lockRef = firestore.collection("tenantLicenseEmailLocks").doc(emailLockId);
     const licenseRef = firestore.collection("tenantLicenses").doc(uid);
 
@@ -127,11 +136,22 @@ export const initializeTenantTrialLicense = onCall(
       );
     }
 
+    const legacyLockRefs = legacyTenantEmailLockIds(verifiedEmail).map((key) =>
+      firestore.collection("tenantLicenseEmailLocks").doc(key),
+    );
     const result = await firestore.runTransaction(async (transaction) => {
-      const [lockSnapshot, licenseSnapshot] = await Promise.all([
+      const [lockSnapshot, licenseSnapshot, ...legacyLockSnapshots] = await Promise.all([
         transaction.get(lockRef),
         transaction.get(licenseRef),
+        ...legacyLockRefs.map((ref) => transaction.get(ref)),
       ]);
+
+      if (legacyLockSnapshots.some((snapshot) => snapshot.exists)) {
+        throw new HttpsError(
+          "failed-precondition",
+          "A legacy tenant email lock exists. App Owner review is required before this email can be re-enrolled.",
+        );
+      }
 
       if (lockSnapshot.exists) {
         const lockedStoreId = String(lockSnapshot.get("storeId") ?? "");

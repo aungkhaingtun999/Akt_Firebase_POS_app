@@ -4,8 +4,11 @@ export function normalizeTenantEmail(email: string): string {
 
 export function tenantEmailLockId(email: string): string {
   const normalized = normalizeTenantEmail(email);
-  if (!normalized || !/[a-z0-9]/.test(normalized)) return '';
-  return normalized.replace(/[^a-z0-9]/g, '_').slice(0, 120);
+  // Use the normalized email itself as the document ID. Firestore document
+  // IDs permit dots and @; preserving the full value avoids underscore-key
+  // collisions such as a.b@example.com vs a_b@example.com.
+  if (!normalized || normalized.includes('/') || normalized.length > 120) return '';
+  return normalized;
 }
 
 export function assertTenantOwnerEmailUnchanged(
