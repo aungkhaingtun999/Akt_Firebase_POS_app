@@ -787,15 +787,13 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && isPlatformAdmin()
-        && (
-          !('ownerEmailLockId' in incoming())
-          || (
-            !exists(tenantEmailLockPath(incoming().ownerEmailLockId))
-            && existsAfter(tenantEmailLockPath(incoming().ownerEmailLockId))
-            && getAfter(tenantEmailLockPath(incoming().ownerEmailLockId)).data.ownerEmail == incoming().ownerEmail
-            && getAfter(tenantEmailLockPath(incoming().ownerEmailLockId)).data.storeId == storeId
-          )
-        );
+        // Every new license must claim its canonical normalized email lock.
+        && incoming().ownerEmailLockId == incoming().ownerEmail.lower()
+        && isValidTenantEmailKey(incoming().ownerEmailLockId)
+        && !exists(tenantEmailLockPath(incoming().ownerEmailLockId))
+        && existsAfter(tenantEmailLockPath(incoming().ownerEmailLockId))
+        && getAfter(tenantEmailLockPath(incoming().ownerEmailLockId)).data.ownerEmail == incoming().ownerEmail.lower()
+        && getAfter(tenantEmailLockPath(incoming().ownerEmailLockId)).data.storeId == storeId;
       allow update: if isValidTenantLicense(incoming(), storeId)
         && isValidId(storeId)
         && isPlatformAdmin()
@@ -809,25 +807,12 @@ service cloud.firestore {
       allow delete: if isValidId(storeId) && isPlatformAdmin();
     }
 
-    // Unique Email -> Tenant Store lock index (guarantees max 1 tenant per email)
+    // Legacy email locks are retained for audit only. New writes must use
+    // tenantLicenseEmailLocks; legacy records are never migrated or deleted here.
     match /tenantEmails/{emailKey} {
-      allow get: if isValidId(emailKey) && (isPlatformAdmin() || (hasAuthEmail() && emailKey == authEmailKey()));
+      allow get: if isValidId(emailKey) && isPlatformAdmin();
       allow list: if isPlatformAdmin();
-      allow create: if isValidId(emailKey)
-        && isValidTenantEmail(incoming())
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            hasAuthEmail()
-            && emailKey == authEmailKey()
-            && incoming().ownerEmail == authEmailLower()
-            && incoming().storeId == request.auth.uid
-          )
-        );
-      allow update: if false;
-      allow delete: if isValidId(emailKey) && isPlatformAdmin();
+      allow create, update, delete: if false;
     }
 
     // Canonical immutable owner-email lock. New licenses and this lock must
