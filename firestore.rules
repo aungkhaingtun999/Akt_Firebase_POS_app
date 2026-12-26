@@ -849,7 +849,16 @@ service cloud.firestore {
         && incoming().storeId == existing().storeId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
+        && (
+          (('ownerEmailLockId' in existing()) && incoming().ownerEmailLockId == existing().ownerEmailLockId)
+          || (
+            !('ownerEmailLockId' in existing())
+            && exists(licenseEmailLockPath(incoming().ownerEmailLockId))
+            && get(licenseEmailLockPath(incoming().ownerEmailLockId)).data.ownerEmail == incoming().ownerEmail.lower()
+            && get(licenseEmailLockPath(incoming().ownerEmailLockId)).data.storeId == storeId
+          )
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmailLockId', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
       allow delete: if isValidId(storeId) && isPlatformAdmin();
     }
 
