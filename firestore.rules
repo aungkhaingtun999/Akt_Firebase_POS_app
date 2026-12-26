@@ -143,6 +143,17 @@ service cloud.firestore {
       return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'cashier']);
     }
 
+    function isSyncAndOwnerOrRole(storeId, lic, roles) {
+      return !isPlatformAdmin()
+        && lic.syncEnabled == true
+        && lic.status in ['trial', 'active']
+        && lic.expiresAtMs > request.time.toMillis()
+        && (
+          isStoreOwner(storeId)
+          || (isActiveMember(storeId) && memberRole(storeId) in roles)
+        );
+    }
+
     // Compact authorization for the atomic POS sale write. Combining the
     // owner/member and live-license checks avoids repeatedly expanding the
     // general-purpose role and tenant helpers in one multi-document commit.
@@ -564,6 +575,34 @@ service cloud.firestore {
         && data.restock is bool
         && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 240
         && data.createdAt is timestamp;
+    }
+
+    function isValidSyncConflict(data, storeId) {
+      return data.keys().hasAll(['ownerId', 'idempotencyKey', 'invoiceNo', 'warehouseId', 'pricingTier', 'paymentMethod', 'total', 'items', 'reasonCode', 'errorMessage', 'status', 'salePayloadJson', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'idempotencyKey', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'pricingTier', 'paymentMethod', 'total', 'items', 'reasonCode', 'errorMessage', 'status', 'resolution', 'refundAmount', 'resolutionNote', 'resolvedByEmail', 'resolvedSaleId', 'salePayloadJson', 'createdAtMs', 'resolvedAtMs', 'createdAt', 'updatedAt'])
+        && data.ownerId == storeId
+        && data.idempotencyKey is string && data.idempotencyKey.size() >= 4 && data.idempotencyKey.size() <= 128
+        && data.invoiceNo is string && data.invoiceNo.size() >= 1 && data.invoiceNo.size() <= 48
+        && isValidId(data.warehouseId)
+        && (!('customerId' in data) || isValidId(data.customerId))
+        && optStr(data, 'customerName', 120)
+        && data.pricingTier in ['retail', 'wholesale']
+        && data.paymentMethod in ['cash', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'mmqr', 'bank', 'credit', 'split']
+        && data.total is number && data.total >= 0 && data.total <= 10000000000
+        && data.items is list && data.items.size() > 0 && data.items.size() <= 50 && data.items[0] is map
+        && data.reasonCode is string && data.reasonCode.size() >= 1 && data.reasonCode.size() <= 64
+        && data.errorMessage is string && data.errorMessage.size() >= 1 && data.errorMessage.size() <= 400
+        && data.status in ['open', 'resolved']
+        && (!('resolution' in data) || data.resolution in ['void', 'fulfill_from_stock', 'partial_refund'])
+        && (!('refundAmount' in data) || (data.refundAmount is number && data.refundAmount >= 0 && data.refundAmount <= data.total))
+        && optStr(data, 'resolutionNote', 400)
+        && optStr(data, 'resolvedByEmail', 120)
+        && (!('resolvedSaleId' in data) || isValidId(data.resolvedSaleId))
+        && data.salePayloadJson is string && data.salePayloadJson.size() >= 2 && data.salePayloadJson.size() <= 60000
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && optNum(data, 'resolvedAtMs')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidMovement(data, storeId) {
@@ -1313,6 +1352,37 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
         allow update: if false;
         allow delete: if isValidId(logId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Offline Sync Conflicts: non-transient replay failures require owner/manager resolution.
+      match /syncConflicts/{conflictId} {
+        allow get: if isValidId(conflictId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(conflictId)
+          && isValidSyncConflict(incoming(), storeId)
+          && incoming().status == 'open'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
+        allow update: if isValidId(conflictId)
+          && isDocInTenant(storeId)
+          && isValidSyncConflict(incoming(), storeId)
+          && existing().status == 'open'
+          && incoming().status == 'resolved'
+          && ('resolution' in incoming())
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().idempotencyKey == existing().idempotencyKey
+          && incoming().invoiceNo == existing().invoiceNo
+          && incoming().total == existing().total
+          && incoming().salePayloadJson == existing().salePayloadJson
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolution', 'refundAmount', 'resolutionNote', 'resolvedByEmail', 'resolvedSaleId', 'resolvedAtMs', 'updatedAt'])
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']);
+        allow delete: if isValidId(conflictId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
 
       // Pricing Engine Rules
