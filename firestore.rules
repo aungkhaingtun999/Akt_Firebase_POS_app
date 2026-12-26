@@ -529,16 +529,18 @@ service cloud.firestore {
     }
 
     function isMatchingRefundAfter(storeId, saleId, data) {
+      let refundPath = /databases/$(database)/documents/stores/$(storeId)/refunds/$(data.lastRefundId);
+      let refundAfter = getAfter(refundPath);
       return ('lastRefundId' in data)
         && data.lastRefundId is string
         && data.lastRefundAmount is number
         && data.lastRefundAmount > 0
-        && existsAfter(/databases/$(database)/documents/stores/$(storeId)/refunds/$(data.lastRefundId))
-        && getAfter(/databases/$(database)/documents/stores/$(storeId)/refunds/$(data.lastRefundId)).data.ownerId == storeId
-        && getAfter(/databases/$(database)/documents/stores/$(storeId)/refunds/$(data.lastRefundId)).data.saleId == saleId
-        && getAfter(/databases/$(database)/documents/stores/$(storeId)/refunds/$(data.lastRefundId)).data.invoiceNo == data.invoiceNo
-        && getAfter(/databases/$(database)/documents/stores/$(storeId)/refunds/$(data.lastRefundId)).data.refundAmount == data.lastRefundAmount
-        && getAfter(/databases/$(database)/documents/stores/$(storeId)/refunds/$(data.lastRefundId)).data.createdAt == request.time;
+        && existsAfter(refundPath)
+        && refundAfter.data.ownerId == storeId
+        && refundAfter.data.saleId == saleId
+        && refundAfter.data.invoiceNo == data.invoiceNo
+        && refundAfter.data.refundAmount == data.lastRefundAmount
+        && refundAfter.data.createdAt == request.time;
     }
 
     function isValidRefund(data, storeId) {
