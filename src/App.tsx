@@ -101,6 +101,7 @@ import {
 } from './lib/lanSync';
 import type { IncomingPhoneScan } from './lib/phoneScanner';
 import { offlineStockCache } from './lib/offlineStockCache';
+import { offlineQueue } from './lib/offlineQueue';
 import { filterSameTenantDocs, isValidEntityId } from './lib/resilience';
 import { syncConflictsStore } from './lib/syncConflicts';
 import {
@@ -1193,6 +1194,12 @@ function NexoraWorkspace() {
       unsubConflicts();
     };
   }, []);
+
+  useEffect(() => {
+    const safeStoreId = activeStoreId && isValidEntityId(activeStoreId) ? activeStoreId : null;
+    offlineQueue.setActiveStore(safeStoreId);
+    if (safeStoreId) void offlineQueue.flush();
+  }, [activeStoreId]);
 
   useEffect(() => {
     setCloudSyncConflicts([]);
