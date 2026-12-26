@@ -3059,6 +3059,15 @@ export async function reconcileProductStock(params: {
   const recAuditRef = doc(subCol(storeId, 'auditLogs'), recAuditId);
   const productRef = doc(subCol(storeId, 'products'), product.id);
 
+  // Fetch the full server snapshot first. The browser Firestore Transaction API reads
+  // document references (not queries), so pin every known lot/movement document in tx.
+  const preAudit = await fetchProductFullStockAudit(storeId, product.id);
+  if (!preAudit.fromServer || !preAudit.product) {
+    throw new Error('Cannot reconcile from stale inventory data. Refresh the stock audit and retry online.');
+  }
+  const lotIds = preAudit.fifoLots.map((lot) => lot.id).filter(Boolean);
+  const movementIds = preAudit.movements.map((movement) => movement.id).filter(Boolean);
+
   let txResult: ReconcileProductStockResult;
   try {
     txResult = await runTransaction(db, async (tx) => {
@@ -3071,15 +3080,25 @@ export async function reconcileProductStock(params: {
       const pData = pSnap.data();
       const beforeProduct = Math.max(0, Number(pData.stock) || 0);
 
-      const [lotQuerySnap, movementQuerySnap] = await Promise.all([
-        tx.get(query(subCol(storeId, 'fifoLots'), where('productId', '==', product.id))),
-        tx.get(query(subCol(storeId, 'inventoryMovements'), where('productId', '==', product.id))),
+      const [lotSnaps, movementSnaps] = await Promise.all([
+        Promise.all(lotIds.map((id) => tx.get(doc(subCol(storeId, 'fifoLots'), id)))),
+        Promise.all(movementIds.map((id) => tx.get(doc(subCol(storeId, 'inventoryMovements'), id)))),
       ]);
-      const lotSnaps = lotQuerySnap.docs;
+
+      // A refund/restock bumps product.version in its own atomic transaction.
+      // If anything changed after the server snapshot, abort reconciliation instead
+      // of using stale lot/ledger data or interfering with the refund.
+      const expectedVersion = Number(preAudit.product.version) || 0;
+      const actualVersion = Number(pData.version) || 0;
+      const expectedStock = Math.max(0, Number(preAudit.product.stock) || 0);
+      if (actualVersion !== expectedVersion || beforeProduct !== expectedStock) {
+        throw new Error('Inventory changed while reconciliation was preparing. Refresh the stock audit and retry; the refund was not modified.');
+      }
+
       const liveLedgerNet =
         Math.round(
-          movementQuerySnap.docs.reduce(
-            (sum, movement) => sum + (Number(movement.data().qtyChange) || 0),
+          movementSnaps.reduce(
+            (sum, movement) => sum + (movement.exists() ? Number(movement.data().qtyChange) || 0 : 0),
             0,
           ) * 1000000,
         ) / 1000000;
@@ -3165,6 +3184,13 @@ export async function reconcileProductStock(params: {
       if (Math.abs(deltaProduct) >= 0.000001) {
         tx.update(productRef, {
           stock: resolvedTarget,
+          version: nextDocVersion(pData.version),
+          updatedAt: serverTimestamp(),
+        });
+      } else if (Math.abs(deltaLots) >= 0.000001 || Math.abs(deltaLedger) >= 0.000001) {
+        // Serialize reconciliation-only lot/ledger repairs against refunds that also
+        // update the product version, even when product.stock itself is already correct.
+        tx.update(productRef, {
           version: nextDocVersion(pData.version),
           updatedAt: serverTimestamp(),
         });
