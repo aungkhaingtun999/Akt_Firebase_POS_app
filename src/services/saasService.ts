@@ -69,20 +69,6 @@ export class DuplicateTenantEmailError extends Error {
   }
 }
 
-const SUBMITTED_SIGNUPS_KEY = 'akt_ass_submitted_signups_v1';
-
-function recordSubmittedSignup(email: string) {
-  try {
-    const normalized = email.trim().toLowerCase();
-    const list = readSubmittedSignups();
-    if (!list.includes(normalized)) {
-      localStorage.setItem(SUBMITTED_SIGNUPS_KEY, JSON.stringify([...list, normalized].slice(-50)));
-    }
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms`)), ms);
@@ -291,6 +277,23 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
     if (msg.includes('already-exists')) {
       throw new DuplicateTenantEmailError(normalizedEmail);
+    }
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+    if (code === 'permission-denied' || msg.includes('permission-denied')) {
+      try {
+        const mapping = await getDocFromServer(
+          doc(db, 'tenantEmails', emailToLockKey(normalizedEmail)),
+        );
+        if (mapping.exists() && String(mapping.data().storeId ?? '') !== cleanStoreId) {
+          throw new DuplicateTenantEmailError(normalizedEmail);
+        }
+      } catch (mappingError) {
+        if (mappingError instanceof DuplicateTenantEmailError) throw mappingError;
+        // Keep the original permission error; do not mislabel it as a duplicate.
+      }
     }
     handleFirestoreError(
       error,
@@ -571,7 +574,6 @@ export async function submitSignupRequest(
 
   try {
     await setDoc(ref, payload);
-    recordSubmittedSignup(ownerEmail);
     return ref.id;
   } catch (error) {
     const code =
@@ -582,7 +584,6 @@ export async function submitSignupRequest(
     // Since public rules allow create (never update) on deterministic emailKey doc IDs,
     // a permission-denied error on a valid payload indicates this email already requested access.
     if (code === 'already-exists' || msg.includes('already-exists')) {
-      recordSubmittedSignup(ownerEmail);
       throw new DuplicateSignupRequestError();
     }
     handleFirestoreError(error, OperationType.CREATE, `signupRequests/${ref.id}`);
