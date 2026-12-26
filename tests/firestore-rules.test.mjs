@@ -301,6 +301,20 @@ test("sale refund amount cannot change without a matching atomic refund document
     updatedAt: serverTimestamp()
   }));
 
+  const refundData = {
+    ownerId: SHOP_ID,
+    saleId: "sale_history_001",
+    invoiceNo: "INV-001",
+    items: [{ productId: "p1", name: "Test", qty: 1, unitPrice: 100, amount: 25 }],
+    refundAmount: 25,
+    restock: false,
+    reason: "Rules emulator atomic refund test",
+    createdAt: serverTimestamp()
+  };
+
+  // A refund-only write must also be denied; it cannot poison prior-refund reads.
+  await assertFails(setDoc(refundRef, refundData));
+
   // The sale increment and immutable refund record are accepted together.
   await assertSucceeds(runTransaction(db, async (tx) => {
     tx.update(saleRef, {
@@ -310,16 +324,7 @@ test("sale refund amount cannot change without a matching atomic refund document
       lastRefundAmount: 25,
       updatedAt: serverTimestamp()
     });
-    tx.set(refundRef, {
-      ownerId: SHOP_ID,
-      saleId: "sale_history_001",
-      invoiceNo: "INV-001",
-      items: [{ productId: "p1", name: "Test", qty: 0.25, unitPrice: 100, amount: 25 }],
-      refundAmount: 25,
-      restock: false,
-      reason: "Rules emulator atomic refund test",
-      createdAt: serverTimestamp()
-    });
+    tx.set(refundRef, refundData);
   }));
 });
 
