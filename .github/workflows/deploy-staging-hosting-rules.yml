@@ -1,0 +1,82 @@
+name: Manual Staging Hosting and Firestore Rules Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_staging_only:
+        description: "Confirm deployment target is akt-firebase-pos-staging only"
+        required: true
+        type: choice
+        options:
+          - "DEPLOY_STAGING_ONLY"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firebase-staging-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-staging:
+    if: github.ref == 'refs/heads/ops/staging-deploy-google-auth-20261226' && inputs.confirm_staging_only == 'DEPLOY_STAGING_ONLY'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Staging auth-fix candidate
+        uses: actions/checkout@v4
+
+      - name: Verify exact Staging deployment configuration
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const cfg = JSON.parse(fs.readFileSync('firebase.staging.json', 'utf8'));
+          if (process.env.GITHUB_REPOSITORY !== 'aungkhaingtun999/Akt_Firebase_POS_app') throw new Error('Unexpected repository');
+          if (process.env.GITHUB_REF !== 'refs/heads/ops/staging-deploy-google-auth-20261226') throw new Error('Unexpected deployment ref');
+          if (cfg.hosting?.public !== 'dist') throw new Error('Unexpected Hosting output');
+          if (!Array.isArray(cfg.firestore) || cfg.firestore.length !== 1) throw new Error('Expected exactly one Firestore rules target');
+          if (cfg.firestore[0].database !== '(default)' || cfg.firestore[0].rules !== 'firestore.rules') throw new Error('Unexpected Firestore rules target');
+          if (cfg.functions) throw new Error('Functions deployment is forbidden in this workflow');
+          console.log('Verified: Hosting + (default) Firestore Rules only; no Functions.');
+          NODE
+          test -n "$STAGING_FIREBASE_SERVICE_ACCOUNT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run lint
+
+      - name: Build frontend for Staging
+        env:
+          VITE_FIREBASE_TARGET: staging
+          VITE_FIREBASE_API_KEY: AIzaSyCLWfdJWyZRRBhols0fqtP0UEZKc16XaAk
+          VITE_FIREBASE_AUTH_DOMAIN: akt-firebase-pos-staging.firebaseapp.com
+          VITE_FIREBASE_PROJECT_ID: akt-firebase-pos-staging
+          VITE_FIREBASE_APP_ID: 1:19094174085:web:90a7a6bc1bdccb20f26cec
+          VITE_FIREBASE_STORAGE_BUCKET: akt-firebase-pos-staging.firebasestorage.app
+          VITE_FIREBASE_MESSAGING_SENDER_ID: "19094174085"
+          VITE_FIRESTORE_DATABASE_ID: (default)
+        run: |
+          npm run build
+          test -s dist/index.html
+
+      - name: Authenticate with Staging-only service account
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.STAGING_FIREBASE_SERVICE_ACCOUNT }}
+
+      - name: Install Firebase CLI
+        run: npm install --global firebase-tools
+
+      - name: Deploy Hosting and Firestore Rules to Staging only
+        env:
+          FIREBASE_CLI_PREVIEWS: hostingchannels
+        run: |
+          firebase deploy --only hosting,firestore:rules --config firebase.staging.json --project akt-firebase-pos-staging --non-interactive
+
