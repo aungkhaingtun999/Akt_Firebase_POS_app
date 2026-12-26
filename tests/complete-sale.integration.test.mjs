@@ -180,8 +180,17 @@ function checkoutParams(scenario, options) {
     cart: [{ product: scenario.product, qty: options.qty, unitPrice: 100, discount: 0 }],
     fifoLots: scenario.lots,
     stockMethod: options.stockMethod ?? 'FIFO',
-    orderDiscount: 0,
-    taxRate: 0,
+    orderDiscount: options.orderDiscount ?? 0,
+    taxRate: options.taxRate ?? 0,
+    ...(options.orderDiscountType ? { orderDiscountType: options.orderDiscountType } : {}),
+    ...(options.orderDiscountValue !== undefined ? { orderDiscountValue: options.orderDiscountValue } : {}),
+    ...(options.discountReason ? { discountReason: options.discountReason } : {}),
+    ...(options.taxMode ? { taxMode: options.taxMode } : {}),
+    ...(options.taxLabel ? { taxLabel: options.taxLabel } : {}),
+    ...(options.taxExempt !== undefined ? { taxExempt: options.taxExempt } : {}),
+    ...(options.taxExemptReason ? { taxExemptReason: options.taxExemptReason } : {}),
+    ...(options.cashierName ? { cashierName: options.cashierName } : {}),
+    ...(options.cashierEmail ? { cashierEmail: options.cashierEmail } : {}),
     paymentMethod: options.paymentMethod ?? 'cash',
     ...(options.splitPayments ? { splitPayments: options.splitPayments } : {}),
     cashReceived: options.cashReceived ?? options.qty * 100,
@@ -238,6 +247,86 @@ test('production completeSale() commits one FIFO sale with matching payment, sto
   assert.equal(state.movements[0].unitCost, 13.33);
   assert.equal(state.audits.length, 1);
   assert.equal(state.audits[0].action, 'SALE');
+});
+
+test('production completeSale() persists percentage discount, exclusive tax and cashier compliance metadata', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('cs_tax_discount_exclusive', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 3, qtyRemaining: 3, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_tax_discount_exclusive_key',
+    qty: 2,
+    orderDiscountType: 'percent',
+    orderDiscountValue: 10,
+    discountReason: 'Promotion',
+    taxRate: 5,
+    taxMode: 'exclusive',
+    taxLabel: 'VAT',
+    cashierName: 'Emulator Cashier',
+    cashierEmail: 'cashier@example.com',
+    cashReceived: 189,
+  }));
+  const state = await readState(scenario.storeId);
+  assert.equal(sale.subtotal, 200);
+  assert.equal(sale.discountAmount, 20);
+  assert.equal(sale.discountType, 'percent');
+  assert.equal(sale.discountValue, 10);
+  assert.equal(sale.taxRate, 5);
+  assert.equal(sale.taxMode, 'exclusive');
+  assert.equal(sale.taxLabel, 'VAT');
+  assert.equal(sale.taxableAmount, 180);
+  assert.equal(sale.taxAmount, 9);
+  assert.equal(sale.total, 189);
+  assert.equal(state.sales[0].cashierName, 'Emulator Cashier');
+  assert.equal(state.sales[0].cashierEmail, 'cashier@example.com');
+  assert.ok(state.audits.some((entry) => entry.action === 'DISCOUNT_COMPLIANCE'));
+});
+
+test('production completeSale() extracts inclusive tax after a fixed order discount', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('cs_tax_inclusive', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 3, qtyRemaining: 3, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_tax_inclusive_key',
+    qty: 2,
+    orderDiscountType: 'amount',
+    orderDiscountValue: 10,
+    taxRate: 5,
+    taxMode: 'inclusive',
+    taxLabel: 'VAT',
+    cashReceived: 190,
+  }));
+  assert.equal(sale.subtotal, 200);
+  assert.equal(sale.discountAmount, 10);
+  assert.equal(sale.taxableAmount, 181);
+  assert.equal(sale.taxAmount, 9);
+  assert.equal(sale.total, 190);
+});
+
+test('production completeSale() records a tax-exempt reason and compliance audit', async () => {
+  const now = Date.now();
+  const scenario = await seedScenario('cs_tax_exempt', [
+    { id: 'lot_only', unitCost: 20, qtyInitial: 2, qtyRemaining: 2, receivedAtMs: now - 1000 },
+  ]);
+  const sale = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: 'cs_tax_exempt_key',
+    qty: 1,
+    taxRate: 5,
+    taxMode: 'exclusive',
+    taxLabel: 'VAT',
+    taxExempt: true,
+    taxExemptReason: 'Exempt transaction',
+    cashReceived: 100,
+  }));
+  const state = await readState(scenario.storeId);
+  assert.equal(sale.taxExempt, true);
+  assert.equal(sale.taxExemptReason, 'Exempt transaction');
+  assert.equal(sale.taxableAmount, 0);
+  assert.equal(sale.taxAmount, 0);
+  assert.equal(sale.total, 100);
+  assert.ok(state.audits.some((entry) => entry.action === 'TAX_EXEMPTION'));
 });
 
 test('production completeSale() duplicate submission with the same idempotency key reuses the original sale without extra writes', async () => {
