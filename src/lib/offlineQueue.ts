@@ -3,6 +3,7 @@ import {
   isTransientError,
   retryWithBackoff,
   runtimeMonitor,
+  isValidEntityId,
 } from './resilience';
 import { syncManager } from './syncManager';
 
@@ -29,6 +30,7 @@ export type QueueReplayHandler = (op: DurableQueuedOp) => Promise<void>;
 
 export class DurableOfflineQueue {
   private items: DurableQueuedOp[] = [];
+  private activeStoreId: string | null = null;
   private handlers = new Map<string, QueueReplayHandler>();
   private replaying = false;
   private retryTimer: number | null = null;
@@ -91,6 +93,21 @@ export class DurableOfflineQueue {
     }
   }
 
+  setActiveStore(storeId: string | null): void {
+    if (storeId === null || storeId === '') {
+      this.activeStoreId = null;
+      return;
+    }
+    if (!isValidEntityId(storeId)) {
+      throw new Error('Invalid active tenant storeId for offline queue.');
+    }
+    this.activeStoreId = storeId;
+  }
+
+  getActiveStore(): string | null {
+    return this.activeStoreId;
+  }
+
   registerHandler(kind: string, handler: QueueReplayHandler): void {
     this.handlers.set(kind, handler);
     // A queue may have been restored from storage while the browser was
@@ -116,6 +133,12 @@ export class DurableOfflineQueue {
     label: string;
     payload: Record<string, unknown>;
   }): { enqueued: boolean; duplicate: boolean; size: number } {
+    if (!isValidEntityId(input.storeId)) {
+      throw new Error('Cannot enqueue offline operation without a valid tenant storeId.');
+    }
+    if (this.activeStoreId && input.storeId !== this.activeStoreId) {
+      throw new Error('Cross-tenant offline enqueue blocked: storeId does not match active workspace.');
+    }
     const exists = this.items.some((i) => i.idempotencyKey === input.idempotencyKey);
     if (exists) {
       runtimeMonitor.recordIdempotencyHit();
@@ -172,10 +195,22 @@ export class DurableOfflineQueue {
     return { pending, deadLetter, total: this.items.length };
   }
 
-  retryDeadLetters(): void {
+  getStoreStats(storeId: string): { pending: number; deadLetter: number; total: number } {
+    const scoped = this.items.filter((item) => item.storeId === storeId);
+    let pending = 0;
+    let deadLetter = 0;
+    for (const item of scoped) {
+      if (item.status === 'dead_letter') deadLetter += 1;
+      else pending += 1;
+    }
+    return { pending, deadLetter, total: scoped.length };
+  }
+
+  retryDeadLetters(storeId?: string): void {
+    const scopeStoreId = storeId ?? this.activeStoreId ?? undefined;
     let changed = false;
     for (const item of this.items) {
-      if (item.status === 'dead_letter') {
+      if (item.status === 'dead_letter' && (!scopeStoreId || item.storeId === scopeStoreId)) {
         item.status = 'pending';
         item.attempts = 0;
         item.nextRetryAtMs = Date.now();
@@ -203,7 +238,7 @@ export class DurableOfflineQueue {
     // Never invoke a replay handler while effectively offline: completeSale()
     // intentionally re-enqueues offline work, which must not be mistaken for
     // a successful server replay and then removed from this queue.
-    if (!syncManager.isEffectivelyOnline()) {
+    if (!syncManager.isEffectivelyOnline() || !this.activeStoreId) {
       return { replayed: 0, failed: 0, remaining: this.items.length };
     }
     if (!firestoreCircuitBreaker.canExecute()) {
@@ -216,7 +251,7 @@ export class DurableOfflineQueue {
 
     try {
       const now = Date.now();
-      const snapshot = [...this.items];
+      const snapshot = this.items.filter((item) => item.storeId === this.activeStoreId);
       for (const item of snapshot) {
         if (item.status === 'dead_letter') continue;
         if (item.nextRetryAtMs > now) continue;
