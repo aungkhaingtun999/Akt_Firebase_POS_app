@@ -26,8 +26,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Install frontend dependencies
-        run: npm install --no-audit --no-fund
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+      - name: Install frontend dependencies from committed lockfile
+        run: bun install --frozen-lockfile
       - name: Typecheck frontend
         run: npm run lint
       - name: Run refund safety regression tests
