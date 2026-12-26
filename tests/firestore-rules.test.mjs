@@ -250,6 +250,7 @@ test("Platform Admin cannot change a tenant owner email but can edit other licen
   const batch = writeBatch(db);
   batch.set(ref, {
     ...license("shop_immutable_email"),
+    ownerEmailNormalized: OWNER_EMAIL,
     ownerEmailLockId: OWNER_EMAIL
   });
   batch.set(doc(db, "tenantLicenseEmailLocks", OWNER_EMAIL), {
