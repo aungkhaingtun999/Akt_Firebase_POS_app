@@ -222,6 +222,16 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     const dupSnap = await getDocs(dupQuery);
     const conflicting = dupSnap.docs.find((d) => d.id !== cleanStoreId);
     if (conflicting) throw new DuplicateTenantEmailError(normalizedEmail);
+
+    // Refuse automatic migration when a legacy lock exists under the old
+    // lossy underscore key. App Owner review is required before re-keying it.
+    if (!input.isEdit) {
+      const legacyKey = emailToLockKey(normalizedEmail);
+      if (legacyKey && legacyKey !== normalizedEmail) {
+        const legacyLock = await getDoc(doc(db, 'tenantEmails', legacyKey));
+        if (legacyLock.exists()) throw new DuplicateTenantEmailError(normalizedEmail);
+      }
+    }
   } catch (err) {
     if (err instanceof DuplicateTenantEmailError) throw err;
     console.warn('Could not verify duplicate tenant email via query:', err);
