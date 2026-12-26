@@ -864,23 +864,16 @@ service cloud.firestore {
         && incoming().ownerEmail is string
         && incoming().ownerEmail.size() >= 5
         && incoming().ownerEmail.size() <= 120
-        && incoming().ownerEmail.matches('^[^@\\\\s]+@[^@\\\\s]+\\\\.[^@\\\\s]+      allow get: if isValidId(emailKey) && (isPlatformAdmin() || (hasAuthEmail() && emailKey == authEmailKey()));
-      allow list: if isPlatformAdmin();
-      allow create: if isValidId(emailKey)
-        && isValidTenantEmail(incoming())
+        && incoming().ownerEmail.matches('^[^@ ]+@[^@ ]+[.][^@ ]+$')
+        && isValidId(incoming().storeId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (
-          isPlatformAdmin()
-          || (
-            hasAuthEmail()
-            && emailKey == authEmailKey()
-            && incoming().ownerEmail == authEmailLower()
-            && incoming().storeId == request.auth.uid
-          )
-        );
-      allow update: if false;
-      allow delete: if isValidId(emailKey) && isPlatformAdmin();
+        && (!exists(/databases/$(database)/documents/tenantEmails/$(emailKeyFor(incoming().ownerEmail))
+          ) || get(/databases/$(database)/documents/tenantEmails/$(emailKeyFor(incoming().ownerEmail))).data.storeId == incoming().storeId)
+        && existsAfter(licensePath(incoming().storeId))
+        && getAfter(licensePath(incoming().storeId)).data.ownerEmail.lower() == incoming().ownerEmail.lower()
+        && getAfter(licensePath(incoming().storeId)).data.ownerEmailLockId == lockId;
+      allow update, delete: if false;
     }
 
     // Immutable SaaS Rental Payment Ledger
