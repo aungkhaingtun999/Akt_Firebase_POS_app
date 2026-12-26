@@ -24,7 +24,6 @@ import type {
   ApprovalRequest,
   Product,
   Refund,
-  RefundItem,
   Sale,
   StoreMember,
   StoreSettings,
