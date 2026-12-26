@@ -12,6 +12,7 @@ on:
       - fix/firestore-rules-deduplicate-email-lock-20261219
       - staging/firebase-isolation-20261225
       - fix/staging-google-redirect-callback-20261226
+      - fix/staging-refund-idempotency-20261226
   workflow_dispatch:
 
 permissions:
