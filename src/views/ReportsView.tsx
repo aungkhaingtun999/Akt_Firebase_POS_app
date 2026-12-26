@@ -25,6 +25,7 @@ import {
   aggregateTaxDiscountReport,
   computeSaleLineDiscountTotal,
   inferSaleTaxRate,
+  roundCurrencyAmount,
 } from '../lib/discount-tax';
 import {
   aggregateDailyDetailBreakdown,
@@ -304,7 +305,7 @@ export function ReportsView({
 
   const taxDiscountReport = useMemo(
     () => aggregateTaxDiscountReport(filteredSales, store.currency),
-    [filteredSales],
+    [filteredSales, store.currency],
   );
   const salesSummary = useMemo(
     () => computeSalesSummaryMetrics(allRangeSales),
@@ -758,9 +759,9 @@ export function ReportsView({
         label: 'Discounted Invoices Audit',
         sheetName: 'Discount Audit',
         headers: ['Invoice', 'Date', 'Cashier', 'Item Disc', 'Order Disc', 'Type', 'Value', 'Reason', 'Total'],
-        rows: filteredSales.filter((s) => computeSaleLineDiscountTotal(s) + (s.discountAmount || 0) > 0).map((s) => {
+        rows: filteredSales.filter((s) => computeSaleLineDiscountTotal(s, store.currency) + (s.discountAmount || 0) > 0).map((s) => {
           const cashier = resolveSaleCashier(s, shifts);
-          return [s.invoiceNo, s.saleDate, cashier.name, computeSaleLineDiscountTotal(s), s.discountAmount || 0, s.discountType || 'amount', s.discountValue ?? s.discountAmount ?? 0, s.discountReason || '', s.total];
+          return [s.invoiceNo, s.saleDate, cashier.name, computeSaleLineDiscountTotal(s, store.currency), s.discountAmount || 0, s.discountType || 'amount', s.discountValue ?? s.discountAmount ?? 0, s.discountReason || '', s.total];
         }),
         alignRightCols: [3, 4, 6, 8],
       },
@@ -771,7 +772,7 @@ export function ReportsView({
         headers: ['Invoice', 'Date', 'Cashier', 'Waived Rate %', 'Net Base', 'Exemption Reason', 'Total'],
         rows: filteredSales.filter((s) => Boolean(s.taxExempt)).map((s) => {
           const cashier = resolveSaleCashier(s, shifts);
-          return [s.invoiceNo, s.saleDate, cashier.name, inferSaleTaxRate(s), Math.max(0, Math.round(s.subtotal - (s.discountAmount || 0))), s.taxExemptReason || 'Unspecified', s.total];
+          return [s.invoiceNo, s.saleDate, cashier.name, inferSaleTaxRate(s), Math.max(0, roundCurrencyAmount(s.subtotal - (s.discountAmount || 0), store.currency)), s.taxExemptReason || 'Unspecified', s.total];
         }),
         alignRightCols: [3, 4, 6],
       },
