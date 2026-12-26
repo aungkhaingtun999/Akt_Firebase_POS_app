@@ -470,3 +470,19 @@ export function validateProductPayload(input: {
     throw new Error('Stock quantity must be a non-negative valid number.');
   }
 }
+
+/** Prevents rapid repeated activation of a critical UI action. */
+export function createDoubleTapGuard(windowMs = 400): { tryAcquire: () => boolean; reset: () => void } {
+  let lastAcceptedAt = 0;
+  return {
+    tryAcquire: () => {
+      const now = Date.now();
+      if (now - lastAcceptedAt < Math.max(0, windowMs)) return false;
+      lastAcceptedAt = now;
+      return true;
+    },
+    reset: () => {
+      lastAcceptedAt = 0;
+    },
+  };
+}
