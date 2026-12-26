@@ -471,9 +471,9 @@ service cloud.firestore {
         && data.invoiceNo is string && data.invoiceNo.size() >= 1 && data.invoiceNo.size() <= 48
         && isValidId(data.warehouseId)
         && (!( 'customerId' in data) || isValidId(data.customerId))
-        && (data.get('customerName', '') is string && data.get('customerName', '').size() <= 120)
-        && (data.get('cashierName', '') is string && data.get('cashierName', '').size() <= 120)
-        && (data.get('cashierEmail', '') is string && data.get('cashierEmail', '').size() <= 120)
+        && data.get('customerName', '') is string
+        && data.get('cashierName', '') is string
+        && data.get('cashierEmail', '') is string
         && data.pricingTier in ['retail', 'wholesale']
         && (!('saleType' in data) || data.saleType in ['retail', 'wholesale'])
         && (!('manualModeOverride' in data) || data.manualModeOverride is bool)
@@ -483,31 +483,26 @@ service cloud.firestore {
         && data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= data.subtotal
         && (!('discountType' in data) || data.discountType in ['amount', 'percent'])
         && (!('discountValue' in data) || (data.discountValue is number && data.discountValue >= 0 && data.discountValue <= 10000000000))
-        && (data.get('discountReason', '') is string && data.get('discountReason', '').size() <= 160)
+        && data.get('discountReason', '') is string
         && (!('taxRate' in data) || (data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 50))
         && (!('taxMode' in data) || data.taxMode in ['exclusive', 'inclusive'])
-        && (data.get('taxLabel', '') is string && data.get('taxLabel', '').size() <= 40)
+        && data.get('taxLabel', '') is string
         && (!('taxableAmount' in data) || (data.taxableAmount is number && data.taxableAmount >= 0 && data.taxableAmount <= 10000000000))
         && (!('taxExempt' in data) || data.taxExempt is bool)
-        && (data.get('taxExemptReason', '') is string && data.get('taxExemptReason', '').size() <= 160)
+        && data.get('taxExemptReason', '') is string
         && data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 10000000000
         && data.total is number && data.total >= 0 && data.total <= 10000000000
         && data.totalCogs is number && data.totalCogs >= 0 && data.totalCogs <= 10000000000
         && data.grossProfit is number
         && data.refundedAmount is number && data.refundedAmount >= 0 && data.refundedAmount <= data.total
         && data.paymentMethod in ['cash', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'mmqr', 'bank', 'credit', 'split']
-        && (!('splitPayments' in data) || (
-          data.splitPayments is list
-          && data.splitPayments.size() >= 2
-          && data.splitPayments.size() <= 6
-          && data.splitPayments[0] is map
-        ))
-        && (data.get('paymentRef', '') is string && data.get('paymentRef', '').size() <= 80)
+        && (!('splitPayments' in data) || (data.splitPayments is list && data.splitPayments.size() <= 6))
+        && data.get('paymentRef', '') is string
         && (data.get('cashReceived', null) == null || data.get('cashReceived', null) is number)
         && (data.get('changeGiven', null) == null || data.get('changeGiven', null) is number)
         && data.status in ['completed', 'partial_refund', 'refunded', 'voided']
-        && (data.get('note', '') is string && data.get('note', '').size() <= 240)
-        && (data.get('voidReason', '') is string && data.get('voidReason', '').size() <= 300)
+        && data.get('note', '') is string
+        && data.get('voidReason', '') is string
         && (data.get('voidedAtMs', null) == null || data.get('voidedAtMs', null) is number)
         && (!( 'approvalRequestId' in data) || isValidId(data.approvalRequestId))
         && optStr(data, 'idempotencyKey', 120)
