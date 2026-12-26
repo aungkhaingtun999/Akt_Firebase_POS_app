@@ -20,11 +20,15 @@ import {
 import { initializeApp as initializeAdminApp } from 'firebase-admin/app';
 import { getFirestore as getAdminFirestore, Timestamp } from 'firebase-admin/firestore';
 
-const firebaseConfig = JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8'));
-const PROJECT_ID = 'gen-lang-client-0297552690';
-const DATABASE_ID = 'ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa';
+const PROJECT_ID = 'demo-nexora-auth-isolated';
+const DATABASE_ID = '(default)';
+const firebaseConfig = {
+  ...JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8')),
+  projectId: PROJECT_ID,
+  firestoreDatabaseId: DATABASE_ID,
+};
 const FIRESTORE_HOST = '127.0.0.1';
-const FIRESTORE_PORT = 8080;
+const FIRESTORE_PORT = 8085;
 const AUTH_URL = 'http://127.0.0.1:9099';
 const OWNER_EMAIL = 'complete-sale-emulator-owner@example.com';
 const OWNER_PASSWORD = 'EmulatorOnly-Checkout-2026!';
@@ -48,7 +52,7 @@ before(async () => {
     });
   }
 
-  // Initialize the same default Firebase app and named database used by production code.
+  // Initialize the same demo-project Firebase app and default database used by the isolated test.
   // Connect both SDK clients to emulators BEFORE importing erpService.ts, whose module setup
   // registers Firestore listeners and must never initialize a production network connection.
   const app = initializeApp(firebaseConfig);
@@ -59,10 +63,11 @@ before(async () => {
 
   // Use Admin SDK only for fixture setup/readback in the exact named emulator DB.
   // RulesTestContext.firestore() takes Firestore settings, not a database ID.
-  // Production completeSale() still runs through the authenticated client SDK and Rules.
+  // The application service still runs through the authenticated client SDK and emulator Rules.
   adminApp = initializeAdminApp({ projectId: PROJECT_ID }, `complete-sale-test-${process.pid}`);
   adminDb = getAdminFirestore(adminApp, DATABASE_ID);
 
+  globalThis.__FIREBASE_EMULATOR_CONFIG__ = firebaseConfig;
   const serviceFirebase = await import('../src/lib/firebase.ts');
   assert.equal(serviceFirebase.db, db, 'Test must exercise the exact Firestore singleton used by production code.');
   assert.equal(serviceFirebase.auth, auth, 'Test must exercise the exact Auth singleton used by production code.');

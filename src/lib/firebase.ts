@@ -24,6 +24,10 @@ import appletConfig from '../../firebase-applet-config.json';
 
 const viteEnv = import.meta.env ?? ({} as ImportMetaEnv);
 const stagingTarget = viteEnv.VITE_FIREBASE_TARGET === 'staging';
+// Node-only override keeps integration tests inside their isolated demo-project emulator.
+const emulatorTestConfig = typeof window === 'undefined'
+  ? (globalThis as typeof globalThis & { __FIREBASE_EMULATOR_CONFIG__?: Partial<typeof appletConfig> }).__FIREBASE_EMULATOR_CONFIG__
+  : undefined;
 const firebaseConfig = stagingTarget
   ? {
       apiKey: viteEnv.VITE_FIREBASE_API_KEY,
@@ -35,7 +39,7 @@ const firebaseConfig = stagingTarget
       measurementId: '',
       firestoreDatabaseId: viteEnv.VITE_FIRESTORE_DATABASE_ID || '(default)',
     }
-  : appletConfig;
+  : emulatorTestConfig ? { ...appletConfig, ...emulatorTestConfig } : appletConfig;
 
 if (stagingTarget) {
   const requiredStagingConfig = [
