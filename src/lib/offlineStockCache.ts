@@ -281,14 +281,55 @@ class OfflineStockCache {
     const existing = state.reservations[idempotencyKey];
     if (existing) return existing;
 
-    // Seed baseline from the richer source between passed-in arrays and cached snapshot
+    // Seed the server baseline while recognizing arrays that already include
+    // this cache's reservation overlay. POS receives overlaid products/lots;
+    // subtracting the same reservations again here would double-deduct stock.
+    const reservedProductQty = new Map<string, number>();
+    const reservedLotQty = new Map<string, number>();
+    for (const reservation of Object.values(state.reservations)) {
+      for (const [productId, qty] of Object.entries(reservation.productQty)) {
+        reservedProductQty.set(productId, (reservedProductQty.get(productId) ?? 0) + Math.max(0, Number(qty) || 0));
+      }
+      for (const [lotId, qty] of Object.entries(reservation.lotQty)) {
+        reservedLotQty.set(lotId, (reservedLotQty.get(lotId) ?? 0) + Math.max(0, Number(qty) || 0));
+      }
+    }
+
     const mergedProductMap = new Map<string, Product>();
     for (const p of state.products) mergedProductMap.set(p.id, p);
-    for (const p of baseProducts) mergedProductMap.set(p.id, p);
+    for (const p of baseProducts) {
+      const cached = mergedProductMap.get(p.id);
+      if (!cached) {
+        mergedProductMap.set(p.id, p);
+        continue;
+      }
+      const expectedOverlayStock = Number(cached.stock) - (reservedProductQty.get(p.id) ?? 0);
+      const incomingStock = Number(p.stock);
+      mergedProductMap.set(
+        p.id,
+        Number.isFinite(expectedOverlayStock) && incomingStock === expectedOverlayStock
+          ? { ...p, stock: cached.stock }
+          : p,
+      );
+    }
 
     const mergedLotMap = new Map<string, FifoLot>();
     for (const l of state.fifoLots) mergedLotMap.set(l.id, l);
-    for (const l of baseLots) mergedLotMap.set(l.id, l);
+    for (const l of baseLots) {
+      const cached = mergedLotMap.get(l.id);
+      if (!cached) {
+        mergedLotMap.set(l.id, l);
+        continue;
+      }
+      const expectedOverlayQty = Number(cached.qtyRemaining) - (reservedLotQty.get(l.id) ?? 0);
+      const incomingQty = Number(l.qtyRemaining);
+      mergedLotMap.set(
+        l.id,
+        Number.isFinite(expectedOverlayQty) && incomingQty === expectedOverlayQty
+          ? { ...l, qtyRemaining: cached.qtyRemaining }
+          : l,
+      );
+    }
 
     const effective = this.applyOverlay(
       storeId,

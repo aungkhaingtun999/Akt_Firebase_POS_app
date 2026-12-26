@@ -126,6 +126,46 @@ describe('offlineStockCache', () => {
     assert.equal(afterCommit.fifoLots.find((l) => l.id === 'lot_new')?.qtyRemaining, 4);
   });
 
+  it('does not double-deduct when a second offline sale receives already-overlaid POS stock arrays', () => {
+    const product = makeProduct({ stock: 10 });
+    const lot = makeLot({ id: 'lot_only', qtyRemaining: 10 });
+    offlineStockCache.saveServerSnapshot(STORE_ID, [product], [lot]);
+
+    offlineStockCache.reserveOfflineSale({
+      storeId: STORE_ID,
+      idempotencyKey: 'idem_overlay_a',
+      warehouseId: 'wh_main',
+      stockMethod: 'FIFO',
+      cart: [{ product, qty: 2, unitPrice: 24000, discount: 0 }],
+      baseProducts: [product],
+      baseLots: [lot],
+      todayIso: '2026-12-25',
+    });
+
+    const firstOverlay = offlineStockCache.applyOverlay(STORE_ID, [product], [lot]);
+    assert.equal(firstOverlay.products[0].stock, 8);
+    assert.equal(firstOverlay.fifoLots[0].qtyRemaining, 8);
+
+    // This is the shape passed from POS after App applies the local reservation overlay.
+    const overlaidProduct = firstOverlay.products[0];
+    const overlaidLot = firstOverlay.fifoLots[0];
+    offlineStockCache.reserveOfflineSale({
+      storeId: STORE_ID,
+      idempotencyKey: 'idem_overlay_b',
+      warehouseId: 'wh_main',
+      stockMethod: 'FIFO',
+      cart: [{ product: overlaidProduct, qty: 3, unitPrice: 24000, discount: 0 }],
+      baseProducts: [overlaidProduct],
+      baseLots: [overlaidLot],
+      todayIso: '2026-12-25',
+    });
+
+    const afterSecond = offlineStockCache.applyOverlay(STORE_ID, [product], [lot]);
+    assert.equal(afterSecond.pendingSaleCount, 2);
+    assert.equal(afterSecond.products[0].stock, 5);
+    assert.equal(afterSecond.fifoLots[0].qtyRemaining, 5);
+  });
+
   it('guards against oversell locally including across consecutive pending offline sales', () => {
     const product = makeProduct({ stock: 5 });
     const lot = makeLot({ id: 'lot_only', qtyRemaining: 5 });
