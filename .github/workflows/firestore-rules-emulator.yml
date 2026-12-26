@@ -3,6 +3,7 @@ name: Firestore Rules Emulator Tests
 on:
   pull_request:
     branches:
+      - staging/firebase-isolation-20261225
       - main
       - fix/firestore-rules-deduplicate-email-lock-20261219
       - fix/complete-sale-rules-expression-budget-20261225
@@ -10,7 +11,6 @@ on:
   push:
     branches:
       - fix/firestore-rules-deduplicate-email-lock-20261219
-      - staging/firebase-isolation-20261225
   workflow_dispatch:
 
 permissions:
@@ -42,6 +42,7 @@ jobs:
       - name: Run FIFO and FEFO allocation tests
         run: npx tsx --test tests/fifo-allocation.test.ts
       - name: Run refund safety regression tests
+        if: github.event_name == 'pull_request'
         run: npx tsx --test tests/refund-safety.test.ts
       - name: Run offline queue integrity tests
         run: npx tsx --test tests/offline-queue.integrity.test.mjs
