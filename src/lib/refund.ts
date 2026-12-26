@@ -1,5 +1,6 @@
 import { generateIdempotencyKey, toSafeDocId } from './resilience';
-import type { Refund, RefundItem, Sale, SaleStatus } from '../types/erp';
+import { roundCurrencyAmount } from './discount-tax';
+import type { CurrencyCode, Refund, RefundItem, Sale, SaleStatus } from '../types/erp';
 
 export interface RefundableLine {
   productId: string;
@@ -18,6 +19,7 @@ export interface RefundableLine {
 }
 
 export interface SaleRefundState {
+  currency: CurrencyCode;
   saleId: string;
   invoiceNo: string;
   status: SaleStatus;
@@ -52,10 +54,10 @@ function safeNonNegInt(value: unknown): number {
   return Math.floor(n);
 }
 
-function safeNonNegMoney(value: unknown): number {
+function safeNonNegMoney(value: unknown, currency: CurrencyCode = 'MMK'): number {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.round(n);
+  return roundCurrencyAmount(n, currency);
 }
 
 /**
@@ -81,13 +83,14 @@ export function resolveRefundDocId(idempotencyKey?: string): {
 export function computeSaleRefundState(
   sale: Pick<Sale, 'id' | 'invoiceNo' | 'status' | 'total' | 'refundedAmount' | 'items'>,
   priorRefunds: readonly Pick<Refund, 'saleId' | 'items' | 'refundAmount' | 'restock'>[] = [],
+  currency: CurrencyCode = 'MMK',
 ): SaleRefundState {
-  const saleTotal = safeNonNegMoney(sale.total);
-  const liveRefundedAmount = safeNonNegMoney(sale.refundedAmount);
+  const saleTotal = safeNonNegMoney(sale.total, currency);
+  const liveRefundedAmount = safeNonNegMoney(sale.refundedAmount, currency);
 
   const matchingRefunds = priorRefunds.filter((r) => r.saleId === sale.id);
   const priorRefundSum = matchingRefunds.reduce(
-    (acc, r) => acc + safeNonNegMoney(r.refundAmount),
+    (acc, r) => roundCurrencyAmount(acc + safeNonNegMoney(r.refundAmount, currency), currency),
     0,
   );
 
@@ -128,8 +131,8 @@ export function computeSaleRefundState(
   for (const item of sale.items ?? []) {
     if (!item?.productId) continue;
     const qty = safeNonNegInt(item.qty);
-    const lineTotal = safeNonNegMoney(item.lineTotal);
-    const lineCogs = safeNonNegMoney(item.lineCogs) || qty * safeNonNegMoney(item.unitCogs);
+    const lineTotal = safeNonNegMoney(item.lineTotal, currency);
+    const lineCogs = safeNonNegMoney(item.lineCogs, currency) || qty * safeNonNegMoney(item.unitCogs, currency);
     linesGrossSum += lineTotal;
 
     const existing = lineAgg.get(item.productId);
@@ -145,8 +148,8 @@ export function computeSaleRefundState(
         soldQty: qty,
         grossLineTotal: lineTotal,
         totalLineCogs: lineCogs,
-        fallbackUnitPrice: safeNonNegMoney(item.unitPrice),
-        fallbackUnitCogs: safeNonNegMoney(item.unitCogs),
+        fallbackUnitPrice: safeNonNegMoney(item.unitPrice, currency),
+        fallbackUnitCogs: safeNonNegMoney(item.unitCogs, currency),
       });
     }
   }
@@ -186,11 +189,12 @@ export function computeSaleRefundState(
   }
 
   const effectiveRefundedAmount = Math.max(liveRefundedAmount, priorRefundSum);
-  const remainingAmount = Math.max(0, saleTotal - effectiveRefundedAmount);
+  const remainingAmount = roundCurrencyAmount(Math.max(0, saleTotal - effectiveRefundedAmount), currency);
   const isTerminal = sale.status === 'refunded' || sale.status === 'voided';
   const canRefund = !isTerminal && remainingAmount > 0 && totalRemainingQty > 0;
 
   return {
+    currency,
     saleId: sale.id,
     invoiceNo: sale.invoiceNo,
     status: sale.status,
@@ -213,12 +217,12 @@ export function computeSaleRefundState(
 /**
  * Reconciles line refund amounts so total equals targetTotal exactly (non-negative integers).
  */
-function reconcileItemAmountsToTarget(items: RefundItem[], targetTotal: number): RefundItem[] {
-  const safeTarget = Math.max(0, Math.round(targetTotal));
+function reconcileItemAmountsToTarget(items: RefundItem[], targetTotal: number, currency: CurrencyCode): RefundItem[] {
+  const safeTarget = Math.max(0, roundCurrencyAmount(targetTotal, currency));
   if (items.length === 0) return [];
-  const rawSum = items.reduce((acc, i) => acc + Math.max(0, Math.round(i.amount)), 0);
+  const rawSum = items.reduce((acc, i) => acc + Math.max(0, roundCurrencyAmount(i.amount, currency)), 0);
   if (rawSum === safeTarget) {
-    return items.map((i) => ({ ...i, amount: Math.max(0, Math.round(i.amount)) }));
+    return items.map((i) => ({ ...i, amount: Math.max(0, roundCurrencyAmount(i.amount, currency)) }));
   }
 
   if (rawSum <= 0) {
@@ -227,12 +231,12 @@ function reconcileItemAmountsToTarget(items: RefundItem[], targetTotal: number):
     return items.map((item, idx) => {
       const amount =
         idx === items.length - 1
-          ? Math.max(0, safeTarget - allocated)
-          : Math.round((safeTarget * item.qty) / Math.max(1, qtySum));
-      allocated += amount;
+          ? Math.max(0, roundCurrencyAmount(safeTarget - allocated, currency))
+          : roundCurrencyAmount((safeTarget * item.qty) / Math.max(1, qtySum), currency);
+      allocated = roundCurrencyAmount(allocated + amount, currency);
       return {
         ...item,
-        unitPrice: item.qty > 0 ? Math.round(amount / item.qty) : 0,
+        unitPrice: item.qty > 0 ? roundCurrencyAmount(amount / item.qty, currency) : 0,
         amount,
       };
     });
@@ -240,15 +244,15 @@ function reconcileItemAmountsToTarget(items: RefundItem[], targetTotal: number):
 
   let allocated = 0;
   return items.map((item, idx) => {
-    const base = Math.max(0, Math.round(item.amount));
+    const base = Math.max(0, roundCurrencyAmount(item.amount, currency));
     const amount =
       idx === items.length - 1
-        ? Math.max(0, safeTarget - allocated)
-        : Math.max(0, Math.round((base * safeTarget) / rawSum));
-    allocated += amount;
+        ? Math.max(0, roundCurrencyAmount(safeTarget - allocated, currency))
+        : Math.max(0, roundCurrencyAmount((base * safeTarget) / rawSum, currency));
+    allocated = roundCurrencyAmount(allocated + amount, currency);
     return {
       ...item,
-      unitPrice: item.qty > 0 ? Math.round(amount / item.qty) : item.unitPrice,
+      unitPrice: item.qty > 0 ? roundCurrencyAmount(amount / item.qty, currency) : item.unitPrice,
       amount,
     };
   });
@@ -283,8 +287,8 @@ export function buildRefundPlanFromQuantities(
       productId: line.productId,
       name: line.name,
       qty: clampedQty,
-      unitPrice: Math.round(effectiveUnit),
-      amount: Math.round(clampedQty * effectiveUnit),
+      unitPrice: roundCurrencyAmount(effectiveUnit, state.currency),
+      amount: roundCurrencyAmount(clampedQty * effectiveUnit, state.currency),
     });
     qtyByProduct.set(line.productId, clampedQty);
   }
@@ -298,18 +302,18 @@ export function buildRefundPlanFromQuantities(
 
   const rawTotal = rawItems.reduce((acc, i) => acc + i.amount, 0);
   const items = isFullRemainingReturn
-    ? reconcileItemAmountsToTarget(rawItems, state.remainingAmount)
+    ? reconcileItemAmountsToTarget(rawItems, state.remainingAmount, state.currency)
     : rawTotal > state.remainingAmount
-      ? reconcileItemAmountsToTarget(rawItems, state.remainingAmount)
+      ? reconcileItemAmountsToTarget(rawItems, state.remainingAmount, state.currency)
       : rawItems;
 
-  const totalRefund = items.reduce((acc, i) => acc + i.amount, 0);
+  const totalRefund = roundCurrencyAmount(items.reduce((acc, i) => acc + i.amount, 0), state.currency);
   if (totalRefund <= 0) return null;
 
-  const newRefundedAmount = Math.min(
+  const newRefundedAmount = roundCurrencyAmount(Math.min(
     state.saleTotal,
     state.effectiveRefundedAmount + totalRefund,
-  );
+  ), state.currency);
   const newStatus: 'partial_refund' | 'refunded' =
     newRefundedAmount >= state.saleTotal ? 'refunded' : 'partial_refund';
 
@@ -361,7 +365,7 @@ export function validateRefundSubmission(
     if (!Number.isFinite(rawAmtNum) || rawAmtNum < 0) {
       throw new Error(`Invalid refund amount for "${raw.name || raw.productId}".`);
     }
-    const amt = Math.round(rawAmtNum);
+    const amt = roundCurrencyAmount(rawAmtNum, state.currency);
     const prev = merged.get(raw.productId);
     if (prev) {
       prev.qty += rawQtyNum;
@@ -397,7 +401,7 @@ export function validateRefundSubmission(
       productId: entry.productId,
       name: line.name.slice(0, 140),
       qty: entry.qty,
-      unitPrice: entry.qty > 0 ? Math.round(entry.amount / entry.qty) : Math.round(line.unitPrice),
+      unitPrice: entry.qty > 0 ? roundCurrencyAmount(entry.amount / entry.qty, state.currency) : roundCurrencyAmount(line.unitPrice, state.currency),
       amount: entry.amount,
     });
   }
@@ -417,7 +421,7 @@ export function validateRefundSubmission(
       throw new Error(`Refund amount for "${item.name}" does not match the remaining sale balance. Please refresh and try again.`);
     }
   }
-  const totalRefund = normalizedItems.reduce((acc, i) => acc + i.amount, 0);
+  const totalRefund = roundCurrencyAmount(normalizedItems.reduce((acc, i) => acc + i.amount, 0), state.currency);
   if (totalRefund <= 0) {
     throw new Error('Refund amount must be greater than zero.');
   }
@@ -433,7 +437,7 @@ export function validateRefundSubmission(
 
   // If refunding all remaining units but amount is still slightly under due to tax/rounding,
   // keep the exact submitted amount (never silently inflate); otherwise transition when balance hits 0.
-  const newRefundedAmount = state.effectiveRefundedAmount + totalRefund;
+  const newRefundedAmount = roundCurrencyAmount(state.effectiveRefundedAmount + totalRefund, state.currency);
   if (newRefundedAmount <= state.liveRefundedAmount) {
     throw new Error(`Refund state for ${state.invoiceNo} is out of date. Please refresh and try again.`);
   }
@@ -463,8 +467,9 @@ export function validateRefundSubmission(
 export function computeRemainingRestockLines(
   sale: Pick<Sale, 'id' | 'invoiceNo' | 'status' | 'total' | 'refundedAmount' | 'items'>,
   priorRefunds: readonly Pick<Refund, 'saleId' | 'items' | 'refundAmount' | 'restock'>[] = [],
+  currency: CurrencyCode = 'MMK',
 ): Array<{ productId: string; name: string; qty: number; unitCost: number }> {
-  const state = computeSaleRefundState(sale, priorRefunds);
+  const state = computeSaleRefundState(sale, priorRefunds, currency);
   const out: Array<{ productId: string; name: string; qty: number; unitCost: number }> = [];
   for (const line of state.lines) {
     const qtyToRestock = Math.max(0, line.soldQty - line.alreadyRestockedQty);
