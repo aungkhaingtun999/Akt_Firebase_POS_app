@@ -14,7 +14,8 @@ const path = require("node:path");
 const { initializeApp, applicationDefault } = require("firebase-admin/app");
 const { FieldPath, getFirestore } = require("firebase-admin/firestore");
 
-const DATABASE_ID = "ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa";
+const PROJECT_ID = "akt-firebase-pos-staging";
+const DATABASE_ID = "(default)";
 const COLLECTION = "tenantLicenses";
 const DEFAULT_PAGE_SIZE = 200;
 
@@ -47,7 +48,7 @@ async function main() {
     outputArg || `legacy-tenant-email-audit-${new Date().toISOString().replace(/[:.]/g, "-")}.json`,
   );
 
-  const app = initializeApp({ credential: applicationDefault() });
+  const app = initializeApp({ projectId: PROJECT_ID, credential: applicationDefault() });
   const db = getFirestore(app, DATABASE_ID);
   const groups = new Map();
   const records = [];
