@@ -1,4 +1,4 @@
-import type { Sale } from '../types/erp';
+import type { CurrencyCode, Sale } from '../types/erp';
 
 export type DiscountType = 'amount' | 'percent';
 export type TaxMode = 'exclusive' | 'inclusive';
@@ -12,6 +12,8 @@ export interface DiscountTaxItemInput {
 export interface DiscountTaxInput {
   /** Net subtotal AFTER line-level discounts (used if items are omitted). */
   subtotal: number;
+  /** Currency precision follows the store's configured currency. */
+  currency?: CurrencyCode;
   /** Optional raw cart items for exact gross + line-discount breakdown. */
   items?: DiscountTaxItemInput[];
   /** Explicit pre-computed line-level discount sum if items are omitted. */
@@ -69,10 +71,14 @@ function finiteNonNeg(value: unknown): number {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
-function roundMoney(value: number): number {
-  // POS money values are stored as whole currency units in the current ERP schema.
-  // Keep the existing integer-unit contract; do not silently introduce fractional values.
-  return Math.round(value);
+export function roundCurrencyAmount(value: number, currency: CurrencyCode = 'MMK'): number {
+  const decimals = currency === 'MMK' ? 0 : 2;
+  const factor = 10 ** decimals;
+  return Math.round((value + Number.EPSILON) * factor) / factor;
+}
+
+function roundMoney(value: number, currency: CurrencyCode = 'MMK'): number {
+  return roundCurrencyAmount(value, currency);
 }
 
 function roundPct(value: number): number {
@@ -151,6 +157,7 @@ export function validateDiscountAndTaxInput(
  * - Order discount is always clamped to [0, subtotal]
  */
 export function calculateDiscountAndTax(input: DiscountTaxInput): DiscountTaxResult {
+  const currency = input.currency || 'MMK';
   const discountType = normalizeDiscountType(input.orderDiscountType);
   const taxMode = normalizeTaxMode(input.taxMode);
   const taxLabel = normalizeTaxLabel(input.taxLabel);
@@ -171,25 +178,29 @@ export function calculateDiscountAndTax(input: DiscountTaxInput): DiscountTaxRes
     for (const item of input.items) {
       const qty = Math.max(0, Math.floor(Number(item.qty) || 0));
       const unitPrice = finiteNonNeg(item.unitPrice);
-      const lineGross = roundMoney(unitPrice * qty);
-      const lineDisc = Math.min(lineGross, roundMoney(finiteNonNeg(item.discount)));
+      const lineGross = roundMoney(unitPrice * qty, currency);
+      const lineDisc = Math.min(lineGross, roundMoney(finiteNonNeg(item.discount), currency));
       grossBeforeDiscounts += lineGross;
       lineDiscountTotal += lineDisc;
       subtotal += Math.max(0, lineGross - lineDisc);
     }
   } else {
-    subtotal = roundMoney(finiteNonNeg(input.subtotal));
-    lineDiscountTotal = roundMoney(finiteNonNeg(input.lineDiscountTotal));
+    subtotal = roundMoney(finiteNonNeg(input.subtotal), currency);
+    lineDiscountTotal = roundMoney(finiteNonNeg(input.lineDiscountTotal), currency);
     grossBeforeDiscounts = subtotal + lineDiscountTotal;
   }
 
+  grossBeforeDiscounts = roundMoney(grossBeforeDiscounts, currency);
+  lineDiscountTotal = roundMoney(lineDiscountTotal, currency);
+  subtotal = roundMoney(subtotal, currency);
+
   const rawDiscVal = finiteNonNeg(input.orderDiscountValue);
   const normalizedDiscVal =
-    discountType === 'percent' ? Math.min(100, roundPct(rawDiscVal)) : roundMoney(rawDiscVal);
+    discountType === 'percent' ? Math.min(100, roundPct(rawDiscVal)) : roundMoney(rawDiscVal, currency);
 
   const rawOrderDiscount =
     discountType === 'percent'
-      ? roundMoney((subtotal * normalizedDiscVal) / 100)
+      ? roundMoney((subtotal * normalizedDiscVal) / 100, currency)
       : normalizedDiscVal;
   const orderDiscountAmount = Math.max(0, Math.min(subtotal, rawOrderDiscount));
 
@@ -207,14 +218,14 @@ export function calculateDiscountAndTax(input: DiscountTaxInput): DiscountTaxRes
   if (taxExempt || effectiveTaxRate <= 0) {
     taxableAmount = taxExempt ? 0 : netAfterDiscount;
     taxAmount = 0;
-    total = roundMoney(netAfterDiscount);
+    total = roundMoney(netAfterDiscount, currency);
   } else if (taxMode === 'inclusive') {
-    total = roundMoney(netAfterDiscount);
-    taxableAmount = roundMoney(total / (1 + effectiveTaxRate / 100));
+    total = roundMoney(netAfterDiscount, currency);
+    taxableAmount = roundMoney(total / (1 + effectiveTaxRate / 100), currency);
     taxAmount = Math.max(0, total - taxableAmount);
   } else {
-    taxableAmount = roundMoney(netAfterDiscount);
-    taxAmount = roundMoney((taxableAmount * effectiveTaxRate) / 100);
+    taxableAmount = roundMoney(netAfterDiscount, currency);
+    taxAmount = roundMoney((taxableAmount * effectiveTaxRate) / 100, currency);
     total = taxableAmount + taxAmount;
   }
 
@@ -241,14 +252,18 @@ export function calculateDiscountAndTax(input: DiscountTaxInput): DiscountTaxRes
   };
 }
 
-export function computeSaleLineDiscountTotal(sale: Pick<Sale, 'items' | 'lineDiscountTotal'>): number {
+export function computeSaleLineDiscountTotal(
+  sale: Pick<Sale, 'items' | 'lineDiscountTotal'>,
+  currency: CurrencyCode = 'MMK',
+): number {
   if (typeof sale.lineDiscountTotal === 'number' && Number.isFinite(sale.lineDiscountTotal)) {
-    return Math.max(0, Math.round(sale.lineDiscountTotal));
+    return Math.max(0, roundCurrencyAmount(sale.lineDiscountTotal, currency));
   }
   return Math.max(
     0,
-    Math.round(
+    roundCurrencyAmount(
       (sale.items || []).reduce((acc, item) => acc + Math.max(0, Number(item.discount) || 0), 0),
+      currency,
     ),
   );
 }
@@ -268,15 +283,15 @@ export function inferSaleTaxRate(sale: Sale): number {
   return 0;
 }
 
-export function inferSaleTaxableAmount(sale: Sale): number {
+export function inferSaleTaxableAmount(sale: Sale, currency: CurrencyCode = 'MMK'): number {
   if (sale.taxExempt) return 0;
   if (typeof sale.taxableAmount === 'number' && Number.isFinite(sale.taxableAmount)) {
-    return Math.max(0, Math.round(sale.taxableAmount));
+    return Math.max(0, roundCurrencyAmount(sale.taxableAmount, currency));
   }
   if (sale.taxMode === 'inclusive') {
-    return Math.max(0, Math.round(sale.total - (sale.taxAmount || 0)));
+    return Math.max(0, roundCurrencyAmount(sale.total - (sale.taxAmount || 0), currency));
   }
-  return Math.max(0, Math.round(sale.subtotal - (sale.discountAmount || 0)));
+  return Math.max(0, roundCurrencyAmount(sale.subtotal - (sale.discountAmount || 0), currency));
 }
 
 export function formatTaxDisplayLabel(params: {
@@ -356,7 +371,10 @@ export interface TaxDiscountComplianceReport {
   byTaxRate: TaxRateBucket[];
 }
 
-export function aggregateTaxDiscountReport(sales: Sale[]): TaxDiscountComplianceReport {
+export function aggregateTaxDiscountReport(
+  sales: Sale[],
+  currency: CurrencyCode = 'MMK',
+): TaxDiscountComplianceReport {
   let grossBeforeDiscounts = 0;
   let lineDiscountTotal = 0;
   let orderDiscountTotal = 0;
@@ -373,10 +391,10 @@ export function aggregateTaxDiscountReport(sales: Sale[]): TaxDiscountCompliance
   const bucketMap = new Map<string, TaxRateBucket>();
 
   for (const s of sales) {
-    const lineDisc = computeSaleLineDiscountTotal(s);
-    const orderDisc = Math.max(0, Math.round(Number(s.discountAmount) || 0));
+    const lineDisc = computeSaleLineDiscountTotal(s, currency);
+    const orderDisc = Math.max(0, roundCurrencyAmount(Number(s.discountAmount) || 0, currency));
     const totalDisc = lineDisc + orderDisc;
-    grossBeforeDiscounts += Math.max(0, Math.round(Number(s.subtotal) || 0)) + lineDisc;
+    grossBeforeDiscounts += Math.max(0, roundCurrencyAmount(Number(s.subtotal) || 0, currency)) + lineDisc;
     lineDiscountTotal += lineDisc;
     orderDiscountTotal += orderDisc;
 
@@ -390,12 +408,12 @@ export function aggregateTaxDiscountReport(sales: Sale[]): TaxDiscountCompliance
     const label = normalizeTaxLabel(s.taxLabel);
     const rate = inferSaleTaxRate(s);
     const isExempt = Boolean(s.taxExempt);
-    const taxableAmt = inferSaleTaxableAmount(s);
-    const taxAmt = Math.max(0, Math.round(Number(s.taxAmount) || 0));
+    const taxableAmt = inferSaleTaxableAmount(s, currency);
+    const taxAmt = Math.max(0, roundCurrencyAmount(Number(s.taxAmount) || 0, currency));
 
     if (isExempt) {
       taxExemptInvoiceCount += 1;
-      taxExemptSales += Math.max(0, Math.round(s.subtotal - orderDisc));
+      taxExemptSales += Math.max(0, roundCurrencyAmount(s.subtotal - orderDisc, currency));
     } else if (taxAmt > 0 || rate > 0) {
       taxableSales += taxableAmt;
       if (mode === 'inclusive') taxInclusiveSales += s.total;
@@ -419,7 +437,7 @@ export function aggregateTaxDiscountReport(sales: Sale[]): TaxDiscountCompliance
     existing.invoices += 1;
     existing.taxableSales += isExempt ? 0 : taxableAmt;
     existing.taxCollected += taxAmt;
-    existing.totalSales += Math.max(0, Math.round(Number(s.total) || 0));
+    existing.totalSales += Math.max(0, roundCurrencyAmount(Number(s.total) || 0, currency));
     bucketMap.set(key, existing);
   }
 
@@ -427,20 +445,27 @@ export function aggregateTaxDiscountReport(sales: Sale[]): TaxDiscountCompliance
   const effectiveTaxRatePct = taxableSales > 0 ? roundPct((taxCollected / taxableSales) * 100) : 0;
 
   return {
-    grossBeforeDiscounts,
-    lineDiscountTotal,
-    orderDiscountTotal,
-    totalDiscountsGranted,
+    grossBeforeDiscounts: roundCurrencyAmount(grossBeforeDiscounts, currency),
+    lineDiscountTotal: roundCurrencyAmount(lineDiscountTotal, currency),
+    orderDiscountTotal: roundCurrencyAmount(orderDiscountTotal, currency),
+    totalDiscountsGranted: roundCurrencyAmount(totalDiscountsGranted, currency),
     discountedInvoiceCount,
     percentDiscountInvoiceCount,
     reasonRecordedDiscountCount,
-    taxableSales,
-    taxExemptSales,
+    taxableSales: roundCurrencyAmount(taxableSales, currency),
+    taxExemptSales: roundCurrencyAmount(taxExemptSales, currency),
     taxExemptInvoiceCount,
-    taxCollected,
+    taxCollected: roundCurrencyAmount(taxCollected, currency),
     effectiveTaxRatePct,
-    taxInclusiveSales,
-    taxExclusiveSales,
-    byTaxRate: Array.from(bucketMap.values()).sort((a, b) => b.totalSales - a.totalSales),
+    taxInclusiveSales: roundCurrencyAmount(taxInclusiveSales, currency),
+    taxExclusiveSales: roundCurrencyAmount(taxExclusiveSales, currency),
+    byTaxRate: Array.from(bucketMap.values())
+      .map((bucket) => ({
+        ...bucket,
+        taxableSales: roundCurrencyAmount(bucket.taxableSales, currency),
+        taxCollected: roundCurrencyAmount(bucket.taxCollected, currency),
+        totalSales: roundCurrencyAmount(bucket.totalSales, currency),
+      }))
+      .sort((a, b) => b.totalSales - a.totalSales),
   };
 }

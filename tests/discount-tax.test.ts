@@ -42,6 +42,41 @@ test('exclusive tax calculation reconciles line discounts, percent order discoun
   assert.equal(formatTaxDisplayLabel(res), 'Commercial Tax (5% excl.)');
 });
 
+test('THB and USD retain two-decimal currency precision while MMK stays whole-unit', () => {
+  const thb = calculateDiscountAndTax({
+    currency: 'THB',
+    subtotal: 100.25,
+    orderDiscountValue: 10.15,
+    taxRate: 7,
+    taxMode: 'exclusive',
+  });
+  assert.equal(thb.subtotal, 100.25);
+  assert.equal(thb.orderDiscountAmount, 10.15);
+  assert.equal(thb.taxableAmount, 90.1);
+  assert.equal(thb.taxAmount, 6.31);
+  assert.equal(thb.total, 96.41);
+
+  const usd = calculateDiscountAndTax({
+    currency: 'USD',
+    subtotal: 105.005,
+    orderDiscountValue: 0,
+    taxRate: 5,
+    taxMode: 'inclusive',
+  });
+  assert.equal(usd.subtotal, 105.01);
+  assert.equal(usd.taxableAmount, 100.01);
+  assert.equal(usd.taxAmount, 5);
+  assert.equal(usd.total, 105.01);
+
+  const mmk = calculateDiscountAndTax({
+    currency: 'MMK',
+    subtotal: 100.6,
+    orderDiscountValue: 0,
+    taxRate: 0,
+  });
+  assert.equal(mmk.subtotal, 101);
+});
+
 test('inclusive tax calculation extracts tax accurately with exact rounding invariant', () => {
   const res = calculateDiscountAndTax({
     subtotal: 10000,

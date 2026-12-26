@@ -55,6 +55,7 @@ import {
 import { computeSaleRefundState, resolveRefundDocId, validateRefundSubmission } from '../lib/refund';
 import type {
   Category,
+  CurrencyCode,
   Customer,
   CustomerTier,
   FifoLot,
@@ -1421,6 +1422,7 @@ export interface CompleteSaleParams {
   storeId: string;
   /** Stable invoice number generated at the terminal; preserved across offline replay. */
   invoiceNo?: string;
+  currency?: CurrencyCode;
   warehouse: Warehouse;
   customer?: Customer | null;
   cashierName?: string;
@@ -1453,6 +1455,7 @@ export interface CompleteSaleParams {
 
 function normalizeSaleTotals(params: {
   subtotal: number;
+  currency?: CurrencyCode;
   items?: Array<{ unitPrice: number; qty: number; discount?: number }>;
   orderDiscount: number;
   orderDiscountType?: DiscountType;
@@ -1470,6 +1473,7 @@ function normalizeSaleTotals(params: {
   customer?: Customer | null;
 }) {
   const calc = calculateDiscountAndTax({
+    currency: params.currency,
     subtotal: params.subtotal,
     items: params.items,
     orderDiscountValue:
@@ -1868,6 +1872,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   });
   const previewTotals = normalizeSaleTotals({
     subtotal: previewAlloc.subtotal,
+    currency: params.currency,
     items: previewAlloc.saleItems,
     orderDiscount,
     orderDiscountType,
@@ -2263,6 +2268,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           });
           const totals = normalizeSaleTotals({
             subtotal: alloc.subtotal,
+            currency: params.currency,
             items: alloc.saleItems,
             orderDiscount,
             orderDiscountType,
@@ -2556,6 +2562,7 @@ async function recordSyncConflict(params: {
   }));
 
   const calc = calculateDiscountAndTax({
+    currency: saleParams.currency,
     subtotal: saleParams.cart.reduce(
       (sum, line) => sum + Math.max(0, Number(line.unitPrice) * Math.max(1, Math.floor(Number(line.qty))) - Math.max(0, Number(line.discount) || 0)),
       0,

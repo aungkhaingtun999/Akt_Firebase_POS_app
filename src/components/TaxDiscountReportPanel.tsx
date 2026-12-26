@@ -10,6 +10,7 @@ import {
 } from 'recharts';
 import {
   computeSaleLineDiscountTotal,
+  roundCurrencyAmount,
   formatTaxDisplayLabel,
   inferSaleTaxRate,
   type TaxDiscountComplianceReport,
@@ -44,7 +45,7 @@ export function TaxDiscountReportPanel({
   const nonVoided = allRangeSales.filter((s) => s.status !== 'voided');
 
   const discountedInvoices = nonVoided
-    .filter((s) => computeSaleLineDiscountTotal(s) + (s.discountAmount || 0) > 0)
+    .filter((s) => computeSaleLineDiscountTotal(s, store.currency) + (s.discountAmount || 0) > 0)
     .sort((a, b) => (b.saleDate || '').localeCompare(a.saleDate || ''));
 
   const taxExemptInvoices = nonVoided
@@ -390,8 +391,8 @@ export function TaxDiscountReportPanel({
                 ) : (
                   discountedInvoices.map((s) => {
                     const cashier = resolveSaleCashier(s, shifts);
-                    const lineDisc = computeSaleLineDiscountTotal(s);
-                    const orderDisc = Math.round(s.discountAmount || 0);
+                    const lineDisc = computeSaleLineDiscountTotal(s, store.currency);
+                    const orderDisc = roundCurrencyAmount(s.discountAmount || 0, store.currency);
                     return (
                       <tr key={s.id} className="hover:bg-slate-50/70">
                         <td className="px-3 py-2">

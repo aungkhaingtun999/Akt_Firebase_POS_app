@@ -383,6 +383,7 @@ export function PosView({
   const dtCalc = useMemo(
     () =>
       calculateDiscountAndTax({
+        currency: store.currency,
         subtotal,
         items: evaluatedCart.map((l) => ({
           unitPrice: l.effectiveUnitPrice,
@@ -647,6 +648,7 @@ export function PosView({
       sub += net;
     }
     return calculateDiscountAndTax({
+      currency: store.currency,
       subtotal: sub,
       orderDiscountValue: orderDiscount,
       orderDiscountType,
@@ -959,6 +961,7 @@ export function PosView({
         sale = await completeSale({
           idempotencyKey: checkoutIdempotencyKey,
           storeId: store.id,
+          currency: store.currency,
           warehouse: activeWarehouse,
           customer: activeCustomer,
           cashierName: maker?.name,

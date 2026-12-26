@@ -35,9 +35,9 @@ export function ReceiptModal({ sale, store, onClose }: ReceiptModalProps) {
       )
     : `AKT_A_SS_INV:${sale.invoiceNo}|TOTAL:${sale.total}|DATE:${sale.saleDate}`;
 
-  const lineDiscTotal = computeSaleLineDiscountTotal(sale);
+  const lineDiscTotal = computeSaleLineDiscountTotal(sale, store.currency);
   const effectiveRate = inferSaleTaxRate(sale);
-  const taxableAmt = inferSaleTaxableAmount(sale);
+  const taxableAmt = inferSaleTaxableAmount(sale, store.currency);
   const taxMode = sale.taxMode || store.taxMode || 'exclusive';
   const taxLabelText = formatTaxDisplayLabel({
     taxLabel: sale.taxLabel || store.taxLabel,

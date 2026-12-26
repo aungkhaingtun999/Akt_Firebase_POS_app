@@ -303,7 +303,7 @@ export function ReportsView({
   }, [refunds, dateBounds]);
 
   const taxDiscountReport = useMemo(
-    () => aggregateTaxDiscountReport(filteredSales),
+    () => aggregateTaxDiscountReport(filteredSales, store.currency),
     [filteredSales],
   );
   const salesSummary = useMemo(
