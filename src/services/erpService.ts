@@ -40,7 +40,15 @@ import {
 import { isPlatformAdminEmail } from '../lib/saas';
 import { generateDocCode, todayIsoDate } from '../lib/format';
 import { isValidIsoDateString, normalizeDateInput, sortLotsByMethod } from '../lib/expiry';
-import { buildSaleArtifactsFromLotMap } from '../lib/stock-allocation';
+import { assertValidSaleTotals, buildSaleArtifactsFromLotMap } from '../lib/stock-allocation';
+import {
+  buildDiscountComplianceSummary,
+  buildTaxExemptionSummary,
+  calculateDiscountAndTax,
+  type DiscountType,
+  type TaxMode,
+  validateDiscountAndTaxInput,
+} from '../lib/discount-tax';
 import { computeSaleRefundState, resolveRefundDocId, validateRefundSubmission } from '../lib/refund';
 import type {
   Category,
@@ -1407,12 +1415,21 @@ export interface CompleteSaleParams {
   storeId: string;
   warehouse: Warehouse;
   customer?: Customer | null;
+  cashierName?: string;
+  cashierEmail?: string;
   pricingTier: PricingTier;
   cart: CheckoutCartLine[];
   fifoLots: FifoLot[];
   stockMethod?: StockMethod;
   orderDiscount: number;
+  orderDiscountType?: DiscountType;
+  orderDiscountValue?: number;
+  discountReason?: string;
   taxRate: number;
+  taxMode?: TaxMode;
+  taxLabel?: string;
+  taxExempt?: boolean;
+  taxExemptReason?: string;
   paymentMethod: PaymentMethod;
   splitPayments?: SplitPaymentPart[];
   paymentRef?: string;
@@ -1428,20 +1445,42 @@ export interface CompleteSaleParams {
 
 function normalizeSaleTotals(params: {
   subtotal: number;
+  items?: Array<{ unitPrice: number; qty: number; discount?: number }>;
   orderDiscount: number;
+  orderDiscountType?: DiscountType;
+  orderDiscountValue?: number;
+  discountReason?: string;
   taxRate: number;
+  taxMode?: TaxMode;
+  taxLabel?: string;
+  taxExempt?: boolean;
+  taxExemptReason?: string;
   totalCogs: number;
   paymentMethod: PaymentMethod;
   splitPayments?: SplitPaymentPart[];
   cashReceived?: number;
   customer?: Customer | null;
 }) {
-  const safeOrderDiscount = Math.max(0, Math.min(params.subtotal, params.orderDiscount));
-  const taxableBase = Math.max(0, params.subtotal - safeOrderDiscount);
-  const taxAmount = Math.round((taxableBase * Math.max(0, params.taxRate)) / 100);
-  const total = Math.round(taxableBase + taxAmount);
+  const calc = calculateDiscountAndTax({
+    subtotal: params.subtotal,
+    items: params.items,
+    orderDiscountValue:
+      params.orderDiscountValue !== undefined ? params.orderDiscountValue : params.orderDiscount,
+    orderDiscountType: params.orderDiscountType,
+    discountReason: params.discountReason,
+    taxRate: params.taxRate,
+    taxMode: params.taxMode,
+    taxLabel: params.taxLabel,
+    taxExempt: params.taxExempt,
+    taxExemptReason: params.taxExemptReason,
+  });
+  const safeOrderDiscount = calc.orderDiscountAmount;
+  const taxAmount = calc.taxAmount;
+  const total = calc.total;
   const roundedCogs = Math.round(params.totalCogs);
-  const grossProfit = Math.round(taxableBase - roundedCogs);
+  // Tax collected is a liability passed through to the tax authority, never gross profit.
+  const revenueExTax = calc.taxExempt ? calc.netAfterDiscount : calc.taxableAmount;
+  const grossProfit = Math.round(revenueExTax - roundedCogs);
 
   let normalizedSplit: SplitPaymentPart[] | undefined;
   let safeCash = total;
@@ -1487,6 +1526,7 @@ function normalizeSaleTotals(params: {
   }
 
   return {
+    calc,
     safeOrderDiscount,
     taxAmount,
     total,
@@ -1498,7 +1538,6 @@ function normalizeSaleTotals(params: {
     addedBalance,
   };
 }
-
 async function diagnoseCheckoutPermission(params: {
   storeId: string;
   productIds: string[];
@@ -1728,12 +1767,21 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     storeId,
     warehouse,
     customer,
+    cashierName,
+    cashierEmail,
     pricingTier,
     cart,
     fifoLots,
     stockMethod = 'FIFO',
     orderDiscount,
+    orderDiscountType,
+    orderDiscountValue,
+    discountReason,
     taxRate,
+    taxMode,
+    taxLabel,
+    taxExempt,
+    taxExemptReason,
     paymentMethod,
     splitPayments,
     paymentRef,
@@ -1750,6 +1798,23 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 
   const startMs = Date.now();
   assertTenantScope(storeId);
+  const rawSubtotalCheck = cart.reduce(
+    (sum, l) => sum + Math.max(0, l.unitPrice * Math.max(1, Math.floor(l.qty)) - Math.max(0, l.discount)),
+    0,
+  );
+  const dtValidation = validateDiscountAndTaxInput({
+    subtotal: rawSubtotalCheck,
+    items: cart.map((l) => ({ unitPrice: l.unitPrice, qty: l.qty, discount: l.discount })),
+    orderDiscountValue: orderDiscountValue !== undefined ? orderDiscountValue : orderDiscount,
+    orderDiscountType,
+    discountReason,
+    taxRate,
+    taxMode,
+    taxLabel,
+    taxExempt,
+    taxExemptReason,
+  });
+  if (!dtValidation.valid) throw new Error(dtValidation.errors[0]);
   validateSaleRequest({
     storeId,
     warehouseId: warehouse.id,
@@ -1759,7 +1824,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       unitPrice: l.unitPrice,
       discount: l.discount,
     })),
-    orderDiscount,
+    orderDiscount: orderDiscountType === 'percent' ? 0 : orderDiscount,
     taxRate,
   });
 
@@ -1795,8 +1860,16 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   });
   const previewTotals = normalizeSaleTotals({
     subtotal: previewAlloc.subtotal,
+    items: previewAlloc.saleItems,
     orderDiscount,
+    orderDiscountType,
+    orderDiscountValue,
+    discountReason,
     taxRate,
+    taxMode,
+    taxLabel,
+    taxExempt,
+    taxExemptReason,
     totalCogs: previewAlloc.totalCogs,
     paymentMethod,
     splitPayments,
@@ -1842,7 +1915,15 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       saleType: pricingTier,
       items: cleanItems,
       subtotal: roundedSubtotal,
+      lineDiscountTotal: totals.calc.lineDiscountTotal,
       discountAmount: roundedDiscount,
+      discountType: totals.calc.discountType,
+      discountValue: totals.calc.discountValue,
+      taxRate: totals.calc.effectiveTaxRate,
+      taxMode: totals.calc.taxMode,
+      taxLabel: totals.calc.taxLabel,
+      taxableAmount: totals.calc.taxableAmount,
+      taxExempt: totals.calc.taxExempt,
       taxAmount: safeTax,
       total: safeTotal,
       totalCogs: safeCogs,
@@ -1856,6 +1937,14 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
+    const safeCashierName = (cashierName || auth.currentUser?.displayName || '').trim().slice(0, 120);
+    const safeCashierEmail = (cashierEmail || auth.currentUser?.email || '').trim().toLowerCase().slice(0, 120);
+    if (safeCashierName) payload.cashierName = safeCashierName;
+    if (safeCashierEmail) payload.cashierEmail = safeCashierEmail;
+    if (totals.calc.discountReason) payload.discountReason = totals.calc.discountReason.slice(0, 160);
+    if (totals.calc.taxExempt && totals.calc.taxExemptReason) {
+      payload.taxExemptReason = totals.calc.taxExemptReason.slice(0, 160);
+    }
     if (totals.normalizedSplit) payload.splitPayments = totals.normalizedSplit;
     if (customer) payload.customerId = customer.id;
     if (paymentRef?.trim()) payload.paymentRef = paymentRef.trim().slice(0, 80);
@@ -2144,8 +2233,16 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           });
           const totals = normalizeSaleTotals({
             subtotal: alloc.subtotal,
+            items: alloc.saleItems,
             orderDiscount,
+            orderDiscountType,
+            orderDiscountValue,
+            discountReason,
             taxRate,
+            taxMode,
+            taxLabel,
+            taxExempt,
+            taxExemptReason,
             totalCogs: alloc.totalCogs,
             paymentMethod,
             splitPayments,
@@ -2153,6 +2250,16 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             customer,
           });
 
+          assertValidSaleTotals({
+            subtotal: alloc.subtotal,
+            discountAmount: totals.safeOrderDiscount,
+            taxAmount: totals.taxAmount,
+            total: totals.total,
+            totalCogs: totals.roundedCogs,
+            taxableAmount: totals.calc.taxableAmount,
+            lineDiscountTotal: totals.calc.lineDiscountTotal,
+            taxMode: totals.calc.taxMode,
+          });
           const salePayload = buildOptimisticSalePayload(alloc.saleItems, alloc.subtotal, totals);
 
           // 4. Aggregate qty deduction per product (handles duplicate SKU lines safely)
@@ -2252,6 +2359,18 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           );
           lastAuditPayload = auditPayload;
           tx.set(doc(subCol(storeId, 'auditLogs')), auditPayload);
+          if (totals.calc.totalDiscountAmount > 0) {
+            tx.set(
+              doc(subCol(storeId, 'auditLogs')),
+              makeAuditPayload(storeId, 'DISCOUNT_COMPLIANCE', 'sale', buildDiscountComplianceSummary(invoiceNo, totals.calc), invoiceNo),
+            );
+          }
+          if (totals.calc.taxExempt) {
+            tx.set(
+              doc(subCol(storeId, 'auditLogs')),
+              makeAuditPayload(storeId, 'TAX_EXEMPTION', 'sale', buildTaxExemptionSummary(invoiceNo, totals.calc), invoiceNo),
+            );
+          }
 
           if (manualModeOverride) {
             txOps.push('auditLogs:override');
