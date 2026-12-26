@@ -10,7 +10,8 @@
     "build:exe": "npm run build && npx electron-builder --win --publish never",
     "preview": "vite preview",
     "clean": "rm -rf dist release server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:refund": "tsx --test tests/refund-safety.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -286,6 +286,48 @@ test("cashier retains transaction read and sale creation access but cannot edit 
 });
 
 
+test("sale refund amount cannot change without a matching atomic refund document", async () => {
+  await seedExistingShop();
+  const db = ownerDb();
+  const saleRef = doc(db, "stores", SHOP_ID, "sales", "sale_history_001");
+  const refundRef = doc(db, "stores", SHOP_ID, "refunds", "refund_atomic_001");
+
+  // A sale-only refund increment must be denied.
+  await assertFails(updateDoc(saleRef, {
+    refundedAmount: 25,
+    status: "partial_refund",
+    lastRefundId: "refund_atomic_001",
+    lastRefundAmount: 25,
+    updatedAt: serverTimestamp()
+  }));
+
+  const refundData = {
+    ownerId: SHOP_ID,
+    saleId: "sale_history_001",
+    invoiceNo: "INV-001",
+    items: [{ productId: "p1", name: "Test", qty: 1, unitPrice: 100, amount: 25 }],
+    refundAmount: 25,
+    restock: false,
+    reason: "Rules emulator atomic refund test",
+    createdAt: serverTimestamp()
+  };
+
+  // A refund-only write must also be denied; it cannot poison prior-refund reads.
+  await assertFails(setDoc(refundRef, refundData));
+
+  // The sale increment and immutable refund record are accepted together.
+  await assertSucceeds(runTransaction(db, async (tx) => {
+    tx.update(saleRef, {
+      refundedAmount: 25,
+      status: "partial_refund",
+      lastRefundId: "refund_atomic_001",
+      lastRefundAmount: 25,
+      updatedAt: serverTimestamp()
+    });
+    tx.set(refundRef, refundData);
+  }));
+});
+
 test("licensed Starter owner can read the existing store and transaction history", async () => {
   const storeId = "existing_starter_shop";
   await env.withSecurityRulesDisabled(async (context) => {

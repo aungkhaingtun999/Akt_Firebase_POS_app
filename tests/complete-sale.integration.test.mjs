@@ -34,6 +34,7 @@ let adminDb;
 let auth;
 let db;
 let runCompleteSale;
+let runProcessRefund;
 
 before(async () => {
   // Node 24 exposes navigator but does not provide browser connectivity state.
@@ -70,6 +71,7 @@ before(async () => {
   assert.equal(syncManager.isEffectivelyOnline(), true, 'Integration tests must execute the online Firestore transaction path, not the offline queue.');
   const service = await import('../src/services/erpService.ts');
   runCompleteSale = service.completeSale;
+  runProcessRefund = service.processRefund;
 
   const credential = await createUserWithEmailAndPassword(auth, OWNER_EMAIL, OWNER_PASSWORD);
   // Exercise the Auth Emulator's real email-verification flow instead of trying to
@@ -468,4 +470,92 @@ test('production completeSale() uses FEFO expiry ordering for the actual transac
   assert.equal(state.sales.length, 1);
   assert.equal(state.movements.length, 1);
   assert.equal(state.audits.length, 1);
+});
+
+
+async function prepareRefundSale(storeId) {
+  const now = Date.now();
+  const scenario = await seedScenario(storeId, [
+    { id: 'refund_lot_seed', unitCost: 20, qtyInitial: 1, qtyRemaining: 1, receivedAtMs: now - 1000 },
+  ]);
+  const result = await runCompleteSale(checkoutParams(scenario, {
+    idempotencyKey: `${storeId}_sale_key`,
+    qty: 1,
+  }));
+  const snap = await adminDb.doc(`stores/${storeId}/sales/${result.id}`).get();
+  assert.equal(snap.exists, true);
+  return { scenario, sale: { id: snap.id, ...snap.data() } };
+}
+
+function makeRefundParams(scenario, sale, key) {
+  return {
+    storeId: scenario.storeId,
+    sale,
+    products: [scenario.product],
+    refundItems: [{
+      productId: scenario.product.id,
+      name: scenario.product.name,
+      qty: 1,
+      unitPrice: 100,
+      amount: 100,
+    }],
+    restock: true,
+    reason: 'Emulator refund concurrency test',
+    idempotencyKey: key,
+  };
+}
+
+async function readRefundResult(storeId, saleId) {
+  const root = `stores/${storeId}`;
+  const [sale, product, refunds, lots, movements, audits] = await Promise.all([
+    adminDb.doc(`${root}/sales/${saleId}`).get(),
+    adminDb.doc(`${root}/products/tea_001`).get(),
+    adminDb.collection(`${root}/refunds`).where('saleId', '==', saleId).get(),
+    adminDb.collection(`${root}/fifoLots`).where('sourceType', '==', 'refund').get(),
+    adminDb.collection(`${root}/inventoryMovements`).where('type', '==', 'refund').get(),
+    adminDb.collection(`${root}/auditLogs`).where('action', '==', 'REFUND').get(),
+  ]);
+  return {
+    sale: sale.data(),
+    stock: product.data()?.stock,
+    refunds: refunds.size,
+    refundLots: lots.size,
+    refundMovements: movements.size,
+    refundAudits: audits.size,
+  };
+}
+
+test('production processRefund() concurrent distinct keys cannot refund and restock the same unit twice', async () => {
+  const { scenario, sale } = await prepareRefundSale('rf_concurrent_distinct');
+  const results = await Promise.allSettled([
+    runProcessRefund(makeRefundParams(scenario, sale, 'rf_distinct_key_a')),
+    runProcessRefund(makeRefundParams(scenario, sale, 'rf_distinct_key_b')),
+  ]);
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1, JSON.stringify(results));
+  assert.equal(results.filter((r) => r.status === 'rejected').length, 1, 'Competing refund must fail after the first commit.');
+  const state = await readRefundResult(scenario.storeId, sale.id);
+  assert.equal(state.refunds, 1);
+  assert.equal(state.sale?.refundedAmount, 100);
+  assert.equal(state.sale?.status, 'refunded');
+  assert.equal(state.stock, 1);
+  assert.equal(state.refundLots, 1);
+  assert.equal(state.refundMovements, 1);
+  assert.equal(state.refundAudits, 1);
+});
+
+test('production processRefund() same-key retry returns original refund without duplicate restock or ledgers', async () => {
+  const { scenario, sale } = await prepareRefundSale('rf_same_key_retry');
+  const params = makeRefundParams(scenario, sale, 'rf_same_key_stable');
+  const first = await runProcessRefund(params);
+  const second = await runProcessRefund(params);
+  assert.equal(first.alreadyProcessed, false);
+  assert.equal(second.alreadyProcessed, true);
+  assert.equal(second.refundId, first.refundId);
+  const state = await readRefundResult(scenario.storeId, sale.id);
+  assert.equal(state.refunds, 1);
+  assert.equal(state.sale?.refundedAmount, 100);
+  assert.equal(state.stock, 1);
+  assert.equal(state.refundLots, 1);
+  assert.equal(state.refundMovements, 1);
+  assert.equal(state.refundAudits, 1);
 });
