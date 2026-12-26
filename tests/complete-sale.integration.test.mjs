@@ -20,9 +20,15 @@ import {
 import { initializeApp as initializeAdminApp } from 'firebase-admin/app';
 import { getFirestore as getAdminFirestore, Timestamp } from 'firebase-admin/firestore';
 
-const firebaseConfig = JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8'));
 const PROJECT_ID = 'demo-akt-refund-isolated';
-const DATABASE_ID = 'ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa';
+const DATABASE_ID = '(default)';
+const firebaseConfig = {
+  ...JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8')),
+  projectId: PROJECT_ID,
+  firestoreDatabaseId: DATABASE_ID,
+};
+// Ensure the production service module uses this same isolated emulator-only config.
+globalThis.__FIREBASE_EMULATOR_CONFIG__ = firebaseConfig;
 const FIRESTORE_HOST = '127.0.0.1';
 const FIRESTORE_PORT = 8080;
 const AUTH_URL = 'http://127.0.0.1:9099';
