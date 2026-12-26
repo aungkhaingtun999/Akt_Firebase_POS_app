@@ -257,6 +257,8 @@ function NexoraWorkspace() {
   const [signupRequests, setSignupRequests] = useState<SignupRequest[]>([]);
   const [ownerSecurity, setOwnerSecurity] = useState<OwnerSecurityConfig | null>(null);
   const [ownerSecurityReady, setOwnerSecurityReady] = useState(false);
+  const [ownerSecurityError, setOwnerSecurityError] = useState<string | null>(null);
+  const [ownerSecurityRetryTick, setOwnerSecurityRetryTick] = useState(0);
   const [twoFactorVerified, setTwoFactorVerified] = useState(false);
   const [enroll2FAOpen, setEnroll2FAOpen] = useState(false);
   const [twoFaBannerDismissed, setTwoFaBannerDismissed] = useState(false);
@@ -398,21 +400,24 @@ function NexoraWorkspace() {
     };
   }, [authReady, uid, userEmail]);
 
-  // Load Owner-only 2FA security configuration (in-memory verification per session)
+  // Load Owner-only 2FA configuration from the server. Security checks must fail
+  // closed: timeout, offline state, cache miss, or permission errors never imply
+  // that 2FA is disabled or that the user has already verified.
   useEffect(() => {
     if (!authReady || !uid) {
       setOwnerSecurity(null);
+      setOwnerSecurityError(null);
       setOwnerSecurityReady(false);
       setTwoFactorVerified(false);
       return;
     }
+
     let active = true;
+    setOwnerSecurity(null);
+    setOwnerSecurityError(null);
     setOwnerSecurityReady(false);
-    const guardTimer = setTimeout(() => {
-      if (!active) return;
-      setOwnerSecurityReady(true);
-      setTwoFactorVerified(true);
-    }, 5500);
+    setTwoFactorVerified(false);
+
     const sessionKey = `akt_ass_2fa_ok_${uid}`;
     const hasSessionVerified = () => {
       try {
@@ -421,30 +426,29 @@ function NexoraWorkspace() {
         return false;
       }
     };
+
     fetchOwnerSecurity(uid)
       .then((cfg) => {
         if (!active) return;
-        clearTimeout(guardTimer);
         setOwnerSecurity(cfg);
         setOwnerSecurityReady(true);
-        if (!cfg?.totpEnabled || hasSessionVerified()) {
-          setTwoFactorVerified(true);
-        } else {
-          setTwoFactorVerified(false);
-        }
+        setTwoFactorVerified(!cfg?.totpEnabled || hasSessionVerified());
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (!active) return;
-        clearTimeout(guardTimer);
+        console.error('Owner security verification could not be completed:', error);
         setOwnerSecurity(null);
+        setOwnerSecurityError(
+          error instanceof Error ? error.message : 'Unable to verify owner security settings from Firebase.',
+        );
         setOwnerSecurityReady(true);
-        setTwoFactorVerified(true);
+        setTwoFactorVerified(false);
       });
+
     return () => {
       active = false;
-      clearTimeout(guardTimer);
     };
-  }, [authReady, uid]);
+  }, [authReady, uid, ownerSecurityRetryTick]);
 
   // Immutable Owner Change Governance Logs (client-sorted to avoid composite index)
   useEffect(() => {
@@ -1334,6 +1338,39 @@ function NexoraWorkspace() {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
         <div className="text-sm text-slate-500">Checking security verification...</div>
+      </div>
+    );
+  }
+
+  // A failed server read is not equivalent to a missing 2FA document.
+  // Keep the workspace locked and allow an explicit retry or sign-out.
+  if (ownerSecurityError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
+        <div className="w-full max-w-xl rounded-2xl border border-amber-200 bg-white p-8 shadow-sm">
+          <h1 className="text-xl font-semibold text-slate-900">Security verification unavailable</h1>
+          <p className="mt-3 text-slate-600">
+            Firebase could not verify the Owner security settings from the server. Access remains locked
+            until verification succeeds. Check the Staging connection and retry.
+          </p>
+          <p className="mt-2 break-words text-xs text-slate-500">{ownerSecurityError}</p>
+          <div className="mt-6 flex flex-wrap gap-3">
+            <button
+              type="button"
+              className="rounded-lg bg-slate-900 px-5 py-3 font-medium text-white hover:bg-slate-800"
+              onClick={() => setOwnerSecurityRetryTick((value) => value + 1)}
+            >
+              Retry security check
+            </button>
+            <button
+              type="button"
+              className="rounded-lg border border-slate-300 px-5 py-3 font-medium text-slate-700 hover:bg-slate-50"
+              onClick={() => void logOut()}
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
