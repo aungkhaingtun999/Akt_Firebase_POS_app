@@ -543,6 +543,17 @@ service cloud.firestore {
         && refundAfter.data.createdAt == request.time;
     }
 
+    function isMatchingSaleAfter(storeId, refundId, data) {
+      let salePath = /databases/$(database)/documents/stores/$(storeId)/sales/$(data.saleId);
+      let saleAfter = getAfter(salePath);
+      return existsAfter(salePath)
+        && saleAfter.data.ownerId == storeId
+        && saleAfter.data.invoiceNo == data.invoiceNo
+        && saleAfter.data.lastRefundId == refundId
+        && saleAfter.data.lastRefundAmount == data.refundAmount
+        && saleAfter.data.updatedAt == request.time;
+    }
+
     function isValidRefund(data, storeId) {
       return data.keys().hasAll(['ownerId', 'saleId', 'invoiceNo', 'items', 'refundAmount', 'restock', 'reason', 'createdAt'])
         && data.keys().hasOnly(['ownerId', 'saleId', 'invoiceNo', 'items', 'refundAmount', 'restock', 'reason', 'createdAt'])
@@ -1270,7 +1281,10 @@ service cloud.firestore {
           && isValidRefund(incoming(), storeId)
           && canSell(storeId)
           && isTenantSyncAuthorized(storeId)
-          && incoming().createdAt == request.time;
+          && incoming().createdAt == request.time
+          // A refund record is valid only when its matching sale increment is
+          // included in the same atomic commit.
+          && isMatchingSaleAfter(storeId, refundId, incoming());
         allow update: if false;
         allow delete: if isValidId(refundId) && canPlatformAdminPurgeStore(storeId);
       }
