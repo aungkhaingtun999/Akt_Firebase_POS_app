@@ -69,6 +69,7 @@ import {
   OperationType,
   auth,
   clearTwoFactorSessionFlags,
+  completeGoogleRedirectSignIn,
   db,
   handleFirestoreError,
   isSigningOut,
@@ -215,6 +216,7 @@ import { UsersView } from './views/UsersView';
 
 function NexoraWorkspace() {
   const [authReady, setAuthReady] = useState(false);
+  const [redirectError, setRedirectError] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [ownStoreId, setOwnStoreId] = useState<string | null>(null);
   const [ownStoreReady, setOwnStoreReady] = useState(false);
@@ -301,6 +303,11 @@ function NexoraWorkspace() {
 
   useEffect(() => {
     void testConnection();
+    // Resolve the Google redirect callback on mobile before relying on the auth observer.
+    // Keep callback errors visible on the sign-in screen instead of silently returning to login.
+    void completeGoogleRedirectSignIn().then(({ error }) => {
+      if (error) setRedirectError(error);
+    });
     const unsub = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
       setAuthReady(true);
@@ -1397,7 +1404,7 @@ function NexoraWorkspace() {
   }
 
   if (!user) {
-    return <AuthGate />;
+    return <AuthGate redirectError={redirectError} />;
   }
 
   if (!ownerSecurityReady) {
