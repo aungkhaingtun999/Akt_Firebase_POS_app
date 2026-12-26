@@ -245,10 +245,9 @@ service cloud.firestore {
     }
 
     function isValidTenantLicense(data, storeId) {
-      return data.keys().hasAll(['storeId', 'ownerEmail', 'ownerEmailLockId', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['storeId', 'ownerEmail', 'ownerEmailLockId', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
-        && isValidTenantEmailKey(data.ownerEmailLockId)
-        && data.ownerEmailLockId == data.ownerEmail.lower()
+        && (!('ownerEmailLockId' in data) || (isValidTenantEmailKey(data.ownerEmailLockId) && data.ownerEmailLockId == data.ownerEmail.lower()))
         && data.storeId == storeId
         && isValidId(data.storeId)
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120
@@ -785,10 +784,15 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && isPlatformAdmin()
-        && !exists(tenantEmailLockPath(incoming().ownerEmailLockId))
-        && existsAfter(tenantEmailLockPath(incoming().ownerEmailLockId))
-        && getAfter(tenantEmailLockPath(incoming().ownerEmailLockId)).data.ownerEmail == incoming().ownerEmail
-        && getAfter(tenantEmailLockPath(incoming().ownerEmailLockId)).data.storeId == storeId;
+        && (
+          !('ownerEmailLockId' in incoming())
+          || (
+            !exists(tenantEmailLockPath(incoming().ownerEmailLockId))
+            && existsAfter(tenantEmailLockPath(incoming().ownerEmailLockId))
+            && getAfter(tenantEmailLockPath(incoming().ownerEmailLockId)).data.ownerEmail == incoming().ownerEmail
+            && getAfter(tenantEmailLockPath(incoming().ownerEmailLockId)).data.storeId == storeId
+          )
+        );
       allow update: if isValidTenantLicense(incoming(), storeId)
         && isValidId(storeId)
         && isPlatformAdmin()
