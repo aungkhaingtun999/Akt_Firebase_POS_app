@@ -646,10 +646,17 @@ export function PosView({
       const net = Math.max(0, unitP * line.qty - (autoDisc + Math.max(0, line.manualDiscount)));
       sub += net;
     }
-    const disc = Math.min(sub, Math.max(0, orderDiscount));
-    const taxableBase = Math.max(0, sub - disc);
-    const tax = Math.round((taxableBase * Math.max(0, store.taxRate)) / 100);
-    return Math.round(taxableBase + tax);
+    return calculateDiscountAndTax({
+      subtotal: sub,
+      orderDiscountValue: orderDiscount,
+      orderDiscountType,
+      discountReason,
+      taxRate: store.taxRate,
+      taxMode: store.taxMode,
+      taxLabel: store.taxLabel,
+      taxExempt,
+      taxExemptReason,
+    }).total;
   };
 
   const requestModeChange = (toMode: PricingTier, nextCustomerId?: string) => {
