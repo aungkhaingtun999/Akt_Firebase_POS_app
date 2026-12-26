@@ -11,18 +11,29 @@ interface AuditViewProps {
 export function AuditView({ logs, ownerChangeLogs = [] }: AuditViewProps) {
   const [tab, setTab] = useState<'store' | 'governance'>('store');
   const [search, setSearch] = useState('');
+  const [actionFilter, setActionFilter] = useState<'all' | 'compliance' | 'discount' | 'tax_exempt' | 'sales' | 'refund_void'>('all');
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return logs;
-    return logs.filter(
-      (l) =>
-        l.summary.toLowerCase().includes(q) ||
-        l.action.toLowerCase().includes(q) ||
-        l.entity.toLowerCase().includes(q) ||
-        (l.entityRef?.toLowerCase().includes(q) ?? false),
-    );
-  }, [logs, search]);
+    return logs.filter((l) => {
+      if (actionFilter === 'compliance') {
+        if (!l.summary.startsWith('[COMPLIANCE]') && l.action !== 'DISCOUNT_APPLIED' && l.action !== 'TAX_EXEMPTION') return false;
+      } else if (actionFilter === 'discount' && l.action !== 'DISCOUNT_APPLIED') {
+        return false;
+      } else if (actionFilter === 'tax_exempt' && l.action !== 'TAX_EXEMPTION') {
+        return false;
+      } else if (actionFilter === 'sales' && l.action !== 'SALE' && l.entity !== 'sale') {
+        return false;
+      } else if (actionFilter === 'refund_void' && !l.action.includes('REFUND') && !l.action.includes('VOID')) {
+        return false;
+      }
+      if (!q) return true;
+      return l.summary.toLowerCase().includes(q)
+        || l.action.toLowerCase().includes(q)
+        || l.entity.toLowerCase().includes(q)
+        || (l.entityRef?.toLowerCase().includes(q) ?? false);
+    });
+  }, [logs, search, actionFilter]);
 
   const filteredOwnerLogs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -81,6 +92,31 @@ export function AuditView({ logs, ownerChangeLogs = [] }: AuditViewProps) {
             className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700"
           />
         </div>
+        {tab === 'store' && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+            {([
+              ['all', 'All Events'],
+              ['compliance', 'Compliance'],
+              ['discount', 'Discounts'],
+              ['tax_exempt', 'Tax Exempt'],
+              ['sales', 'Sales'],
+              ['refund_void', 'Refunds & Voids'],
+            ] as const).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActionFilter(id)}
+                className={`px-2.5 py-1 text-[11px] font-medium rounded-md border cursor-pointer transition-colors ${
+                  actionFilter === id
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {tab === 'store' ? (
