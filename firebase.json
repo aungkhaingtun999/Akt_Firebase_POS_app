@@ -73,6 +73,10 @@
     {
       "database": "(default)",
       "rules": "firestore.rules"
+    },
+    {
+      "database": "ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa",
+      "rules": "firestore.rules"
     }
   ],
   "functions": [
