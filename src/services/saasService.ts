@@ -107,7 +107,7 @@ export async function ensureTenantTrialLicense(params: {
   storeName: string;
   ownerEmail: string;
 }): Promise<TenantLicense | null> {
-  const { storeId, storeName, ownerEmail } = params;
+  const { storeId, ownerEmail } = params;
   if (!storeId || !ownerEmail) return null;
   const normalizedEmail = ownerEmail.trim().toLowerCase().slice(0, 120);
   const ref = licenseRef(storeId);
