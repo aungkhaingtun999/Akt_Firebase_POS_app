@@ -6,7 +6,7 @@ This tool is a pre-rollout audit for the permanent one-verified-owner-email / on
 
 - Reads only the named Firestore database configured in the app.
 - Uses document-ID pagination with a bounded page size (default 200, maximum 400).
-- Reads the matching deterministic email-lock documents in batches.
+- Reads canonical email-lock documents (normalized email is the document ID), historical hex/underscore lock IDs, and legacy `tenantEmails` records in bounded batches.
 - Writes a JSON report to the local machine only.
 - Does **not** create, update, delete, backfill, merge, or repair any Firestore document.
 - Does not run during customer login or onboarding.
@@ -43,7 +43,8 @@ Review the report for:
 - Missing or malformed owner email.
 - Legacy owner email casing or surrounding whitespace.
 - Missing or mismatched `ownerEmailNormalized`.
-- Missing email lock.
+- Missing canonical email lock.
+- Historical hex/underscore lock records that require manual review.
 - Lock owner email or store ID mismatch.
 
 A duplicate normalized email group is a **manual-review blocker**. Do not select a winning tenant automatically. Do not merge tenant data or change owner emails as part of this audit.
