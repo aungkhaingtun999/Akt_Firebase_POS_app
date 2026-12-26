@@ -472,6 +472,8 @@ service cloud.firestore {
       return data.keys().hasAll(['ownerId', 'invoiceNo', 'warehouseId', 'pricingTier', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'status', 'saleDate', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['ownerId', 'invoiceNo', 'warehouseId', 'customerId', 'customerName', 'cashierName', 'cashierEmail', 'pricingTier', 'saleType', 'manualModeOverride', 'items', 'subtotal', 'lineDiscountTotal', 'discountAmount', 'discountType', 'discountValue', 'discountReason', 'taxRate', 'taxMode', 'taxLabel', 'taxableAmount', 'taxExempt', 'taxExemptReason', 'taxAmount', 'total', 'totalCogs', 'grossProfit', 'refundedAmount', 'paymentMethod', 'splitPayments', 'paymentRef', 'cashReceived', 'changeGiven', 'status', 'note', 'voidReason', 'voidedAtMs', 'approvalRequestId', 'idempotencyKey', 'lastRefundId', 'lastRefundAmount', 'version', 'saleDate', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
+        && data.get('cashierName', '') is string
+        && data.get('cashierEmail', '') is string
         && data.invoiceNo is string && data.invoiceNo.size() >= 1 && data.invoiceNo.size() <= 48
         && isValidId(data.warehouseId)
         && (!('customerId' in data) || isValidId(data.customerId))
