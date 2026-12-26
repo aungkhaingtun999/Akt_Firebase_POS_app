@@ -3344,16 +3344,9 @@ export async function processRefund(params: {
 
   const loadPriorRefundsFromServer = async (): Promise<Refund[]> => {
     const q = query(subCol(storeId, 'refunds'), where('saleId', '==', sale.id));
-    let snap;
-    try {
-      snap = await withRefundTimeout(getDocsFromServer(q), 8000, 'Loading prior refunds');
-    } catch (err) {
-      const code = extractErrorCode(err);
-      if (code === 'permission-denied' || code === 'unauthenticated') {
-        throw err;
-      }
-      snap = await withRefundTimeout(getDocs(q), 5000, 'Loading prior refunds');
-    }
+    // Never fall back to an offline cache for financial authorization.
+    // A stale refund list could permit an over-refund even while the sale document looks current.
+    const snap = await withRefundTimeout(getDocsFromServer(q), 10000, 'Loading prior refunds');
     return snap.docs
       .map((d) => ({ id: d.id, ...(d.data() as Omit<Refund, 'id'>) }))
       .filter((r) => r.ownerId === storeId && r.saleId === sale.id);
@@ -3442,9 +3435,14 @@ export async function processRefund(params: {
 
             for (let i = 0; i < productEntries.length; i += 1) {
               const pSnap = productSnaps[i];
-              if (!pSnap.exists()) continue;
+              const productId = productEntries[i][0];
+              if (!pSnap.exists()) {
+                throw new Error(`Cannot restock refund item: product ${productId} no longer exists.`);
+              }
               const pData = pSnap.data();
-              if (pData.ownerId !== storeId) continue;
+              if (pData.ownerId !== storeId) {
+                throw new Error(`Cannot restock refund item: product ${productId} is outside this store.`);
+              }
               const addQty = productEntries[i][1];
               if (addQty <= 0) continue;
               tx.update(productRefs[i], {
