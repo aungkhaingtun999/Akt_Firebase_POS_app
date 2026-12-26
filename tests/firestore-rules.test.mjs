@@ -132,14 +132,14 @@ test("Platform Admin can create a valid tenant license without obsolete lock fie
   await assertSucceeds(setDoc(doc(db, "tenantLicenses", "shop_one"), license("shop_one")));
 });
 
-test("verified store owner can create a Trial license only within configured trial limits", async () => {
+test("verified owner cannot bypass the trusted Trial Callable by creating a license directly", async () => {
   const ownerUid = "new-trial-owner-uid";
   const ownerDb = env.authenticatedContext(ownerUid, {
     email: OWNER_EMAIL,
     email_verified: true
   }).firestore();
 
-  await assertSucceeds(setDoc(doc(ownerDb, "tenantLicenses", ownerUid), {
+  await assertFails(setDoc(doc(ownerDb, "tenantLicenses", ownerUid), {
     storeId: ownerUid,
     ownerEmail: OWNER_EMAIL,
     storeName: "Client Created Trial",
@@ -152,6 +152,71 @@ test("verified store owner can create a Trial license only within configured tri
     syncEnabled: false,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp()
+  }));
+});
+
+test("Platform Admin creates a tenant license and canonical email lock atomically", async () => {
+  const db = adminDb();
+  const email = "atomic-owner@example.com";
+  const storeId = "atomic_shop";
+  const batch = writeBatch(db);
+  batch.set(doc(db, "tenantLicenses", storeId), {
+    ...license(storeId),
+    ownerEmail: email,
+    ownerEmailLockId: email
+  });
+  batch.set(doc(db, "tenantLicenseEmailLocks", email), {
+    storeId,
+    ownerEmail: email,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  await assertSucceeds(batch.commit());
+});
+
+test("tenant license creation with a lock ID but without the matching atomic lock is denied", async () => {
+  const db = adminDb();
+  const email = "missing-lock@example.com";
+  await assertFails(setDoc(doc(db, "tenantLicenses", "missing_lock_shop"), {
+    ...license("missing_lock_shop"),
+    ownerEmail: email,
+    ownerEmailLockId: email
+  }));
+});
+
+test("tenant email lock cannot be created without its matching license in the same batch", async () => {
+  const db = adminDb();
+  const email = "orphan-lock@example.com";
+  await assertFails(setDoc(doc(db, "tenantLicenseEmailLocks", email), {
+    storeId: "orphan_shop",
+    ownerEmail: email,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("existing canonical email lock prevents a second tenant license", async () => {
+  const db = adminDb();
+  const email = "duplicate-owner@example.com";
+  const firstStore = "duplicate_shop_one";
+  const batch = writeBatch(db);
+  batch.set(doc(db, "tenantLicenses", firstStore), {
+    ...license(firstStore),
+    ownerEmail: email,
+    ownerEmailLockId: email
+  });
+  batch.set(doc(db, "tenantLicenseEmailLocks", email), {
+    storeId: firstStore,
+    ownerEmail: email,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  await assertSucceeds(batch.commit());
+
+  await assertFails(setDoc(doc(db, "tenantLicenses", "duplicate_shop_two"), {
+    ...license("duplicate_shop_two"),
+    ownerEmail: email,
+    ownerEmailLockId: email
   }));
 });
 
