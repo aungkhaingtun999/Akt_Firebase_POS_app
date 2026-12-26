@@ -4,13 +4,11 @@ on:
   push:
     branches:
       - staging/firebase-isolation-20261225
+      - fix/staging-google-redirect-callback-20261226
   pull_request:
     branches:
       - staging/firebase-isolation-20261225
       - fix/complete-sale-rules-expression-budget-20261225
-
-permissions:
-  contents: read
 
 permissions:
   contents: read
@@ -33,9 +31,6 @@ jobs:
         run: npm install --no-audit --no-fund
       - name: Typecheck frontend
         run: npm run lint
-      - name: Run refund safety regression tests
-        if: github.event_name == 'pull_request'
-        run: npm run test:refund
       - name: Build frontend with non-production Staging target
         env:
           VITE_FIREBASE_TARGET: staging

@@ -68,6 +68,7 @@ import {
 import {
   OperationType,
   auth,
+  completeGoogleRedirectSignIn,
   clearTwoFactorSessionFlags,
   db,
   handleFirestoreError,
@@ -211,6 +212,7 @@ import { UsersView } from './views/UsersView';
 function NexoraWorkspace() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [redirectError, setRedirectError] = useState<string | null>(null);
   const [ownStoreId, setOwnStoreId] = useState<string | null>(null);
   const [ownStoreReady, setOwnStoreReady] = useState(false);
   const [activeStoreId, setActiveStoreId] = useState<string | null>(null);
@@ -292,45 +294,64 @@ function NexoraWorkspace() {
   const hostFlushingRef = useRef(false);
 
   useEffect(() => {
+    let active = true;
+    let unsub: (() => void) | null = null;
+
+    // Resolve the OAuth redirect before declaring the initial auth state ready.
+    // On mobile browsers the auth observer can emit its initial null state while
+    // getRedirectResult is still restoring the redirect session.
+    void (async () => {
+      const { user: redirectUser, error } = await completeGoogleRedirectSignIn();
+      if (!active) return;
+      if (error) setRedirectError(error);
+      if (redirectUser) setUser(redirectUser);
+
+      unsub = onAuthStateChanged(auth, (currentUser) => {
+        if (!active) return;
+        setUser(currentUser);
+        if (currentUser) setRedirectError(null);
+        setAuthReady(true);
+        if (currentUser) {
+          setOwnStoreReady(false);
+          setActiveOperator(null);
+          // Reset sync gate before verifying the newly signed-in user's license
+          syncManager.setSyncAuthorized(true);
+        } else {
+          setOwnStoreId(null);
+          setOwnStoreReady(false);
+          setActiveStoreId(null);
+          setStore(null);
+          setStoreLicense(null);
+          setInvites([]);
+          setAccountMember(null);
+          setActiveOperator(null);
+          setAccessDeniedMsg(null);
+          setOwnerSecurity(null);
+          setOwnerSecurityReady(false);
+          setTwoFactorVerified(false);
+          setEnroll2FAOpen(false);
+          setOwnerChangeLogs([]);
+          setPlanConfigs(mergeSaasPlans());
+          setLocalSampleMode(false);
+          setSessionCheckState('idle');
+          setActiveSession(null);
+          setBlockingSession(null);
+          setPlatformSessionPolicy(DEFAULT_SESSION_POLICY);
+          setActiveUserSessions([]);
+          registerBeforeSignOutHook(null);
+          clearTwoFactorSessionFlags();
+          syncManager.setSyncAuthorized(true, null, { skipNetwork: true });
+          syncManager.clearCollectionMeta();
+          clearWorkspaceCache();
+        }
+      });
+    })();
+
     void testConnection();
-    const unsub = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-      setAuthReady(true);
-      if (currentUser) {
-        setOwnStoreReady(false);
-        setActiveOperator(null);
-        // Reset sync gate before verifying the newly signed-in user's license
-        syncManager.setSyncAuthorized(true);
-      } else {
-        setOwnStoreId(null);
-        setOwnStoreReady(false);
-        setActiveStoreId(null);
-        setStore(null);
-        setStoreLicense(null);
-        setInvites([]);
-        setAccountMember(null);
-        setActiveOperator(null);
-        setAccessDeniedMsg(null);
-        setOwnerSecurity(null);
-        setOwnerSecurityReady(false);
-        setTwoFactorVerified(false);
-        setEnroll2FAOpen(false);
-        setOwnerChangeLogs([]);
-        setPlanConfigs(mergeSaasPlans());
-        setLocalSampleMode(false);
-        setSessionCheckState('idle');
-        setActiveSession(null);
-        setBlockingSession(null);
-        setPlatformSessionPolicy(DEFAULT_SESSION_POLICY);
-        setActiveUserSessions([]);
-        registerBeforeSignOutHook(null);
-        clearTwoFactorSessionFlags();
-        syncManager.setSyncAuthorized(true, null, { skipNetwork: true });
-        syncManager.clearCollectionMeta();
-        clearWorkspaceCache();
-      }
-    });
-    return unsub;
+    return () => {
+      active = false;
+      unsub?.();
+    };
   }, []);
 
   // Discover invited stores when signed in
@@ -1327,7 +1348,7 @@ function NexoraWorkspace() {
   }
 
   if (!user) {
-    return <AuthGate />;
+    return <AuthGate redirectError={redirectError} />;
   }
 
   if (!ownerSecurityReady) {
