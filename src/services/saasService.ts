@@ -20,7 +20,6 @@ import {
   OperationType,
   db,
   handleFirestoreError,
-  initializeTenantTrialLicenseCallable,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
 import { SAAS_PLANS, SAAS_PLAN_ORDER, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
@@ -74,17 +73,6 @@ export class DuplicateTenantEmailError extends Error {
 }
 
 const SUBMITTED_SIGNUPS_KEY = 'akt_ass_submitted_signups_v1';
-
-function readSubmittedSignups(): string[] {
-  try {
-    const raw = localStorage.getItem(SUBMITTED_SIGNUPS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
-  } catch {
-    return [];
-  }
-}
 
 function recordSubmittedSignup(email: string) {
   try {
@@ -152,19 +140,9 @@ export async function ensureTenantTrialLicense(params: {
     const preApproved = await findPreApprovedLicenseByEmail(normalizedEmail);
     if (preApproved) return preApproved;
 
-    // A Trial can only be issued by the trusted, verified-Google Cloud Callable.
-    if (!syncManager.isEffectivelyOnline()) return null;
-    const result = await withTimeout(
-      initializeTenantTrialLicenseCallable(
-        storeName.trim().slice(0, 120) || 'Akt_A_SS Store',
-      ),
-      12000,
-    );
-    if (!result?.license || typeof result.license !== 'object') return null;
-    return {
-      id: storeId,
-      ...(result.license as Omit<TenantLicense, 'id'>),
-    };
+    // New Trial licenses are never self-provisioned at login. Only an App Owner-approved
+    // signup request may create a tenant license. Existing approved licenses remain usable.
+    return null;
   } catch (error) {
     console.warn('Could not load/init tenant license:', error);
     return null;
@@ -200,6 +178,9 @@ export interface SaveTenantLicenseInput {
   syncEnabled?: boolean;
   contactPhone?: string;
   note?: string;
+  approvalRequestId?: string;
+  approvalPlan?: SubscriptionPlan;
+  approvalNote?: string;
 }
 
 export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<void> {
@@ -212,19 +193,28 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     assertTenantOwnerEmailUnchanged(input.previousOwnerEmail ?? '', normalizedEmail);
   }
 
-  // Check known legacy and canonical licenses before attempting the atomic create.
-  try {
-    const dupQuery = query(
-      collection(db, 'tenantLicenses'),
-      where('ownerEmail', '==', normalizedEmail),
-      limit(5),
-    );
-    const dupSnap = await getDocs(dupQuery);
-    const conflicting = dupSnap.docs.find((d) => d.id !== cleanStoreId);
+  // Fail closed if duplicate checks cannot reach the server. Never create a license
+  // when email ownership cannot be verified.
+  if (!input.isEdit) {
+    const [legacyMatches, normalizedMatches, lockSnap] = await Promise.all([
+      getDocsFromServer(query(
+        collection(db, 'tenantLicenses'),
+        where('ownerEmail', '==', normalizedEmail),
+        limit(5),
+      )),
+      getDocsFromServer(query(
+        collection(db, 'tenantLicenses'),
+        where('ownerEmailNormalized', '==', normalizedEmail),
+        limit(5),
+      )),
+      getDocFromServer(tenantEmailLockRef(normalizedEmail)),
+    ]);
+    const conflicting = [...legacyMatches.docs, ...normalizedMatches.docs]
+      .find((d) => d.id !== cleanStoreId);
     if (conflicting) throw new DuplicateTenantEmailError(normalizedEmail);
-  } catch (err) {
-    if (err instanceof DuplicateTenantEmailError) throw err;
-    console.warn('Could not verify duplicate tenant email via query:', err);
+    if (lockSnap.exists() && String(lockSnap.data().storeId ?? '') !== cleanStoreId) {
+      throw new DuplicateTenantEmailError(normalizedEmail);
+    }
   }
 
   try {
@@ -269,6 +259,20 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      if (input.approvalRequestId) {
+        if (!input.approvalPlan) {
+          throw new Error('An approved signup request must include its assigned plan.');
+        }
+        batch.update(doc(db, 'signupRequests', input.approvalRequestId), {
+          status: 'approved',
+          assignedPlan: input.approvalPlan,
+          assignedStoreId: cleanStoreId,
+          note: (input.approvalNote ?? '').trim().slice(0, 240),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } else if (input.approvalRequestId) {
+      throw new Error('A signup request can only be approved while creating its tenant license.');
     }
     await batch.commit();
   } catch (error) {
@@ -277,7 +281,7 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       throw error;
     }
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    if (msg.includes('permission') || msg.includes('already exists')) {
+    if (msg.includes('already-exists')) {
       throw new DuplicateTenantEmailError(normalizedEmail);
     }
     handleFirestoreError(
@@ -569,12 +573,7 @@ export async function submitSignupRequest(
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
     // Since public rules allow create (never update) on deterministic emailKey doc IDs,
     // a permission-denied error on a valid payload indicates this email already requested access.
-    if (
-      code === 'permission-denied' ||
-      msg.includes('permission-denied') ||
-      msg.includes('missing or insufficient permissions') ||
-      readSubmittedSignups().includes(ownerEmail)
-    ) {
+    if (code === 'already-exists' || msg.includes('already-exists')) {
       recordSubmittedSignup(ownerEmail);
       throw new DuplicateSignupRequestError();
     }
