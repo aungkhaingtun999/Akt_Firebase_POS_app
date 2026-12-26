@@ -3804,13 +3804,13 @@ export async function processRefund(params: {
         // Read the authoritative sale amount and committed refund ledger BEFORE opening
         // the transaction. If another refund wins the race, the transaction's live
         // refundedAmount check below forces an outer retry with a fresh server snapshot.
-        const [preSaleSnap, priorRefunds] = await Promise.all([
-          getDocFromServer(saleRef),
-          loadPriorRefundsFromServer(),
-        ]);
+        // Read the sale first, then the refund ledger. If a refund commits between
+        // these reads, the transaction sees a newer refundedAmount and retries.
+        const preSaleSnap = await getDocFromServer(saleRef);
         const expectedRefundedAmount = preSaleSnap.exists()
           ? Math.max(0, Number(preSaleSnap.data().refundedAmount) || 0)
           : Math.max(0, Number(sale.refundedAmount) || 0);
+        const priorRefunds = await loadPriorRefundsFromServer();
 
         return runTransaction(db, async (tx) => {
           // 1. Idempotency check FIRST so retries never create duplicate refunds or double-restock
