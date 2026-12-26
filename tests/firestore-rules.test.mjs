@@ -71,14 +71,14 @@ test("Platform Admin can create a valid tenant email lock using the canonical co
   }));
 });
 
-test("verified owner can create only their own canonical tenant email lock", async () => {
+test("verified owner cannot self-create a tenant email lock; App Owner approval is required", async () => {
   const uid = "new-trial-owner-uid";
   const ownerDb = env.authenticatedContext(uid, {
     email: OWNER_EMAIL,
     email_verified: true
   }).firestore();
 
-  await assertSucceeds(setDoc(doc(ownerDb, "tenantEmails", "owner_example_com"), {
+  await assertFails(setDoc(doc(ownerDb, "tenantEmails", "owner_example_com"), {
     ownerEmail: OWNER_EMAIL,
     storeId: uid,
     createdAt: serverTimestamp(),
@@ -132,14 +132,14 @@ test("Platform Admin can create a valid tenant license without obsolete lock fie
   await assertSucceeds(setDoc(doc(db, "tenantLicenses", "shop_one"), license("shop_one")));
 });
 
-test("verified store owner can create a Trial license only within configured trial limits", async () => {
+test("verified owner cannot self-create a Trial license; App Owner approval is required", async () => {
   const ownerUid = "new-trial-owner-uid";
   const ownerDb = env.authenticatedContext(ownerUid, {
     email: OWNER_EMAIL,
     email_verified: true
   }).firestore();
 
-  await assertSucceeds(setDoc(doc(ownerDb, "tenantLicenses", ownerUid), {
+  await assertFails(setDoc(doc(ownerDb, "tenantLicenses", ownerUid), {
     storeId: ownerUid,
     ownerEmail: OWNER_EMAIL,
     storeName: "Client Created Trial",
@@ -241,6 +241,27 @@ function cashierDb() {
   }).firestore();
 }
 
+function syncConflictData(overrides = {}) {
+  return {
+    ownerId: SHOP_ID,
+    idempotencyKey: "idem_sync_001",
+    invoiceNo: "INV-SYNC-001",
+    warehouseId: "main",
+    pricingTier: "retail",
+    paymentMethod: "cash",
+    total: 100,
+    items: [{ productId: "p1", sku: "SKU-1", name: "Test", qty: 1, unitPrice: 100, discount: 0 }],
+    reasonCode: "OVERSELL_STOCK",
+    errorMessage: "Insufficient stock during offline sale replay.",
+    status: "open",
+    salePayloadJson: JSON.stringify({ storeId: SHOP_ID, cart: [] }),
+    createdAtMs: Date.now(),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    ...overrides
+  };
+}
+
 test("existing verified Starter owner can read existing shop and transaction history", async () => {
   await seedExistingShop();
   const db = ownerDb();
@@ -285,6 +306,108 @@ test("cashier retains transaction read and sale creation access but cannot edit 
   }));
 });
 
+
+test("sale refund amount cannot change without a matching atomic refund document", async () => {
+  await seedExistingShop();
+  const db = ownerDb();
+  const saleRef = doc(db, "stores", SHOP_ID, "sales", "sale_history_001");
+  const refundRef = doc(db, "stores", SHOP_ID, "refunds", "refund_atomic_001");
+
+  // A sale-only refund increment must be denied.
+  await assertFails(updateDoc(saleRef, {
+    refundedAmount: 25,
+    status: "partial_refund",
+    lastRefundId: "refund_atomic_001",
+    lastRefundAmount: 25,
+    updatedAt: serverTimestamp()
+  }));
+
+  const refundData = {
+    ownerId: SHOP_ID,
+    saleId: "sale_history_001",
+    invoiceNo: "INV-001",
+    items: [{ productId: "p1", name: "Test", qty: 1, unitPrice: 100, amount: 25 }],
+    refundAmount: 25,
+    restock: false,
+    reason: "Rules emulator atomic refund test",
+    createdAt: serverTimestamp()
+  };
+
+  // A refund-only write must also be denied; it cannot poison prior-refund reads.
+  await assertFails(setDoc(refundRef, refundData));
+
+  // The sale increment and immutable refund record are accepted together.
+  await assertSucceeds(runTransaction(db, async (tx) => {
+    tx.update(saleRef, {
+      refundedAmount: 25,
+      status: "partial_refund",
+      lastRefundId: "refund_atomic_001",
+      lastRefundAmount: 25,
+      updatedAt: serverTimestamp()
+    });
+    tx.set(refundRef, refundData);
+  }));
+});
+
+test("verified owner can create, read and resolve a sync conflict with an audit note", async () => {
+  await seedExistingShop();
+  const db = ownerDb();
+  const ref = doc(db, "stores", SHOP_ID, "syncConflicts", "cnf_owner_001");
+
+  await assertSucceeds(setDoc(ref, syncConflictData()));
+  await assertSucceeds(getDoc(ref));
+  await assertSucceeds(updateDoc(ref, {
+    status: "resolved",
+    resolution: "void",
+    resolutionNote: "Customer cancelled after offline stock conflict.",
+    resolvedByEmail: OWNER_EMAIL,
+    resolvedAtMs: Date.now(),
+    updatedAt: serverTimestamp()
+  }));
+
+  const unsupportedRef = doc(db, "stores", SHOP_ID, "syncConflicts", "cnf_no_partial_refund");
+  await assertSucceeds(setDoc(unsupportedRef, syncConflictData({
+    idempotencyKey: "idem_sync_002",
+    invoiceNo: "INV-SYNC-002"
+  })));
+  await assertFails(updateDoc(unsupportedRef, {
+    status: "resolved",
+    resolution: "partial_refund",
+    resolutionNote: "Unsupported on an uncommitted sale.",
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("cashier can report a sync conflict but cannot resolve it", async () => {
+  await seedExistingShop();
+  const db = cashierDb();
+  const ref = doc(db, "stores", SHOP_ID, "syncConflicts", "cnf_cashier_001");
+  await assertSucceeds(setDoc(ref, syncConflictData({
+    idempotencyKey: "idem_sync_cashier",
+    invoiceNo: "INV-SYNC-CASHIER"
+  })));
+  await assertFails(updateDoc(ref, {
+    status: "resolved",
+    resolution: "void",
+    resolutionNote: "Cashier must not resolve this.",
+    resolvedAtMs: Date.now(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("unrelated user cannot read or create another tenant's sync conflict", async () => {
+  await seedExistingShop();
+  const db = env.authenticatedContext("unrelated-sync-user", {
+    email: "intruder@example.com",
+    email_verified: true
+  }).firestore();
+  const ref = doc(db, "stores", SHOP_ID, "syncConflicts", "cnf_intruder_001");
+  await assertFails(getDoc(ref));
+  await assertFails(setDoc(ref, syncConflictData({
+    idempotencyKey: "idem_sync_intruder",
+    invoiceNo: "INV-SYNC-INTRUDER"
+  })));
+});
 
 test("licensed Starter owner can read the existing store and transaction history", async () => {
   const storeId = "existing_starter_shop";

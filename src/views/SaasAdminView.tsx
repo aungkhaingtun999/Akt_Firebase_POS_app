@@ -489,16 +489,12 @@ export function SaasAdminView({
         syncEnabled,
         contactPhone,
         note,
+        approvalRequestId: approvingRequest?.id,
+        approvalPlan: approvingRequest ? plan : undefined,
+        approvalNote: approvingRequest
+          ? note.trim() || `Assigned ${activePlans[plan].label}`
+          : undefined,
       });
-      if (approvingRequest) {
-        await updateSignupRequestStatus({
-          requestId: approvingRequest.id,
-          status: 'approved',
-          assignedPlan: plan,
-          assignedStoreId: storeId.trim(),
-          note: note.trim() || `Assigned ${activePlans[plan].label}`,
-        });
-      }
       setFormOpen(false);
       const wasApproving = Boolean(approvingRequest);
       setApprovingRequest(null);

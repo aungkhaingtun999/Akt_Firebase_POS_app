@@ -20,7 +20,36 @@ import {
   waitForPendingWrites,
   type Firestore,
 } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+import appletConfig from '../../firebase-applet-config.json';
+
+const viteEnv = import.meta.env ?? ({} as ImportMetaEnv);
+const stagingTarget = viteEnv.VITE_FIREBASE_TARGET === 'staging';
+const firebaseConfig = stagingTarget
+  ? {
+      apiKey: viteEnv.VITE_FIREBASE_API_KEY,
+      authDomain: viteEnv.VITE_FIREBASE_AUTH_DOMAIN,
+      projectId: viteEnv.VITE_FIREBASE_PROJECT_ID,
+      appId: viteEnv.VITE_FIREBASE_APP_ID,
+      storageBucket: viteEnv.VITE_FIREBASE_STORAGE_BUCKET,
+      messagingSenderId: viteEnv.VITE_FIREBASE_MESSAGING_SENDER_ID,
+      measurementId: '',
+      firestoreDatabaseId: viteEnv.VITE_FIRESTORE_DATABASE_ID || '(default)',
+    }
+  : appletConfig;
+
+if (stagingTarget) {
+  const requiredStagingConfig = [
+    firebaseConfig.apiKey,
+    firebaseConfig.authDomain,
+    firebaseConfig.projectId,
+    firebaseConfig.appId,
+    firebaseConfig.storageBucket,
+    firebaseConfig.messagingSenderId,
+  ];
+  if (firebaseConfig.projectId !== 'akt-firebase-pos-staging' || requiredStagingConfig.some((value) => !value)) {
+    throw new Error('Staging Firebase config is incomplete or targets an unexpected Firebase project.');
+  }
+}
 import { syncManager } from './syncManager';
 
 const app = initializeApp(firebaseConfig);

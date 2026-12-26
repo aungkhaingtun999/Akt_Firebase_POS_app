@@ -1,0 +1,74 @@
+name: Deploy Refund Safety to Firebase Staging
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - staging/firebase-isolation-20261225
+    paths:
+      - .github/workflows/deploy-staging-refund-safety.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firebase-staging-refund-safety-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-staging:
+    if: github.ref == 'refs/heads/staging/firebase-isolation-20261225'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Checkout Staging branch
+        uses: actions/checkout@v4
+        with:
+          ref: staging/firebase-isolation-20261225
+
+      - name: Verify explicit Staging target
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "const c=require('./firebase.staging.json'); if (!Array.isArray(c.firestore) || c.firestore.length !== 1 || c.firestore[0].database !== '(default)' || c.firestore[0].rules !== 'firestore.rules') process.exit(1); console.log('Staging Firestore target verified.')"
+          test "${{ github.ref }}" = "refs/heads/staging/firebase-isolation-20261225"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies from committed lockfile
+        run: bun install --frozen-lockfile
+
+      - name: Build Staging client
+        env:
+          VITE_FIREBASE_TARGET: staging
+          VITE_FIREBASE_API_KEY: AIzaSyCLWfdJWyZRRBhols0fqtP0UEZKc16XaAk
+          VITE_FIREBASE_AUTH_DOMAIN: akt-firebase-pos-staging.firebaseapp.com
+          VITE_FIREBASE_PROJECT_ID: akt-firebase-pos-staging
+          VITE_FIREBASE_APP_ID: 1:19094174085:web:90a7a6bc1bdccb20f26cec
+          VITE_FIREBASE_STORAGE_BUCKET: akt-firebase-pos-staging.firebasestorage.app
+          VITE_FIREBASE_MESSAGING_SENDER_ID: "19094174085"
+          VITE_FIRESTORE_DATABASE_ID: (default)
+        run: bun run build
+
+      - name: Authenticate with Staging service account
+        shell: bash
+        env:
+          FIREBASE_STAGING_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_STAGING_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          test -n "$FIREBASE_STAGING_SERVICE_ACCOUNT" || { echo "Missing FIREBASE_STAGING_SERVICE_ACCOUNT"; exit 1; }
+          umask 077
+          printf '%s' "$FIREBASE_STAGING_SERVICE_ACCOUNT" > "$RUNNER_TEMP/firebase-staging-sa.json"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-staging-sa.json" >> "$GITHUB_ENV"
+
+      - name: Deploy ONLY Staging Hosting and Firestore Rules
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/firebase-staging-sa.json
+        run: |
+          npx --yes firebase-tools deploy --only hosting,firestore:rules --project akt-firebase-pos-staging --config firebase.staging.json --non-interactive

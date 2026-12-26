@@ -69,6 +69,7 @@ import {
   OperationType,
   auth,
   clearTwoFactorSessionFlags,
+  completeGoogleRedirectSignIn,
   db,
   handleFirestoreError,
   isSigningOut,
@@ -100,6 +101,10 @@ import {
   type SecondaryLanConfig,
 } from './lib/lanSync';
 import type { IncomingPhoneScan } from './lib/phoneScanner';
+import { offlineStockCache } from './lib/offlineStockCache';
+import { offlineQueue } from './lib/offlineQueue';
+import { filterSameTenantDocs, isValidEntityId } from './lib/resilience';
+import { syncConflictsStore } from './lib/syncConflicts';
 import {
   clearWorkspaceCache,
   loadWorkspaceCache,
@@ -184,6 +189,7 @@ import type {
   SubscriptionPlan,
   Supplier,
   SupplierPayment,
+  SyncConflict,
   TenantLicense,
   TenantPayment,
   UserSessionLock,
@@ -210,6 +216,7 @@ import { UsersView } from './views/UsersView';
 
 function NexoraWorkspace() {
   const [authReady, setAuthReady] = useState(false);
+  const [redirectError, setRedirectError] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [ownStoreId, setOwnStoreId] = useState<string | null>(null);
   const [ownStoreReady, setOwnStoreReady] = useState(false);
@@ -249,6 +256,9 @@ function NexoraWorkspace() {
   const [supplierPayments, setSupplierPayments] = useState<SupplierPayment[]>([]);
   const [cashDrawerTransactions, setCashDrawerTransactions] = useState<CashDrawerTransaction[]>([]);
   const [approvalRequests, setApprovalRequests] = useState<ApprovalRequest[]>([]);
+  const [cloudSyncConflicts, setCloudSyncConflicts] = useState<SyncConflict[]>([]);
+  const [stockCacheTick, setStockCacheTick] = useState(0);
+  const [conflictStoreTick, setConflictStoreTick] = useState(0);
   const [members, setMembers] = useState<StoreMember[]>([]);
   const [storeLicense, setStoreLicense] = useState<TenantLicense | null>(null);
   const [licenseCheckTick, setLicenseCheckTick] = useState(0);
@@ -293,6 +303,11 @@ function NexoraWorkspace() {
 
   useEffect(() => {
     void testConnection();
+    // Resolve the Google redirect callback on mobile before relying on the auth observer.
+    // Keep callback errors visible on the sign-in screen instead of silently returning to login.
+    void completeGoogleRedirectSignIn().then(({ error }) => {
+      if (error) setRedirectError(error);
+    });
     const unsub = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
       setAuthReady(true);
@@ -363,7 +378,8 @@ function NexoraWorkspace() {
           setStoreLicense(preApproved);
         }
         setOwnStoreId(resolvedId);
-        const urlStore = new URLSearchParams(window.location.search).get('store');
+        const rawUrlStore = new URLSearchParams(window.location.search).get('store');
+        const urlStore = rawUrlStore && isValidEntityId(rawUrlStore) ? rawUrlStore : null;
         setActiveStoreId((prev) => {
           if (urlStore && prev === urlStore) return prev;
           return resolvedId;
@@ -387,9 +403,13 @@ function NexoraWorkspace() {
     let active = true;
     fetchMyStoreInvites(userEmail).then((list) => {
       if (!active) return;
-      setInvites(list);
-      const urlStore = new URLSearchParams(window.location.search).get('store');
-      if (urlStore && list.some((inv) => inv.storeId === urlStore && inv.status === 'active')) {
+      const verifiedInvites = list.filter(
+        (inv) => isValidEntityId(inv.storeId) && inv.ownerId === inv.storeId,
+      );
+      setInvites(verifiedInvites);
+      const rawUrlStore = new URLSearchParams(window.location.search).get('store');
+      const urlStore = rawUrlStore && isValidEntityId(rawUrlStore) ? rawUrlStore : null;
+      if (urlStore && verifiedInvites.some((inv) => inv.storeId === urlStore && inv.status === 'active')) {
         setActiveStoreId(urlStore);
       }
     });
@@ -734,7 +754,11 @@ function NexoraWorkspace() {
                 snap.metadata.hasPendingWrites,
                 snap.metadata.fromCache,
               );
-              setter(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<T, 'id'>) }) as T));
+              const mapped = snap.docs.map((d) => ({
+                id: d.id,
+                ...d.data(),
+              })) as Array<{ id: string; ownerId?: unknown }>;
+              setter(filterSameTenantDocs(storeId, mapped) as unknown as T[]);
             },
             (error) => {
               if (isSigningOut() || !auth.currentUser) return;
@@ -760,6 +784,7 @@ function NexoraWorkspace() {
       listen<SupplierPayment>('supplierPayments', setSupplierPayments, 200, 'createdAt');
       listen<CashDrawerTransaction>('cashDrawerTransactions', setCashDrawerTransactions, 250, 'createdAt');
       listen<ApprovalRequest>('approvalRequests', setApprovalRequests, 200, 'createdAt');
+      listen<SyncConflict>('syncConflicts', setCloudSyncConflicts, 150, 'createdAt');
 
       if (isManagerUpRole(role) || isPlatformAdmin) {
         listen<Expense>('expenses', setExpenses, 200);
@@ -775,6 +800,7 @@ function NexoraWorkspace() {
         const myStoreId = ownStoreId || uid;
         if (activeStoreId === myStoreId) {
           // Check license first so ensureStoreExists knows whether subcollection writes are authorized
+          const cachedWorkspace = loadWorkspaceCache(uid, activeStoreId);
           const lic = isPlatformAdmin
             ? null
             : (await findPreApprovedLicenseByEmail(userEmail)) ??
@@ -782,8 +808,19 @@ function NexoraWorkspace() {
                 storeId: activeStoreId,
                 storeName: user?.displayName ? `${user.displayName} Store` : 'Akt_A_SS Store',
                 ownerEmail: userEmail,
-              }));
+              })) ??
+              (!syncManager.isEffectivelyOnline() && cachedWorkspace?.license?.ownerEmail?.trim().toLowerCase() === userEmail
+                ? cachedWorkspace.license
+                : null);
           if (!active) return;
+          if (!isPlatformAdmin && !lic) {
+            setStoreLicense(null);
+            syncManager.setSyncAuthorized(false, 'Tenant approval is required. Contact the App Owner.');
+            setAccessDeniedMsg(
+              'This Google account is not linked to an approved tenant license yet. Submit a sign-up request or contact the App Owner.',
+            );
+            return;
+          }
           const syncAuth = isTenantSyncAuthorized(lic, userEmail);
           setStoreLicense(lic);
           syncManager.setSyncAuthorized(
@@ -819,7 +856,7 @@ function NexoraWorkspace() {
         // Joining an invited store workspace
         const memberRec = await fetchMyMemberRecord(activeStoreId, userEmail);
         if (!active) return;
-        if (!memberRec || memberRec.status !== 'active') {
+        if (!memberRec || memberRec.status !== 'active' || memberRec.ownerId !== activeStoreId) {
           setAccessDeniedMsg(
             memberRec?.status === 'suspended'
               ? 'Your access to this store has been suspended by the store administrator.'
@@ -846,6 +883,10 @@ function NexoraWorkspace() {
           'Cloud sync is pending App Owner authorization. Working in local-only mode.',
         );
         const loadedStore = { id: snap.id, ...(snap.data() as Omit<StoreSettings, 'id'>) };
+        if (loadedStore.ownerId !== activeStoreId) {
+          setAccessDeniedMsg('Store tenant ownership verification failed.');
+          return;
+        }
         setAccountRole(memberRec.role);
         setAccountMember(memberRec);
         setStore(loadedStore);
@@ -1164,6 +1205,42 @@ function NexoraWorkspace() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lanMode, secondaryLanConfig?.hostUrl, secondaryLanConfig?.pairingToken, secondaryLanConfig?.terminalId]);
 
+  useEffect(() => {
+    const unsubStock = offlineStockCache.subscribe(() => setStockCacheTick((n) => n + 1));
+    const unsubConflicts = syncConflictsStore.subscribe(() => setConflictStoreTick((n) => n + 1));
+    return () => {
+      unsubStock();
+      unsubConflicts();
+    };
+  }, []);
+
+  useEffect(() => {
+    const safeStoreId = activeStoreId && isValidEntityId(activeStoreId) ? activeStoreId : null;
+    offlineQueue.setActiveStore(safeStoreId);
+    if (safeStoreId) void offlineQueue.flush();
+  }, [activeStoreId]);
+
+  useEffect(() => {
+    setCloudSyncConflicts([]);
+  }, [activeStoreId]);
+
+  useEffect(() => {
+    if (!activeStoreId || products.length === 0) return;
+    // Do not seed one tenant's stock snapshot under another tenant during a store switch.
+    if (products.some((product) => product.ownerId !== activeStoreId)) return;
+    offlineStockCache.saveServerSnapshot(activeStoreId, products, fifoLots);
+  }, [activeStoreId, products, fifoLots]);
+
+  const overlaidStock = useMemo(
+    () => offlineStockCache.applyOverlay(activeStoreId || '', products, fifoLots),
+    [activeStoreId, products, fifoLots, stockCacheTick],
+  );
+
+  const mergedSyncConflicts = useMemo(
+    () => syncConflictsStore.mergeCloudAndLocalConflicts(activeStoreId || '', cloudSyncConflicts),
+    [activeStoreId, cloudSyncConflicts, conflictStoreTick],
+  );
+
   const effectivePosCategories =
     lanMode === 'secondary' && secondaryHostCatalog?.categories?.length
       ? secondaryHostCatalog.categories
@@ -1175,7 +1252,7 @@ function NexoraWorkspace() {
   const effectivePosProducts =
     lanMode === 'secondary' && secondaryHostCatalog?.products?.length
       ? secondaryHostCatalog.products
-      : products;
+      : overlaidStock.products;
   const effectivePosCustomers =
     lanMode === 'secondary' && secondaryHostCatalog?.customers?.length
       ? secondaryHostCatalog.customers
@@ -1183,7 +1260,7 @@ function NexoraWorkspace() {
   const effectivePosFifoLots =
     lanMode === 'secondary' && secondaryHostCatalog?.fifoLots?.length
       ? secondaryHostCatalog.fifoLots
-      : fifoLots;
+      : overlaidStock.fifoLots;
 
   const idleGuard = useIdleSessionGuard({
     enabled: Boolean(user && store && sessionCheckState === 'allowed'),
@@ -1327,7 +1404,7 @@ function NexoraWorkspace() {
   }
 
   if (!user) {
-    return <AuthGate />;
+    return <AuthGate redirectError={redirectError} />;
   }
 
   if (!ownerSecurityReady) {
@@ -2034,7 +2111,12 @@ function NexoraWorkspace() {
               store={store}
               sales={sales}
               refunds={refunds}
-              products={products}
+              products={overlaidStock.products}
+              fifoLots={overlaidStock.fifoLots}
+              warehouses={warehouses}
+              syncConflicts={mergedSyncConflicts}
+              canResolveConflicts={isManagerUpRole(effectiveRole) && !isOwnerReadOnly}
+              actorEmail={user?.email || undefined}
               approvalRequests={approvalRequests}
               members={members}
               maker={currentMakerActor}
@@ -2063,7 +2145,7 @@ function NexoraWorkspace() {
           {route === 'products' && effectivePermissions.products && (
             <ProductsView
               store={store}
-              products={products}
+              products={overlaidStock.products}
               categories={categories}
               warehouses={warehouses}
               lang={lang}
@@ -2079,9 +2161,9 @@ function NexoraWorkspace() {
           {route === 'inventory' && effectivePermissions.inventory && (
             <InventoryView
               store={store}
-              products={products}
+              products={overlaidStock.products}
               warehouses={warehouses}
-              fifoLots={fifoLots}
+              fifoLots={overlaidStock.fifoLots}
               movements={movements}
               auditLogs={auditLogs}
               approvalRequests={approvalRequests}

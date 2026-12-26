@@ -3,11 +3,17 @@ name: Firestore Rules Emulator Tests
 on:
   pull_request:
     branches:
+      - staging/firebase-isolation-20261225
       - main
       - fix/firestore-rules-deduplicate-email-lock-20261219
+      - fix/complete-sale-rules-expression-budget-20261225
+      - fix/staging-google-redirect-callback-20261226
   push:
     branches:
       - fix/firestore-rules-deduplicate-email-lock-20261219
+      - staging/firebase-isolation-20261225
+      - fix/staging-google-redirect-callback-20261226
+      - fix/staging-refund-idempotency-20261226
   workflow_dispatch:
 
 permissions:
@@ -27,23 +33,32 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "25"
-      - name: Install test-only tools
-        run: npm install --no-save --package-lock=false --no-audit --no-fund firebase-tools @firebase/rules-unit-testing firebase-admin
+      - name: Install project dependencies from committed lockfile
+        run: bun install --frozen-lockfile
+      - name: Install test-only tools without changing manifests or lockfile
+        run: bun install --no-save firebase-tools @firebase/rules-unit-testing firebase-admin
       - name: Run tenant email regression tests
         run: node --test tests/tenant-email.test.mjs
       - name: Run FIFO and FEFO allocation tests
         run: npx tsx --test tests/fifo-allocation.test.ts
+      - name: Run refund idempotency and over-refund safety tests
+        run: npx tsx --test tests/refund-safety.test.ts
       - name: Run offline queue integrity tests
         run: npx tsx --test tests/offline-queue.integrity.test.mjs
       # Includes durable persistence, browser restart, reconnect, retry/backoff and dead-letter recovery checks.
       # Keep the queue replay tests isolated from the eager online-handler registration path.
       - name: Run Firestore Rules Emulator tests
         run: npx firebase emulators:exec --only firestore --project demo-nexora-email-lock --config firebase.rules-test.json "node --test tests/firestore-rules.test.mjs"
-      - name: Run production completeSale integration tests against named Firestore database
+      # All service integration tests run ONLY against local Firestore/Auth emulators.
+      # The project ID is a namespace label; emulator hosts are local and no live Firebase
+      # project is contacted by this step. The suite covers completeSale() and processRefund().
+      - name: Run service integration tests against local Firestore and Auth emulators
         if: always()
         run: npx firebase emulators:exec --only firestore,auth --project gen-lang-client-0297552690 --config firebase.json "npx tsx --test tests/complete-sale.integration.test.mjs"

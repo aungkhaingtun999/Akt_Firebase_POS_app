@@ -3,6 +3,7 @@ import {
   isTransientError,
   retryWithBackoff,
   runtimeMonitor,
+  isValidEntityId,
 } from './resilience';
 import { syncManager } from './syncManager';
 
@@ -29,10 +30,12 @@ export type QueueReplayHandler = (op: DurableQueuedOp) => Promise<void>;
 
 export class DurableOfflineQueue {
   private items: DurableQueuedOp[] = [];
+  private activeStoreId: string | null = null;
   private handlers = new Map<string, QueueReplayHandler>();
   private replaying = false;
   private retryTimer: number | null = null;
   private listeners = new Set<() => void>();
+  private storageLoadError: Error | null = null;
 
   constructor() {
     this.load();
@@ -44,19 +47,67 @@ export class DurableOfflineQueue {
   }
 
   private load(): void {
+    // In non-browser runtimes there is no durable browser queue to restore.
+    if (typeof localStorage === 'undefined') return;
+
+    let raw: string | null;
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        this.items = parsed.slice(0, MAX_QUEUE_SIZE).filter(
-          (x): x is DurableQueuedOp =>
-            Boolean(x && typeof x.idempotencyKey === 'string' && typeof x.kind === 'string'),
-        );
-      }
-    } catch {
-      this.items = [];
+      raw = localStorage.getItem(STORAGE_KEY);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Storage read failed';
+      this.storageLoadError = new Error(
+        `Offline queue could not be loaded safely: ${detail}. Do not retry checkout until device storage is available.`,
+      );
+      return;
     }
+    if (!raw) return;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      this.storageLoadError = new Error(
+        'Offline queue data is unreadable. Existing queue data was preserved; do not retry checkout until it is recovered.',
+      );
+      return;
+    }
+
+    const isQueuedOp = (x: unknown): x is DurableQueuedOp => {
+      if (!x || typeof x !== 'object' || Array.isArray(x)) return false;
+      const op = x as Record<string, unknown>;
+      return (
+        typeof op.idempotencyKey === 'string' &&
+        op.idempotencyKey.length > 0 &&
+        typeof op.storeId === 'string' &&
+        op.storeId.length > 0 &&
+        typeof op.kind === 'string' &&
+        typeof op.label === 'string' &&
+        Boolean(op.payload && typeof op.payload === 'object' && !Array.isArray(op.payload)) &&
+        typeof op.createdAtMs === 'number' &&
+        Number.isFinite(op.createdAtMs) &&
+        typeof op.attempts === 'number' &&
+        Number.isFinite(op.attempts) &&
+        typeof op.nextRetryAtMs === 'number' &&
+        Number.isFinite(op.nextRetryAtMs) &&
+        (op.status === 'pending' || op.status === 'replaying' || op.status === 'dead_letter')
+      );
+    };
+
+    if (!Array.isArray(parsed) || parsed.length > MAX_QUEUE_SIZE || !parsed.every(isQueuedOp)) {
+      this.storageLoadError = new Error(
+        'Offline queue data failed integrity validation. Existing queue data was preserved; do not retry checkout until it is recovered.',
+      );
+      return;
+    }
+    this.items = parsed;
+  }
+
+  getStorageError(): string | null {
+    return this.storageLoadError?.message ?? null;
+  }
+
+  private assertStorageLoaded(): void {
+    if (this.storageLoadError) throw this.storageLoadError;
   }
 
   private persistOrThrow(): void {
@@ -91,11 +142,25 @@ export class DurableOfflineQueue {
     }
   }
 
+  setActiveStore(storeId: string | null): void {
+    if (storeId === null || storeId === '') {
+      this.activeStoreId = null;
+      return;
+    }
+    if (!isValidEntityId(storeId)) {
+      throw new Error('Invalid active tenant storeId for offline queue.');
+    }
+    this.activeStoreId = storeId;
+  }
+
+  getActiveStore(): string | null {
+    return this.activeStoreId;
+  }
+
   registerHandler(kind: string, handler: QueueReplayHandler): void {
     this.handlers.set(kind, handler);
-    // A queue may have been restored from storage while the browser was
-    // already online, so do not rely only on a future "online" event.
-    if (syncManager.isEffectivelyOnline()) void this.flush();
+    // Wait until the authenticated workspace is bound before replaying any tenant data.
+    if (this.activeStoreId && syncManager.isEffectivelyOnline()) void this.flush();
   }
 
   private scheduleRetry(delayMs: number): void {
@@ -116,6 +181,13 @@ export class DurableOfflineQueue {
     label: string;
     payload: Record<string, unknown>;
   }): { enqueued: boolean; duplicate: boolean; size: number } {
+    this.assertStorageLoaded();
+    if (!isValidEntityId(input.storeId)) {
+      throw new Error('Cannot enqueue offline operation without a valid tenant storeId.');
+    }
+    if (this.activeStoreId && input.storeId !== this.activeStoreId) {
+      throw new Error('Cross-tenant offline enqueue blocked: storeId does not match active workspace.');
+    }
     const exists = this.items.some((i) => i.idempotencyKey === input.idempotencyKey);
     if (exists) {
       runtimeMonitor.recordIdempotencyHit();
@@ -172,10 +244,23 @@ export class DurableOfflineQueue {
     return { pending, deadLetter, total: this.items.length };
   }
 
-  retryDeadLetters(): void {
+  getStoreStats(storeId: string): { pending: number; deadLetter: number; total: number } {
+    const scoped = this.items.filter((item) => item.storeId === storeId);
+    let pending = 0;
+    let deadLetter = 0;
+    for (const item of scoped) {
+      if (item.status === 'dead_letter') deadLetter += 1;
+      else pending += 1;
+    }
+    return { pending, deadLetter, total: scoped.length };
+  }
+
+  retryDeadLetters(storeId?: string): void {
+    const scopeStoreId = this.activeStoreId;
+    if (!scopeStoreId || (storeId && storeId !== scopeStoreId)) return;
     let changed = false;
     for (const item of this.items) {
-      if (item.status === 'dead_letter') {
+      if (item.status === 'dead_letter' && (!scopeStoreId || item.storeId === scopeStoreId)) {
         item.status = 'pending';
         item.attempts = 0;
         item.nextRetryAtMs = Date.now();
@@ -199,11 +284,14 @@ export class DurableOfflineQueue {
   }
 
   async flush(): Promise<{ replayed: number; failed: number; remaining: number }> {
+    if (this.storageLoadError) {
+      return { replayed: 0, failed: 1, remaining: this.items.length };
+    }
     if (this.replaying) return { replayed: 0, failed: 0, remaining: this.items.length };
     // Never invoke a replay handler while effectively offline: completeSale()
     // intentionally re-enqueues offline work, which must not be mistaken for
     // a successful server replay and then removed from this queue.
-    if (!syncManager.isEffectivelyOnline()) {
+    if (!syncManager.isEffectivelyOnline() || !this.activeStoreId) {
       return { replayed: 0, failed: 0, remaining: this.items.length };
     }
     if (!firestoreCircuitBreaker.canExecute()) {
@@ -216,7 +304,7 @@ export class DurableOfflineQueue {
 
     try {
       const now = Date.now();
-      const snapshot = [...this.items];
+      const snapshot = this.items.filter((item) => item.storeId === this.activeStoreId);
       for (const item of snapshot) {
         if (item.status === 'dead_letter') continue;
         if (item.nextRetryAtMs > now) continue;

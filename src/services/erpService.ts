@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocFromCache,
+  getDocFromServer,
   getDocs,
   getDocsFromServer,
   query,
@@ -23,6 +24,8 @@ import {
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
 import { offlineQueue } from '../lib/offlineQueue';
+import { offlineStockCache } from '../lib/offlineStockCache';
+import { isSyncConflictError, syncConflictsStore } from '../lib/syncConflicts';
 import {
   assertTenantScope,
   checkoutRateLimiter,
@@ -40,9 +43,20 @@ import {
 import { isPlatformAdminEmail } from '../lib/saas';
 import { generateDocCode, todayIsoDate } from '../lib/format';
 import { isValidIsoDateString, normalizeDateInput, sortLotsByMethod } from '../lib/expiry';
-import { buildSaleArtifactsFromLotMap } from '../lib/stock-allocation';
+import { assertValidSaleTotals, buildSaleArtifactsFromLotMap } from '../lib/stock-allocation';
+import {
+  buildDiscountComplianceSummary,
+  buildTaxExemptionSummary,
+  calculateDiscountAndTax,
+  roundCurrencyAmount,
+  type DiscountType,
+  type TaxMode,
+  validateDiscountAndTaxInput,
+} from '../lib/discount-tax';
+import { computeSaleRefundState, resolveRefundDocId, validateRefundSubmission } from '../lib/refund';
 import type {
   Category,
+  CurrencyCode,
   Customer,
   CustomerTier,
   FifoLot,
@@ -51,6 +65,7 @@ import type {
   Product,
   PurchaseItem,
   PurchasePaymentStatus,
+  Refund,
   RefundItem,
   Sale,
   SaleItem,
@@ -61,6 +76,9 @@ import type {
   SupplierPaymentMethod,
   CashFundingSource,
   Shift,
+  SyncConflict,
+  SyncConflictItem,
+  SyncConflictResolution,
   Warehouse,
 } from '../types/erp';
 
@@ -1403,14 +1421,26 @@ export interface CheckoutCartLine {
 
 export interface CompleteSaleParams {
   storeId: string;
+  /** Stable invoice number generated at the terminal; preserved across offline replay. */
+  invoiceNo?: string;
+  currency?: CurrencyCode;
   warehouse: Warehouse;
   customer?: Customer | null;
+  cashierName?: string;
+  cashierEmail?: string;
   pricingTier: PricingTier;
   cart: CheckoutCartLine[];
   fifoLots: FifoLot[];
   stockMethod?: StockMethod;
   orderDiscount: number;
+  orderDiscountType?: DiscountType;
+  orderDiscountValue?: number;
+  discountReason?: string;
   taxRate: number;
+  taxMode?: TaxMode;
+  taxLabel?: string;
+  taxExempt?: boolean;
+  taxExemptReason?: string;
   paymentMethod: PaymentMethod;
   splitPayments?: SplitPaymentPart[];
   paymentRef?: string;
@@ -1426,20 +1456,45 @@ export interface CompleteSaleParams {
 
 function normalizeSaleTotals(params: {
   subtotal: number;
+  currency?: CurrencyCode;
+  items?: Array<{ unitPrice: number; qty: number; discount?: number }>;
   orderDiscount: number;
+  orderDiscountType?: DiscountType;
+  orderDiscountValue?: number;
+  discountReason?: string;
   taxRate: number;
+  taxMode?: TaxMode;
+  taxLabel?: string;
+  taxExempt?: boolean;
+  taxExemptReason?: string;
   totalCogs: number;
   paymentMethod: PaymentMethod;
   splitPayments?: SplitPaymentPart[];
   cashReceived?: number;
   customer?: Customer | null;
 }) {
-  const safeOrderDiscount = Math.max(0, Math.min(params.subtotal, params.orderDiscount));
-  const taxableBase = Math.max(0, params.subtotal - safeOrderDiscount);
-  const taxAmount = Math.round((taxableBase * Math.max(0, params.taxRate)) / 100);
-  const total = Math.round(taxableBase + taxAmount);
-  const roundedCogs = Math.round(params.totalCogs);
-  const grossProfit = Math.round(taxableBase - roundedCogs);
+  const calc = calculateDiscountAndTax({
+    currency: params.currency,
+    subtotal: params.subtotal,
+    items: params.items,
+    orderDiscountValue:
+      params.orderDiscountValue !== undefined ? params.orderDiscountValue : params.orderDiscount,
+    orderDiscountType: params.orderDiscountType,
+    discountReason: params.discountReason,
+    taxRate: params.taxRate,
+    taxMode: params.taxMode,
+    taxLabel: params.taxLabel,
+    taxExempt: params.taxExempt,
+    taxExemptReason: params.taxExemptReason,
+  });
+  const safeOrderDiscount = calc.orderDiscountAmount;
+  const taxAmount = calc.taxAmount;
+  const total = calc.total;
+  const currency = params.currency || 'MMK';
+  const roundedCogs = roundCurrencyAmount(params.totalCogs, currency);
+  // Tax collected is a liability passed through to the tax authority, never gross profit.
+  const revenueExTax = calc.taxExempt ? calc.netAfterDiscount : calc.taxableAmount;
+  const grossProfit = roundCurrencyAmount(revenueExTax - roundedCogs, currency);
 
   let normalizedSplit: SplitPaymentPart[] | undefined;
   let safeCash = total;
@@ -1449,7 +1504,7 @@ function normalizeSaleTotals(params: {
   if (params.paymentMethod === 'split') {
     normalizedSplit = (params.splitPayments || [])
       .map((p) => {
-        const cleanAmt = Math.round(Math.max(0, Number(p.amount) || 0));
+        const cleanAmt = roundCurrencyAmount(Math.max(0, Number(p.amount) || 0), currency);
         const cleanRef = p.ref?.trim().slice(0, 80);
         return cleanRef
           ? { method: p.method, amount: cleanAmt, ref: cleanRef }
@@ -1479,12 +1534,13 @@ function normalizeSaleTotals(params: {
     changeGiven = Math.max(0, splitTotal - total);
     addedBalance = creditTotal;
   } else {
-    safeCash = params.paymentMethod === 'cash' ? Math.max(0, params.cashReceived ?? total) : total;
-    changeGiven = params.paymentMethod === 'cash' ? Math.max(0, safeCash - total) : 0;
+    safeCash = roundCurrencyAmount(params.paymentMethod === 'cash' ? Math.max(0, params.cashReceived ?? total) : total, currency);
+    changeGiven = roundCurrencyAmount(params.paymentMethod === 'cash' ? Math.max(0, safeCash - total) : 0, currency);
     addedBalance = params.paymentMethod === 'credit' ? total : 0;
   }
 
   return {
+    calc,
     safeOrderDiscount,
     taxAmount,
     total,
@@ -1496,7 +1552,6 @@ function normalizeSaleTotals(params: {
     addedBalance,
   };
 }
-
 async function diagnoseCheckoutPermission(params: {
   storeId: string;
   productIds: string[];
@@ -1726,12 +1781,21 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     storeId,
     warehouse,
     customer,
+    cashierName,
+    cashierEmail,
     pricingTier,
     cart,
     fifoLots,
     stockMethod = 'FIFO',
     orderDiscount,
+    orderDiscountType,
+    orderDiscountValue,
+    discountReason,
     taxRate,
+    taxMode,
+    taxLabel,
+    taxExempt,
+    taxExemptReason,
     paymentMethod,
     splitPayments,
     paymentRef,
@@ -1748,6 +1812,23 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 
   const startMs = Date.now();
   assertTenantScope(storeId);
+  const rawSubtotalCheck = cart.reduce(
+    (sum, l) => sum + Math.max(0, l.unitPrice * Math.max(1, Math.floor(l.qty)) - Math.max(0, l.discount)),
+    0,
+  );
+  const dtValidation = validateDiscountAndTaxInput({
+    subtotal: rawSubtotalCheck,
+    items: cart.map((l) => ({ unitPrice: l.unitPrice, qty: l.qty, discount: l.discount })),
+    orderDiscountValue: orderDiscountValue !== undefined ? orderDiscountValue : orderDiscount,
+    orderDiscountType,
+    discountReason,
+    taxRate,
+    taxMode,
+    taxLabel,
+    taxExempt,
+    taxExemptReason,
+  });
+  if (!dtValidation.valid) throw new Error(dtValidation.errors[0]);
   validateSaleRequest({
     storeId,
     warehouseId: warehouse.id,
@@ -1757,7 +1838,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       unitPrice: l.unitPrice,
       discount: l.discount,
     })),
-    orderDiscount,
+    orderDiscount: orderDiscountType === 'percent' ? 0 : orderDiscount,
     taxRate,
   });
 
@@ -1769,7 +1850,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
   const effectiveKey = idempotencyKey?.trim() || generateIdempotencyKey('sale');
   const saleDocId = toSafeDocId(effectiveKey, 'sale');
   const saleRef = doc(subCol(storeId, 'sales'), saleDocId);
-  const invoiceNo = generateDocCode('INV');
+  const invoiceNo = params.invoiceNo?.trim().slice(0, 48) || generateDocCode('INV');
 
   // Pre-validate payment math upfront before running transaction
   const previewTracker = new Map<string, { lot: FifoLot; remaining: number }>();
@@ -1790,11 +1871,21 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     stockMethod,
     warehouseId: warehouse.id,
     allowEstimatedCogs: true,
+    currency: params.currency,
   });
   const previewTotals = normalizeSaleTotals({
     subtotal: previewAlloc.subtotal,
+    currency: params.currency,
+    items: previewAlloc.saleItems,
     orderDiscount,
+    orderDiscountType,
+    orderDiscountValue,
+    discountReason,
     taxRate,
+    taxMode,
+    taxLabel,
+    taxExempt,
+    taxExemptReason,
     totalCogs: previewAlloc.totalCogs,
     paymentMethod,
     splitPayments,
@@ -1811,24 +1902,26 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       const parsed = Number(value);
       return Number.isFinite(parsed) ? parsed : fallback;
     };
-    const roundedSubtotal = Math.max(0, Math.round(safeNum(subtotal)));
-    const roundedDiscount = Math.max(0, Math.min(roundedSubtotal, Math.round(safeNum(totals.safeOrderDiscount))));
-    const safeTax = Math.max(0, Math.round(safeNum(totals.taxAmount)));
-    const safeTotal = Math.max(0, Math.round(safeNum(totals.total)));
-    const safeCogs = Math.max(0, Math.round(safeNum(totals.roundedCogs)));
-    const safeGrossProfit = Math.round(safeNum(totals.grossProfit));
-    const safeCash = Math.max(0, Math.round(safeNum(totals.safeCash)));
-    const safeChange = Math.max(0, Math.round(safeNum(totals.changeGiven)));
+    const currency = params.currency || 'MMK';
+    const money = (value: unknown) => roundCurrencyAmount(safeNum(value), currency);
+    const roundedSubtotal = Math.max(0, money(subtotal));
+    const roundedDiscount = Math.max(0, Math.min(roundedSubtotal, money(totals.safeOrderDiscount)));
+    const safeTax = Math.max(0, money(totals.taxAmount));
+    const safeTotal = Math.max(0, money(totals.total));
+    const safeCogs = Math.max(0, money(totals.roundedCogs));
+    const safeGrossProfit = money(totals.grossProfit);
+    const safeCash = Math.max(0, money(totals.safeCash));
+    const safeChange = Math.max(0, money(totals.changeGiven));
     const cleanItems: SaleItem[] = items.map((item) => ({
       ...item,
       sku: String(item.sku || 'SKU').slice(0, 64),
       name: String(item.name || 'Item').slice(0, 140),
       qty: Math.max(1, Math.floor(safeNum(item.qty, 1))),
-      unitPrice: Math.max(0, safeNum(item.unitPrice)),
-      discount: Math.max(0, safeNum(item.discount)),
-      lineTotal: Math.max(0, safeNum(item.lineTotal)),
-      unitCogs: Math.max(0, safeNum(item.unitCogs)),
-      lineCogs: Math.max(0, Math.round(safeNum(item.lineCogs))),
+      unitPrice: Math.max(0, money(item.unitPrice)),
+      discount: Math.max(0, money(item.discount)),
+      lineTotal: Math.max(0, money(item.lineTotal)),
+      unitCogs: Math.max(0, money(item.unitCogs)),
+      lineCogs: Math.max(0, money(item.lineCogs)),
     }));
     const payload: Record<string, unknown> = {
       ownerId: storeId,
@@ -1840,7 +1933,15 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       saleType: pricingTier,
       items: cleanItems,
       subtotal: roundedSubtotal,
+      lineDiscountTotal: totals.calc.lineDiscountTotal,
       discountAmount: roundedDiscount,
+      discountType: totals.calc.discountType,
+      discountValue: totals.calc.discountValue,
+      taxRate: totals.calc.effectiveTaxRate,
+      taxMode: totals.calc.taxMode,
+      taxLabel: totals.calc.taxLabel,
+      taxableAmount: totals.calc.taxableAmount,
+      taxExempt: totals.calc.taxExempt,
       taxAmount: safeTax,
       total: safeTotal,
       totalCogs: safeCogs,
@@ -1854,6 +1955,14 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
+    const safeCashierName = (cashierName || auth.currentUser?.displayName || '').trim().slice(0, 120);
+    const safeCashierEmail = (cashierEmail || auth.currentUser?.email || '').trim().toLowerCase().slice(0, 120);
+    if (safeCashierName) payload.cashierName = safeCashierName;
+    if (safeCashierEmail) payload.cashierEmail = safeCashierEmail;
+    if (totals.calc.discountReason) payload.discountReason = totals.calc.discountReason.slice(0, 160);
+    if (totals.calc.taxExempt && totals.calc.taxExemptReason) {
+      payload.taxExemptReason = totals.calc.taxExemptReason.slice(0, 160);
+    }
     if (totals.normalizedSplit) payload.splitPayments = totals.normalizedSplit;
     if (customer) payload.customerId = customer.id;
     if (paymentRef?.trim()) payload.paymentRef = paymentRef.trim().slice(0, 80);
@@ -1870,21 +1979,43 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     if (params.__replayAttempt) {
       throw new Error('Sale replay has not been confirmed by the server; keep it queued and retry.');
     }
+
+    // Reserve product + FIFO/FEFO quantities locally before accepting an offline sale.
+    // Roll the reservation back if the durable queue cannot persist the operation.
+    offlineStockCache.reserveOfflineSale({
+      storeId,
+      idempotencyKey: effectiveKey,
+      warehouseId: warehouse.id,
+      stockMethod,
+      cart,
+      baseProducts: cart.map((line) => line.product),
+      baseLots: fifoLots,
+      todayIso: todayIsoDate(),
+      invoiceNo,
+    });
+
     const fallbackPayload = buildOptimisticSalePayload(
       previewAlloc.saleItems,
       previewAlloc.subtotal,
       previewTotals,
     );
-    offlineQueue.enqueue({
-      idempotencyKey: effectiveKey,
-      storeId,
-      kind: 'pos_sale',
-      label: `Sale ${invoiceNo} (${previewTotals.total})`,
-      payload: {
-        ...params,
+    try {
+      offlineQueue.enqueue({
         idempotencyKey: effectiveKey,
-      } as unknown as Record<string, unknown>,
-    });
+        storeId,
+        kind: 'pos_sale',
+        label: `Sale ${invoiceNo} (${previewTotals.total})`,
+        payload: {
+          ...params,
+          invoiceNo,
+          idempotencyKey: effectiveKey,
+        } as unknown as Record<string, unknown>,
+      });
+    } catch (enqueueErr) {
+      offlineStockCache.releaseReservation(storeId, effectiveKey);
+      throw enqueueErr;
+    }
+
     runtimeMonitor.recordOp({
       op: 'sale_queued_offline',
       durationMs: Date.now() - startMs,
@@ -2139,11 +2270,21 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             stockMethod,
             warehouseId: warehouse.id,
             allowEstimatedCogs: false,
+            currency: params.currency,
           });
           const totals = normalizeSaleTotals({
             subtotal: alloc.subtotal,
+            currency: params.currency,
+            items: alloc.saleItems,
             orderDiscount,
+            orderDiscountType,
+            orderDiscountValue,
+            discountReason,
             taxRate,
+            taxMode,
+            taxLabel,
+            taxExempt,
+            taxExemptReason,
             totalCogs: alloc.totalCogs,
             paymentMethod,
             splitPayments,
@@ -2151,6 +2292,16 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
             customer,
           });
 
+          assertValidSaleTotals({
+            subtotal: alloc.subtotal,
+            discountAmount: totals.safeOrderDiscount,
+            taxAmount: totals.taxAmount,
+            total: totals.total,
+            totalCogs: totals.roundedCogs,
+            taxableAmount: totals.calc.taxableAmount,
+            lineDiscountTotal: totals.calc.lineDiscountTotal,
+            taxMode: totals.calc.taxMode,
+          });
           const salePayload = buildOptimisticSalePayload(alloc.saleItems, alloc.subtotal, totals);
 
           // 4. Aggregate qty deduction per product (handles duplicate SKU lines safely)
@@ -2250,6 +2401,18 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           );
           lastAuditPayload = auditPayload;
           tx.set(doc(subCol(storeId, 'auditLogs')), auditPayload);
+          if (totals.calc.totalDiscountAmount > 0) {
+            tx.set(
+              doc(subCol(storeId, 'auditLogs')),
+              makeAuditPayload(storeId, 'DISCOUNT_COMPLIANCE', 'sale', buildDiscountComplianceSummary(invoiceNo, totals.calc), invoiceNo),
+            );
+          }
+          if (totals.calc.taxExempt) {
+            tx.set(
+              doc(subCol(storeId, 'auditLogs')),
+              makeAuditPayload(storeId, 'TAX_EXEMPTION', 'sale', buildTaxExemptionSummary(invoiceNo, totals.calc), invoiceNo),
+            );
+          }
 
           if (manualModeOverride) {
             txOps.push('auditLogs:override');
@@ -2365,15 +2528,329 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
 }
 
 // Register durable offline replay handler for queued POS sales (idempotent via saleDocId)
+async function writeSyncConflictAudit(
+  storeId: string,
+  action: string,
+  summary: string,
+  entityRef: string,
+  idempotencyKey: string,
+): Promise<void> {
+  try {
+    const auditRef = doc(subCol(storeId, 'auditLogs'), toSafeDocId(idempotencyKey, 'aud'));
+    await commitOfflineSafe(
+      setDoc(auditRef, makeAuditPayload(storeId, action, 'sync_conflict', summary, entityRef)),
+      `Sync conflict audit: ${action}`,
+    );
+  } catch {
+    // Conflict state remains durable locally even if the audit write cannot be queued.
+  }
+}
+
+async function recordSyncConflict(params: {
+  storeId: string;
+  idempotencyKey: string;
+  saleParams: CompleteSaleParams;
+  reasonCode: string;
+  errorMessage: string;
+}): Promise<SyncConflict> {
+  const { storeId, idempotencyKey, saleParams, reasonCode, errorMessage } = params;
+  const conflictId = toSafeDocId(`conflict_${idempotencyKey}`, 'cnf');
+  const nowMs = Date.now();
+  const invoiceNo = (saleParams.invoiceNo?.trim() || generateDocCode('INV')).slice(0, 48);
+
+  const items: SyncConflictItem[] = saleParams.cart.slice(0, 50).map((line) => ({
+    productId: String(line.product.id).slice(0, 128),
+    sku: String(line.product.sku || 'SKU').slice(0, 64),
+    name: String(line.product.name || 'Item').slice(0, 140),
+    qty: Math.max(1, Math.floor(Number(line.qty) || 1)),
+    unitPrice: Math.max(0, Number(line.unitPrice) || 0),
+    discount: Math.max(0, Number(line.discount) || 0),
+  }));
+
+  const calc = calculateDiscountAndTax({
+    currency: saleParams.currency,
+    subtotal: saleParams.cart.reduce(
+      (sum, line) => sum + Math.max(0, Number(line.unitPrice) * Math.max(1, Math.floor(Number(line.qty))) - Math.max(0, Number(line.discount) || 0)),
+      0,
+    ),
+    items: saleParams.cart.map((line) => ({
+      qty: line.qty,
+      unitPrice: line.unitPrice,
+      discount: line.discount,
+    })),
+    orderDiscountValue:
+      saleParams.orderDiscountValue !== undefined
+        ? saleParams.orderDiscountValue
+        : saleParams.orderDiscount,
+    orderDiscountType: saleParams.orderDiscountType,
+    discountReason: saleParams.discountReason,
+    taxRate: saleParams.taxRate,
+    taxMode: saleParams.taxMode,
+    taxLabel: saleParams.taxLabel,
+    taxExempt: saleParams.taxExempt,
+    taxExemptReason: saleParams.taxExemptReason,
+  });
+
+  const serializableParams: Record<string, unknown> = {
+    ...saleParams,
+    fifoLots: [],
+    idempotencyKey,
+    invoiceNo,
+  };
+  delete serializableParams.onRetry;
+  delete serializableParams.onQueued;
+  delete serializableParams.__replayAttempt;
+
+  let salePayloadJson = JSON.stringify(serializableParams);
+  if (salePayloadJson.length > 58000) {
+    const compactCart = saleParams.cart.slice(0, 50).map((line) => ({
+      ...line,
+      product: {
+        id: line.product.id,
+        ownerId: line.product.ownerId,
+        sku: line.product.sku,
+        name: line.product.name,
+        categoryId: line.product.categoryId,
+        unit: line.product.unit,
+        retailPrice: line.product.retailPrice,
+        wholesalePrice: line.product.wholesalePrice,
+        lastCost: line.product.lastCost,
+        stock: line.product.stock,
+        minStock: line.product.minStock,
+        isActive: line.product.isActive,
+      },
+    }));
+    salePayloadJson = JSON.stringify({
+      ...serializableParams,
+      cart: compactCart,
+      fifoLots: [],
+    });
+  }
+  if (salePayloadJson.length > 60000) {
+    throw new Error('Offline sale conflict payload is too large to persist safely.');
+  }
+
+  const baseRecord: SyncConflict = {
+    id: conflictId,
+    ownerId: storeId,
+    idempotencyKey: idempotencyKey.slice(0, 128),
+    invoiceNo,
+    warehouseId: saleParams.warehouse.id,
+    ...(saleParams.customer?.id ? { customerId: saleParams.customer.id } : {}),
+    ...(saleParams.customer?.name ? { customerName: saleParams.customer.name.slice(0, 120) } : {}),
+    pricingTier: saleParams.pricingTier,
+    paymentMethod: saleParams.paymentMethod,
+    total: Math.max(0, Math.round(calc.total)),
+    items,
+    reasonCode: reasonCode.slice(0, 64) || 'SYNC_CONFLICT',
+    errorMessage: errorMessage.slice(0, 400) || 'Offline sale failed validation during sync.',
+    status: 'open',
+    salePayloadJson,
+    createdAtMs: nowMs,
+    localOnly: true,
+  };
+
+  // Persist locally first so a failed replay is never silently lost.
+  syncConflictsStore.upsertLocalConflict(baseRecord);
+
+  if (syncManager.isEffectivelyOnline() && firestoreCircuitBreaker.canExecute()) {
+    try {
+      const firestorePayload: Record<string, unknown> = {
+        ownerId: baseRecord.ownerId,
+        idempotencyKey: baseRecord.idempotencyKey,
+        invoiceNo: baseRecord.invoiceNo,
+        warehouseId: baseRecord.warehouseId,
+        pricingTier: baseRecord.pricingTier,
+        paymentMethod: baseRecord.paymentMethod,
+        total: baseRecord.total,
+        items: baseRecord.items,
+        reasonCode: baseRecord.reasonCode,
+        errorMessage: baseRecord.errorMessage,
+        status: 'open',
+        salePayloadJson: baseRecord.salePayloadJson,
+        createdAtMs: baseRecord.createdAtMs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (baseRecord.customerId) firestorePayload.customerId = baseRecord.customerId;
+      if (baseRecord.customerName) firestorePayload.customerName = baseRecord.customerName;
+      await setDoc(doc(subCol(storeId, 'syncConflicts'), conflictId), firestorePayload);
+      baseRecord.localOnly = false;
+      syncConflictsStore.upsertLocalConflict(baseRecord);
+    } catch {
+      // Keep localOnly: true; the manager can still review it on this device.
+    }
+  }
+
+  await writeSyncConflictAudit(
+    storeId,
+    'SYNC_CONFLICT_CREATED',
+    `Offline sale ${invoiceNo} (${baseRecord.total}) moved to Sync Conflicts [${baseRecord.reasonCode}]: ${baseRecord.errorMessage}`.slice(0, 300),
+    conflictId,
+    `aud_cnf_create_${idempotencyKey}`,
+  );
+  return baseRecord;
+}
+
+export async function resolveSyncConflict(params: {
+  storeId: string;
+  conflict: SyncConflict;
+  resolution: SyncConflictResolution;
+  note: string;
+  actorEmail?: string;
+  warehouses?: Warehouse[];
+  products?: Product[];
+  fifoLots?: FifoLot[];
+  stockMethod?: StockMethod;
+}): Promise<{ resolvedSaleId?: string }> {
+  const {
+    storeId,
+    conflict,
+    resolution,
+    note,
+    actorEmail,
+    warehouses = [],
+    products = [],
+    fifoLots = [],
+    stockMethod = 'FIFO',
+  } = params;
+
+  assertTenantScope(storeId);
+  if (conflict.ownerId !== storeId) throw new Error('Sync conflict belongs to another store.');
+  if (conflict.status !== 'open') throw new Error('This sync conflict has already been resolved.');
+  if (!syncManager.isEffectivelyOnline() || !firestoreCircuitBreaker.canExecute()) {
+    throw new Error('Internet connection is required to resolve a sync conflict safely.');
+  }
+
+  const cleanNote = note.trim().slice(0, 400);
+  if (cleanNote.length < 3) {
+    throw new Error('Please enter a resolution note (at least 3 characters) for the audit trail.');
+  }
+  const nowMs = Date.now();
+  const safeEmail = (actorEmail || auth.currentUser?.email || '').trim().slice(0, 120) || undefined;
+  let resolvedSaleId: string | undefined;
+
+  if (resolution === 'fulfill_from_stock') {
+    let parsedPayload: CompleteSaleParams;
+    try {
+      parsedPayload = JSON.parse(conflict.salePayloadJson) as CompleteSaleParams;
+    } catch {
+      throw new Error('Conflict payload could not be parsed for fulfillment.');
+    }
+    const matchedWarehouse =
+      warehouses.find((w) => w.id === parsedPayload.warehouse?.id) || parsedPayload.warehouse;
+    if (!matchedWarehouse?.id) {
+      throw new Error('Original warehouse is missing; cannot fulfill from stock.');
+    }
+    if (!Array.isArray(parsedPayload.cart) || parsedPayload.cart.length === 0) {
+      throw new Error('Original cart is missing; cannot fulfill from stock.');
+    }
+
+    const liveProductMap = new Map<string, Product>(products.map((p) => [p.id, p]));
+    const refreshedCart = parsedPayload.cart.map((line) => {
+      const liveProduct = liveProductMap.get(line.product.id);
+      if (!liveProduct || liveProduct.ownerId !== storeId) {
+        throw new Error(`Product ${line.product.name} is no longer available in this store.`);
+      }
+      return { ...line, product: liveProduct };
+    });
+
+    const committed = await completeSale({
+      ...parsedPayload,
+      storeId,
+      warehouse: matchedWarehouse,
+      cart: refreshedCart,
+      fifoLots,
+      stockMethod: parsedPayload.stockMethod || stockMethod,
+      idempotencyKey: `resolve_${conflict.id}`.slice(0, 120),
+      __replayAttempt: true,
+      note: `[Conflict Resolved] ${cleanNote}`.slice(0, 240),
+    });
+    resolvedSaleId = committed.id;
+  }
+
+  const conflictRef = doc(subCol(storeId, 'syncConflicts'), conflict.id);
+  const existing = await getDoc(conflictRef);
+  if (!existing.exists()) {
+    const createPayload: Record<string, unknown> = {
+      ownerId: conflict.ownerId,
+      idempotencyKey: conflict.idempotencyKey,
+      invoiceNo: conflict.invoiceNo,
+      warehouseId: conflict.warehouseId,
+      pricingTier: conflict.pricingTier,
+      paymentMethod: conflict.paymentMethod,
+      total: conflict.total,
+      items: conflict.items,
+      reasonCode: conflict.reasonCode,
+      errorMessage: conflict.errorMessage,
+      status: 'open',
+      salePayloadJson: conflict.salePayloadJson,
+      createdAtMs: conflict.createdAtMs,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (conflict.customerId) createPayload.customerId = conflict.customerId;
+    if (conflict.customerName) createPayload.customerName = conflict.customerName;
+    await setDoc(conflictRef, createPayload);
+  }
+
+  const updatePatch: Record<string, unknown> = {
+    status: 'resolved',
+    resolution,
+    resolutionNote: cleanNote,
+    resolvedAtMs: nowMs,
+    updatedAt: serverTimestamp(),
+  };
+  if (safeEmail) updatePatch.resolvedByEmail = safeEmail;
+  if (resolvedSaleId) updatePatch.resolvedSaleId = resolvedSaleId;
+  await updateDoc(conflictRef, updatePatch);
+
+  syncConflictsStore.markLocalConflictResolved(storeId, conflict.id, {
+    resolution,
+    resolutionNote: cleanNote,
+    ...(safeEmail ? { resolvedByEmail: safeEmail } : {}),
+    ...(resolvedSaleId ? { resolvedSaleId } : {}),
+    resolvedAtMs: nowMs,
+    localOnly: false,
+  });
+
+  const action = resolution === 'void' ? 'SYNC_CONFLICT_VOID' : 'SYNC_CONFLICT_FULFILL';
+  const extraDetail = resolvedSaleId ? ` · Sale: ${resolvedSaleId}` : '';
+  await writeSyncConflictAudit(
+    storeId,
+    action,
+    `Resolved ${conflict.invoiceNo} (${conflict.total}) via ${resolution.toUpperCase()}${extraDetail}${safeEmail ? ` by ${safeEmail}` : ''} · ${cleanNote}`.slice(0, 300),
+    conflict.id,
+    `aud_cnf_res_${conflict.id}_${resolution}`,
+  );
+
+  return { resolvedSaleId };
+}
+
 offlineQueue.registerHandler('pos_sale', async (op) => {
   const payload = op.payload as unknown as CompleteSaleParams;
-  // Replay mode disables optimistic offline success. The queue may remove this
-  // operation only after completeSale returns a server-confirmed/idempotent sale.
-  await completeSale({
-    ...payload,
-    idempotencyKey: op.idempotencyKey,
-    __replayAttempt: true,
-  });
+  try {
+    await completeSale({
+      ...payload,
+      idempotencyKey: op.idempotencyKey,
+      __replayAttempt: true,
+    });
+    offlineStockCache.releaseReservation(op.storeId, op.idempotencyKey);
+  } catch (err) {
+    const classification = isSyncConflictError(err);
+    if (classification.isConflict) {
+      await recordSyncConflict({
+        storeId: op.storeId,
+        idempotencyKey: op.idempotencyKey,
+        saleParams: payload,
+        reasonCode: classification.reasonCode,
+        errorMessage: classification.message,
+      });
+      offlineStockCache.releaseReservation(op.storeId, op.idempotencyKey);
+      return;
+    }
+    throw err;
+  }
 });
 
 export async function logPosModeSwitchAudit(params: {
@@ -3289,162 +3766,243 @@ export async function reconcileProductStock(params: {
   };
 }
 
-// Refund Processing
+// Refund Processing (strictly transactional, idempotent, double-refund safe)
 export async function processRefund(params: {
   storeId: string;
   sale: Sale;
   products: Product[];
   refundItems: RefundItem[];
+  currency?: CurrencyCode;
   restock: boolean;
   reason: string;
-}) {
+  idempotencyKey?: string;
+}): Promise<{
+  refundId: string;
+  alreadyProcessed: boolean;
+  refundAmount: number;
+  newRefundedAmount: number;
+  newStatus: 'partial_refund' | 'refunded';
+}> {
   const { storeId, sale, products, refundItems, restock, reason } = params;
-  const totalRefund = Math.round(refundItems.reduce((acc, i) => acc + i.amount, 0));
-  if (totalRefund <= 0) return;
+  const currency = params.currency || 'MMK';
   assertTenantScope(storeId);
-
-  const saleRef = doc(subCol(storeId, 'sales'), sale.id);
-  const qtyByProduct = new Map<string, number>();
-  if (restock) {
-    for (const ri of refundItems) {
-      qtyByProduct.set(ri.productId, (qtyByProduct.get(ri.productId) ?? 0) + Math.max(0, Math.floor(ri.qty)));
-    }
+  if (sale.ownerId && sale.ownerId !== storeId) {
+    throw new Error('Cross-tenant refund blocked.');
+  }
+  if (!Array.isArray(refundItems) || refundItems.length === 0) {
+    throw new Error('Select at least one item to refund.');
+  }
+  if (!syncManager.isEffectivelyOnline()) {
+    throw new Error(
+      'Internet connection is required to process a refund safely and prevent duplicate refunds.',
+    );
   }
 
-  const writeRefundDocs = (
-    writer: { set: (ref: ReturnType<typeof doc>, data: Record<string, unknown>) => unknown },
-  ) => {
-    writer.set(doc(subCol(storeId, 'refunds')), {
-      ownerId: storeId,
-      saleId: sale.id,
-      invoiceNo: sale.invoiceNo,
-      items: refundItems,
-      refundAmount: totalRefund,
-      restock,
-      reason: reason.trim().slice(0, 240) || 'Customer return',
-      createdAt: serverTimestamp(),
-    });
+  const { idempotencyKey, refundDocId } = resolveRefundDocId(params.idempotencyKey);
+  const saleRef = doc(subCol(storeId, 'sales'), sale.id);
+  const refundRef = doc(subCol(storeId, 'refunds'), refundDocId);
 
-    if (restock) {
-      for (const ri of refundItems) {
-        const prod = products.find((p) => p.id === ri.productId);
-        const origLine = sale.items.find((l) => l.productId === ri.productId);
-        const unitCost = origLine?.unitCogs ?? prod?.lastCost ?? 0;
-        writer.set(doc(subCol(storeId, 'fifoLots')), {
-          ownerId: storeId,
-          productId: ri.productId,
-          warehouseId: sale.warehouseId,
-          sourceType: 'refund',
-          sourceRef: sale.invoiceNo,
-          unitCost,
-          qtyInitial: ri.qty,
-          qtyRemaining: ri.qty,
-          receivedAtMs: Date.now(),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        writer.set(doc(subCol(storeId, 'inventoryMovements')), {
-          ownerId: storeId,
-          productId: ri.productId,
-          productName: ri.name.slice(0, 140),
-          warehouseId: sale.warehouseId,
-          type: 'refund',
-          qtyChange: ri.qty,
-          unitCost,
-          refNo: sale.invoiceNo,
-          note: `Refund restock: ${reason.trim().slice(0, 120)}`,
-          ...makeMovementMeta({
-            idempotencyKey: `REF:${sale.id}:${ri.productId}`,
-          }),
-          createdAt: serverTimestamp(),
-        });
-      }
-    }
-
-    writer.set(
-      doc(subCol(storeId, 'auditLogs')),
-      makeAuditPayload(
-        storeId,
-        'REFUND',
-        'sale',
-        `Refunded ${totalRefund} on ${sale.invoiceNo} (restock: ${restock ? 'yes' : 'no'})`,
-        sale.invoiceNo,
-      ),
-    );
+  const loadPriorRefundsFromServer = async (): Promise<Refund[]> => {
+    const q = query(subCol(storeId, 'refunds'), where('saleId', '==', sale.id));
+    let snap;
+    // Fail closed: cached prior-refund data is not authoritative for financial writes.
+    snap = await getDocsFromServer(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<Refund, 'id'>) }))
+      .filter((r) => r.ownerId === storeId && r.saleId === sale.id);
   };
 
   try {
-    if (syncManager.isEffectivelyOnline()) {
-      await syncManager.awaitNetworkReady();
-      await retryWithBackoff(
-        () =>
-          runTransaction(db, async (tx) => {
-            const productEntries = Array.from(qtyByProduct.entries());
-            const productRefs = productEntries.map(([pid]) => doc(subCol(storeId, 'products'), pid));
-            const [saleSnap, productSnaps] = await Promise.all([
-              tx.get(saleRef),
-              Promise.all(productRefs.map((r) => tx.get(r))),
-            ]);
-            if (!saleSnap.exists()) {
-              throw new Error(`Sale ${sale.invoiceNo} no longer exists.`);
-            }
-            const liveSale = saleSnap.data();
-            if (liveSale.status === 'refunded' || liveSale.status === 'voided') {
-              throw new Error(`Sale ${sale.invoiceNo} has already been ${String(liveSale.status)}.`);
-            }
-            const liveTotal = Math.max(0, Number(liveSale.total) || sale.total);
-            const liveRefunded = Math.max(0, Number(liveSale.refundedAmount) || 0);
-            const newRefunded = Math.min(liveTotal, liveRefunded + totalRefund);
-            const newStatus = newRefunded >= liveTotal ? 'refunded' : 'partial_refund';
+    await syncManager.awaitNetworkReady();
+    const { value } = await retryWithBackoff(
+      async () => {
+        // Read the authoritative sale amount and committed refund ledger BEFORE opening
+        // the transaction. If another refund wins the race, the transaction's live
+        // refundedAmount check below forces an outer retry with a fresh server snapshot.
+        // Read the sale first, then the refund ledger. If a refund commits between
+        // these reads, the transaction sees a newer refundedAmount and retries.
+        const preSaleSnap = await getDocFromServer(saleRef);
+        const expectedRefundedAmount = preSaleSnap.exists()
+          ? Math.max(0, Number(preSaleSnap.data().refundedAmount) || 0)
+          : Math.max(0, Number(sale.refundedAmount) || 0);
+        const priorRefunds = await loadPriorRefundsFromServer();
 
-            tx.update(saleRef, {
-              refundedAmount: newRefunded,
-              status: newStatus,
+        return runTransaction(db, async (tx) => {
+          // 1. Idempotency check FIRST so retries never create duplicate refunds or double-restock
+          const [existingRefundSnap, saleSnap] = await Promise.all([
+            tx.get(refundRef),
+            tx.get(saleRef),
+          ]);
+
+          if (existingRefundSnap.exists()) {
+            const existingData = existingRefundSnap.data();
+            if (existingData.ownerId !== storeId || existingData.saleId !== sale.id) {
+              throw new Error('Cross-tenant or cross-sale refund idempotency conflict blocked.');
+            }
+            const existingItems = Array.isArray(existingData.items) ? existingData.items : [];
+            const sameItems = existingItems.length === refundItems.length && existingItems.every((item: RefundItem) =>
+              refundItems.some((requested) => requested.productId === item.productId
+                && requested.qty === item.qty && requested.amount === item.amount),
+            );
+            if (!sameItems || Boolean(existingData.restock) !== restock) {
+              throw new Error('Refund idempotency key was reused with a different refund request.');
+            }
+            const liveData = saleSnap.exists() ? saleSnap.data() : {};
+            const liveTotal = Math.max(0, Number(liveData.total) || sale.total);
+            const liveRefunded = Math.max(
+              0,
+              Number(liveData.refundedAmount) || Number(existingData.refundAmount) || 0,
+            );
+            return {
+              refundId: refundDocId,
+              alreadyProcessed: true,
+              refundAmount: Math.max(0, Number(existingData.refundAmount) || 0),
+              newRefundedAmount: liveRefunded,
+              newStatus: (liveRefunded >= liveTotal ? 'refunded' : 'partial_refund') as
+                | 'partial_refund'
+                | 'refunded',
+            };
+          }
+
+          if (!saleSnap.exists()) {
+            throw new Error(`Sale ${sale.invoiceNo} no longer exists.`);
+          }
+          const liveSaleRaw = saleSnap.data() as Omit<Sale, 'id'>;
+          if (liveSaleRaw.ownerId !== storeId) {
+            throw new Error('Cross-tenant refund blocked.');
+          }
+
+          const liveRefundedNow = Math.max(0, Number(liveSaleRaw.refundedAmount) || 0);
+          if (liveRefundedNow !== expectedRefundedAmount) {
+            const conflictErr = new Error('Concurrent refund detected — retrying with latest server state.') as Error & { code?: string };
+            conflictErr.code = 'aborted';
+            throw conflictErr;
+          }
+
+          const liveSale: Sale = {
+            ...liveSaleRaw,
+            id: sale.id,
+          };
+
+          // 2. Validate against BOTH live sale doc AND all committed prior refund docs
+          const refundState = computeSaleRefundState(liveSale, priorRefunds, currency);
+          const plan = validateRefundSubmission(refundState, refundItems);
+
+          // 3. Pre-read all affected product docs before issuing writes (Firestore tx requirement)
+          const productEntries = restock ? Array.from(plan.qtyByProduct.entries()) : [];
+          const productRefs = productEntries.map(([pid]) => doc(subCol(storeId, 'products'), pid));
+          const productSnaps = await Promise.all(productRefs.map((r) => tx.get(r)));
+
+          // 4. Commit sale update + restock + immutable refund + FIFO lot + movement + audit atomically
+          tx.update(saleRef, {
+            refundedAmount: plan.newRefundedAmount,
+            lastRefundId: refundDocId,
+            lastRefundAmount: plan.totalRefund,
+            status: plan.newStatus,
+            updatedAt: serverTimestamp(),
+          });
+
+          for (let i = 0; i < productEntries.length; i += 1) {
+            const pSnap = productSnaps[i];
+            if (!pSnap.exists()) {
+              throw new Error(`Cannot restock product ${productEntries[i][0]}: product record no longer exists.`);
+            }
+            const pData = pSnap.data();
+            if (pData.ownerId !== storeId) {
+              throw new Error(`Cannot restock product ${productEntries[i][0]}: store ownership validation failed.`);
+            }
+            const addQty = productEntries[i][1];
+            if (!Number.isFinite(addQty) || addQty <= 0) {
+              throw new Error(`Cannot restock product ${productEntries[i][0]}: invalid refund quantity.`);
+            }
+            tx.update(productRefs[i], {
+              stock: Math.max(0, Number(pData.stock) || 0) + addQty,
+              version: nextDocVersion(pData.version),
               updatedAt: serverTimestamp(),
             });
+          }
 
-            for (let i = 0; i < productEntries.length; i += 1) {
-              const pSnap = productSnaps[i];
-              if (!pSnap.exists()) continue;
-              const pData = pSnap.data();
-              const addQty = productEntries[i][1];
-              if (addQty <= 0) continue;
-              tx.update(productRefs[i], {
-                stock: Math.max(0, Number(pData.stock) || 0) + addQty,
-                version: nextDocVersion(pData.version),
+          tx.set(refundRef, {
+            ownerId: storeId,
+            saleId: sale.id,
+            invoiceNo: liveSale.invoiceNo,
+            items: plan.items,
+            refundAmount: plan.totalRefund,
+            restock,
+            reason: reason.trim().slice(0, 240) || 'Customer return',
+            createdAt: serverTimestamp(),
+          });
+
+          if (restock) {
+            for (const ri of plan.items) {
+              const prod = products.find((p) => p.id === ri.productId);
+              const lineMeta = refundState.lineMap.get(ri.productId);
+              const unitCost = Math.max(0, lineMeta?.unitCogs ?? prod?.lastCost ?? 0);
+              const lotDocId = toSafeDocId(`${idempotencyKey}_${ri.productId}`, 'lot');
+              const movDocId = toSafeDocId(`${idempotencyKey}_${ri.productId}`, 'mov');
+
+              tx.set(doc(subCol(storeId, 'fifoLots'), lotDocId), {
+                ownerId: storeId,
+                productId: ri.productId,
+                warehouseId: liveSale.warehouseId,
+                sourceType: 'refund',
+                sourceRef: liveSale.invoiceNo,
+                unitCost,
+                qtyInitial: ri.qty,
+                qtyRemaining: ri.qty,
+                receivedAtMs: Date.now(),
+                createdAt: serverTimestamp(),
                 updatedAt: serverTimestamp(),
               });
+              tx.set(doc(subCol(storeId, 'inventoryMovements'), movDocId), {
+                ownerId: storeId,
+                productId: ri.productId,
+                productName: ri.name.slice(0, 140),
+                warehouseId: liveSale.warehouseId,
+                type: 'refund',
+                qtyChange: ri.qty,
+                unitCost,
+                refNo: liveSale.invoiceNo,
+                note: `Refund restock: ${reason.trim().slice(0, 120)}`,
+                ...makeMovementMeta({
+                  idempotencyKey: `REF:${idempotencyKey}:${ri.productId}`.slice(0, 128),
+                }),
+                createdAt: serverTimestamp(),
+              });
             }
+          }
 
-            writeRefundDocs({
-              set: (ref, data) => tx.set(ref, data),
-            });
-          }),
-        { maxAttempts: 3, baseDelayMs: 120, label: 'processRefund' },
-      );
-    } else {
-      const newRefunded = Math.min(sale.total, sale.refundedAmount + totalRefund);
-      const newStatus = newRefunded >= sale.total ? 'refunded' : 'partial_refund';
-      const batch = writeBatch(db);
-      batch.update(saleRef, {
-        refundedAmount: newRefunded,
-        status: newStatus,
-        updatedAt: serverTimestamp(),
-      });
-      for (const [pid, addQty] of qtyByProduct.entries()) {
-        const prod = products.find((p) => p.id === pid);
-        if (!prod || addQty <= 0) continue;
-        batch.update(doc(subCol(storeId, 'products'), prod.id), {
-          stock: Math.max(0, Number(prod.stock) || 0) + addQty,
-          updatedAt: serverTimestamp(),
+          const auditDocId = toSafeDocId(`${idempotencyKey}_audit`, 'aud');
+          tx.set(
+            doc(subCol(storeId, 'auditLogs'), auditDocId),
+            makeAuditPayload(
+              storeId,
+              'REFUND',
+              'sale',
+              `Refunded ${plan.totalRefund} on ${liveSale.invoiceNo} (restock: ${restock ? 'yes' : 'no'}, status: ${plan.newStatus})`,
+              liveSale.invoiceNo,
+            ),
+          );
+
+          return {
+            refundId: refundDocId,
+            alreadyProcessed: false,
+            refundAmount: plan.totalRefund,
+            newRefundedAmount: plan.newRefundedAmount,
+            newStatus: plan.newStatus,
+          };
         });
-      }
-      writeRefundDocs({
-        set: (ref, data) => batch.set(ref, data),
-      });
-      await commitOfflineSafe(batch.commit(), `Refund ${sale.invoiceNo}`);
-    }
+      },
+      { maxAttempts: 3, baseDelayMs: 120, label: 'processRefund' },
+    );
+
+    return value;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/sales/${sale.id}`);
+    // Re-throw business/validation errors cleanly so UI displays exact double-refund warnings
+    const code = extractErrorCode(error);
+    if (code === 'permission-denied' || code === 'unauthenticated') {
+      handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/sales/${sale.id}`);
+    }
+    throw error;
   }
 }
