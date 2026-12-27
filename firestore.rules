@@ -154,22 +154,17 @@ service cloud.firestore {
 
     function isStoreMember(storeId) {
       return isPlatformAdmin()
-        || isStoreOwner(storeId)
         || (
-          !isPlatformAdminIdentity()
-          && !isStoreOwnerIdentity(storeId)
-          && isActiveMember(storeId)
+          isStoreOwnerIdentity(storeId)
+            ? isOwnerTwoFactorSatisfied()
+            : (!isPlatformAdminIdentity() && isActiveMember(storeId))
         );
     }
 
     function isStoreOwnerOrAdmin(storeId) {
-      return isStoreOwner(storeId)
-        || (
-          !isPlatformAdminIdentity()
-          && !isStoreOwnerIdentity(storeId)
-          && isActiveMember(storeId)
-          && memberRole(storeId) == 'admin'
-        );
+      return isStoreOwnerIdentity(storeId)
+        ? isOwnerTwoFactorSatisfied()
+        : (!isPlatformAdminIdentity() && isActiveMember(storeId) && memberRole(storeId) == 'admin');
     }
 
     function isDocInTenant(storeId) {
@@ -184,23 +179,15 @@ service cloud.firestore {
     }
 
     function isManagerUp(storeId) {
-      return isStoreOwner(storeId)
-        || (
-          !isPlatformAdminIdentity()
-          && !isStoreOwnerIdentity(storeId)
-          && isActiveMember(storeId)
-          && memberRole(storeId) in ['admin', 'manager']
-        );
+      return isStoreOwnerIdentity(storeId)
+        ? isOwnerTwoFactorSatisfied()
+        : (!isPlatformAdminIdentity() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager']);
     }
 
     function canSell(storeId) {
-      return isStoreOwner(storeId)
-        || (
-          !isPlatformAdminIdentity()
-          && !isStoreOwnerIdentity(storeId)
-          && isActiveMember(storeId)
-          && memberRole(storeId) in ['admin', 'manager', 'cashier']
-        );
+      return isStoreOwnerIdentity(storeId)
+        ? isOwnerTwoFactorSatisfied()
+        : (!isPlatformAdminIdentity() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'cashier']);
     }
 
     function isSyncAndOwnerOrRole(storeId, lic, roles) {
@@ -209,13 +196,9 @@ service cloud.firestore {
         && lic.status in ['trial', 'active']
         && lic.expiresAtMs > request.time.toMillis()
         && (
-          isStoreOwner(storeId)
-          || (
-            !isPlatformAdminIdentity()
-            && !isStoreOwnerIdentity(storeId)
-            && isActiveMember(storeId)
-            && memberRole(storeId) in roles
-          )
+          isStoreOwnerIdentity(storeId)
+            ? isOwnerTwoFactorSatisfied()
+            : (!isPlatformAdminIdentity() && isActiveMember(storeId) && memberRole(storeId) in roles)
         );
     }
 
@@ -230,25 +213,21 @@ service cloud.firestore {
         && get(licensePath(storeId)).data.status in ['trial', 'active']
         && get(licensePath(storeId)).data.expiresAtMs > request.time.toMillis()
         && (
-          (isStoreOwnerIdentity(storeId) && isOwnerTwoFactorSatisfied())
-          || (
-            !isPlatformAdminIdentity()
-            && !isStoreOwnerIdentity(storeId)
-            && exists(memberPath(storeId))
-            && get(memberPath(storeId)).data.status == 'active'
-            && get(memberPath(storeId)).data.role in ['admin', 'manager', 'cashier']
-          )
+          isStoreOwnerIdentity(storeId)
+            ? isOwnerTwoFactorSatisfied()
+            : (
+              !isPlatformAdminIdentity()
+              && exists(memberPath(storeId))
+              && get(memberPath(storeId)).data.status == 'active'
+              && get(memberPath(storeId)).data.role in ['admin', 'manager', 'cashier']
+            )
         );
     }
 
     function canManageStock(storeId) {
-      return isStoreOwner(storeId)
-        || (
-          !isPlatformAdminIdentity()
-          && !isStoreOwnerIdentity(storeId)
-          && isActiveMember(storeId)
-          && memberRole(storeId) in ['admin', 'manager', 'warehouse']
-        );
+      return isStoreOwnerIdentity(storeId)
+        ? isOwnerTwoFactorSatisfied()
+        : (!isPlatformAdminIdentity() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'warehouse']);
     }
 
     function optStr(data, field, maxLen) {
