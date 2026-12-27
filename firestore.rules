@@ -105,12 +105,6 @@ service cloud.firestore {
           && license.status in ['trial', 'active']
           && license.expiresAtMs is number
           && license.expiresAtMs > request.time.toMillis()
-          && (
-            (request.auth.uid == storeId
-              || (hasAuthEmail() && license.ownerEmail is string && license.ownerEmail.lower() == authEmailLower()))
-              ? isOwnerTwoFactorSatisfied()
-              : true
-          )
         );
     }
 
@@ -191,7 +185,8 @@ service cloud.firestore {
 
     function canSell(storeId) {
       return isStoreOwnerIdentity(storeId)
-        || (!isPlatformAdminIdentity() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'cashier']);
+        ? isOwnerTwoFactorSatisfied()
+        : (!isPlatformAdminIdentity() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'cashier']);
     }
 
     function isSyncAndOwnerOrRole(storeId, lic, roles) {
@@ -228,14 +223,10 @@ service cloud.firestore {
         );
     }
 
-    function isManagerUpRole(storeId) {
-      return isStoreOwnerIdentity(storeId)
-        || (!isPlatformAdminIdentity() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager']);
-    }
-
     function canManageStock(storeId) {
       return isStoreOwnerIdentity(storeId)
-        || (!isPlatformAdminIdentity() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'warehouse']);
+        ? isOwnerTwoFactorSatisfied()
+        : (!isPlatformAdminIdentity() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'warehouse']);
     }
 
     function optStr(data, field, maxLen) {
@@ -1534,7 +1525,7 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(paymentId)
           && isValidSupplierPayment(incoming(), storeId)
-          && (isManagerUpRole(storeId) || canManageStock(storeId) || (canSell(storeId) && ('approvalRequestId' in incoming())))
+          && (isManagerUp(storeId) || canManageStock(storeId) || (canSell(storeId) && ('approvalRequestId' in incoming())))
           && !isPlatformAdmin()
           && isTenantSyncAuthorized(storeId)
           && incoming().status == 'posted'
