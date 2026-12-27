@@ -61,3 +61,14 @@ GitHub ↔ Cloudflare source integration is a build/deploy connection, not a Fir
 - Cloudflare Workers Builds: https://developers.cloudflare.com/workers/ci-cd/builds/
 - Cloudflare Git integration: https://developers.cloudflare.com/workers/ci-cd/builds/git-integration/
 - Wrangler configuration: https://developers.cloudflare.com/workers/wrangler/configuration/
+
+## Observed dashboard progress (2026-12-28)
+
+The project owner completed the Cloudflare Workers & Pages **Connect GitHub** flow far enough to:
+- Select the GitHub account `aungkhaingtun999`.
+- See and select repository `Akt_Firebase_POS_app`.
+- Reach the **Set up your application** page.
+
+The owner then used **Back** and returned to the repository-selection page without pressing **Deploy**. Therefore, the repository is visible/selectable in the Cloudflare setup flow, but there is no evidence that a Worker application was created or deployed. Treat GitHub App authorization as likely completed, but do not claim a fully configured Cloudflare build integration until the Cloudflare dashboard shows a saved Git connection/build configuration.
+
+Next safe operator action: leave the wizard without deploying. Do not proceed through the generic project setup form because it proposes `bun run build` and `npx wrangler deploy` against the POS repository root, which is not a reviewed Worker-specific build. First prepare and review the dedicated Worker implementation and isolated build configuration.
