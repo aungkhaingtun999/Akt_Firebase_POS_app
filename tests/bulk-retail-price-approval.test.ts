@@ -1,6 +1,8 @@
 import { test } from 'node:test';
+import type { ApprovalRequest } from '../src/types/erp';
 import assert from 'node:assert/strict';
 import {
+  buildApprovalDiffRows,
   isValidBulkRetailPricePayload,
   parseApprovalPayload,
   MAX_BULK_RETAIL_PRICE_ITEMS,
@@ -36,4 +38,16 @@ test('rejects invalid identifiers, negative prices, non-finite prices, and out-o
 test('parser rejects malformed bulk payloads instead of trusting a type cast', () => {
   assert.equal(parseApprovalPayload(JSON.stringify(payload([row('p1'), row('p1')]))), null);
   assert.equal(parseApprovalPayload(JSON.stringify({ kind: 'BULK_RETAIL_PRICE', items: 'not-an-array' })), null);
+});
+
+test('checker diff preview includes every changed product in a 100-item batch', () => {
+  const items = Array.from({ length: 100 }, (_, index) =>
+    row(`p${index}`, 100 + index, 200 + index),
+  );
+  const request = { payloadJson: JSON.stringify(payload(items)) } as ApprovalRequest;
+  const diffs = buildApprovalDiffRows(request, 'MMK');
+  assert.equal(diffs.length, 100);
+  assert.match(diffs[0].label, /P0/);
+  assert.match(diffs[99].label, /P99/);
+  assert.notEqual(diffs[0].before, diffs[0].after);
 });
