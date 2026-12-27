@@ -85,3 +85,8 @@ jobs:
             --project akt-firebase-pos-staging \
             --config firebase.staging.json \
             --non-interactive
+
+      - name: Remove temporary Staging credentials
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/firebase-staging-sa.json"
