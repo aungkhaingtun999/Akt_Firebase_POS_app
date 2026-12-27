@@ -10,7 +10,7 @@ service cloud.firestore {
     // The signed-in user may inspect only their own authorization status.
     // Provisioning and revocation must use a trusted Admin SDK / console path.
     match /platformAdminAuthorizations/{uid} {
-      allow get: if isSignedIn() && request.auth.uid == uid;
+      allow get: if request.auth != null && request.auth.uid == uid;
       allow list, create, update, delete: if false;
     }
 
