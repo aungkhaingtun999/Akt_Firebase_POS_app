@@ -24,6 +24,7 @@ import {
 import { syncManager } from '../lib/syncManager';
 import { SAAS_PLANS, SAAS_PLAN_ORDER, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
 import { assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail';
+import { canDeleteTenantRootAfterCleanup } from '../lib/tenantCleanup';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
   SignupRequest,
@@ -495,7 +496,7 @@ export async function purgeTenantStoreData(
   // Never remove the tenant root while any child collection or invite cleanup
   // failed. Keeping the root makes the incomplete state visible and permits a
   // safe retry instead of leaving an apparently deleted tenant with orphan data.
-  if (errors.length > 0) {
+  if (!canDeleteTenantRootAfterCleanup(errors)) {
     onProgress?.({
       current: totalSteps,
       total: totalSteps,
