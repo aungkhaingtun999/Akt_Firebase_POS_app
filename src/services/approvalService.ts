@@ -585,6 +585,9 @@ export async function approveAndExecuteRequest(params: {
       msg.includes('no longer exists') ||
       msg.includes('already ') ||
       msg.includes('summary-only') ||
+      msg.includes('Cross-tenant product') ||
+      msg.includes('Stale retail price') ||
+      msg.includes('Bulk retail pricing') ||
       msg.includes('No open cash register shift')
     ) {
       throw error;
