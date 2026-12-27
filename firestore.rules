@@ -62,10 +62,12 @@ service cloud.firestore {
         );
     }
 
+    function isPlatformAdminIdentity() {
+      return hasAuthEmail() && authEmailLower() == 'aungkhaingtun.999@gmail.com';
+    }
+
     function isPlatformAdmin() {
-      return hasAuthEmail()
-        && authEmailLower() == 'aungkhaingtun.999@gmail.com'
-        && isOwnerTwoFactorSatisfied();
+      return isPlatformAdminIdentity() && isOwnerTwoFactorSatisfied();
     }
 
     function trialPlanPath() {
@@ -117,19 +119,19 @@ service cloud.firestore {
         );
     }
 
-    function isStoreOwner(storeId) {
+    function isStoreOwnerIdentity(storeId) {
       return isVerified() && (
-        (
-          request.auth.uid == storeId
-          && isOwnerTwoFactorSatisfied()
-        )
+        request.auth.uid == storeId
         || (
           hasAuthEmail()
           && get(licensePath(storeId)).data.ownerEmail is string
           && get(licensePath(storeId)).data.ownerEmail.lower() == authEmailLower()
-          && isOwnerTwoFactorSatisfied()
         )
       );
+    }
+
+    function isStoreOwner(storeId) {
+      return isStoreOwnerIdentity(storeId) && isOwnerTwoFactorSatisfied();
     }
 
     function memberPath(storeId) {
@@ -147,15 +149,27 @@ service cloud.firestore {
     }
 
     function isStoreWriter(storeId) {
-      return isStoreOwner(storeId) && !isPlatformAdmin();
+      return isStoreOwner(storeId) && !isPlatformAdminIdentity();
     }
 
     function isStoreMember(storeId) {
-      return isStoreOwner(storeId) || isActiveMember(storeId) || isPlatformAdmin();
+      return isPlatformAdmin()
+        || isStoreOwner(storeId)
+        || (
+          !isPlatformAdminIdentity()
+          && !isStoreOwnerIdentity(storeId)
+          && isActiveMember(storeId)
+        );
     }
 
     function isStoreOwnerOrAdmin(storeId) {
-      return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) == 'admin');
+      return isStoreOwner(storeId)
+        || (
+          !isPlatformAdminIdentity()
+          && !isStoreOwnerIdentity(storeId)
+          && isActiveMember(storeId)
+          && memberRole(storeId) == 'admin'
+        );
     }
 
     function isDocInTenant(storeId) {
@@ -170,11 +184,23 @@ service cloud.firestore {
     }
 
     function isManagerUp(storeId) {
-      return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager']);
+      return isStoreOwner(storeId)
+        || (
+          !isPlatformAdminIdentity()
+          && !isStoreOwnerIdentity(storeId)
+          && isActiveMember(storeId)
+          && memberRole(storeId) in ['admin', 'manager']
+        );
     }
 
     function canSell(storeId) {
-      return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'cashier']);
+      return isStoreOwner(storeId)
+        || (
+          !isPlatformAdminIdentity()
+          && !isStoreOwnerIdentity(storeId)
+          && isActiveMember(storeId)
+          && memberRole(storeId) in ['admin', 'manager', 'cashier']
+        );
     }
 
     function isSyncAndOwnerOrRole(storeId, lic, roles) {
@@ -184,7 +210,12 @@ service cloud.firestore {
         && lic.expiresAtMs > request.time.toMillis()
         && (
           isStoreOwner(storeId)
-          || (isActiveMember(storeId) && memberRole(storeId) in roles)
+          || (
+            !isPlatformAdminIdentity()
+            && !isStoreOwnerIdentity(storeId)
+            && isActiveMember(storeId)
+            && memberRole(storeId) in roles
+          )
         );
     }
 
@@ -199,13 +230,11 @@ service cloud.firestore {
         && get(licensePath(storeId)).data.status in ['trial', 'active']
         && get(licensePath(storeId)).data.expiresAtMs > request.time.toMillis()
         && (
-          (
-            (request.auth.uid == storeId
-              || get(licensePath(storeId)).data.ownerEmail == authEmailLower())
-            && isOwnerTwoFactorSatisfied()
-          )
+          (isStoreOwnerIdentity(storeId) && isOwnerTwoFactorSatisfied())
           || (
-            exists(memberPath(storeId))
+            !isPlatformAdminIdentity()
+            && !isStoreOwnerIdentity(storeId)
+            && exists(memberPath(storeId))
             && get(memberPath(storeId)).data.status == 'active'
             && get(memberPath(storeId)).data.role in ['admin', 'manager', 'cashier']
           )
