@@ -283,3 +283,8 @@ The existing Firestore Rules Emulator workflow runs on pull requests targeting t
 ### Trusted identity verification blocker
 
 The GitHub repository connector can inspect source and CI metadata but cannot read Firebase Authentication user records or the Staging project's trusted UID configuration. Therefore the actual Platform Owner UID has not been verified from Firebase Auth. Do not hard-code a guessed UID, use the email address alone as an immutable identity, or proceed to mandatory enforcement until the UID is obtained through an authorized Firebase Console/Admin inspection performed by the project owner or a properly authorized Firebase integration.
+
+
+## Platform Owner UID supplied for Staging review
+
+The project owner supplied a candidate Platform Owner UID in the conversation in response to the request for the Staging Firebase Authentication UID. Treat it as user-supplied configuration evidence, not as independently verified Firebase Auth metadata. Do not copy the raw UID into this design document, source control, logs, screenshots, or client-visible bundles. Before any enforcement change, the project owner must confirm that this exact UID is the App Owner account in the `akt-firebase-pos-staging` Firebase Authentication Users list, and the implementation must keep the UID in a trusted server-side / Rules configuration location with reviewable change control. Email alone is not a substitute. No Firebase Auth connector is available to this session, so independent directory verification cannot be performed here.
