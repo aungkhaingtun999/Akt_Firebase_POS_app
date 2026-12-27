@@ -22,13 +22,26 @@ const PENDING_TTL_MS = 10 * 60 * 1000;
 const LOCK_DURATION_MS = 60 * 1000;
 const MAX_ATTEMPTS = 5;
 
+type PublicSecurity = {
+  ownerUid: string;
+  email: string;
+  totpEnabled: boolean;
+  recoveryCodesRemaining?: number;
+  failedAttempts: number;
+  lockUntilMs: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
 function requireVerifiedOwner(request: CallableRequest<unknown>): string {
-  const uid = request.auth?.uid;
-  if (!uid) throw new HttpsError("unauthenticated", "Sign in before using Owner security.");
-  if (request.auth.token.email_verified !== true) {
+  const authenticated = request.auth;
+  if (!authenticated?.uid) {
+    throw new HttpsError("unauthenticated", "Sign in before using Owner security.");
+  }
+  if (authenticated.token.email_verified !== true) {
     throw new HttpsError("permission-denied", "A verified account is required for Owner security.");
   }
-  return uid;
+  return authenticated.uid;
 }
 function makeSessionToken(uid: string) {
   const expiresAtMs = Date.now() + SESSION_TTL_MS;
@@ -161,8 +174,8 @@ export const beginOwnerTotpRekey = onCall({ maxInstances: 10 }, async (request) 
       transaction.get(privateRef),
     ]);
     const publicData = publicSnap.data() as PublicSecurity | undefined;
-    const privateData = privateSnap.data();
-    if (!publicSnap.exists || publicData?.totpEnabled !== true || !privateSnap.exists) {
+    const privateData = privateSnap.data() ?? {};
+    if (!publicSnap.exists || publicData?.totpEnabled !== true || !privateSnap.exists || typeof privateData.totpSecret !== 'string') {
       throw new HttpsError("failed-precondition", "Owner 2FA is not configured.");
     }
     const failedAttempts = Number(publicData.failedAttempts || 0);
@@ -194,8 +207,9 @@ export const beginOwnerTotpRekey = onCall({ maxInstances: 10 }, async (request) 
     return { started: true, failedAttempts: 0, lockUntilMs: 0 };
   });
 
-  if (!result.started || !setup) return result;
-  return { ...result, ...setup };
+  const enrollment = setup as { totpSecret: string; recoveryCodes: string[]; expiresAtMs: number } | null;
+  if (!result.started || enrollment === null) return result;
+  return { ...result, ...enrollment };
 });
 
 export const confirmOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (request) => {
@@ -274,8 +288,8 @@ export const verifyOwnerTotp = onCall({ maxInstances: 20 }, async (request) => {
       transaction.get(privateRef),
     ]);
     const publicData = publicSnap.data() as PublicSecurity | undefined;
-    const privateData = privateSnap.data();
-    if (!publicSnap.exists || publicData?.totpEnabled !== true || !privateSnap.exists) {
+    const privateData = privateSnap.data() ?? {};
+    if (!publicSnap.exists || publicData?.totpEnabled !== true || !privateSnap.exists || typeof privateData.totpSecret !== 'string') {
       throw new HttpsError("failed-precondition", "Owner 2FA is not configured.");
     }
     const failedAttempts = Number(publicData.failedAttempts || 0);
@@ -347,8 +361,8 @@ export const disableOwnerTotp = onCall({ maxInstances: 10 }, async (request) => 
       transaction.get(privateRef),
     ]);
     const publicData = publicSnap.data() as PublicSecurity | undefined;
-    const privateData = privateSnap.data();
-    if (!publicSnap.exists || publicData?.totpEnabled !== true || !privateSnap.exists) {
+    const privateData = privateSnap.data() ?? {};
+    if (!publicSnap.exists || publicData?.totpEnabled !== true || !privateSnap.exists || typeof privateData.totpSecret !== 'string') {
       throw new HttpsError("failed-precondition", "Owner 2FA is not configured.");
     }
     if (Number(publicData.lockUntilMs || 0) > now) return false;
@@ -391,8 +405,8 @@ export const regenerateOwnerRecoveryCodes = onCall({ maxInstances: 10 }, async (
       transaction.get(privateRef),
     ]);
     const publicData = publicSnap.data() as PublicSecurity | undefined;
-    const privateData = privateSnap.data();
-    if (!publicSnap.exists || publicData?.totpEnabled !== true || !privateSnap.exists) {
+    const privateData = privateSnap.data() ?? {};
+    if (!publicSnap.exists || publicData?.totpEnabled !== true || !privateSnap.exists || typeof privateData.totpSecret !== 'string') {
       throw new HttpsError("failed-precondition", "Owner 2FA is not configured.");
     }
     const lockUntilMs = Number(publicData.lockUntilMs || 0);
