@@ -10,6 +10,7 @@ import {
   doc,
   getDoc,
   getDocFromCache,
+  getDocFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -371,26 +372,21 @@ function NexoraWorkspace() {
   const userEmail = user?.email ?? '';
   const uid = user?.uid ?? '';
   const isPlatformAdminEmailAccount = isPlatformAdminEmail(userEmail);
-  const isPlatformAdmin = isPlatformAdminEmailAccount;
-  
-  // UI access follows the same trusted UID allowlist enforced by Firestore Rules.
-  // A missing record or a failed read never grants Platform Owner UI access.
+  const isPlatformAdmin = platformAdminAuthorized;
+
+  // Every signed-in UID checks only its own server-side authorization record.
+  // A missing record, stale cache, offline state, or failed read never grants access.
   useEffect(() => {
     if (!authReady || !uid) {
       setPlatformAdminAuthorizationReady(false);
       setPlatformAdminAuthorized(false);
       return;
     }
-    if (!isPlatformAdminEmailAccount) {
-      setPlatformAdminAuthorized(false);
-      setPlatformAdminAuthorizationReady(true);
-      return;
-    }
 
     let active = true;
     setPlatformAdminAuthorizationReady(false);
     setPlatformAdminAuthorized(false);
-    getDoc(doc(db, 'platformAdminAuthorizations', uid))
+    getDocFromServer(doc(db, 'platformAdminAuthorizations', uid))
       .then((snapshot) => {
         if (!active) return;
         const data = snapshot.data();
@@ -413,14 +409,14 @@ function NexoraWorkspace() {
     return () => {
       active = false;
     };
-  }, [authReady, uid, isPlatformAdminEmailAccount]);
+  }, [authReady, uid]);
   const isOwnerReadOnly = isPlatformAdmin;
   const isSyncAuthorized = isTenantSyncAuthorized(storeLicense, userEmail);
   const [checkingSyncAuth, setCheckingSyncAuth] = useState(false);
 
   // Resolve the signed-in owner's store ID (supports pre-approved auto-generated store IDs)
   useEffect(() => {
-    if (!authReady || !uid) return;
+    if (!authReady || !uid || !platformAdminAuthorizationReady) return;
     let active = true;
     const resolveOwnStore = async () => {
       try {
@@ -458,7 +454,7 @@ function NexoraWorkspace() {
     return () => {
       active = false;
     };
-  }, [authReady, uid, userEmail, isPlatformAdmin, licenseCheckTick]);
+  }, [authReady, uid, userEmail, isPlatformAdmin, platformAdminAuthorizationReady, licenseCheckTick]);
 
   useEffect(() => {
     if (!authReady || !uid || !userEmail) return;
@@ -1513,7 +1509,7 @@ function NexoraWorkspace() {
     return <AuthGate redirectError={redirectError} />;
   }
 
-  if (isPlatformAdminEmailAccount && !platformAdminAuthorizationReady) {
+  if (!platformAdminAuthorizationReady) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
         <div className="text-sm text-slate-500">Checking Platform Owner authorization...</div>
