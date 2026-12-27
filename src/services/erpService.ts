@@ -2853,6 +2853,54 @@ offlineQueue.registerHandler('pos_sale', async (op) => {
   }
 });
 
+// Audit logs are companion records and safe to group into bounded Firestore batches.
+// Sales remain on the sequential transactional replay handler above.
+offlineQueue.registerBatchHandler('pos_audit_log', async (ops) => {
+  if (ops.length === 0) return;
+  const maxBatchWrites = 450; // Stay below Firestore's 500 writes per batch.
+  for (let offset = 0; offset < ops.length; offset += maxBatchWrites) {
+    const chunk = ops.slice(offset, offset + maxBatchWrites);
+    const batch = writeBatch(db);
+    for (const op of chunk) {
+      const payload = op.payload;
+      const storeId = payload.storeId;
+      const action = payload.action;
+      const entity = payload.entity;
+      const summary = payload.summary;
+      const entityRef = payload.entityRef;
+
+      // Never trust payload tenant metadata; it must match the queue envelope.
+      if (typeof storeId !== 'string' || storeId !== op.storeId) {
+        throw new Error('Invalid queued audit log: tenant scope mismatch.');
+      }
+      if (
+        typeof action !== 'string' || !action.trim() ||
+        typeof entity !== 'string' || !entity.trim() ||
+        typeof summary !== 'string' || !summary.trim() ||
+        (entityRef !== undefined && typeof entityRef !== 'string')
+      ) {
+        throw new Error('Invalid queued audit log payload.');
+      }
+
+      const auditRef = doc(
+        subCol(op.storeId, 'auditLogs'),
+        toSafeDocId(op.idempotencyKey, 'aud'),
+      );
+      batch.set(
+        auditRef,
+        makeAuditPayload(
+          op.storeId,
+          action.trim(),
+          entity.trim(),
+          summary.trim(),
+          typeof entityRef === 'string' ? entityRef : undefined,
+        ),
+      );
+    }
+    await batch.commit();
+  }
+});
+
 export async function logPosModeSwitchAudit(params: {
   storeId: string;
   fromMode: PricingTier;
