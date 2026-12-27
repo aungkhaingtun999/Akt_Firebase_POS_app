@@ -77,11 +77,54 @@ beforeEach(async () => {
       createdAt: now,
       updatedAt: now
     });
+    await setDoc(doc(context.firestore(), "platformAdminAuthorizations", ADMIN_TEST_UID), {
+      ownerUid: ADMIN_TEST_UID,
+      role: "platform_owner",
+      active: true,
+      createdAt: now,
+      updatedAt: now
+    });
   });
 });
 
 after(async () => {
   await env.cleanup();
+});
+
+test("matching Platform Admin email without trusted UID authorization is denied", async () => {
+  const db = env.authenticatedContext("unprovisioned-platform-admin", {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    auth_time: ADMIN_AUTH_TIME
+  }).firestore();
+
+  await assertFails(getDoc(doc(db, "stores", "any-store")));
+  await assertFails(setDoc(doc(db, "tenantEmails", "owner_example_com"), {
+    ownerEmail: OWNER_EMAIL,
+    storeId: "shop_one",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("users cannot self-provision or enumerate Platform Admin authorization records", async () => {
+  const db = env.authenticatedContext("self-provision-attempt", {
+    email: ADMIN_EMAIL,
+    email_verified: true
+  }).firestore();
+
+  await assertFails(setDoc(doc(db, "platformAdminAuthorizations", "self-provision-attempt"), {
+    ownerUid: "self-provision-attempt",
+    role: "platform_owner",
+    active: true
+  }));
+  await assertFails(getDocs(collection(db, "platformAdminAuthorizations")));
+});
+
+test("authorized Platform Admin can read only its own authorization status", async () => {
+  const db = adminDb();
+  await assertSucceeds(getDoc(doc(db, "platformAdminAuthorizations", ADMIN_TEST_UID)));
+  await assertFails(getDoc(doc(db, "platformAdminAuthorizations", "another-admin-uid")));
 });
 
 test("Platform Admin can create a valid tenant email lock using the canonical collection", async () => {
