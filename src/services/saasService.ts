@@ -45,6 +45,53 @@ function tenantEmailLockRef(email: string) {
   return doc(db, 'tenantLicenseEmailLocks', tenantEmailLockId(email));
 }
 
+function legacyHexTenantEmailLockId(email: string): string {
+  const normalized = email.trim().toLowerCase().slice(0, 120);
+  return Array.from(new TextEncoder().encode(normalized), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
+/**
+ * Resolve an immutable, already-existing lock before migrating a legacy license.
+ * Never creates or overwrites a lock. The Rules independently verify that the
+ * selected lock belongs to this exact normalized owner email and store.
+ */
+async function resolveTenantLicenseLockId(storeId: string, ownerEmail: string): Promise<string> {
+  const normalizedEmail = ownerEmail.trim().toLowerCase().slice(0, 120);
+  if (!normalizedEmail) throw new Error('A valid owner email is required for a tenant lock.');
+
+  const licenseSnap = await getDocFromServer(licenseRef(storeId));
+  if (!licenseSnap.exists()) throw new Error('Tenant license was not found on the server.');
+
+  const licenseData = licenseSnap.data();
+  if (String(licenseData.ownerEmail ?? '').trim().toLowerCase() !== normalizedEmail) {
+    throw new Error('Tenant owner email does not match the server license.');
+  }
+
+  const storedLockId = typeof licenseData.ownerEmailLockId === 'string'
+    ? licenseData.ownerEmailLockId
+    : '';
+  const candidates = storedLockId
+    ? [storedLockId]
+    : [...new Set([tenantEmailLockId(normalizedEmail), legacyHexTenantEmailLockId(normalizedEmail)])];
+
+  for (const lockId of candidates) {
+    if (!lockId) continue;
+    const lockSnap = await getDocFromServer(doc(db, 'tenantLicenseEmailLocks', lockId));
+    if (!lockSnap.exists()) continue;
+    const lockData = lockSnap.data();
+    if (
+      String(lockData.ownerEmail ?? '').trim().toLowerCase() === normalizedEmail &&
+      lockData.storeId === storeId
+    ) {
+      return lockId;
+    }
+  }
+
+  throw new Error('No matching immutable tenant email lock exists. Manual review is required; no lock was created.');
+}
+
 
 export function emailToLockKey(email: string): string {
   return email
@@ -253,6 +300,7 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
 
     const batch = writeBatch(db);
     if (input.isEdit) {
+      base.ownerEmailLockId = await resolveTenantLicenseLockId(cleanStoreId, normalizedEmail);
       batch.update(ref, base);
     } else {
       const ownerEmailLockId = tenantEmailLockId(normalizedEmail);
@@ -307,7 +355,9 @@ export async function renewTenantLicense(input: RenewLicenseInput): Promise<numb
 
   try {
     const batch = writeBatch(db);
+    const ownerEmailLockId = await resolveTenantLicenseLockId(license.storeId, license.ownerEmail);
     batch.update(licenseRef(license.storeId), {
+      ownerEmailLockId,
       plan,
       status: 'active',
       monthlyFee: cfg.monthlyFeeMmk,
@@ -343,7 +393,9 @@ export async function setTenantStatus(
   status: SubscriptionStatus,
 ): Promise<void> {
   try {
+    const ownerEmailLockId = await resolveTenantLicenseLockId(storeId, (await getDocFromServer(licenseRef(storeId))).data()?.ownerEmail ?? '');
     await updateDoc(licenseRef(storeId), {
+      ownerEmailLockId,
       status,
       updatedAt: serverTimestamp(),
     });
@@ -363,7 +415,9 @@ export async function setTenantSyncEnabled(
   syncEnabled: boolean,
 ): Promise<void> {
   try {
+    const ownerEmailLockId = await resolveTenantLicenseLockId(storeId, (await getDocFromServer(licenseRef(storeId))).data()?.ownerEmail ?? '');
     await updateDoc(licenseRef(storeId), {
+      ownerEmailLockId,
       syncEnabled: Boolean(syncEnabled),
       updatedAt: serverTimestamp(),
     });

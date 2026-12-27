@@ -172,6 +172,78 @@ test("Platform Admin cannot change a tenant owner email but can edit other licen
   }));
 });
 
+test("Platform Admin can update a legacy license without ownerEmailLockId when its immutable email lock exists", async () => {
+  const storeId = "legacy_shop_without_lock_field";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "tenantLicenseEmailLocks", LOCK_ID), {
+      ownerEmail: OWNER_EMAIL,
+      storeId,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+    await setDoc(doc(db, "tenantLicenses", storeId), {
+      storeId,
+      ownerEmail: OWNER_EMAIL,
+      storeName: "Legacy Shop",
+      plan: "starter",
+      status: "active",
+      monthlyFee: 25000,
+      maxProducts: 1000,
+      maxUsers: 5,
+      expiresAtMs: Date.now() + 86400000,
+      syncEnabled: true,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  const legacyRef = doc(adminDb(), "tenantLicenses", storeId);
+  await assertFails(updateDoc(legacyRef, {
+    storeName: "Legacy Shop Renamed",
+    updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(legacyRef, {
+    ownerEmailLockId: LOCK_ID,
+    storeName: "Legacy Shop Renamed",
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("denies legacy license linkage to a lock owned by another store", async () => {
+  const storeId = "legacy_shop_wrong_lock";
+  const wrongLockId = "6f74686572406578616d706c652e636f6d";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "tenantLicenseEmailLocks", wrongLockId), {
+      ownerEmail: OWNER_EMAIL,
+      storeId: "different_store",
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+    await setDoc(doc(db, "tenantLicenses", storeId), {
+      storeId,
+      ownerEmail: OWNER_EMAIL,
+      storeName: "Legacy Wrong Lock Shop",
+      plan: "starter",
+      status: "active",
+      monthlyFee: 25000,
+      maxProducts: 1000,
+      maxUsers: 5,
+      expiresAtMs: Date.now() + 86400000,
+      syncEnabled: true,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  await assertFails(updateDoc(doc(adminDb(), "tenantLicenses", storeId), {
+    ownerEmailLockId: wrongLockId,
+    storeName: "Should Be Denied",
+    updatedAt: serverTimestamp()
+  }));
+});
+
 test("denies unrelated users from reading or creating email locks", async () => {
   const db = env.authenticatedContext("unrelated-user", {
     email: "other@example.com",

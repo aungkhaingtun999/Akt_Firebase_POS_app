@@ -8,6 +8,7 @@ on:
   push:
     branches:
       - fix/firestore-rules-deduplicate-email-lock-20261219
+      - fix/staging-firestore-rules-emulator-alignment-20261226
   workflow_dispatch:
 
 permissions:
