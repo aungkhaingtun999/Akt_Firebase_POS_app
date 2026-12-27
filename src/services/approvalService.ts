@@ -402,6 +402,12 @@ export async function approveAndExecuteRequest(params: {
         throw new Error('Approval request no longer exists.');
       }
       const freshReq = freshReqSnap.data() as ApprovalRequest;
+      if (freshReq.payloadJson !== request.payloadJson || freshReq.actionType !== request.actionType || freshReq.entityType !== request.entityType) {
+        throw new Error('Approval request payload or action changed. Refresh and review the request again.');
+      }
+      if (parsed.kind === 'BULK_RETAIL_PRICE' && (freshReq.actionType !== 'BULK_RETAIL_PRICE' || freshReq.entityType !== 'bulk_retail_price')) {
+        throw new Error('Bulk retail pricing approval metadata does not match its payload.');
+      }
       if (freshReq.status !== 'PENDING') {
         throw new Error(`Request is already ${freshReq.status} (double-approval blocked).`);
       }
