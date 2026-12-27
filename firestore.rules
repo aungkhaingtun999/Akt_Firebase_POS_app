@@ -874,14 +874,10 @@ service cloud.firestore {
       // an active member may read the license for their own tenant.
       allow get: if isValidId(storeId) && (
         isPlatformAdmin()
-        || (isVerified() && (
-          (request.auth.uid == storeId && isOwnerTwoFactorSatisfied())
-          || (hasAuthEmail() && existing().ownerEmail == authEmailLower() && isOwnerTwoFactorSatisfied())
-        ))
         || (
-          !isPlatformAdminIdentity()
-          && !isStoreOwnerIdentity(storeId)
-          && isActiveMember(storeId)
+          isStoreOwnerIdentity(storeId)
+            ? isOwnerTwoFactorSatisfied()
+            : (!isPlatformAdminIdentity() && isActiveMember(storeId))
         )
       );
       allow list: if isPlatformAdmin() || (hasAuthEmail() && existing().ownerEmail == authEmailLower() && isOwnerTwoFactorSatisfied());
