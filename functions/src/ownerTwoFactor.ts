@@ -1,7 +1,7 @@
 import { randomBytes, createHmac, timingSafeEqual, scryptSync } from "node:crypto";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
-import { HttpsError, onCall } from "firebase-functions/v2/https";
+import { HttpsError, onCall, type CallableRequest } from "firebase-functions/v2/https";
 
 const db = getFirestore();
 const authAdmin = getAuth();
@@ -24,7 +24,7 @@ type PublicSecurity = {
   updatedAt?: unknown;
 };
 
-function requireVerifiedOwner(request: Parameters<Parameters<typeof onCall>[1]>[0]): string {
+function requireVerifiedOwner(request: CallableRequest<unknown>): string {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Sign in before using Owner security.");
   if (request.auth?.token.email_verified !== true) {
@@ -119,14 +119,12 @@ function makeRecoveryCodes(): { plainCodes: string[]; entries: RecoveryEntry[] }
 
 function matchRecoveryCode(code: string, entries: RecoveryEntry[]): number {
   if (normalizeRecoveryCode(code).length < 12) return -1;
-  const suppliedHashCache = new Map<string, Buffer>();
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
     if (!entry || entry.used !== false || !/^[a-f0-9]{32}$/i.test(entry.salt) || !/^[a-f0-9]{64}$/i.test(entry.hash)) continue;
     const candidate = hashRecoveryCode(code, entry.salt);
     const expected = Buffer.from(entry.hash, "hex");
     if (candidate.length === expected.length && timingSafeEqual(candidate, expected)) return i;
-    suppliedHashCache.set(String(i), candidate);
   }
   return -1;
 }
@@ -215,6 +213,7 @@ export const confirmOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (re
       ownerUid: uid,
       email: typeof request.auth?.token.email === "string" ? request.auth.token.email.toLowerCase().slice(0, 120) : "",
       totpEnabled: true,
+      recoveryCodesRemaining: 8,
       failedAttempts: 0,
       lockUntilMs: 0,
       createdAt: publicData?.createdAt ?? FieldValue.serverTimestamp(),
@@ -285,17 +284,25 @@ export const verifyOwnerTotp = onCall({ maxInstances: 20 }, async (request) => {
       return { verified: false, failedAttempts: attempts, lockUntilMs: nextLock };
     }
 
-    transaction.update(publicRef, {
-      failedAttempts: 0,
-      lockUntilMs: 0,
-      updatedAt: FieldValue.serverTimestamp(),
-    });
     if (method === "recovery") {
       const entries = [...(privateData.recoveryCodeHashes as RecoveryEntry[])];
       entries[recoveryIndex] = { ...entries[recoveryIndex], used: true };
+      transaction.update(publicRef, {
+        failedAttempts: 0,
+        lockUntilMs: 0,
+        recoveryCodesRemaining: entries.filter((entry) => entry.used === false).length,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
       transaction.update(privateRef, { recoveryCodeHashes: entries, updatedAt: FieldValue.serverTimestamp() });
-    } else if (nextStep !== null) {
-      transaction.update(privateRef, { lastTotpStep: nextStep, updatedAt: FieldValue.serverTimestamp() });
+    } else {
+      transaction.update(publicRef, {
+        failedAttempts: 0,
+        lockUntilMs: 0,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      if (nextStep !== null) {
+        transaction.update(privateRef, { lastTotpStep: nextStep, updatedAt: FieldValue.serverTimestamp() });
+      }
     }
     return { verified: true, failedAttempts: 0, lockUntilMs: 0 };
   });
@@ -339,10 +346,57 @@ export const disableOwnerTotp = onCall({ maxInstances: 10 }, async (request) => 
       transaction.update(publicRef, { failedAttempts: attempts, lockUntilMs: lock, updatedAt: FieldValue.serverTimestamp() });
       return false;
     }
-    transaction.update(publicRef, { totpEnabled: false, failedAttempts: 0, lockUntilMs: 0, updatedAt: FieldValue.serverTimestamp() });
+    transaction.update(publicRef, { totpEnabled: false, recoveryCodesRemaining: 0, failedAttempts: 0, lockUntilMs: 0, updatedAt: FieldValue.serverTimestamp() });
     transaction.delete(privateRef);
     return true;
   });
   if (!disabled) return { disabled: false };
   return { disabled: true };
+});
+
+export const regenerateOwnerRecoveryCodes = onCall({ maxInstances: 10 }, async (request) => {
+  const uid = requireVerifiedOwner(request);
+  const code = validateCode(request.data?.code);
+  const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
+  const privateRef = db.collection(PRIVATE_COLLECTION).doc(uid);
+  const { plainCodes, entries } = makeRecoveryCodes();
+  const now = Date.now();
+
+  const result = await db.runTransaction(async (transaction) => {
+    const [publicSnap, privateSnap] = await Promise.all([
+      transaction.get(publicRef),
+      transaction.get(privateRef),
+    ]);
+    const publicData = publicSnap.data() as PublicSecurity | undefined;
+    const privateData = privateSnap.data();
+    if (!publicSnap.exists || publicData?.totpEnabled !== true || !privateSnap.exists) {
+      throw new HttpsError("failed-precondition", "Owner 2FA is not configured.");
+    }
+    const lockUntilMs = Number(publicData.lockUntilMs || 0);
+    const failedAttempts = Number(publicData.failedAttempts || 0);
+    if (lockUntilMs > now) return { regenerated: false, failedAttempts, lockUntilMs };
+
+    const step = verifyTotp(String(privateData.totpSecret || ""), code, now);
+    if (step === null || step <= Number(privateData.lastTotpStep ?? -1)) {
+      const attempts = Math.min(100, failedAttempts + 1);
+      const nextLock = attempts >= MAX_ATTEMPTS && attempts % MAX_ATTEMPTS === 0 ? now + LOCK_DURATION_MS : 0;
+      transaction.update(publicRef, { failedAttempts: attempts, lockUntilMs: nextLock, updatedAt: FieldValue.serverTimestamp() });
+      return { regenerated: false, failedAttempts: attempts, lockUntilMs: nextLock };
+    }
+
+    transaction.update(publicRef, {
+      recoveryCodesRemaining: 8,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    transaction.update(privateRef, {
+      recoveryCodeHashes: entries,
+      lastTotpStep: step,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return { regenerated: true, failedAttempts: 0, lockUntilMs: 0 };
+  });
+
+  return { ...result, recoveryCodes: result.regenerated ? plainCodes : [] };
 });
