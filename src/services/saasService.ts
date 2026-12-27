@@ -486,11 +486,29 @@ export async function purgeTenantStoreData(
       }
     }
   } catch (err) {
-    // Non-fatal if there are no invites or invite read rule is scoped
+    // An unreadable invite collection is not proof that no invites exist.
+    // Treat every read/delete failure as an incomplete cleanup and retain the root.
     const msg = err instanceof Error ? err.message : 'invite cleanup error';
-    if (!msg.toLowerCase().includes('permission')) {
-      errors.push(`storeInvites: ${msg}`);
-    }
+    errors.push(`storeInvites: ${msg}`);
+  }
+
+  // Never remove the tenant root while any child collection or invite cleanup
+  // failed. Keeping the root makes the incomplete state visible and permits a
+  // safe retry instead of leaving an apparently deleted tenant with orphan data.
+  if (errors.length > 0) {
+    onProgress?.({
+      current: totalSteps,
+      total: totalSteps,
+      label: 'Cleanup incomplete. Store root retained; resolve errors and retry.',
+      percent: 98,
+    });
+    return {
+      deletedDocs,
+      collectionsCleared,
+      invitesDeleted,
+      storeDocDeleted: false,
+      errors,
+    };
   }
 
   onProgress?.({
