@@ -44,8 +44,15 @@ function license(storeId) {
   };
 }
 
+const ADMIN_TEST_UID = "platform-admin-test-uid";
+const ADMIN_AUTH_TIME = Math.floor(Date.now() / 1000);
+
 function adminDb() {
-  return env.authenticatedContext("platform-admin-test-uid", { email: ADMIN_EMAIL, email_verified: true }).firestore();
+  return env.authenticatedContext(ADMIN_TEST_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    auth_time: ADMIN_AUTH_TIME
+  }).firestore();
 }
 
 before(async () => {
@@ -57,10 +64,67 @@ before(async () => {
 
 beforeEach(async () => {
   await env.clearFirestore();
+  // Existing Platform Admin tests represent an enrolled Owner with a
+  // server-created MFA session. Negative tests use separate UIDs so they
+  // continue to prove missing/disabled MFA is denied.
+  await env.withSecurityRulesDisabled(async (context) => {
+    const now = Timestamp.now();
+    await setDoc(doc(context.firestore(), "ownerSecurity", ADMIN_TEST_UID), {
+      ownerUid: ADMIN_TEST_UID,
+      email: ADMIN_EMAIL,
+      totpEnabled: true,
+      verifiedSessions: { [String(ADMIN_AUTH_TIME)]: Date.now() + 86400000 },
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(context.firestore(), "platformAdminAuthorizations", ADMIN_TEST_UID), {
+      ownerUid: ADMIN_TEST_UID,
+      role: "platform_owner",
+      active: true,
+      createdAt: now,
+      updatedAt: now
+    });
+  });
 });
 
 after(async () => {
   await env.cleanup();
+});
+
+test("matching Platform Admin email without trusted UID authorization is denied", async () => {
+  const db = env.authenticatedContext("unprovisioned-platform-admin", {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    auth_time: ADMIN_AUTH_TIME
+  }).firestore();
+
+  await assertFails(getDoc(doc(db, "stores", "any-store")));
+  await assertFails(setDoc(doc(db, "tenantEmails", "owner_example_com"), {
+    ownerEmail: OWNER_EMAIL,
+    storeId: "shop_one",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("users cannot self-provision or enumerate Platform Admin authorization records", async () => {
+  const db = env.authenticatedContext("self-provision-attempt", {
+    email: ADMIN_EMAIL,
+    email_verified: true
+  }).firestore();
+
+  await assertFails(setDoc(doc(db, "platformAdminAuthorizations", "self-provision-attempt"), {
+    ownerUid: "self-provision-attempt",
+    role: "platform_owner",
+    active: true
+  }));
+  await assertFails(getDocs(collection(db, "platformAdminAuthorizations")));
+});
+
+test("authorized Platform Admin can read only its own authorization status", async () => {
+  const db = adminDb();
+  await assertSucceeds(getDoc(doc(db, "platformAdminAuthorizations", ADMIN_TEST_UID)));
+  await assertFails(getDoc(doc(db, "platformAdminAuthorizations", "another-admin-uid")));
 });
 
 test("Platform Admin can create a valid tenant email lock using the canonical collection", async () => {
@@ -1164,6 +1228,63 @@ test("legacy Owner 2FA documents containing secrets are not client-readable befo
   await assertFails(getDoc(doc(ownerDb(), "ownerSecurity", OWNER_UID)));
 });
 
+
+test("Platform Admin privileges fail closed when Owner MFA status is missing or disabled", async () => {
+  await seedExistingShop();
+  const authTime = Math.floor(Date.now() / 1000);
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "platformAdminAuthorizations", "platform-admin-no-mfa-status"), {
+      ownerUid: "platform-admin-no-mfa-status",
+      role: "platform_owner",
+      active: true,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+  const adminWithoutStatus = env.authenticatedContext("platform-admin-no-mfa-status", {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+
+  await assertFails(getDoc(doc(adminWithoutStatus, "stores", SHOP_ID)));
+  await assertFails(setDoc(doc(adminWithoutStatus, "tenantEmails", "admin_no_status_example_com"), {
+    ownerEmail: "admin-no-status@example.com",
+    storeId: "admin_no_status_store",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecurity", "platform-admin-disabled-mfa"), {
+      ownerUid: "platform-admin-disabled-mfa",
+      email: ADMIN_EMAIL,
+      totpEnabled: false,
+      verifiedSessions: {},
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+    await setDoc(doc(context.firestore(), "platformAdminAuthorizations", "platform-admin-disabled-mfa"), {
+      ownerUid: "platform-admin-disabled-mfa",
+      role: "platform_owner",
+      active: true,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+  const adminWithDisabledMfa = env.authenticatedContext("platform-admin-disabled-mfa", {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assertFails(getDoc(doc(adminWithDisabledMfa, "stores", SHOP_ID)));
+  await assertFails(setDoc(doc(adminWithDisabledMfa, "tenantEmails", "admin_disabled_example_com"), {
+    ownerEmail: "admin-disabled@example.com",
+    storeId: "admin_disabled_store",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
 
 test("Platform Admin privileges require a valid server-created MFA session when 2FA is enabled", async () => {
   await seedExistingShop();

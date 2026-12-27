@@ -7,6 +7,13 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // The signed-in user may inspect only their own authorization status.
+    // Provisioning and revocation must use a trusted Admin SDK / console path.
+    match /platformAdminAuthorizations/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
     // Core primitives
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
@@ -48,6 +55,10 @@ service cloud.firestore {
       return /databases/$(database)/documents/ownerSecurity/$(ownerUid);
     }
 
+    function platformAdminAuthorizationPath(uid) {
+      return /databases/$(database)/documents/platformAdminAuthorizations/$(uid);
+    }
+
     function isOwnerTwoFactorSatisfied() {
       return !exists(ownerSecurityPath(request.auth.uid))
         || get(ownerSecurityPath(request.auth.uid)).data.totpEnabled != true
@@ -59,12 +70,29 @@ service cloud.firestore {
         );
     }
 
+    // Platform Admin identity is bound to a trusted, server-provisioned UID record.
+    // Clients may read only their own status; all writes are denied by the match below.
     function isPlatformAdminIdentity() {
-      return isVerified() && hasAuthEmail() && authEmailLower() == 'aungkhaingtun.999@gmail.com';
+      return isVerified()
+        && exists(platformAdminAuthorizationPath(request.auth.uid))
+        && get(platformAdminAuthorizationPath(request.auth.uid)).data.ownerUid == request.auth.uid
+        && get(platformAdminAuthorizationPath(request.auth.uid)).data.role == 'platform_owner'
+        && get(platformAdminAuthorizationPath(request.auth.uid)).data.active == true;
+    }
+
+    // Platform Admin MFA is mandatory. Unlike tenant-owner MFA, a missing
+    // status document or disabled TOTP must never be treated as verified.
+    function isPlatformOwnerTwoFactorSatisfied() {
+      return exists(ownerSecurityPath(request.auth.uid))
+        && get(ownerSecurityPath(request.auth.uid)).data.totpEnabled == true
+        && request.auth.token.auth_time is int
+        && ('verifiedSessions' in get(ownerSecurityPath(request.auth.uid)).data)
+        && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] is number
+        && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] > request.time.toMillis();
     }
 
     function isPlatformAdmin() {
-      return isPlatformAdminIdentity() && isOwnerTwoFactorSatisfied();
+      return isPlatformAdminIdentity() && isPlatformOwnerTwoFactorSatisfied();
     }
 
     function trialPlanPath() {

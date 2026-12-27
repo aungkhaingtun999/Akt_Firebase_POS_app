@@ -10,6 +10,7 @@ import {
   doc,
   getDoc,
   getDocFromCache,
+  getDocFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -268,6 +269,8 @@ function NexoraWorkspace() {
   const [ownerSecurityReady, setOwnerSecurityReady] = useState(false);
   const [ownerSecurityError, setOwnerSecurityError] = useState<string | null>(null);
   const [ownerSecurityRetryTick, setOwnerSecurityRetryTick] = useState(0);
+  const [platformAdminAuthorizationReady, setPlatformAdminAuthorizationReady] = useState(false);
+  const [platformAdminAuthorized, setPlatformAdminAuthorized] = useState(false);
   const [twoFactorVerified, setTwoFactorVerified] = useState(false);
   const [ownerTwoFactorExpiresAtMs, setOwnerTwoFactorExpiresAtMs] = useState(0);
   const [enroll2FAOpen, setEnroll2FAOpen] = useState(false);
@@ -319,6 +322,8 @@ function NexoraWorkspace() {
 
       unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
+      setPlatformAdminAuthorizationReady(false);
+      setPlatformAdminAuthorized(false);
       setAuthReady(true);
       if (currentUser) {
         setOwnStoreReady(false);
@@ -366,7 +371,50 @@ function NexoraWorkspace() {
   // Discover invited stores when signed in
   const userEmail = user?.email ?? '';
   const uid = user?.uid ?? '';
-  const isPlatformAdmin = isPlatformAdminEmail(userEmail);
+  const isPlatformAdminEmailAccount = isPlatformAdminEmail(userEmail);
+  const isPlatformAdmin = isPlatformAdminEmailAccount;
+
+  // Only the existing Platform Owner candidate performs this server-side UID check.
+  // Tenant sign-in and offline-first tenant workflows do not depend on this read.
+  useEffect(() => {
+    if (!authReady || !uid) {
+      setPlatformAdminAuthorizationReady(false);
+      setPlatformAdminAuthorized(false);
+      return;
+    }
+    if (!isPlatformAdminEmailAccount) {
+      setPlatformAdminAuthorized(false);
+      setPlatformAdminAuthorizationReady(true);
+      return;
+    }
+
+    let active = true;
+    setPlatformAdminAuthorizationReady(false);
+    setPlatformAdminAuthorized(false);
+    getDocFromServer(doc(db, 'platformAdminAuthorizations', uid))
+      .then((snapshot) => {
+        if (!active) return;
+        const data = snapshot.data();
+        setPlatformAdminAuthorized(
+          snapshot.exists()
+            && data?.ownerUid === uid
+            && data?.role === 'platform_owner'
+            && data?.active === true,
+        );
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        console.error('Platform Owner authorization could not be verified:', error);
+        setPlatformAdminAuthorized(false);
+      })
+      .finally(() => {
+        if (active) setPlatformAdminAuthorizationReady(true);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [authReady, uid, isPlatformAdminEmailAccount]);
   const isOwnerReadOnly = isPlatformAdmin;
   const isSyncAuthorized = isTenantSyncAuthorized(storeLicense, userEmail);
   const [checkingSyncAuth, setCheckingSyncAuth] = useState(false);
@@ -464,7 +512,8 @@ function NexoraWorkspace() {
     fetchOwnerSecurity(uid)
       .then(async (cfg) => {
         if (!active) return;
-        let verified = !cfg?.totpEnabled;
+        // Platform Owner access is never verified by a missing or disabled MFA config.
+        let verified = false;
         let expiresAtMs = 0;
         if (cfg?.totpEnabled && auth.currentUser?.uid === uid) {
           // The server checks a private MFA proof bound to this Firebase auth_time.
@@ -584,7 +633,7 @@ function NexoraWorkspace() {
 
   // Platform Landlord Admin real-time tenant, request & payment feeds (only after 2FA passes)
   useEffect(() => {
-    if (!authReady || !uid || !isPlatformAdmin || !ownerSecurityReady || !twoFactorVerified) {
+    if (!authReady || !uid || !isPlatformAdmin || !platformAdminAuthorizationReady || !platformAdminAuthorized || !ownerSecurityReady || !twoFactorVerified) {
       setAllLicenses([]);
       setAllPayments([]);
       setSignupRequests([]);
@@ -1465,6 +1514,38 @@ function NexoraWorkspace() {
     return <AuthGate redirectError={redirectError} />;
   }
 
+  if (!platformAdminAuthorizationReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
+        <div className="text-sm text-slate-500">Checking Platform Owner authorization...</div>
+      </div>
+    );
+  }
+
+  if (isPlatformAdminEmailAccount && platformAdminAuthorizationReady && !platformAdminAuthorized) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
+        <div className="w-full max-w-xl rounded-2xl border border-amber-200 bg-white p-8 shadow-sm">
+          <h1 className="text-xl font-semibold text-slate-900">
+            {lang === 'my' ? 'Platform Owner ခွင့်ပြုချက် မရှိပါ' : 'Platform Owner authorization required'}
+          </h1>
+          <p className="mt-3 text-slate-600">
+            {lang === 'my'
+              ? 'ဤအကောင့်၏ Firebase UID ကို Staging Platform Owner အဖြစ် ယုံကြည်စိတ်ချရသောနည်းလမ်းဖြင့် မှတ်ပုံတင်ထားခြင်း မရှိပါ။ ကိုယ်တိုင်ခွင့်ပြုချက် ဖန်တီး၍မရပါ။'
+              : 'This Firebase UID is not provisioned as a Staging Platform Owner. Authorization must be added through a trusted administrator path.'}
+          </p>
+          <button
+            type="button"
+            className="mt-6 rounded-lg border border-slate-300 px-5 py-3 font-medium text-slate-700 hover:bg-slate-50"
+            onClick={() => void logOut()}
+          >
+            {lang === 'my' ? 'Sign out' : 'Sign out'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (!ownerSecurityReady) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
@@ -1501,6 +1582,32 @@ function NexoraWorkspace() {
               Sign out
             </button>
           </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Platform Owner access remains locked until mandatory MFA is enrolled.
+  // Enrollment is intentionally unavailable until a trusted backend exists.
+  if (isPlatformAdmin && !ownerSecurity?.totpEnabled) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
+        <div className="w-full max-w-xl rounded-2xl border border-amber-200 bg-white p-8 shadow-sm">
+          <h1 className="text-xl font-semibold text-slate-900">
+            {lang === 'my' ? 'Platform Owner 2FA လိုအပ်ပါသည်' : 'Platform Owner MFA required'}
+          </h1>
+          <p className="mt-3 text-slate-600">
+            {lang === 'my'
+              ? 'Platform Admin လုပ်ဆောင်ချက်များကို အသုံးပြုရန် မဖြစ်မနေ 2FA ဖွင့်ထားရပါမည်။ လုံခြုံသော MFA backend မရရှိသေးသဖြင့် enrollment ကို ယာယီပိတ်ထားပြီး access ကို lock လုပ်ထားပါသည်။'
+              : 'Platform Admin actions require mandatory 2FA. Enrollment is paused until a trusted MFA backend is available, so privileged access remains locked.'}
+          </p>
+          <button
+            type="button"
+            className="mt-6 rounded-lg border border-slate-300 px-5 py-3 font-medium text-slate-700 hover:bg-slate-50"
+            onClick={() => void logOut()}
+          >
+            {lang === 'my' ? 'Sign out' : 'Sign out'}
+          </button>
         </div>
       </div>
     );
@@ -2406,8 +2513,9 @@ function NexoraWorkspace() {
               onRequestEnroll2FA={() => setEnroll2FAOpen(true)}
               onOwnerSecurityChanged={(next) => {
                 setOwnerSecurity(next);
-                if (next && !next.totpEnabled) {
-                  setTwoFactorVerified(true);
+                if (isPlatformAdmin && !next?.totpEnabled) {
+                  setTwoFactorVerified(false);
+                  setOwnerTwoFactorExpiresAtMs(0);
                 }
               }}
               onCheckSyncAuthorization={handleCheckSyncAuthorization}
