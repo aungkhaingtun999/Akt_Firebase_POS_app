@@ -20,6 +20,7 @@ export const initializeTenantTrialLicense = onCall(
 
 export {
   beginOwnerTotpEnrollment,
+  migrateOwnerTwoFactorState,
   beginOwnerTotpRekey,
   confirmOwnerTotpEnrollment,
   verifyOwnerTotp,
