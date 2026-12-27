@@ -38,6 +38,9 @@ jobs:
       - name: Run Owner security fail-closed regression tests
         if: github.event_name == 'pull_request'
         run: npm run test:security
+      - name: Run Owner 2FA cryptographic regression tests
+        if: github.event_name == 'pull_request'
+        run: npx tsx --test functions/tests/owner-two-factor-core.test.ts
       - name: Run POS discount, tax and sales analytics tests
         if: github.event_name == 'pull_request'
         run: npx tsx --test tests/discount-tax.test.ts tests/sales-analytics.test.ts
