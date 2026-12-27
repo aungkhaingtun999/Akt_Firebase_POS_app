@@ -68,3 +68,21 @@ The existing recovery-code implementation uses Node crypto scrypt and legacy has
 ## Current decision
 
 Proceed with isolated design and tests only. Do not change the active Staging branch, Firestore Rules, client gates, secrets, Firebase configuration, or deploy until the trusted Firestore session bridge is proven with least privilege. Production and Main remain untouched.
+
+## Additional IAM and Firebase token risk review (2026-12-27)
+
+Official Google documentation review identified two material risks that rule out a casually provisioned service-account key:
+
+- Firestore IAM permissions such as `datastore.entities.get/create/update/delete` authorize entity operations at the Firestore database/project IAM boundary; they are not Firestore document-path or collection-path ACLs. A custom IAM role can reduce the permission set, but it does not make a credential safe for only `ownerSecurity/{oneUid}` while the same principal has entity access to the rest of the database. Therefore a Worker-held Firestore writer credential has a potentially broad data-plane blast radius even if its code intends to update one document.
+- Firebase's custom-token documentation explicitly warns that any active service-account private key belonging to the Firebase project can mint custom tokens for any UID, even if that service account has zero IAM roles. A holder of such a key can impersonate users and bypass MFA/blocking functions. Do not create/export a service-account private key merely to make Cloudflare work. Do not place a Firebase service-account JSON key in Cloudflare Secrets for this design.
+
+Consequences:
+- The service-account REST writer option is rejected as the default bridge.
+- A custom role alone does not resolve document-level isolation.
+- Cloudflare D1 remains unable to satisfy Firestore Rules by itself.
+- The remaining safe paths require a supported trusted identity bridge that avoids distributing a project service-account private key and proves narrow authorization, or a separately funded/approved managed Firebase backend. Until such a path is demonstrated, keep current protected owner actions denied when 2FA cannot be verified; do not implement a bypass or deploy an incomplete Worker.
+
+References:
+- Google Cloud Firestore IAM permissions and custom roles: https://firebase.google.com/docs/firestore/security/iam
+- Firebase custom-token security warning: https://firebase.google.com/docs/auth/admin/create-custom-tokens
+- Firebase custom claims are privileged server-side operations: https://firebase.google.com/docs/auth/admin/custom-claims
