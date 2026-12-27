@@ -412,7 +412,8 @@ export const regenerateOwnerRecoveryCodes = onCall({ maxInstances: 10 }, async (
   const code = validateCode(request.data?.code);
   const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
   const privateRef = db.collection(PRIVATE_COLLECTION).doc(uid);
-  const { plainCodes, entries } = makeRecoveryCodes();
+  let plainCodes: string[] = [];
+  let entries: RecoveryEntry[] = [];
   const now = Date.now();
 
   const result = await db.runTransaction(async (transaction) => {
@@ -437,6 +438,9 @@ export const regenerateOwnerRecoveryCodes = onCall({ maxInstances: 10 }, async (
       return { regenerated: false, failedAttempts: attempts, lockUntilMs: nextLock };
     }
 
+    const generated = makeRecoveryCodes();
+    plainCodes = generated.plainCodes;
+    entries = generated.entries;
     transaction.update(publicRef, {
       recoveryCodesRemaining: 8,
       failedAttempts: 0,
