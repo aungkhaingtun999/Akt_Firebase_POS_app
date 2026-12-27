@@ -932,7 +932,10 @@ service cloud.firestore {
     match /ownerSecurity/{ownerUid} {
       // The public status is readable only by its owner. Every write is performed
       // by trusted Cloud Functions using the Admin SDK.
-      allow get: if isValidId(ownerUid) && isVerified() && request.auth.uid == ownerUid;
+      allow get: if isValidId(ownerUid)
+        && isVerified()
+        && request.auth.uid == ownerUid
+        && (resource == null || (!('totpSecret' in resource.data) && !('recoveryCodeHashes' in resource.data)));
       allow list: if false;
       allow create, update, delete: if false;
     }
