@@ -354,19 +354,6 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidOwnerSecurity(data, ownerUid) {
-      return data.keys().hasAll(['ownerUid', 'email', 'totpEnabled', 'failedAttempts', 'lockUntilMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerUid', 'email', 'totpEnabled', 'totpSecret', 'recoveryCodeHashes', 'failedAttempts', 'lockUntilMs', 'createdAt', 'updatedAt'])
-        && data.ownerUid == ownerUid
-        && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
-        && data.totpEnabled is bool
-        && optStr(data, 'totpSecret', 128)
-        && (!( 'recoveryCodeHashes' in data) || (data.recoveryCodeHashes is list && data.recoveryCodeHashes.size() <= 16))
-        && data.failedAttempts is number && data.failedAttempts >= 0 && data.failedAttempts <= 100
-        && data.lockUntilMs is number && data.lockUntilMs >= 0
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
-    }
 
     function isValidOwnerChangeLog(data) {
       return data.keys().hasAll(['ownerUid', 'action', 'severity', 'entity', 'target', 'comment', 'createdAt'])
