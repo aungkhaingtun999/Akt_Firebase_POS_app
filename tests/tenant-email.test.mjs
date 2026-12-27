@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { assertTenantOwnerEmailUnchanged as assertTenantOwnerEmailUnchangedTs } from '../src/lib/tenantEmail.ts';
 import {
   normalizeTenantEmail,
   tenantEmailLockId,
@@ -74,5 +75,22 @@ test('blocks changing a missing legacy owner email through normal license edit',
   assert.throws(
     () => assertTenantOwnerEmailUnchanged('', 'new-owner@example.com'),
     /reviewed tenant email recovery process/,
+  );
+});
+
+test('TypeScript tenant email guard also blocks changing a missing legacy owner email', () => {
+  assert.throws(
+    () => assertTenantOwnerEmailUnchangedTs('', 'new-owner@example.com'),
+    /reviewed recovery workflow/,
+  );
+});
+
+test('TypeScript tenant email guard allows only normalized unchanged identity', () => {
+  assert.doesNotThrow(() =>
+    assertTenantOwnerEmailUnchangedTs(' Owner@Example.com ', 'owner@example.COM'),
+  );
+  assert.throws(
+    () => assertTenantOwnerEmailUnchangedTs('owner@example.com', 'other@example.com'),
+    /cannot be changed in a normal license edit/,
   );
 });
