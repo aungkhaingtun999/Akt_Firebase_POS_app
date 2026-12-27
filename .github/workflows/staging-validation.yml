@@ -7,7 +7,7 @@ on:
   pull_request:
     branches:
       - staging/firebase-isolation-20261225
-      - security/server-authoritative-owner-2fa-20261227
+      - hardening/staging-integrity-audit-20261227
       - fix/complete-sale-rules-expression-budget-20261225
 
 permissions:
