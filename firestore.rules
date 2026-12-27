@@ -199,8 +199,11 @@ service cloud.firestore {
         && get(licensePath(storeId)).data.status in ['trial', 'active']
         && get(licensePath(storeId)).data.expiresAtMs > request.time.toMillis()
         && (
-          request.auth.uid == storeId
-          || get(licensePath(storeId)).data.ownerEmail == authEmailLower()
+          (
+            (request.auth.uid == storeId
+              || get(licensePath(storeId)).data.ownerEmail == authEmailLower())
+            && isOwnerTwoFactorSatisfied()
+          )
           || (
             exists(memberPath(storeId))
             && get(memberPath(storeId)).data.status == 'active'
