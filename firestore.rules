@@ -1038,7 +1038,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isValidStore(incoming(), storeId)
         && isValidId(storeId)
-        && isDocInTenant(storeId)
+        && existing().ownerId == storeId
         && incoming().ownerId == storeId
         && isTenantSyncAuthorized(storeId)
         && incoming().ownerId == existing().ownerId
@@ -1066,7 +1066,7 @@ service cloud.firestore {
           && (incoming().role != 'admin' || isStoreWriter(storeId))
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidStoreMember(incoming(), storeId)
+        allow update: if existing().ownerId == storeId && isValidStoreMember(incoming(), storeId)
           && isValidId(memberId)
           && isStoreOwnerOrAdmin(storeId)
           && isTenantSyncAuthorized(storeId)
@@ -1098,7 +1098,7 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidCategory(incoming(), storeId)
+        allow update: if existing().ownerId == storeId && isValidCategory(incoming(), storeId)
           && isValidId(categoryId)
           && canManageStock(storeId)
           && isTenantSyncAuthorized(storeId)
@@ -1120,7 +1120,7 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidWarehouse(incoming(), storeId)
+        allow update: if existing().ownerId == storeId && isValidWarehouse(incoming(), storeId)
           && isValidId(warehouseId)
           && isStoreOwnerOrAdmin(storeId)
           && isTenantSyncAuthorized(storeId)
@@ -1143,7 +1143,7 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidId(productId)
+        allow update: if isValidId(productId)
           // Reject cross-tenant products and cashier stock increases before expensive predicates.
           && existing().ownerId == storeId
           && (canManageStock(storeId) || (canSell(storeId) && incoming().stock <= existing().stock))
@@ -1187,7 +1187,7 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidId(lotId)
+        allow update: if isValidId(lotId)
           && existing().ownerId == storeId
           && (canManageStock(storeId) || (canSell(storeId) && incoming().qtyRemaining <= existing().qtyRemaining))
           && isTenantSyncAuthorized(storeId)
@@ -1213,7 +1213,7 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidId(customerId)
+        allow update: if existing().ownerId == storeId && isValidId(customerId)
           && canSell(storeId)
           && isTenantSyncAuthorized(storeId)
           && isValidVersionBump()
@@ -1239,7 +1239,7 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidSupplier(incoming(), storeId)
+        allow update: if existing().ownerId == storeId && isValidSupplier(incoming(), storeId)
           && isValidId(supplierId)
           && canManageStock(storeId)
           && isTenantSyncAuthorized(storeId)
@@ -1268,7 +1268,7 @@ service cloud.firestore {
           && incoming().refundedAmount == 0
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidId(saleId)
+        allow update: if existing().ownerId == storeId && isValidId(saleId)
           && isTenantSyncAuthorized(storeId)
           && !(existing().status in ['refunded', 'voided'])
           && incoming().ownerId == existing().ownerId
@@ -1312,7 +1312,7 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidPurchase(incoming(), storeId)
+        allow update: if isValidPurchase(incoming(), storeId)
           && isValidId(purchaseId)
           && canManageStock(storeId)
           && isTenantSyncAuthorized(storeId)
@@ -1383,7 +1383,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && exists(licensePath(storeId))
           && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']);
-        allow update: if isDocInTenant(storeId) && isValidId(conflictId)
+        allow update: if isValidId(conflictId)
           && resource.data.ownerId == storeId
           && isValidSyncConflict(incoming(), storeId)
           && existing().status == 'open'
@@ -1413,7 +1413,7 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidPricingRule(incoming(), storeId)
+        allow update: if isValidPricingRule(incoming(), storeId)
           && isValidId(ruleId)
           && isManagerUp(storeId)
           && isTenantSyncAuthorized(storeId)
@@ -1435,7 +1435,7 @@ service cloud.firestore {
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidExpense(incoming(), storeId)
+        allow update: if isValidExpense(incoming(), storeId)
           && isValidId(expenseId)
           && isManagerUp(storeId)
           && isTenantSyncAuthorized(storeId)
@@ -1458,7 +1458,7 @@ service cloud.firestore {
           && incoming().status == 'open'
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidShift(incoming(), storeId)
+        allow update: if isValidShift(incoming(), storeId)
           && isValidId(shiftId)
           && canSell(storeId)
           && isTenantSyncAuthorized(storeId)
@@ -1492,7 +1492,7 @@ service cloud.firestore {
           && incoming().status == 'posted'
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidId(paymentId)
+        allow update: if existing().ownerId == storeId && isValidId(paymentId)
           && isValidSupplierPayment(incoming(), storeId)
           && isManagerUp(storeId)
           && !isPlatformAdmin()
@@ -1558,7 +1558,7 @@ service cloud.firestore {
         // tenant, maker, reason and payload fields are protected by the strict affected-key
         // allowlists below; re-validating the large serialized payload here needlessly
         // exhausts Firestore's per-operation expression budget.
-        allow update: if isDocInTenant(storeId) && isValidId(requestId)
+        allow update: if existing().ownerId == storeId && isValidId(requestId)
           && existing().status == 'PENDING'
           && !isPlatformAdmin()
           && isTenantSyncAuthorized(storeId)
@@ -1690,7 +1690,7 @@ service cloud.firestore {
           && incoming().expiresAtMs <= request.time.toMillis() + 86400000
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isDocInTenant(storeId) && isValidId(sessionId)
+        allow update: if isValidId(sessionId)
           && isValidRemoteScanner(incoming(), storeId)
           && canSell(storeId)
           && !isPlatformAdmin()
