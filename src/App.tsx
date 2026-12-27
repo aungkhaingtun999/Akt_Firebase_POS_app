@@ -2179,6 +2179,11 @@ function NexoraWorkspace() {
               rules={pricingRules}
               categories={categories}
               products={products}
+              members={members}
+              approvalRequests={approvalRequests}
+              maker={currentMakerActor}
+              ownerEmail={accountRole === 'owner' ? user.email : null}
+              onOpenApprovals={() => navigate('approvals')}
             />
           )}
           {route === 'purchases' && effectivePermissions.purchases && (

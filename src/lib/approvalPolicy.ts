@@ -617,11 +617,56 @@ export interface PurchaseReceivePayloadSnapshot {
   };
 }
 
+export interface BulkRetailPriceItemChange {
+  productId: string;
+  sku: string;
+  name: string;
+  cost: number;
+  expectedRetailPrice: number;
+  newRetailPrice: number;
+  newMarginPct: number | null;
+  priceFloor: number;
+  isManualOverride: boolean;
+  belowCost: boolean;
+  belowMinMargin: boolean;
+}
+
+export interface BulkRetailPricePayloadSnapshot {
+  kind: 'BULK_RETAIL_PRICE';
+  scope: 'all' | 'category' | 'selected';
+  scopeLabel: string;
+  formula: string;
+  formulaLabel: string;
+  formulaValue: number;
+  rounding: string;
+  minMarginPct: number;
+  totalTargets: number;
+  changeCount: number;
+  manualOverrideCount: number;
+  belowGuardrailCount: number;
+  belowCostCount: number;
+  avgCurrentMarginPct: number | null;
+  avgNewMarginPct: number | null;
+  avgPriceDeltaPct: number | null;
+  items: BulkRetailPriceItemChange[];
+  original: {
+    changeCount: number;
+    avgMarginPct: number | null;
+  };
+  requested: {
+    changeCount: number;
+    manualOverrideCount: number;
+    belowGuardrailCount: number;
+    avgMarginPct: number | null;
+  };
+}
+
 export type ApprovalPayloadSnapshot =
   | VoidPayloadSnapshot
   | StockAdjustPayloadSnapshot
   | DiscountPayloadSnapshot
   | PriceOverridePayloadSnapshot
+  | BulkRetailPricePayloadSnapshot
   | SupplierPaymentPayloadSnapshot
   | BatchImportPayloadSnapshot
   | PurchaseReceivePayloadSnapshot;
@@ -917,6 +962,62 @@ export function buildApprovalDiffRows(
         label: 'Invoice / Due Date',
         before: payload.supplierInvoiceNo || 'No Inv #',
         after: payload.dueDate || 'COD / No due date',
+        highlight: 'neutral',
+      });
+    }
+    return rows;
+  }
+
+  if (payload.kind === 'BULK_RETAIL_PRICE') {
+    const rows: DiffRow[] = [
+      {
+        label: 'Scope & Formula',
+        before: `${payload.scopeLabel} (${payload.totalTargets} item${payload.totalTargets === 1 ? '' : 's'})`,
+        after: `${payload.formulaLabel} (${payload.formulaValue})`,
+        highlight: 'neutral',
+      },
+      {
+        label: 'Average Margin %',
+        before:
+          payload.avgCurrentMarginPct !== null
+            ? `${payload.avgCurrentMarginPct.toFixed(1)}%`
+            : '—',
+        after:
+          payload.avgNewMarginPct !== null
+            ? `${payload.avgNewMarginPct.toFixed(1)}%${payload.minMarginPct > 0 ? ` (floor ${payload.minMarginPct}%)` : ''}`
+            : '—',
+        highlight: payload.belowGuardrailCount > 0 ? 'danger' : 'warning',
+      },
+      {
+        label: 'Guardrail Alerts',
+        before: `${payload.changeCount} price change(s) · ${payload.manualOverrideCount} manual`,
+        after:
+          payload.belowGuardrailCount > 0
+            ? `${payload.belowGuardrailCount} BELOW FLOOR (${payload.belowCostCount} below cost)`
+            : 'All items meet floor',
+        highlight: payload.belowGuardrailCount > 0 ? 'danger' : 'neutral',
+      },
+    ];
+    const previewLimit = 12;
+    const shown = payload.items.slice(0, previewLimit);
+    for (const item of shown) {
+      const flags: string[] = [];
+      if (item.belowCost) flags.push('BELOW COST');
+      else if (item.belowMinMargin) flags.push('BELOW FLOOR');
+      if (item.isManualOverride) flags.push('MANUAL');
+      const marginTxt = item.newMarginPct !== null ? ` · M ${item.newMarginPct.toFixed(1)}%` : '';
+      rows.push({
+        label: `${item.name} (${item.sku})`,
+        before: formatMoney(item.expectedRetailPrice, currency),
+        after: `${formatMoney(item.newRetailPrice, currency)}${marginTxt}${flags.length ? ` · ${flags.join(' / ')}` : ''}`,
+        highlight: item.belowCost || item.belowMinMargin ? 'danger' : item.isManualOverride ? 'warning' : 'neutral',
+      });
+    }
+    if (payload.items.length > previewLimit) {
+      rows.push({
+        label: 'Additional Products',
+        before: `${payload.items.length - previewLimit} more item(s)`,
+        after: 'Included in this single approval',
         highlight: 'neutral',
       });
     }

@@ -27,6 +27,7 @@ import {
   parseApprovalPayload,
   resolveApprovalPolicy,
   type BatchImportPayloadSnapshot,
+  type BulkRetailPricePayloadSnapshot,
   type PurchaseReceivePayloadSnapshot,
   type StockAdjustPayloadSnapshot,
   type VoidPayloadSnapshot,
@@ -467,6 +468,15 @@ export async function approveAndExecuteRequest(params: {
           nowMs,
           freshReq.makerName,
         );
+      } else if (parsed.kind === 'BULK_RETAIL_PRICE' && parsed.items.length <= 200) {
+        await executeBulkRetailPriceInTx(
+          tx,
+          store.id,
+          parsed,
+          checker,
+          noteClean,
+          freshReq.makerName,
+        );
       }
       // Note: DISCOUNT & PRICE_OVERRIDE targeting a POS cart are marked APPROVED
       // so the cashier can immediately resume and complete the sale with approvalRequestId attached.
@@ -494,7 +504,8 @@ export async function approveAndExecuteRequest(params: {
         parsed.kind === 'STOCK_ADJUSTMENT' ||
         parsed.kind === 'SUPPLIER_PAYMENT' ||
         parsed.kind === 'BATCH_IMPORT' ||
-        parsed.kind === 'PURCHASE_RECEIVE'
+        parsed.kind === 'PURCHASE_RECEIVE' ||
+        parsed.kind === 'BULK_RETAIL_PRICE'
       ) {
         updatePayload.executedAtMs = nowMs;
       }
@@ -515,7 +526,7 @@ export async function approveAndExecuteRequest(params: {
       );
     });
 
-    // 5. Execute BATCH_IMPORT after atomic claim lock prevents double-approval
+    // 5. Execute BATCH_IMPORT / large BULK_RETAIL_PRICE (>200 items) after atomic claim lock
     if (parsed.kind === 'BATCH_IMPORT') {
       await executeBatchImportPayload(store.id, parsed, {
         products,
@@ -523,6 +534,14 @@ export async function approveAndExecuteRequest(params: {
         customers,
         suppliers,
       });
+    } else if (parsed.kind === 'BULK_RETAIL_PRICE' && parsed.items.length > 200) {
+      await executeBulkRetailPriceChunked(
+        store.id,
+        parsed,
+        checker,
+        noteClean,
+        request.makerName,
+      );
     }
   } catch (error) {
     // Re-throw business/stale errors clearly without wrapping them as permission failures
@@ -1070,6 +1089,253 @@ async function executePurchaseReceiveInTx(
   );
 
   return { poNumber, grnNumber, purchaseId: poRef.id };
+}
+
+async function executeBulkRetailPriceInTx(
+  tx: Parameters<Parameters<typeof runTransaction>[1]>[0],
+  storeId: string,
+  snap: BulkRetailPricePayloadSnapshot,
+  checker: ApprovalActor,
+  checkerNote: string,
+  makerName: string,
+): Promise<number> {
+  if (!Array.isArray(snap.items) || snap.items.length === 0) {
+    throw new Error('Stale state: No retail price changes in approval payload.');
+  }
+
+  // 1. Pre-read all product docs BEFORE issuing any writes (Firestore transaction rule)
+  const productRefs = snap.items.map((item) => ({
+    item,
+    ref: doc(subCol(storeId, 'products'), item.productId),
+  }));
+  const productSnaps = await Promise.all(productRefs.map((p) => tx.get(p.ref)));
+
+  // 2. Validate every product exists, belongs to storeId, and matches expectedRetailPrice
+  for (let i = 0; i < productRefs.length; i++) {
+    const { item } = productRefs[i];
+    const pSnap = productSnaps[i];
+    if (!pSnap.exists()) {
+      throw new Error(`Stale state: Product ${item.sku} no longer exists.`);
+    }
+    const liveProd = pSnap.data() as Product;
+    if (liveProd.ownerId !== storeId) {
+      throw new Error(`Tenant scope mismatch for product ${item.sku}.`);
+    }
+    const livePrice = Math.round(Number(liveProd.retailPrice) || 0);
+    if (livePrice !== item.expectedRetailPrice) {
+      throw new Error(
+        `Stale state: Retail price for ${item.name} changed (${item.expectedRetailPrice} → ${livePrice}) after submission. Cancel and resubmit.`,
+      );
+    }
+  }
+
+  // 3. Apply all price updates atomically with optimistic version bump
+  for (let i = 0; i < productRefs.length; i++) {
+    const { item, ref } = productRefs[i];
+    const liveProd = productSnaps[i].data() as Product;
+    const updateData: Record<string, unknown> = {
+      retailPrice: Math.max(0, Math.round(item.newRetailPrice)),
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof liveProd.version === 'number' && Number.isFinite(liveProd.version)) {
+      updateData.version = liveProd.version + 1;
+    }
+    tx.update(ref, updateData);
+  }
+
+  // 4. Write immutable audit log in the same transaction
+  const flagSummary =
+    snap.belowGuardrailCount > 0
+      ? ` · ${snap.belowGuardrailCount} below floor (${snap.belowCostCount} below cost)`
+      : '';
+  tx.set(
+    doc(subCol(storeId, 'auditLogs')),
+    makeAudit(
+      storeId,
+      'BULK_RETAIL_PRICE',
+      'product',
+      `Updated ${snap.items.length} retail price(s) (${snap.scopeLabel}, ${snap.formulaLabel}, ${snap.manualOverrideCount} manual${flagSummary}) · Maker: ${makerName}, Checker: ${checker.name}${checkerNote ? ` · ${checkerNote.slice(0, 50)}` : ''}`,
+      `BULK-${snap.items.length}`,
+      checker.email,
+    ),
+  );
+
+  return snap.items.length;
+}
+
+async function executeBulkRetailPriceChunked(
+  storeId: string,
+  snap: BulkRetailPricePayloadSnapshot,
+  checker: ApprovalActor,
+  checkerNote: string,
+  makerName: string,
+): Promise<number> {
+  const CHUNK_SIZE = 200;
+  let updated = 0;
+  for (let i = 0; i < snap.items.length; i += CHUNK_SIZE) {
+    const slice = snap.items.slice(i, i + CHUNK_SIZE);
+    await runTransaction(db, async (tx) => {
+      const refs = slice.map((item) => ({
+        item,
+        ref: doc(subCol(storeId, 'products'), item.productId),
+      }));
+      const snaps = await Promise.all(refs.map((r) => tx.get(r.ref)));
+      for (let j = 0; j < refs.length; j++) {
+        const { item, ref } = refs[j];
+        const pSnap = snaps[j];
+        if (!pSnap.exists()) continue;
+        const liveProd = pSnap.data() as Product;
+        if (liveProd.ownerId !== storeId) continue;
+        const updateData: Record<string, unknown> = {
+          retailPrice: Math.max(0, Math.round(item.newRetailPrice)),
+          updatedAt: serverTimestamp(),
+        };
+        if (typeof liveProd.version === 'number' && Number.isFinite(liveProd.version)) {
+          updateData.version = liveProd.version + 1;
+        }
+        tx.update(ref, updateData);
+        updated += 1;
+      }
+    });
+  }
+
+  await commitOfflineSafe(
+    setDoc(
+      doc(subCol(storeId, 'auditLogs')),
+      makeAudit(
+        storeId,
+        'BULK_RETAIL_PRICE',
+        'product',
+        `Updated ${updated}/${snap.items.length} retail price(s) (${snap.scopeLabel}, ${snap.formulaLabel}, ${snap.manualOverrideCount} manual) · Maker: ${makerName}, Checker: ${checker.name}${checkerNote ? ` · ${checkerNote.slice(0, 50)}` : ''}`,
+        `BULK-${updated}`,
+        checker.email,
+      ),
+    ),
+    'Audit: bulk retail price update',
+  );
+  return updated;
+}
+
+/**
+ * Executes an inline PIN-approved Bulk Retail Price update atomically (or chunked when >200 items)
+ * and logs an immutable APPROVED ApprovalRequest with approvalMode: 'pin'.
+ */
+export async function executeInlinePinBulkRetailPrice(params: {
+  store: StoreSettings;
+  snapshot: BulkRetailPricePayloadSnapshot;
+  reason: string;
+  maker: ApprovalActor;
+  checker: ApprovalActor;
+  checkerNote?: string;
+  payloadJson: string;
+}): Promise<{ updatedCount: number; requestId: string }> {
+  const { store, snapshot, reason, maker, checker, checkerNote, payloadJson } = params;
+  if (!canActAsCheckerRole(checker.role)) {
+    throw new Error('Only Manager, Admin, or Owner can approve bulk retail price updates.');
+  }
+  if (isSelfApproval(maker.userId, checker.userId)) {
+    throw new Error('Separation of Duties violation: Checker cannot equal Maker.');
+  }
+  if (!snapshot.items.length) {
+    throw new Error('No changed product prices to update.');
+  }
+  if (payloadJson.length > MAX_APPROVAL_PAYLOAD_LEN) {
+    throw new Error(
+      `Approval request payload is too large (max ${Math.round(MAX_APPROVAL_PAYLOAD_LEN / 1000)} KB). Narrow the scope to a category or selected products.`,
+    );
+  }
+
+  const reqRef = doc(subCol(store.id, 'approvalRequests'));
+  const nowMs = Date.now();
+  const idempotencyKey = generateApprovalIdempotencyKey('PRICE_OVERRIDE', 'bulk_retail');
+  const noteClean = checkerNote?.trim().slice(0, 400) || '';
+  const summary = `Bulk retail price update: ${snapshot.changeCount} product(s) (${snapshot.scopeLabel}, ${snapshot.formulaLabel}${snapshot.belowGuardrailCount > 0 ? `, ${snapshot.belowGuardrailCount} below floor` : ''})`.slice(0, 300);
+
+  const buildReqDoc = (): Record<string, unknown> => {
+    const reqDoc: Record<string, unknown> = {
+      ownerId: store.id,
+      tenantId: store.id,
+      branchId: 'wh_main',
+      actionType: 'PRICE_OVERRIDE',
+      entityType: 'product',
+      entityId: 'bulk_retail_pricing',
+      entityRef: `BULK-${snapshot.changeCount}`.slice(0, 80),
+      summary,
+      payloadJson,
+      reason: reason.trim().slice(0, 400),
+      status: 'APPROVED',
+      approvalMode: 'pin',
+      makerUserId: maker.userId,
+      makerName: maker.name.slice(0, 120),
+      makerRole: maker.role,
+      checkerUserId: checker.userId,
+      checkerName: checker.name.slice(0, 120),
+      checkerRole: checker.role,
+      idempotencyKey,
+      createdAtMs: nowMs,
+      decidedAtMs: nowMs,
+      executedAtMs: nowMs,
+      expiresAtMs: nowMs + 3600 * 1000,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (maker.email?.trim()) reqDoc.makerEmail = maker.email.trim().slice(0, 120);
+    if (checker.email?.trim()) reqDoc.checkerEmail = checker.email.trim().slice(0, 120);
+    if (noteClean) reqDoc.checkerNote = noteClean;
+    return reqDoc;
+  };
+
+  let updatedCount = 0;
+
+  if (snapshot.items.length <= 200) {
+    await runTransaction(db, async (tx) => {
+      updatedCount = await executeBulkRetailPriceInTx(
+        tx,
+        store.id,
+        snapshot,
+        checker,
+        noteClean || reason.trim(),
+        maker.name,
+      );
+      tx.set(reqRef, buildReqDoc());
+      tx.set(
+        doc(subCol(store.id, 'auditLogs')),
+        makeAudit(
+          store.id,
+          'APPROVAL_PIN_OVERRIDE',
+          'approval',
+          `[BULK_RETAIL_PRICE] Inline PIN approved by ${checker.name} (${checker.role}) for ${maker.name}: ${snapshot.changeCount} product(s)`,
+          `BULK-${snapshot.changeCount}`,
+          checker.email,
+        ),
+      );
+    });
+  } else {
+    // Large update (>200 items): atomically write approval claim + audit first, then chunked updates
+    const batch = writeBatch(db);
+    batch.set(reqRef, buildReqDoc());
+    batch.set(
+      doc(subCol(store.id, 'auditLogs')),
+      makeAudit(
+        store.id,
+        'APPROVAL_PIN_OVERRIDE',
+        'approval',
+        `[BULK_RETAIL_PRICE] Inline PIN approved by ${checker.name} (${checker.role}) for ${maker.name}: ${snapshot.changeCount} product(s)`,
+        `BULK-${snapshot.changeCount}`,
+        checker.email,
+      ),
+    );
+    await commitOfflineSafe(batch.commit(), 'PIN approval: bulk retail price');
+    updatedCount = await executeBulkRetailPriceChunked(
+      store.id,
+      snapshot,
+      checker,
+      noteClean || reason.trim(),
+      maker.name,
+    );
+  }
+
+  return { updatedCount, requestId: reqRef.id };
 }
 
 /**

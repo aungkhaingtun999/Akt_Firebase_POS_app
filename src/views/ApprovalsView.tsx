@@ -135,6 +135,17 @@ function getStaleReason(
     }
   }
 
+  if (payload.kind === 'BULK_RETAIL_PRICE') {
+    for (const item of payload.items) {
+      const prod = products.find((p) => p.id === item.productId);
+      if (!prod) return `Product ${item.sku} no longer exists.`;
+      const livePrice = Math.round(Number(prod.retailPrice) || 0);
+      if (livePrice !== item.expectedRetailPrice) {
+        return `Retail price changed for ${item.name} (${item.expectedRetailPrice} → ${livePrice}). Cancel and resubmit.`;
+      }
+    }
+  }
+
   return null;
 }
 
@@ -486,7 +497,11 @@ export function ApprovalsView({
             </div>
           ) : (
             (tab === 'pending' ? pendingList : historyList).map((req) => {
-              const badge = ACTION_BADGE[req.actionType];
+              const parsedPayload = parseApprovalPayload(req.payloadJson);
+              const badge =
+                parsedPayload?.kind === 'BULK_RETAIL_PRICE'
+                  ? { label: 'Bulk Retail Price', cls: 'bg-teal-50 text-teal-800 border-teal-200' }
+                  : ACTION_BADGE[req.actionType];
               const diffs = buildApprovalDiffRows(req, store.currency);
               const expiry = formatExpiryCountdown(req.expiresAtMs);
               const staleReason = getStaleReason(req, sales, products, suppliers);
@@ -703,6 +718,7 @@ export function ApprovalsView({
 
                       {req.status === 'APPROVED' &&
                         (req.actionType === 'DISCOUNT' || req.actionType === 'PRICE_OVERRIDE') &&
+                        parseApprovalPayload(req.payloadJson)?.kind !== 'BULK_RETAIL_PRICE' &&
                         !req.executedAtMs &&
                         onOpenPosWithCart && (
                           <div className="flex items-center justify-between gap-2 p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-[11px] text-emerald-800">

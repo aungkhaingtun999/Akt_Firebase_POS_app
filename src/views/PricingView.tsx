@@ -1,11 +1,14 @@
 import { useMemo, useState } from 'react';
 import { Calculator, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { BulkRetailPricingStudio } from '../components/BulkRetailPricingStudio';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { formatMoney, todayIsoDate } from '../lib/format';
 import { evaluateProductPrice } from '../lib/pricingEngine';
 import { useReadOnly } from '../lib/readOnly';
 import { removePricingRule, savePricingRule } from '../services/erpAdvancedService';
 import type {
+  ApprovalActor,
+  ApprovalRequest,
   Category,
   CustomerTier,
   PricingDiscountType,
@@ -14,6 +17,7 @@ import type {
   PricingRuleType,
   PricingTier,
   Product,
+  StoreMember,
   StoreSettings,
 } from '../types/erp';
 
@@ -22,9 +26,24 @@ interface PricingViewProps {
   rules: PricingRule[];
   products: Product[];
   categories: Category[];
+  members?: StoreMember[];
+  approvalRequests?: ApprovalRequest[];
+  maker?: ApprovalActor;
+  ownerEmail?: string | null;
+  onOpenApprovals?: () => void;
 }
 
-export function PricingView({ store, rules, products, categories }: PricingViewProps) {
+export function PricingView({
+  store,
+  rules,
+  products,
+  categories,
+  members = [],
+  approvalRequests = [],
+  maker,
+  ownerEmail = null,
+  onOpenApprovals,
+}: PricingViewProps) {
   const confirmAction = useCriticalAction();
   const readOnly = useReadOnly();
   const [showModal, setShowModal] = useState(false);
@@ -147,6 +166,18 @@ export function PricingView({ store, rules, products, categories }: PricingViewP
 
   return (
     <div className="space-y-6">
+      {/* Bulk / Global Retail Pricing Studio */}
+      <BulkRetailPricingStudio
+        store={store}
+        products={products}
+        categories={categories}
+        members={members}
+        approvalRequests={approvalRequests}
+        maker={maker}
+        ownerEmail={ownerEmail}
+        onOpenApprovals={onOpenApprovals}
+      />
+
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h2 className="text-sm font-semibold text-slate-900">Dynamic Pricing Engine</h2>
