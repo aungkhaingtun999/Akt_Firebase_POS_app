@@ -1135,3 +1135,40 @@ test("legacy Owner 2FA documents containing secrets are not client-readable befo
 
   await assertFails(getDoc(doc(ownerDb(), "ownerSecurity", OWNER_UID)));
 });
+
+
+test("Platform Admin privileges require a valid Owner MFA claim once 2FA is enabled", async () => {
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecurity", "platform-admin-test-uid"), {
+      ownerUid: "platform-admin-test-uid",
+      email: ADMIN_EMAIL,
+      totpEnabled: true,
+      recoveryCodesRemaining: 8,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  const unverifiedAdmin = adminDb();
+  await assertFails(setDoc(doc(unverifiedAdmin, "tenantEmails", "mfa_admin_example_com"), {
+    ownerEmail: "mfa-admin@example.com",
+    storeId: "mfa_admin_store",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+
+  const verifiedAdmin = env.authenticatedContext("platform-admin-test-uid", {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    owner2faVerified: true,
+    owner2faExpiresAtMs: Date.now() + 60_000
+  }).firestore();
+  await assertSucceeds(setDoc(doc(verifiedAdmin, "tenantEmails", "mfa_admin_example_com"), {
+    ownerEmail: "mfa-admin@example.com",
+    storeId: "mfa_admin_store",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
