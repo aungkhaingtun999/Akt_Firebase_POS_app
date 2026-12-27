@@ -186,3 +186,26 @@ Source reviewed: firestore.rules on staging/firebase-isolation-20261225 (blob SH
 - The existing Functions implementation is not deployed to Staging. No alternate Worker bridge is approved until it can safely establish the Firestore authorization state without a broadly privileged project credential.
 
 This inventory is preliminary and based on the exact Staging baseline files fetched above. It must be completed and tested before any runtime/rules change.
+
+
+## Clarification — tenant 2FA is optional and user-controlled (2026-12-27)
+
+The user has clarified the policy as follows:
+
+- App Owner / Platform Owner: mandatory 2FA. Protected Platform Owner administrative actions must fail closed unless the Owner has completed enrollment and has a valid trusted verification session.
+- Tenant Store Owners: 2FA is optional. A tenant may choose to enable it, or choose not to use it. No tenant is forced into enrollment by the Platform Owner policy.
+- Tenant staff: no mandatory 2FA requirement is introduced by this policy. Existing authentication and role-based authorization remain unchanged.
+- If a tenant does not opt in, their existing login and business workflows must continue without being blocked by the Platform Owner 2FA gate.
+- Optional tenant 2FA, if implemented, must be a separate, explicit opt-in policy and authorization path. It must not reuse the Platform Owner identity predicate or accidentally make tenant 2FA state a prerequisite for ordinary POS, Complete Sale, Refund, Inventory, FIFO/FEFO, license, or payment operations.
+- The exact semantics for a tenant who voluntarily enables 2FA (which sensitive actions require a fresh second factor, trusted session duration, recovery, and account recovery) must be designed and documented separately before implementation. Do not silently infer that tenant opt-in 2FA should block every workflow.
+- Tenant opt-in enrollment must be user-controlled, securely authenticated, and recoverable. If tenant 2FA is enabled for a particular protected action, that action must fail closed when verification is required but unavailable; however, this must not be applied to tenants who have not opted in.
+
+### Updated policy separation
+
+Use three explicit authorization concepts rather than a shared Owner 2FA helper:
+
+1. Platform Owner identity and mandatory 2FA gate — applies only to the single trusted Staging App Owner UID.
+2. Tenant Store Owner identity and ordinary tenant authorization — preserves current verified identity, store ownership, license, membership, and role checks without inheriting Platform Owner 2FA.
+3. Optional tenant 2FA state — separate opt-in capability, disabled by default, with its own enrollment/verification policy and clearly scoped protected actions. It cannot grant Platform Owner privileges and cannot be used to bypass tenant role/license checks.
+
+The Firestore Rules call-site inventory must now classify each existing shared-helper use into Platform Owner-only, tenant ordinary authorization, optional tenant-2FA candidate, or ambiguous. Unless a tenant action is explicitly selected for optional 2FA in a separately approved design, preserve the existing tenant authorization behavior and do not gate it on tenant 2FA.
