@@ -78,14 +78,14 @@ export function labelMmToCanvasPx(
   heightMm: number,
 ): { widthPx: number; heightPx: number; widthMm: number; heightMm: number } {
   const clamped = clampLabelSizeMm(widthMm, heightMm);
-  // Cap canvas dimensions slightly to avoid runaway memory on huge 200×200mm labels while preserving exact ratio
+  // Cap the longest canvas edge without imposing a second minimum that distorts portrait labels.
   const rawW = clamped.widthMm * LABEL_MM_TO_PX;
   const rawH = clamped.heightMm * LABEL_MM_TO_PX;
   const maxDim = 1800;
   const scale = Math.min(1, maxDim / Math.max(rawW, rawH));
   return {
-    widthPx: Math.max(240, Math.round(rawW * scale)),
-    heightPx: Math.max(180, Math.round(rawH * scale)),
+    widthPx: Math.max(1, Math.round(rawW * scale)),
+    heightPx: Math.max(1, Math.round(rawH * scale)),
     widthMm: clamped.widthMm,
     heightMm: clamped.heightMm,
   };
