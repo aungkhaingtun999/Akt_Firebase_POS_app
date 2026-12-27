@@ -127,6 +127,45 @@ test("tenant email locks are immutable and cannot be overwritten", async () => {
   }));
 });
 
+test("concurrent App Owner license approvals for one email create exactly one tenant and immutable email mapping", async () => {
+  const db = adminDb();
+  const mappingRef = doc(db, "tenantEmails", "owner_example_com");
+  const firstLicenseRef = doc(db, "tenantLicenses", "shop_race_one");
+  const secondLicenseRef = doc(db, "tenantLicenses", "shop_race_two");
+
+  async function commitApproval(storeId, licenseRef) {
+    const batch = writeBatch(db);
+    batch.set(licenseRef, license(storeId));
+    batch.set(mappingRef, {
+      ownerEmail: OWNER_EMAIL,
+      storeId,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+    await batch.commit();
+  }
+
+  const results = await Promise.allSettled([
+    commitApproval("shop_race_one", firstLicenseRef),
+    commitApproval("shop_race_two", secondLicenseRef)
+  ]);
+
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  assert.equal(results.filter((result) => result.status === "rejected").length, 1);
+
+  const [first, second, mapping] = await Promise.all([
+    getDoc(firstLicenseRef),
+    getDoc(secondLicenseRef),
+    getDoc(mappingRef)
+  ]);
+  assert.equal(Number(first.exists()) + Number(second.exists()), 1);
+  assert.equal(mapping.exists(), true);
+  assert.equal(
+    mapping.data().storeId,
+    first.exists() ? "shop_race_one" : "shop_race_two"
+  );
+});
+
 test("Platform Admin can create a valid tenant license without obsolete lock fields", async () => {
   const db = adminDb();
   await assertSucceeds(setDoc(doc(db, "tenantLicenses", "shop_one"), license("shop_one")));
@@ -667,6 +706,22 @@ function posOwnerDb() {
     email_verified: true
   }).firestore();
 }
+
+test("cashier cannot change retail price through the bulk pricing fast path", async () => {
+  await seedPosCheckoutScenario(2);
+  const cashier = posCashierDb();
+  const productRef = doc(cashier, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID);
+
+  await assertFails(updateDoc(productRef, {
+    retailPrice: 125,
+    version: 2,
+    updatedAt: serverTimestamp()
+  }));
+
+  const persisted = (await getDoc(doc(adminDb(), "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID))).data();
+  assert.equal(persisted.retailPrice, 100);
+  assert.equal(persisted.version, 1);
+});
 
 test("cashier cannot increase product or FIFO lot stock", async () => {
   await seedPosCheckoutScenario(2);

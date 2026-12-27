@@ -23,6 +23,7 @@ import {
   parseApprovalPayload,
   resolveApprovalPolicy,
   type BatchImportPayloadSnapshot,
+  type BulkRetailPricePayloadSnapshot,
   type PurchaseReceivePayloadSnapshot,
   type StockAdjustPayloadSnapshot,
   type VoidPayloadSnapshot,
@@ -257,6 +258,58 @@ export async function createApprovalRequest(
   }
 }
 
+export async function submitBulkRetailPriceApproval(params: {
+  store: StoreSettings;
+  branchId: string;
+  maker: ApprovalActor;
+  items: { product: Product; nextRetailPrice: number }[];
+  reason: string;
+}): Promise<ApprovalRequest> {
+  if (!Array.isArray(params.items) || params.items.length < 1 || params.items.length > 100) {
+    throw new Error('Select between 1 and 100 products for one approval request.');
+  }
+  const seen = new Set<string>();
+  const snapshot: BulkRetailPricePayloadSnapshot = {
+    kind: 'BULK_RETAIL_PRICE',
+    items: params.items.map(({ product, nextRetailPrice }) => {
+      if (!product || product.ownerId !== params.store.id) {
+        throw new Error('Bulk pricing can only include products owned by the active store.');
+      }
+      if (seen.has(product.id)) throw new Error('Bulk pricing contains a duplicate product.');
+      seen.add(product.id);
+      if (!Number.isFinite(product.retailPrice) || product.retailPrice < 0
+        || !Number.isFinite(nextRetailPrice) || nextRetailPrice < 0 || nextRetailPrice > 1000000000) {
+        throw new Error(`Invalid retail price for ${product.sku || product.id}.`);
+      }
+      return {
+        productId: product.id,
+        sku: String(product.sku || '').slice(0, 80),
+        name: String(product.name || '').slice(0, 120),
+        expectedRetailPrice: product.retailPrice,
+        nextRetailPrice,
+      };
+    }),
+  };
+  if (!snapshot.items.some((item) => item.expectedRetailPrice !== item.nextRetailPrice)) {
+    throw new Error('The pricing preview contains no price changes.');
+  }
+  const payloadJson = JSON.stringify(snapshot);
+  if (payloadJson.length > MAX_APPROVAL_PAYLOAD_LEN) {
+    throw new Error('This pricing batch is too large. Reduce the selection and submit smaller batches.');
+  }
+  return createApprovalRequest({
+    store: params.store,
+    branchId: params.branchId,
+    actionType: 'BULK_RETAIL_PRICE',
+    entityType: 'bulk_retail_price',
+    entityId: `bulk_price_${Date.now().toString(36)}`,
+    summary: `Update retail prices for ${snapshot.items.length} product(s)`,
+    payloadJson,
+    reason: params.reason,
+    maker: params.maker,
+  });
+}
+
 export async function recordInlinePinApproval(params: {
   store: StoreSettings;
   branchId: string;
@@ -401,6 +454,12 @@ export async function approveAndExecuteRequest(params: {
         throw new Error('Approval request no longer exists.');
       }
       const freshReq = freshReqSnap.data() as ApprovalRequest;
+      if (freshReq.payloadJson !== request.payloadJson || freshReq.actionType !== request.actionType || freshReq.entityType !== request.entityType) {
+        throw new Error('Approval request payload or action changed. Refresh and review the request again.');
+      }
+      if (parsed.kind === 'BULK_RETAIL_PRICE' && (freshReq.actionType !== 'BULK_RETAIL_PRICE' || freshReq.entityType !== 'bulk_retail_price')) {
+        throw new Error('Bulk retail pricing approval metadata does not match its payload.');
+      }
       if (freshReq.status !== 'PENDING') {
         throw new Error(`Request is already ${freshReq.status} (double-approval blocked).`);
       }
@@ -445,6 +504,8 @@ export async function approveAndExecuteRequest(params: {
           expectedBalance: parsed.expectedBalance,
           expectedCreditBalance: parsed.expectedCreditBalance,
         });
+      } else if (parsed.kind === 'BULK_RETAIL_PRICE') {
+        await executeBulkRetailPriceInTx(tx, store.id, parsed);
       } else if (parsed.kind === 'PURCHASE_RECEIVE') {
         await executePurchaseReceiveInTx(
           tx,
@@ -482,7 +543,8 @@ export async function approveAndExecuteRequest(params: {
         parsed.kind === 'STOCK_ADJUSTMENT' ||
         parsed.kind === 'SUPPLIER_PAYMENT' ||
         parsed.kind === 'BATCH_IMPORT' ||
-        parsed.kind === 'PURCHASE_RECEIVE'
+        parsed.kind === 'PURCHASE_RECEIVE' ||
+        parsed.kind === 'BULK_RETAIL_PRICE'
       ) {
         updatePayload.executedAtMs = nowMs;
       }
@@ -523,6 +585,9 @@ export async function approveAndExecuteRequest(params: {
       msg.includes('no longer exists') ||
       msg.includes('already ') ||
       msg.includes('summary-only') ||
+      msg.includes('Cross-tenant product') ||
+      msg.includes('Stale retail price') ||
+      msg.includes('Bulk retail pricing') ||
       msg.includes('No open cash register shift')
     ) {
       throw error;
@@ -572,6 +637,53 @@ async function executeBatchImportPayload(
     snap.rows as unknown as { name: string; contactName?: string; phone?: string; address?: string }[],
     ctx.suppliers,
   );
+}
+
+async function executeBulkRetailPriceInTx(
+  tx: Parameters<Parameters<typeof runTransaction>[1]>[0],
+  storeId: string,
+  snap: BulkRetailPricePayloadSnapshot,
+) {
+  // Read and validate every target before the first write. Any stale or cross-tenant
+  // product aborts the whole transaction; no chunked/partial execution is permitted.
+  if (!Array.isArray(snap.items) || snap.items.length < 1 || snap.items.length > 100) {
+    throw new Error('Bulk retail pricing batch must contain between 1 and 100 products.');
+  }
+  const seen = new Set<string>();
+  const targets = snap.items.map((item) => {
+    if (!item || typeof item.productId !== 'string' || seen.has(item.productId)) {
+      throw new Error('Bulk retail pricing contains an invalid or duplicate product ID.');
+    }
+    seen.add(item.productId);
+    if (!Number.isFinite(item.expectedRetailPrice) || item.expectedRetailPrice < 0 || item.expectedRetailPrice > 1000000000
+      || !Number.isFinite(item.nextRetailPrice) || item.nextRetailPrice < 0 || item.nextRetailPrice > 1000000000) {
+      throw new Error('Bulk retail pricing contains an invalid price value.');
+    }
+    return { item, ref: doc(subCol(storeId, 'products'), item.productId) };
+  });
+
+  const snapshots = await Promise.all(targets.map(({ ref }) => tx.get(ref)));
+  const updates: { ref: ReturnType<typeof doc>; nextPrice: number; nextVersion: number }[] = [];
+  for (let i = 0; i < targets.length; i += 1) {
+    const { item, ref } = targets[i];
+    const productSnap = snapshots[i];
+    if (!productSnap.exists()) throw new Error(`Product ${item.sku || item.productId} no longer exists.`);
+    const live = productSnap.data();
+    if (live.ownerId !== storeId) throw new Error('Cross-tenant product update rejected.');
+    if (typeof live.retailPrice !== 'number' || live.retailPrice !== item.expectedRetailPrice) {
+      throw new Error(`Stale retail price for ${item.sku || item.productId}. Cancel and resubmit the pricing batch.`);
+    }
+    const currentVersion = typeof live.version === 'number' && Number.isFinite(live.version) ? live.version : 0;
+    updates.push({ ref, nextPrice: item.nextRetailPrice, nextVersion: currentVersion + 1 });
+  }
+
+  for (const update of updates) {
+    tx.update(update.ref, {
+      retailPrice: update.nextPrice,
+      version: update.nextVersion,
+      updatedAt: serverTimestamp(),
+    });
+  }
 }
 
 async function executeVoidInTx(

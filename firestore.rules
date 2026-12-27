@@ -744,8 +744,9 @@ service cloud.firestore {
         && data.ownerId == storeId
         && data.tenantId == storeId
         && isValidId(data.branchId)
-        && data.actionType in ['VOID', 'DISCOUNT', 'STOCK_ADJUSTMENT', 'PRICE_OVERRIDE', 'SUPPLIER_PAYMENT', 'BATCH_IMPORT', 'PURCHASE_RECEIVE']
-        && data.entityType in ['sale', 'cart', 'inventory', 'product', 'supplier_payment', 'batch_import', 'purchase']
+        && data.actionType in ['VOID', 'DISCOUNT', 'STOCK_ADJUSTMENT', 'PRICE_OVERRIDE', 'SUPPLIER_PAYMENT', 'BATCH_IMPORT', 'PURCHASE_RECEIVE', 'BULK_RETAIL_PRICE']
+        && data.entityType in ['sale', 'cart', 'inventory', 'product', 'supplier_payment', 'batch_import', 'purchase', 'bulk_retail_price']
+         && (data.actionType != 'BULK_RETAIL_PRICE' || data.entityType == 'bulk_retail_price')
         && isValidId(data.entityId)
         && optStr(data, 'entityRef', 80)
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
@@ -1135,9 +1136,23 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Fast path for atomic POS stock deductions: keep the common checkout predicate
-            // ahead of full product validation to avoid Firestore's 1,000-expression cap.
+            // Fast path for atomic POS stock deductions. Evaluate this common Cashier
+            // checkout path first so pricing-only manager checks are not evaluated during POS.
             (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000)
+            // Only Owner/Admin/Manager may use the bulk pricing fast path; Cashier
+            // must not gain retail-price write access through the canSell stock path.
+            || (
+              isManagerUp(storeId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['retailPrice', 'version', 'updatedAt'])
+              && incoming().retailPrice is number
+              && incoming().retailPrice >= 0
+              && incoming().retailPrice <= 1000000000
+              && incoming().version is number
+              && (
+                ((!('version' in existing()) || existing().version == null) && incoming().version == 1)
+                || (('version' in existing()) && existing().version is number && incoming().version == existing().version + 1)
+              )
+            )
             || (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000 && incoming().lastCost is number && incoming().lastCost >= 0 && incoming().lastCost <= 1000000000)
             || (canManageStock(storeId) && isValidProduct(incoming(), storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt']))
           );
@@ -1519,24 +1534,17 @@ service cloud.firestore {
               && incoming().checkerRole in ['owner', 'admin', 'manager']
             )
           );
+        // Use a conditional expression so the large legacy validator is not evaluated
+        // for bulk pricing decisions. Bulk payloads were validated on create and remain
+        // byte-for-byte immutable; only the bounded decision fields may change.
+        // Requests are fully validated on create. On decision, immutable identity,
+        // tenant, maker, reason and payload fields are protected by the strict affected-key
+        // allowlists below; re-validating the large serialized payload here needlessly
+        // exhausts Firestore's per-operation expression budget.
         allow update: if isValidId(requestId)
-          && isValidApprovalRequest(incoming(), storeId)
+          && existing().status == 'PENDING'
           && !isPlatformAdmin()
           && isTenantSyncAuthorized(storeId)
-          && existing().status == 'PENDING'
-          && incoming().ownerId == existing().ownerId
-          && incoming().tenantId == existing().tenantId
-          && incoming().branchId == existing().branchId
-          && incoming().actionType == existing().actionType
-          && incoming().entityType == existing().entityType
-          && incoming().entityId == existing().entityId
-          && incoming().payloadJson == existing().payloadJson
-          && incoming().reason == existing().reason
-          && incoming().makerUserId == existing().makerUserId
-          && incoming().makerRole == existing().makerRole
-          && incoming().idempotencyKey == existing().idempotencyKey
-          && incoming().createdAtMs == existing().createdAtMs
-          && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
             (
@@ -1545,22 +1553,37 @@ service cloud.firestore {
               && ('checkerUserId' in incoming())
               && incoming().checkerUserId is string
               && incoming().checkerUserId.size() >= 1
+              && incoming().checkerUserId.size() <= 160
               && incoming().checkerUserId != existing().makerUserId
               && ('checkerRole' in incoming())
               && incoming().checkerRole in ['owner', 'admin', 'manager']
+              && ('checkerName' in incoming())
+              && incoming().checkerName is string
+              && incoming().checkerName.size() >= 1
+              && incoming().checkerName.size() <= 120
               && ('decidedAtMs' in incoming())
               && incoming().decidedAtMs is number
+              && incoming().approvalMode in ['queue', 'pin']
+              && optStr(incoming(), 'checkerEmail', 120)
+              && optStr(incoming(), 'checkerNote', 400)
+              && optNum(incoming(), 'executedAtMs')
+              && optStr(incoming(), 'executionError', 300)
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvalMode', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'decidedAtMs', 'executedAtMs', 'executionError', 'updatedAt'])
             )
             || (
               incoming().status == 'CANCELLED'
               && (existing().makerUserId == request.auth.uid || isManagerUp(storeId))
+              && ('decidedAtMs' in incoming())
+              && incoming().decidedAtMs is number
+              && optStr(incoming(), 'checkerNote', 400)
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkerNote', 'decidedAtMs', 'updatedAt'])
             )
             || (
               incoming().status == 'EXPIRED'
               && isStoreMember(storeId)
               && existing().expiresAtMs <= request.time.toMillis()
+              && ('decidedAtMs' in incoming())
+              && incoming().decidedAtMs is number
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decidedAtMs', 'updatedAt'])
             )
           );

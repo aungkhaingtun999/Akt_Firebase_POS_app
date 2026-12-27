@@ -577,6 +577,19 @@ export interface BatchImportPayloadSnapshot {
   };
 }
 
+export const MAX_BULK_RETAIL_PRICE_ITEMS = 100;
+
+export interface BulkRetailPricePayloadSnapshot {
+  kind: 'BULK_RETAIL_PRICE';
+  items: {
+    productId: string;
+    sku: string;
+    name: string;
+    expectedRetailPrice: number;
+    nextRetailPrice: number;
+  }[];
+}
+
 export interface PurchaseReceivePayloadSnapshot {
   kind: 'PURCHASE_RECEIVE';
   supplierId: string;
@@ -624,7 +637,8 @@ export type ApprovalPayloadSnapshot =
   | PriceOverridePayloadSnapshot
   | SupplierPaymentPayloadSnapshot
   | BatchImportPayloadSnapshot
-  | PurchaseReceivePayloadSnapshot;
+  | PurchaseReceivePayloadSnapshot
+  | BulkRetailPricePayloadSnapshot;
 
 export function buildVoidPayloadSnapshot(sale: Sale, restock: boolean): VoidPayloadSnapshot {
   return {
@@ -699,10 +713,31 @@ export function buildStockAdjustPayloadSnapshot(params: {
   };
 }
 
+export function isValidBulkRetailPricePayload(
+  payload: unknown,
+): payload is BulkRetailPricePayloadSnapshot {
+  if (!payload || typeof payload !== 'object') return false;
+  const candidate = payload as Partial<BulkRetailPricePayloadSnapshot>;
+  if (candidate.kind !== 'BULK_RETAIL_PRICE' || !Array.isArray(candidate.items)) return false;
+  if (candidate.items.length < 1 || candidate.items.length > MAX_BULK_RETAIL_PRICE_ITEMS) return false;
+  const seen = new Set<string>();
+  return candidate.items.every((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const row = item as BulkRetailPricePayloadSnapshot['items'][number];
+    if (typeof row.productId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(row.productId)) return false;
+    if (seen.has(row.productId)) return false;
+    seen.add(row.productId);
+    if (typeof row.sku !== 'string' || row.sku.length > 80 || typeof row.name !== 'string' || row.name.length > 120) return false;
+    return Number.isFinite(row.expectedRetailPrice) && row.expectedRetailPrice >= 0 && row.expectedRetailPrice <= 1000000000
+      && Number.isFinite(row.nextRetailPrice) && row.nextRetailPrice >= 0 && row.nextRetailPrice <= 1000000000;
+  });
+}
+
 export function parseApprovalPayload(payloadJson: string): ApprovalPayloadSnapshot | null {
   try {
     const parsed = JSON.parse(payloadJson) as ApprovalPayloadSnapshot;
     if (!parsed || typeof parsed !== 'object' || !('kind' in parsed)) return null;
+    if ((parsed as { kind?: unknown }).kind === 'BULK_RETAIL_PRICE' && !isValidBulkRetailPricePayload(parsed)) return null;
     return parsed;
   } catch {
     return null;
@@ -876,6 +911,16 @@ export function buildApprovalDiffRows(
       });
     }
     return rows;
+  }
+
+  if (payload.kind === 'BULK_RETAIL_PRICE') {
+    const changed = payload.items.filter((item) => item.expectedRetailPrice !== item.nextRetailPrice);
+    return changed.map((item) => ({
+      label: `${item.sku} · ${item.name}`.slice(0, 160),
+      before: formatMoney(item.expectedRetailPrice, currency),
+      after: formatMoney(item.nextRetailPrice, currency),
+      highlight: 'warning' as const,
+    }));
   }
 
   if (payload.kind === 'PURCHASE_RECEIVE') {

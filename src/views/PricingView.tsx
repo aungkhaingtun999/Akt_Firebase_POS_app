@@ -1,11 +1,22 @@
 import { useMemo, useState } from 'react';
 import { Calculator, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
+import {
+  BULK_FORMULA_OPTIONS,
+  BULK_ROUNDING_OPTIONS,
+  buildBulkPricingPreview,
+  getTargetProductsForBulkPricing,
+  type BulkPricingFormula,
+  type BulkPricingScope,
+  type BulkRoundingMode,
+} from '../lib/bulkPricing';
+import { submitBulkRetailPriceApproval } from '../services/approvalService';
 import { formatMoney, todayIsoDate } from '../lib/format';
 import { evaluateProductPrice } from '../lib/pricingEngine';
 import { useReadOnly } from '../lib/readOnly';
 import { removePricingRule, savePricingRule } from '../services/erpAdvancedService';
 import type {
+  ApprovalActor,
   Category,
   CustomerTier,
   PricingDiscountType,
@@ -22,14 +33,97 @@ interface PricingViewProps {
   rules: PricingRule[];
   products: Product[];
   categories: Category[];
+  branchId: string;
+  maker: ApprovalActor;
 }
 
-export function PricingView({ store, rules, products, categories }: PricingViewProps) {
+export function PricingView({ store, rules, products, categories, branchId, maker }: PricingViewProps) {
   const confirmAction = useCriticalAction();
   const readOnly = useReadOnly();
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState<PricingRule | null>(null);
   const [saving, setSaving] = useState(false);
+
+  // Maker-side bulk retail pricing approval draft. This never writes product prices directly.
+  const [bulkScope, setBulkScope] = useState<BulkPricingScope>('all');
+  const [bulkCategoryId, setBulkCategoryId] = useState('');
+  const [bulkSelectedIds, setBulkSelectedIds] = useState<string[]>([]);
+  const [bulkFormula, setBulkFormula] = useState<BulkPricingFormula>('increase_pct');
+  const [bulkFormulaValue, setBulkFormulaValue] = useState(10);
+  const [bulkRounding, setBulkRounding] = useState<BulkRoundingMode>('none');
+  const [bulkMinMargin, setBulkMinMargin] = useState(20);
+  const [bulkOverrides, setBulkOverrides] = useState<Record<string, number | undefined>>({});
+  const [bulkReason, setBulkReason] = useState('');
+  const [bulkSubmitting, setBulkSubmitting] = useState(false);
+  const [bulkError, setBulkError] = useState<string | null>(null);
+  const [bulkNotice, setBulkNotice] = useState<string | null>(null);
+
+  const bulkTargets = useMemo(
+    () => getTargetProductsForBulkPricing({
+      products,
+      scope: bulkScope,
+      categoryId: bulkCategoryId,
+      selectedProductIds: bulkSelectedIds,
+    }),
+    [products, bulkScope, bulkCategoryId, bulkSelectedIds],
+  );
+  const bulkPreview = useMemo(
+    () => buildBulkPricingPreview({
+      products: bulkTargets,
+      formula: bulkFormula,
+      formulaValue: bulkFormulaValue,
+      rounding: bulkRounding,
+      minMarginPct: bulkMinMargin,
+      manualOverrides: bulkOverrides,
+    }),
+    [bulkTargets, bulkFormula, bulkFormulaValue, bulkRounding, bulkMinMargin, bulkOverrides],
+  );
+  const bulkFormulaOption = BULK_FORMULA_OPTIONS.find((option) => option.value === bulkFormula) ?? BULK_FORMULA_OPTIONS[0];
+  const bulkCanSubmit =
+    !readOnly &&
+    Boolean(branchId) &&
+    bulkReason.trim().length >= 5 &&
+    bulkPreview.summary.changedCount > 0 &&
+    bulkPreview.summary.belowGuardrailCount === 0 &&
+    bulkPreview.rows.length <= 100 &&
+    Number.isFinite(bulkFormulaValue) &&
+    Number.isFinite(bulkMinMargin) &&
+    Object.values(bulkOverrides).every((value) => value === undefined || (Number.isFinite(value) && value >= 0 && value <= 1000000000)) &&
+    bulkPreview.rows.every((row) => Number.isFinite(row.newPrice) && row.newPrice >= 0 && row.newPrice <= 1000000000);
+
+  const toggleBulkProduct = (productId: string) => {
+    setBulkSelectedIds((current) =>
+      current.includes(productId)
+        ? current.filter((id) => id !== productId)
+        : [...current, productId],
+    );
+  };
+
+  const handleBulkSubmit = async () => {
+    if (!bulkCanSubmit || bulkSubmitting) return;
+    setBulkSubmitting(true);
+    setBulkError(null);
+    setBulkNotice(null);
+    try {
+      const changedItems = bulkPreview.rows
+        .filter((row) => row.changed)
+        .map((row) => ({ product: row.product, nextRetailPrice: row.newPrice }));
+      const request = await submitBulkRetailPriceApproval({
+        store,
+        branchId,
+        maker,
+        items: changedItems,
+        reason: bulkReason,
+      });
+      setBulkNotice(`Approval request ${request.id} submitted for ${changedItems.length} product(s). Prices remain unchanged until a Checker approves.`);
+      setBulkReason('');
+      setBulkOverrides({});
+    } catch (error) {
+      setBulkError(error instanceof Error ? error.message : 'Unable to submit bulk pricing approval.');
+    } finally {
+      setBulkSubmitting(false);
+    }
+  };
 
   const [form, setForm] = useState({
     name: '',
@@ -164,6 +258,136 @@ export function PricingView({ store, rules, products, categories }: PricingViewP
           </button>
         )}
       </div>
+
+
+      {/* Bulk Retail Pricing Maker — request only; Checker transaction applies prices atomically. */}
+      <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">Bulk Retail Pricing · Maker Request</h3>
+            <p className="text-xs text-slate-500 mt-1">Build and preview a price batch. Submitting creates an approval request; it does not change product prices.</p>
+          </div>
+          <span className="text-[11px] font-medium rounded-full px-2.5 py-1 bg-amber-50 text-amber-800 border border-amber-200">Checker approval required</span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <label className="space-y-1">
+            <span className="block text-slate-600">Product Scope</span>
+            <select value={bulkScope} onChange={(e) => setBulkScope(e.target.value as BulkPricingScope)} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+              <option value="all">All Products</option>
+              <option value="category">By Category</option>
+              <option value="selected">Select Products</option>
+            </select>
+          </label>
+          {bulkScope === 'category' && (
+            <label className="space-y-1">
+              <span className="block text-slate-600">Category</span>
+              <select value={bulkCategoryId} onChange={(e) => setBulkCategoryId(e.target.value)} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+                <option value="">Choose category…</option>
+                {categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+              </select>
+            </label>
+          )}
+          <label className="space-y-1">
+            <span className="block text-slate-600">Pricing Formula</span>
+            <select value={bulkFormula} onChange={(e) => setBulkFormula(e.target.value as BulkPricingFormula)} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+              {BULK_FORMULA_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </select>
+          </label>
+          <label className="space-y-1">
+            <span className="block text-slate-600">{bulkFormulaOption.inputLabel}</span>
+            <input type="number" min={0} max={bulkFormula === 'target_margin_pct' ? 95 : 1000000000} step="any" value={bulkFormulaValue} onChange={(e) => setBulkFormulaValue(Number(e.target.value))} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-slate-600">Price Rounding</span>
+            <select value={bulkRounding} onChange={(e) => setBulkRounding(e.target.value as BulkRoundingMode)} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+              {BULK_ROUNDING_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </select>
+          </label>
+          <label className="space-y-1">
+            <span className="block text-slate-600">Minimum Gross Margin / Price Floor (%)</span>
+            <input type="number" min={0} max={95} step="0.5" value={bulkMinMargin} onChange={(e) => setBulkMinMargin(Number(e.target.value))} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
+          </label>
+        </div>
+        <p className="text-[11px] text-slate-500">Formula: {bulkFormulaOption.hint}. The price floor is calculated from each product's current cost. Prices below cost or below the requested margin are blocked from submission.</p>
+
+        {bulkScope === 'selected' && (
+          <div className="border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-3 py-2 bg-slate-50 flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-700">Choose products ({bulkSelectedIds.length} selected)</span>
+              <button type="button" onClick={() => setBulkSelectedIds(bulkSelectedIds.length === products.length ? [] : products.map((product) => product.id))} className="text-xs text-teal-700 hover:underline">{bulkSelectedIds.length === products.length ? 'Clear all' : 'Select all'}</button>
+            </div>
+            <div className="max-h-44 overflow-y-auto divide-y divide-slate-100">
+              {products.map((product) => (
+                <label key={product.id} className="px-3 py-2 flex items-center gap-2 text-xs cursor-pointer hover:bg-slate-50">
+                  <input type="checkbox" checked={bulkSelectedIds.includes(product.id)} onChange={() => toggleBulkProduct(product.id)} />
+                  <span className="min-w-0 flex-1 truncate">{product.name} <span className="text-slate-400">({product.sku})</span></span>
+                  <span className="font-mono text-slate-500">{formatMoney(product.retailPrice, store.currency)}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="rounded-lg bg-slate-50 p-3"><div className="text-[11px] text-slate-500">Target Products</div><div className="text-lg font-semibold tabular-nums">{bulkPreview.summary.targetCount}</div></div>
+          <div className="rounded-lg bg-slate-50 p-3"><div className="text-[11px] text-slate-500">Price Changes</div><div className="text-lg font-semibold tabular-nums">{bulkPreview.summary.changedCount}</div></div>
+          <div className="rounded-lg bg-slate-50 p-3"><div className="text-[11px] text-slate-500">Manual Overrides</div><div className="text-lg font-semibold tabular-nums">{bulkPreview.summary.manualOverrideCount}</div></div>
+          <div className="rounded-lg bg-slate-50 p-3"><div className="text-[11px] text-slate-500">Below Guardrail</div><div className={`text-lg font-semibold tabular-nums ${bulkPreview.summary.belowGuardrailCount ? 'text-red-700' : 'text-emerald-700'}`}>{bulkPreview.summary.belowGuardrailCount}</div></div>
+        </div>
+
+        {bulkPreview.rows.length > 0 && (
+          <div className="border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-3 py-2 bg-slate-50 text-xs font-medium text-slate-700">Before / After Price Preview · Manual Override per Product</div>
+            <div className="overflow-x-auto max-h-[420px]">
+              <table className="w-full text-xs min-w-[760px]">
+                <thead className="sticky top-0 bg-white border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="text-left px-3 py-2">Product</th>
+                    <th className="text-right px-3 py-2">Current</th>
+                    <th className="text-right px-3 py-2">Cost / Floor</th>
+                    <th className="text-right px-3 py-2">Formula</th>
+                    <th className="text-right px-3 py-2">New Price / Override</th>
+                    <th className="text-right px-3 py-2">New Margin</th>
+                    <th className="text-left px-3 py-2">Guardrail</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {bulkPreview.rows.map((row) => (
+                    <tr key={row.product.id} className={row.belowGuardrail ? 'bg-red-50/60' : ''}>
+                      <td className="px-3 py-2"><div className="font-medium text-slate-800">{row.product.name}</div><div className="text-[10px] text-slate-400">{row.product.sku}</div></td>
+                      <td className="px-3 py-2 text-right font-mono">{formatMoney(row.currentPrice, store.currency)}</td>
+                      <td className="px-3 py-2 text-right font-mono"><div>{formatMoney(row.cost, store.currency)}</div><div className="text-[10px] text-slate-400">Floor {formatMoney(row.priceFloor, store.currency)}</div></td>
+                      <td className="px-3 py-2 text-right font-mono">{formatMoney(row.formulaPrice, store.currency)}</td>
+                      <td className="px-3 py-2 text-right">
+                        <input aria-label={`Manual retail price for ${row.product.name}`} type="number" min={0} max={1000000000} step="1" placeholder={String(row.formulaPrice)} value={bulkOverrides[row.product.id] ?? ''} onChange={(e) => setBulkOverrides((current) => ({ ...current, [row.product.id]: e.target.value === '' ? undefined : Number(e.target.value) }))} className="w-32 text-right px-2 py-1 font-mono border border-slate-200 rounded" />
+                        <div className="text-[10px] text-slate-500 mt-1">{formatMoney(row.newPrice, store.currency)}{row.isManualOverride ? ' · Manual' : ''}</div>
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono">{row.newMarginPct === null ? '—' : `${row.newMarginPct.toFixed(1)}%`}</td>
+                      <td className="px-3 py-2">{row.belowGuardrail ? <span className="text-red-700 font-medium">{row.belowCost ? 'Below cost' : 'Below margin floor'}</span> : <span className="text-emerald-700">Pass</span>}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {bulkPreview.rows.length > 100 && <p className="text-xs text-red-700">Batch limit exceeded: select no more than 100 products per approval request.</p>}
+        {bulkPreview.summary.belowGuardrailCount > 0 && <p className="text-xs text-red-700">Guardrail blocked: increase prices or adjust the formula / rounding / minimum margin. Below-cost and below-floor rows cannot be submitted.</p>}
+        <label className="block space-y-1 text-xs">
+          <span className="text-slate-600">Reason for Approval (required, at least 5 characters)</span>
+          <textarea value={bulkReason} onChange={(e) => setBulkReason(e.target.value)} maxLength={400} rows={2} placeholder="Explain why these retail prices need to change…" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg" />
+        </label>
+        {bulkError && <p role="alert" className="text-xs text-red-700">{bulkError}</p>}
+        {bulkNotice && <p role="status" className="text-xs text-emerald-700">{bulkNotice}</p>}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+          <p className="text-[11px] text-slate-500">Only changed products are submitted. A Checker must approve; the batch executes atomically.</p>
+          <button type="button" onClick={() => void handleBulkSubmit()} disabled={!bulkCanSubmit || bulkSubmitting} className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed">
+            {bulkSubmitting ? 'Submitting…' : 'Submit Maker Approval Request'}
+          </button>
+        </div>
+      </section>
 
       {/* Rules Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">

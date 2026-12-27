@@ -71,6 +71,7 @@ const ACTION_BADGE: Record<ApprovalActionType, { label: string; cls: string }> =
   SUPPLIER_PAYMENT: { label: 'Supplier Pay', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
   BATCH_IMPORT: { label: 'Batch Import', cls: 'bg-sky-50 text-sky-800 border-sky-200' },
   PURCHASE_RECEIVE: { label: 'Receive GRN', cls: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
+  BULK_RETAIL_PRICE: { label: 'Bulk Pricing', cls: 'bg-fuchsia-50 text-fuchsia-800 border-fuchsia-200' },
 };
 
 const STATUS_BADGE: Record<ApprovalStatus, string> = {
@@ -104,6 +105,14 @@ function getStaleReason(
     ) {
       return 'Receipt changed after submission. Cancel and resubmit.';
     }
+  }
+
+  if (payload.kind === 'BULK_RETAIL_PRICE') {
+    const stale = payload.items.find((item) => {
+      const product = products.find((candidate) => candidate.id === item.productId);
+      return !product || product.ownerId !== req.ownerId || product.retailPrice !== item.expectedRetailPrice;
+    });
+    if (stale) return `Product ${stale.sku} changed or is unavailable. Cancel and resubmit the batch.`;
   }
 
   if (payload.kind === 'STOCK_ADJUSTMENT') {

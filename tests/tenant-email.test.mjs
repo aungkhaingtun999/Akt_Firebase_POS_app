@@ -76,3 +76,4 @@ test('blocks changing a missing legacy owner email through normal license edit',
     /reviewed tenant email recovery process/,
   );
 });
+

@@ -11,10 +11,17 @@ import {
 } from 'lucide-react';
 import { ProductImage } from '../components/ProductImage';
 import {
+  MAX_LABEL_HEIGHT_MM,
+  MAX_LABEL_WIDTH_MM,
+  MIN_LABEL_HEIGHT_MM,
+  MIN_LABEL_WIDTH_MM,
+  clampLabelSizeMm,
   downloadDataUrl,
+  labelMmToCanvasPx,
   renderBarcodeLabelDataUrl,
   resolveProductBarcode,
 } from '../lib/barcode';
+import { formatMoney } from '../lib/format';
 import {
   deleteLocalBarcodeImage,
   listLocalBarcodeImages,
@@ -32,14 +39,26 @@ interface BarcodesViewProps {
   lang: LanguageCode;
 }
 
-type LabelFormat = '50x30' | '40x25' | 'a4';
+type LabelFormat = '50x30' | '40x25' | 'a4' | 'custom';
+
+const CUSTOM_SIZE_STORAGE_KEY = 'nexora_barcode_custom_size_v1';
 
 const FORMAT_SPECS: Record<
-  LabelFormat,
-  { label: string; widthPx: number; heightPx: number; gridClass: string; printClass: string }
+  Exclude<LabelFormat, 'custom'>,
+  {
+    label: string;
+    widthMm: number;
+    heightMm: number;
+    widthPx: number;
+    heightPx: number;
+    gridClass: string;
+    printClass: string;
+  }
 > = {
   '50x30': {
     label: 'Thermal 50×30 mm',
+    widthMm: 50,
+    heightMm: 30,
     widthPx: 600,
     heightPx: 360,
     gridClass: 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3',
@@ -47,6 +66,8 @@ const FORMAT_SPECS: Record<
   },
   '40x25': {
     label: 'Thermal 40×25 mm',
+    widthMm: 40,
+    heightMm: 25,
     widthPx: 480,
     heightPx: 300,
     gridClass: 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-4',
@@ -54,12 +75,25 @@ const FORMAT_SPECS: Record<
   },
   a4: {
     label: 'A4 Sheet (3×8 grid)',
+    widthMm: 50,
+    heightMm: 30,
     widthPx: 600,
     heightPx: 360,
     gridClass: 'grid-cols-2 sm:grid-cols-3',
     printClass: 'barcode-sheet-a4',
   },
 };
+
+function readSavedCustomSize(): { widthMm: number; heightMm: number } {
+  try {
+    const raw = localStorage.getItem(CUSTOM_SIZE_STORAGE_KEY);
+    if (!raw) return { widthMm: 60, heightMm: 40 };
+    const parsed = JSON.parse(raw) as { widthMm?: unknown; heightMm?: unknown };
+    return clampLabelSizeMm(Number(parsed.widthMm), Number(parsed.heightMm));
+  } catch {
+    return { widthMm: 60, heightMm: 40 };
+  }
+}
 
 export function BarcodesView({ store, products, categories, lang }: BarcodesViewProps) {
   const isMy = lang === 'my';
@@ -69,13 +103,37 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [inStockOnly, setInStockOnly] = useState(false);
   const [includeMyanmarName, setIncludeMyanmarName] = useState(true);
+  const [includePrice, setIncludePrice] = useState(true);
   const [labelFormat, setLabelFormat] = useState<LabelFormat>('50x30');
+  const [customWidthInput, setCustomWidthInput] = useState(() =>
+    String(readSavedCustomSize().widthMm),
+  );
+  const [customHeightInput, setCustomHeightInput] = useState(() =>
+    String(readSavedCustomSize().heightMm),
+  );
   const [copiesMode, setCopiesMode] = useState<'1' | '2' | '5' | 'stock'>('1');
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [savingLocal, setSavingLocal] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [fontsTick, setFontsTick] = useState(0);
   const seenIdsRef = useRef<Set<string>>(new Set());
+
+  const customDims = useMemo(
+    () => labelMmToCanvasPx(Number(customWidthInput), Number(customHeightInput)),
+    [customWidthInput, customHeightInput],
+  );
+
+  // Persist custom label size locally for next print session
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        CUSTOM_SIZE_STORAGE_KEY,
+        JSON.stringify({ widthMm: customDims.widthMm, heightMm: customDims.heightMm }),
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [customDims.widthMm, customDims.heightMm]);
 
   // Re-render canvas labels after web fonts (especially Noto Sans Myanmar) finish loading
   useEffect(() => {
@@ -185,13 +243,34 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
     [filteredProducts, selectedIds],
   );
 
-  // Generate crisp client-side PNG previews (Name + Category + Barcode + SKU, NO PRICE)
-  const spec = FORMAT_SPECS[labelFormat];
+  // Active label dimensions (preset or custom mm)
+  const spec = useMemo(() => {
+    if (labelFormat === 'custom') {
+      return {
+        label: `Custom ${customDims.widthMm}×${customDims.heightMm} mm`,
+        widthMm: customDims.widthMm,
+        heightMm: customDims.heightMm,
+        widthPx: customDims.widthPx,
+        heightPx: customDims.heightPx,
+        gridClass:
+          customDims.widthMm >= 90
+            ? 'grid-cols-1 sm:grid-cols-2'
+            : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3',
+        printClass: 'barcode-sheet-custom',
+      };
+    }
+    return FORMAT_SPECS[labelFormat];
+  }, [labelFormat, customDims]);
+
   const { generatedMap, errorMap } = useMemo(() => {
-    const out: Record<string, { code: string; dataUrl: string; categoryName: string }> = {};
+    const out: Record<
+      string,
+      { code: string; dataUrl: string; categoryName: string; priceLabel: string }
+    > = {};
     const errs: Record<string, string> = {};
     for (const p of filteredProducts) {
       const categoryName = resolveCategoryName(p);
+      const priceLabel = formatMoney(Math.max(0, Number(p.retailPrice) || 0), store.currency);
       let code = '';
       try {
         code = resolveProductBarcode(p);
@@ -201,11 +280,13 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
           productNameMm: p.nameMm,
           categoryName,
           sku: String(p.sku ?? '').trim(),
+          priceLabel,
+          includePrice,
           includeMyanmarName,
           width: spec.widthPx,
           height: spec.heightPx,
         });
-        out[p.id] = { code, dataUrl, categoryName };
+        out[p.id] = { code, dataUrl, categoryName, priceLabel };
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Barcode render failed';
         errs[p.id] = msg;
@@ -217,6 +298,8 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
   }, [
     filteredProducts,
     resolveCategoryName,
+    store.currency,
+    includePrice,
     includeMyanmarName,
     spec.widthPx,
     spec.heightPx,
@@ -279,17 +362,19 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
   const handleDownloadSingle = (p: Product) => {
     const gen = generatedMap[p.id];
     if (!gen) return;
-    downloadDataUrl(gen.dataUrl, `barcode_${p.sku || gen.code}.png`);
+    const sizeTag = labelFormat === 'custom' ? `_${spec.widthMm}x${spec.heightMm}mm` : '';
+    downloadDataUrl(gen.dataUrl, `barcode_${p.sku || gen.code}${sizeTag}.png`);
   };
 
   const handleDownloadAllSelected = () => {
+    const sizeTag = labelFormat === 'custom' ? `_${spec.widthMm}x${spec.heightMm}mm` : '';
     // Download up to 20 files directly to avoid browser popup throttling
     const batch = selectedProducts.slice(0, 20);
     batch.forEach((p, idx) => {
       const gen = generatedMap[p.id];
       if (!gen) return;
       setTimeout(() => {
-        downloadDataUrl(gen.dataUrl, `barcode_${p.sku || gen.code}.png`);
+        downloadDataUrl(gen.dataUrl, `barcode_${p.sku || gen.code}${sizeTag}.png`);
       }, idx * 180);
     });
     if (selectedProducts.length > 20) {
@@ -303,16 +388,52 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
 
   const savedCount = Object.keys(savedBarcodes).length;
 
+  // Dynamic @page + exact mm dimensions for custom thermal labels
+  const customPrintCss =
+    labelFormat === 'custom'
+      ? `@media print {
+  @page { size: ${spec.widthMm}mm ${spec.heightMm}mm; margin: 0; }
+  #nexora-print-barcodes.barcode-sheet-custom {
+    display: block !important;
+    width: ${spec.widthMm}mm !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  #nexora-print-barcodes.barcode-sheet-custom .barcode-print-item {
+    width: ${spec.widthMm}mm !important;
+    height: ${spec.heightMm}mm !important;
+    page-break-after: always;
+    break-after: page;
+    overflow: hidden;
+  }
+  #nexora-print-barcodes.barcode-sheet-custom .barcode-print-item:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+  #nexora-print-barcodes.barcode-sheet-custom .barcode-print-item img {
+    width: ${spec.widthMm}mm !important;
+    height: ${spec.heightMm}mm !important;
+    object-fit: contain;
+  }
+}`
+      : '';
+
   return (
     <div className="space-y-4">
+      {customPrintCss && <style>{customPrintCss}</style>}
+
       {/* Local-Only Policy Notice */}
       <div className="px-4 py-3 bg-teal-50 border border-teal-200 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-teal-900">
         <div className="flex items-center gap-2">
           <HardDrive className="w-4 h-4 text-teal-700 shrink-0" />
           <span>
             {isMy
-              ? 'Barcode နှင့် ကုန်ပစ္စည်းပုံများကို ဤစက်ထဲ (Local IndexedDB) တွင်သာ သိမ်းဆည်းပါသည် — Server ပေါ်မတင်ပါ။ Label ပေါ်တွင် ပစ္စည်းအမည်နှင့် အမျိုးအစားသာ ပါဝင်ပြီး ဈေးနှုန်းမပါပါ။'
-              : 'Local-only storage: barcode labels & product photos stay on this device (never uploaded to server). Labels show Name & Category only — no prices.'}
+              ? includePrice
+                ? 'Barcode နှင့် ကုန်ပစ္စည်းပုံများကို ဤစက်ထဲ (Local IndexedDB) တွင်သာ သိမ်းဆည်းပါသည် — Label ပေါ်တွင် ပစ္စည်းအမည်၊ အမျိုးအစားနှင့် လက်ရှိရောင်းဈေး (Ks) ပါဝင်ပါသည်။'
+                : 'Barcode နှင့် ကုန်ပစ္စည်းပုံများကို ဤစက်ထဲ (Local IndexedDB) တွင်သာ သိမ်းဆည်းပါသည် — Server ပေါ်မတင်ပါ။ Label ပေါ်တွင် ပစ္စည်းအမည်နှင့် အမျိုးအစားသာ ပါဝင်ပြီး ဈေးနှုန်းမပါပါ။'
+              : includePrice
+                ? 'Local-only storage: barcode labels & product photos stay on this device (never uploaded to server). Labels show Name, Category & current Retail Price.'
+                : 'Local-only storage: barcode labels & product photos stay on this device (never uploaded to server). Labels show Name & Category only — prices hidden.'}
           </span>
         </div>
         <span className="font-mono text-[11px] font-medium text-teal-800 whitespace-nowrap">
@@ -368,6 +489,15 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
               />
               <span>{isMy ? 'မြန်မာအမည်ထည့်' : 'Show Myanmar name'}</span>
             </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includePrice}
+                onChange={(e) => setIncludePrice(e.target.checked)}
+                className="accent-teal-700"
+              />
+              <span>{isMy ? 'ရောင်းဈေးထည့်' : 'Show price'}</span>
+            </label>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -381,6 +511,11 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
                   {v.label}
                 </option>
               ))}
+              <option value="custom">
+                {isMy
+                  ? `Custom Size (${customDims.widthMm}×${customDims.heightMm} mm)`
+                  : `Custom Size (${customDims.widthMm}×${customDims.heightMm} mm)`}
+              </option>
             </select>
             <select
               value={copiesMode}
@@ -394,6 +529,54 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
             </select>
           </div>
         </div>
+
+        {/* Custom Width × Height (mm) controls */}
+        {labelFormat === 'custom' && (
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="font-medium text-slate-700">
+                {isMy ? 'Label အရွယ်အစား (mm):' : 'Custom label size (mm):'}
+              </span>
+              <label className="inline-flex items-center gap-1.5 text-slate-600">
+                <span>W</span>
+                <input
+                  type="number"
+                  min={MIN_LABEL_WIDTH_MM}
+                  max={MAX_LABEL_WIDTH_MM}
+                  step="1"
+                  aria-label="Custom label width in millimeters"
+                  value={customWidthInput}
+                  onChange={(e) => setCustomWidthInput(e.target.value)}
+                  onBlur={() => setCustomWidthInput(String(customDims.widthMm))}
+                  className="w-20 px-2.5 py-1.5 font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700"
+                />
+                <span className="text-slate-400">mm</span>
+              </label>
+              <span className="text-slate-400 font-semibold">×</span>
+              <label className="inline-flex items-center gap-1.5 text-slate-600">
+                <span>H</span>
+                <input
+                  type="number"
+                  min={MIN_LABEL_HEIGHT_MM}
+                  max={MAX_LABEL_HEIGHT_MM}
+                  step="1"
+                  aria-label="Custom label height in millimeters"
+                  value={customHeightInput}
+                  onChange={(e) => setCustomHeightInput(e.target.value)}
+                  onBlur={() => setCustomHeightInput(String(customDims.heightMm))}
+                  className="w-20 px-2.5 py-1.5 font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700"
+                />
+                <span className="text-slate-400">mm</span>
+              </label>
+            </div>
+            <div className="text-[11px] font-mono text-slate-500">
+              {customDims.widthMm}×{customDims.heightMm} mm · {customDims.widthPx}×{customDims.heightPx} px
+              <span className="ml-2 text-slate-400">
+                ({MIN_LABEL_WIDTH_MM}–{MAX_LABEL_WIDTH_MM} × {MIN_LABEL_HEIGHT_MM}–{MAX_LABEL_HEIGHT_MM} mm)
+              </span>
+            </div>
+          </div>
+        )}
 
         <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -412,7 +595,7 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
               {isMy ? 'ရွေးချယ်မှုဖျက်မည်' : 'Clear Selection'}
             </button>
             <span className="text-slate-400 font-mono">
-              {selectedProducts.length} / {filteredProducts.length} selected · {printableLabels.length} labels
+              {selectedProducts.length} / {filteredProducts.length} selected · {printableLabels.length} labels · {spec.widthMm}×{spec.heightMm} mm
             </span>
           </div>
 
@@ -514,17 +697,20 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
                       </div>
                     </div>
                   </label>
-                  <span className="text-[10px] font-mono text-slate-500 shrink-0 mt-0.5">
-                    Qty {p.stock}
-                  </span>
+                  <div className="text-right shrink-0 mt-0.5">
+                    <div className="text-[11px] font-mono font-semibold text-slate-900 tabular-nums">
+                      {gen?.priceLabel ?? formatMoney(Math.max(0, Number(p.retailPrice) || 0), store.currency)}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500">Qty {p.stock}</div>
+                  </div>
                 </div>
 
-                <div className="p-3 flex-1 flex items-center justify-center bg-white">
+                <div className="p-3 flex-1 flex items-center justify-center bg-white min-h-[160px]">
                   {gen ? (
                     <img
                       src={gen.dataUrl}
                       alt={`Barcode for ${p.name} (${categoryLabel})`}
-                      className="w-full h-auto rounded border border-slate-100 block"
+                      className="max-w-full max-h-64 w-auto h-auto rounded border border-slate-100 block"
                     />
                   ) : (
                     <div className="text-center py-6 px-3 space-y-1.5">
@@ -573,7 +759,7 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
                       type="button"
                       disabled={!gen}
                       onClick={() => handleDownloadSingle(p)}
-                      title="Download PNG (no price)"
+                      title={includePrice ? 'Download PNG (with price)' : 'Download PNG (no price)'}
                       className="inline-flex items-center gap-1 px-2 py-1 text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 rounded cursor-pointer"
                     >
                       <Download className="w-3 h-3" />
@@ -587,7 +773,7 @@ export function BarcodesView({ store, products, categories, lang }: BarcodesView
         </div>
       )}
 
-      {/* Print-Only Barcode Sheet (strictly Name + Category + Barcode, NO PRICE) */}
+      {/* Print-Only Barcode Sheet */}
       <div id="nexora-print-barcodes" className={`hidden ${spec.printClass}`}>
         {printableLabels.map((lbl) => (
           <div key={lbl.key} className="barcode-print-item">
