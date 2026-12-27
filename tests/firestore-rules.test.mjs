@@ -1043,3 +1043,76 @@ test("tenant members cannot read a store root whose ownerId does not match its s
 
   await assertFails(getDoc(doc(ownerDb(), "stores", SHOP_ID)));
 });
+
+
+test("Owner 2FA private state is server-only and public security status is read-only", async () => {
+  const now = Timestamp.now();
+  const ref = doc(ownerDb(), "ownerSecurity", OWNER_UID);
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecurity", OWNER_UID), {
+      ownerUid: OWNER_UID,
+      email: OWNER_EMAIL,
+      totpEnabled: true,
+      recoveryCodesRemaining: 8,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(context.firestore(), "ownerSecurityPrivate", OWNER_UID), {
+      ownerUid: OWNER_UID,
+      totpSecret: "SERVER_ONLY_SECRET",
+      recoveryCodeHashes: []
+    });
+  });
+
+  await assertSucceeds(getDoc(ref));
+  await assertFails(updateDoc(ref, {
+    failedAttempts: 99,
+    lockUntilMs: 0,
+    updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(ref, {
+    totpEnabled: false,
+    updatedAt: serverTimestamp()
+  }));
+  await assertFails(getDoc(doc(ownerDb(), "ownerSecurityPrivate", OWNER_UID)));
+  await assertFails(setDoc(doc(ownerDb(), "ownerSecurityPrivate", OWNER_UID), {
+    ownerUid: OWNER_UID,
+    totpSecret: "attacker-controlled"
+  }));
+});
+
+test("Owner with enabled 2FA needs a valid unexpired server-issued verification claim", async () => {
+  await seedExistingShop();
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecurity", OWNER_UID), {
+      ownerUid: OWNER_UID,
+      email: OWNER_EMAIL,
+      totpEnabled: true,
+      recoveryCodesRemaining: 8,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  await assertFails(getDoc(doc(ownerDb(), "stores", SHOP_ID)));
+
+  const validMfaDb = env.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+    owner2faVerified: true,
+    owner2faExpiresAtMs: Date.now() + 60_000
+  }).firestore();
+  await assertSucceeds(getDoc(doc(validMfaDb, "stores", SHOP_ID)));
+
+  const expiredMfaDb = env.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+    owner2faVerified: true,
+    owner2faExpiresAtMs: Date.now() - 1
+  }).firestore();
+  await assertFails(getDoc(doc(expiredMfaDb, "stores", SHOP_ID)));
+});
