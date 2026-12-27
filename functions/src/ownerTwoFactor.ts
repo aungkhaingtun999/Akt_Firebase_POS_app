@@ -124,9 +124,16 @@ export const migrateOwnerTwoFactorState = onCall({ maxInstances: 10 }, async (re
       const secret = typeof privateData.totpSecret === "string" && privateData.totpSecret.length > 0
         ? privateData.totpSecret
         : publicData.totpSecret;
-      const recoveryEntries = Array.isArray(privateData.recoveryCodeHashes)
+      const privateRecoveryEntries = Array.isArray(privateData.recoveryCodeHashes)
         ? privateData.recoveryCodeHashes
-        : (Array.isArray(publicData.recoveryCodeHashes) ? publicData.recoveryCodeHashes : []);
+        : [];
+      const publicRecoveryEntries = Array.isArray(publicData.recoveryCodeHashes)
+        ? publicData.recoveryCodeHashes
+        : [];
+      // Preserve legacy recovery codes when the private record exists but has no entries.
+      const recoveryEntries = privateRecoveryEntries.length > 0
+        ? privateRecoveryEntries
+        : publicRecoveryEntries;
       const validSecret = typeof secret === "string"
         && secret.length >= 16
         && secret.length <= 128
