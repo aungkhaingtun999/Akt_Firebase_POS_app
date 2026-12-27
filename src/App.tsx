@@ -1606,28 +1606,24 @@ function NexoraWorkspace() {
   }
 
   // Platform Owner access remains locked until mandatory MFA is enrolled.
-  // Enrollment is intentionally unavailable until a trusted backend exists.
+  // Render the enrollment flow; its trusted callable backend creates and verifies
+  // the pending secret. If the backend is unavailable, the gate shows a safe error
+  // and access remains denied (no client-side security-state writes).
   if (isPlatformAdmin && !ownerSecurity?.totpEnabled) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
-        <div className="w-full max-w-xl rounded-2xl border border-amber-200 bg-white p-8 shadow-sm">
-          <h1 className="text-xl font-semibold text-slate-900">
-            {lang === 'my' ? 'Platform Owner 2FA လိုအပ်ပါသည်' : 'Platform Owner MFA required'}
-          </h1>
-          <p className="mt-3 text-slate-600">
-            {lang === 'my'
-              ? 'Platform Admin လုပ်ဆောင်ချက်များကို အသုံးပြုရန် မဖြစ်မနေ 2FA ဖွင့်ထားရပါမည်။ လုံခြုံသော MFA backend မရရှိသေးသဖြင့် enrollment ကို ယာယီပိတ်ထားပြီး access ကို lock လုပ်ထားပါသည်။'
-              : 'Platform Admin actions require mandatory 2FA. Enrollment is paused until a trusted MFA backend is available, so privileged access remains locked.'}
-          </p>
-          <button
-            type="button"
-            className="mt-6 rounded-lg border border-slate-300 px-5 py-3 font-medium text-slate-700 hover:bg-slate-50"
-            onClick={() => void logOut()}
-          >
-            {lang === 'my' ? 'Sign out' : 'Sign out'}
-          </button>
-        </div>
-      </div>
+      <OwnerTwoFactorGate
+        mode="enroll"
+        ownerUid={uid}
+        ownerEmail={userEmail}
+        securityConfig={ownerSecurity}
+        lang={lang}
+        onVerified={(updated, expiresAtMs) => {
+          if (updated) setOwnerSecurity(updated);
+          setOwnerTwoFactorExpiresAtMs(expiresAtMs ?? 0);
+          setTwoFactorVerified(Boolean(expiresAtMs && expiresAtMs > Date.now()));
+        }}
+        onSignOut={() => void logOut()}
+      />
     );
   }
 
