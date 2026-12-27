@@ -1520,49 +1520,80 @@ service cloud.firestore {
               && incoming().checkerRole in ['owner', 'admin', 'manager']
             )
           );
+        // Bulk retail pricing requests were fully validated on create. On the terminal
+        // decision, use a narrow transition check instead of re-running the expensive
+        // full payload/key validation against a large serialized batch. The affected-key
+        // allowlist preserves every immutable request field and keeps this path least-privilege.
         allow update: if isValidId(requestId)
-          && isValidApprovalRequest(incoming(), storeId)
           && !isPlatformAdmin()
           && isTenantSyncAuthorized(storeId)
           && existing().status == 'PENDING'
-          && incoming().ownerId == existing().ownerId
-          && incoming().tenantId == existing().tenantId
-          && incoming().branchId == existing().branchId
-          && incoming().actionType == existing().actionType
-          && incoming().entityType == existing().entityType
-          && incoming().entityId == existing().entityId
-          && incoming().payloadJson == existing().payloadJson
-          && incoming().reason == existing().reason
-          && incoming().makerUserId == existing().makerUserId
-          && incoming().makerRole == existing().makerRole
-          && incoming().idempotencyKey == existing().idempotencyKey
-          && incoming().createdAtMs == existing().createdAtMs
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
           && (
             (
-              incoming().status in ['APPROVED', 'REJECTED']
+              existing().actionType == 'BULK_RETAIL_PRICE'
+              && existing().entityType == 'bulk_retail_price'
+              && incoming().status in ['APPROVED', 'REJECTED']
               && isManagerUp(storeId)
               && ('checkerUserId' in incoming())
               && incoming().checkerUserId is string
               && incoming().checkerUserId.size() >= 1
+              && incoming().checkerUserId.size() <= 160
               && incoming().checkerUserId != existing().makerUserId
               && ('checkerRole' in incoming())
               && incoming().checkerRole in ['owner', 'admin', 'manager']
               && ('decidedAtMs' in incoming())
               && incoming().decidedAtMs is number
+              && incoming().approvalMode in ['queue', 'pin']
+              && optStr(incoming(), 'checkerEmail', 120)
+              && optStr(incoming(), 'checkerName', 120)
+              && optStr(incoming(), 'checkerNote', 400)
+              && optNum(incoming(), 'executedAtMs')
+              && optStr(incoming(), 'executionError', 300)
+              && incoming().updatedAt == request.time
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvalMode', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'decidedAtMs', 'executedAtMs', 'executionError', 'updatedAt'])
             )
             || (
-              incoming().status == 'CANCELLED'
-              && (existing().makerUserId == request.auth.uid || isManagerUp(storeId))
-              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkerNote', 'decidedAtMs', 'updatedAt'])
-            )
-            || (
-              incoming().status == 'EXPIRED'
-              && isStoreMember(storeId)
-              && existing().expiresAtMs <= request.time.toMillis()
-              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decidedAtMs', 'updatedAt'])
+              isValidApprovalRequest(incoming(), storeId)
+              && incoming().ownerId == existing().ownerId
+              && incoming().tenantId == existing().tenantId
+              && incoming().branchId == existing().branchId
+              && incoming().actionType == existing().actionType
+              && incoming().entityType == existing().entityType
+              && incoming().entityId == existing().entityId
+              && incoming().payloadJson == existing().payloadJson
+              && incoming().reason == existing().reason
+              && incoming().makerUserId == existing().makerUserId
+              && incoming().makerRole == existing().makerRole
+              && incoming().idempotencyKey == existing().idempotencyKey
+              && incoming().createdAtMs == existing().createdAtMs
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && (
+                (
+                  incoming().status in ['APPROVED', 'REJECTED']
+                  && isManagerUp(storeId)
+                  && ('checkerUserId' in incoming())
+                  && incoming().checkerUserId is string
+                  && incoming().checkerUserId.size() >= 1
+                  && incoming().checkerUserId != existing().makerUserId
+                  && ('checkerRole' in incoming())
+                  && incoming().checkerRole in ['owner', 'admin', 'manager']
+                  && ('decidedAtMs' in incoming())
+                  && incoming().decidedAtMs is number
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvalMode', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'decidedAtMs', 'executedAtMs', 'executionError', 'updatedAt'])
+                )
+                || (
+                  incoming().status == 'CANCELLED'
+                  && (existing().makerUserId == request.auth.uid || isManagerUp(storeId))
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkerNote', 'decidedAtMs', 'updatedAt'])
+                )
+                || (
+                  incoming().status == 'EXPIRED'
+                  && isStoreMember(storeId)
+                  && existing().expiresAtMs <= request.time.toMillis()
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decidedAtMs', 'updatedAt'])
+                )
+              )
             )
           );
         allow delete: if isValidId(requestId) && canPlatformAdminPurgeStore(storeId);
