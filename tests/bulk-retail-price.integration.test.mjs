@@ -73,7 +73,10 @@ function product(id, ownerId = STORE_ID, retailPrice = 100) {
 }
 async function seedProduct(item) {
   const now = Timestamp.now();
-  await adminDb.doc(`stores/${STORE_ID}/products/${item.id}`).set({ ...item, createdAt: now, updatedAt: now });
+  // Firestore product documents must not persist the client-side `id` property;
+  // the document ID is the canonical identity and is supplied by the document path.
+  const { id: _documentId, ...persistedProduct } = item;
+  await adminDb.doc(`stores/${STORE_ID}/products/${item.id}`).set({ ...persistedProduct, createdAt: now, updatedAt: now });
 }
 async function makeRequest(items, label) {
   await signInAsMaker();
