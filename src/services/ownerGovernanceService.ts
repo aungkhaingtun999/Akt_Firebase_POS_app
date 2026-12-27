@@ -36,11 +36,11 @@ export async function fetchOwnerSecurity(ownerUid: string): Promise<OwnerSecurit
   }
   const ref = securityDocRef(ownerUid);
   try {
-    // Move legacy secret material out of the readable document before fetching
-    // its public status. The callable returns no secret material to the client.
-    await migrateOwnerTwoFactorState();
-    // Only the public 2FA status is client-readable. Secrets and recovery hashes
-    // live in the server-only ownerSecurityPrivate collection.
+    // Do not invoke Cloud Functions during ordinary sign-in. The public status
+    // document can be read directly when it contains no legacy secret material.
+    // If legacy secrets remain in this document, Firestore Rules deny the read
+    // and the Platform Owner stays fail-closed until a trusted migration backend
+    // is available. No client-side secret migration or security bypass is used.
     const snap = await withTimeout(getDocFromServer(ref), 10000);
     if (!snap.exists()) return null;
     return { id: snap.id, ...(snap.data() as Omit<OwnerSecurityConfig, 'id'>) };

@@ -433,14 +433,24 @@ function NexoraWorkspace() {
     };
   }, [authReady, uid, userEmail]);
 
-  // Load Owner-only 2FA configuration from the server. A timeout, offline
-  // cache miss, or permission error must never imply that 2FA is disabled.
+  // Owner 2FA is a Platform Owner feature. Tenant accounts must not call
+  // the optional Cloud Functions backend merely to enter their workspace.
+  // Firestore Rules continue to enforce owner-specific checks independently.
   useEffect(() => {
     if (!authReady || !uid) {
       setOwnerSecurity(null);
       setOwnerSecurityError(null);
       setOwnerSecurityReady(false);
       setTwoFactorVerified(false);
+      setOwnerTwoFactorExpiresAtMs(0);
+      return;
+    }
+
+    if (!isPlatformAdmin) {
+      setOwnerSecurity(null);
+      setOwnerSecurityError(null);
+      setOwnerSecurityReady(true);
+      setTwoFactorVerified(true);
       setOwnerTwoFactorExpiresAtMs(0);
       return;
     }
@@ -482,10 +492,10 @@ function NexoraWorkspace() {
     return () => {
       active = false;
     };
-  }, [authReady, uid, ownerSecurityRetryTick]);
+  }, [authReady, uid, isPlatformAdmin, ownerSecurityRetryTick]);
 
   useEffect(() => {
-    if (!authReady || !uid || !ownerSecurity?.totpEnabled) return;
+    if (!authReady || !uid || !isPlatformAdmin || !ownerSecurity?.totpEnabled) return;
     return onIdTokenChanged(auth, async (user) => {
       if (!user || user.uid !== uid) {
         setTwoFactorVerified(false);
@@ -502,7 +512,7 @@ function NexoraWorkspace() {
         setTwoFactorVerified(false);
       }
     });
-  }, [authReady, uid, ownerSecurity?.totpEnabled]);
+  }, [authReady, uid, isPlatformAdmin, ownerSecurity?.totpEnabled]);
 
   useEffect(() => {
     if (!ownerSecurity?.totpEnabled || !twoFactorVerified || ownerTwoFactorExpiresAtMs <= 0) return;
@@ -2058,23 +2068,16 @@ function NexoraWorkspace() {
                   {lang === 'my' ? 'လုံခြုံရေး အကြံပြုချက်:' : 'Security Recommendation:'}
                 </span>{' '}
                 {lang === 'my'
-                  ? 'App Owner အကောင့်အတွက် 2FA (Authenticator App) ကို မဖွင့်ရသေးပါ။ ဝင်ရောက်မှုတိုင်းကို ကာကွယ်ရန် ယခုဖွင့်ပါ။'
-                  : 'Protect your Platform Owner account by enabling Two-Factor Authentication (TOTP).'}
+                  ? 'Billing မဖွင့်နိုင်သေးသဖြင့် Owner 2FA အသစ်ဖွင့်ခြင်းကို ယာယီရပ်ထားပါသည်။ လုံခြုံရေးစစ်ဆေးမှုကို မကျော်လွှားပါ။'
+                  : 'Owner 2FA enrollment is temporarily paused until a trusted backend is available. Security checks remain fail-closed.'}
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setEnroll2FAOpen(true)}
-                  className="px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
-                >
-                  {lang === 'my' ? '2FA ဖွင့်မည်' : 'Enable 2FA Now'}
-                </button>
                 <button
                   type="button"
                   onClick={() => setTwoFaBannerDismissed(true)}
                   className="px-2 py-1.5 text-xs text-amber-800 hover:underline cursor-pointer"
                 >
-                  {lang === 'my' ? 'နောက်မှ' : 'Dismiss'}
+                  {lang === 'my' ? 'ပိတ်မည်' : 'Dismiss'}
                 </button>
               </div>
             </div>
