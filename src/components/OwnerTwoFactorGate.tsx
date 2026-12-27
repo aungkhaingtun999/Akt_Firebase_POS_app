@@ -14,6 +14,7 @@ import {
 } from '../lib/totp';
 import {
   beginOwnerTotpEnrollment,
+  beginOwnerTotpRekey,
   completeOwnerTwoFactorSession,
   confirmOwnerTotpEnrollment,
   verifyOwnerTotp,
@@ -54,13 +55,14 @@ export function OwnerTwoFactorGate({
 
   // Enrollment mode state
   const [setupSecret, setSetupSecret] = useState('');
+  const [rekeyCodeInput, setRekeyCodeInput] = useState('');
   const [plainCodes, setPlainCodes] = useState<string[]>([]);
   const [savedConfirmed, setSavedConfirmed] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
   const [copiedCodes, setCopiedCodes] = useState(false);
 
   useEffect(() => {
-    if (mode !== 'enroll') return;
+    if (mode !== 'enroll' || securityConfig?.totpEnabled) return;
     let active = true;
     setBusy(true);
     setError('');
@@ -80,7 +82,7 @@ export function OwnerTwoFactorGate({
     return () => {
       active = false;
     };
-  }, [mode]);
+  }, [mode, securityConfig?.totpEnabled]);
 
   useEffect(() => {
     if (lockUntilMs <= Date.now()) return;
@@ -128,6 +130,36 @@ export function OwnerTwoFactorGate({
           ? `Verification failed: ${err.message}`
           : 'Could not verify code right now. Please try again or use a recovery code.',
       );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBeginRekey = async () => {
+    if (!rekeyCodeInput.trim()) {
+      setError(isMy ? 'လက်ရှိ Authenticator Code ထည့်ပါ။' : 'Enter your current authenticator code first.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const result = await beginOwnerTotpRekey(rekeyCodeInput.trim());
+      setFailedAttempts(result.failedAttempts);
+      setLockUntilMs(result.lockUntilMs);
+      if (!result.started || !result.totpSecret || !result.recoveryCodes || result.recoveryCodes.length !== 8) {
+        setError(
+          result.lockUntilMs > Date.now()
+            ? 'Too many attempts. Wait for the temporary lock to expire.'
+            : 'Current authenticator code was invalid or already used. Existing 2FA remains active.',
+        );
+        return;
+      }
+      setSetupSecret(result.totpSecret);
+      setPlainCodes(result.recoveryCodes);
+      setSavedConfirmed(false);
+      setCodeInput('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not authorize authenticator re-key.');
     } finally {
       setBusy(false);
     }
@@ -223,6 +255,31 @@ export function OwnerTwoFactorGate({
           </div>
 
           <form onSubmit={(e) => void handleActivateEnroll(e)} className="p-6 space-y-5">
+            {securityConfig?.totpEnabled && !setupSecret && (
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+                <div className="font-semibold text-slate-900">
+                  {isMy ? 'Authenticator အသစ်ပြောင်းရန် လက်ရှိ Code ဖြင့် အတည်ပြုပါ' : 'Verify your current authenticator before re-keying'}
+                </div>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  value={rekeyCodeInput}
+                  onChange={(event) => setRekeyCodeInput(event.target.value.replace(/\\D/g, '').slice(0, 6))}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono tracking-widest"
+                  placeholder="000000"
+                />
+                <button
+                  type="button"
+                  disabled={busy || rekeyCodeInput.length !== 6}
+                  onClick={() => void handleBeginRekey()}
+                  className="rounded-lg bg-slate-900 px-4 py-2 font-medium text-white disabled:opacity-50"
+                >
+                  {busy ? 'Verifying...' : 'Verify and create new setup'}
+                </button>
+              </div>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-[164px_1fr] gap-5 items-start">
               <div className="p-3 bg-white border border-slate-200 rounded-lg flex flex-col items-center">
                 {uri ? (
