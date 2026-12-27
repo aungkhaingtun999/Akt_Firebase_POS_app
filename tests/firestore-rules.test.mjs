@@ -44,8 +44,15 @@ function license(storeId) {
   };
 }
 
+const ADMIN_TEST_UID = "platform-admin-test-uid";
+const ADMIN_AUTH_TIME = Math.floor(Date.now() / 1000);
+
 function adminDb() {
-  return env.authenticatedContext("platform-admin-test-uid", { email: ADMIN_EMAIL, email_verified: true }).firestore();
+  return env.authenticatedContext(ADMIN_TEST_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    auth_time: ADMIN_AUTH_TIME
+  }).firestore();
 }
 
 before(async () => {
@@ -57,6 +64,20 @@ before(async () => {
 
 beforeEach(async () => {
   await env.clearFirestore();
+  // Existing Platform Admin tests represent an enrolled Owner with a
+  // server-created MFA session. Negative tests use separate UIDs so they
+  // continue to prove missing/disabled MFA is denied.
+  await env.withSecurityRulesDisabled(async (context) => {
+    const now = Timestamp.now();
+    await setDoc(doc(context.firestore(), "ownerSecurity", ADMIN_TEST_UID), {
+      ownerUid: ADMIN_TEST_UID,
+      email: ADMIN_EMAIL,
+      totpEnabled: true,
+      verifiedSessions: { [String(ADMIN_AUTH_TIME)]: Date.now() + 86400000 },
+      createdAt: now,
+      updatedAt: now
+    });
+  });
 });
 
 after(async () => {
