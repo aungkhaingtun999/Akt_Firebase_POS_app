@@ -42,6 +42,21 @@ function requireVerifiedOwner(request: CallableRequest<unknown>): string {
   }
   return authenticated.uid;
 }
+async function requirePlatformOwner(request: CallableRequest<unknown>): Promise<string> {
+  const uid = requireVerifiedOwner(request);
+  const authorization = await db.collection("platformAdminAuthorizations").doc(uid).get();
+  const data = authorization.data();
+  if (
+    !authorization.exists
+    || data?.ownerUid !== uid
+    || data?.role !== "platform_owner"
+    || data?.active !== true
+  ) {
+    throw new HttpsError("permission-denied", "An active trusted Platform Owner authorization is required.");
+  }
+  return uid;
+}
+
 function requireAuthTime(request: CallableRequest<unknown>): number {
   const authTime = Number(request.auth?.token.auth_time ?? 0);
   if (!Number.isSafeInteger(authTime) || authTime <= 0) {
@@ -67,7 +82,7 @@ function buildVerifiedSessions(
 }
 
 export const getOwnerTwoFactorSessionStatus = onCall({ maxInstances: 20 }, async (request) => {
-  const uid = requireVerifiedOwner(request);
+  const uid = await requirePlatformOwner(request);
   const authTime = requireAuthTime(request);
   const snapshot = await db.collection(PUBLIC_COLLECTION).doc(uid).get();
   const publicData = snapshot.data() as PublicSecurity | undefined;
@@ -86,7 +101,7 @@ function validateCode(code: unknown): string {
 }
 
 export const migrateOwnerTwoFactorState = onCall({ maxInstances: 10 }, async (request) => {
-  const uid = requireVerifiedOwner(request);
+  const uid = await requirePlatformOwner(request);
   const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
   const privateRef = db.collection(PRIVATE_COLLECTION).doc(uid);
 
@@ -164,7 +179,7 @@ export const migrateOwnerTwoFactorState = onCall({ maxInstances: 10 }, async (re
 });
 
 export const beginOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (request) => {
-  const uid = requireVerifiedOwner(request);
+  const uid = await requirePlatformOwner(request);
   const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
   const privateRef = db.collection(PRIVATE_COLLECTION).doc(uid);
   const existing = await publicRef.get();
@@ -195,7 +210,7 @@ export const beginOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (requ
 });
 
 export const beginOwnerTotpRekey = onCall({ maxInstances: 10 }, async (request) => {
-  const uid = requireVerifiedOwner(request);
+  const uid = await requirePlatformOwner(request);
   const code = validateCode(request.data?.currentCode);
   const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
   const privateRef = db.collection(PRIVATE_COLLECTION).doc(uid);
@@ -247,7 +262,7 @@ export const beginOwnerTotpRekey = onCall({ maxInstances: 10 }, async (request) 
 });
 
 export const confirmOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (request) => {
-  const uid = requireVerifiedOwner(request);
+  const uid = await requirePlatformOwner(request);
   const authTime = requireAuthTime(request);
   const code = validateCode(request.data?.code);
   const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
@@ -311,7 +326,7 @@ export const confirmOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (re
 });
 
 export const verifyOwnerTotp = onCall({ maxInstances: 20 }, async (request) => {
-  const uid = requireVerifiedOwner(request);
+  const uid = await requirePlatformOwner(request);
   const authTime = requireAuthTime(request);
   const code = validateCode(request.data?.code);
   const method = request.data?.method === "recovery" ? "recovery" : "totp";
@@ -389,7 +404,7 @@ export const verifyOwnerTotp = onCall({ maxInstances: 20 }, async (request) => {
 });
 
 export const disableOwnerTotp = onCall({ maxInstances: 10 }, async (request) => {
-  const uid = requireVerifiedOwner(request);
+  const uid = await requirePlatformOwner(request);
   const code = validateCode(request.data?.code);
   const method = request.data?.method === "recovery" ? "recovery" : "totp";
   const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
@@ -432,7 +447,7 @@ export const disableOwnerTotp = onCall({ maxInstances: 10 }, async (request) => 
 });
 
 export const regenerateOwnerRecoveryCodes = onCall({ maxInstances: 10 }, async (request) => {
-  const uid = requireVerifiedOwner(request);
+  const uid = await requirePlatformOwner(request);
   const code = validateCode(request.data?.code);
   const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
   const privateRef = db.collection(PRIVATE_COLLECTION).doc(uid);
