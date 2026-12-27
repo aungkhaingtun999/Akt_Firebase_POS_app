@@ -130,7 +130,6 @@ export const migrateOwnerTwoFactorState = onCall({ maxInstances: 10 }, async (re
 
 export const beginOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (request) => {
   const uid = requireVerifiedOwner(request);
-  const email = typeof request.auth?.token.email === "string" ? request.auth.token.email.toLowerCase().slice(0, 120) : "";
   const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
   const privateRef = db.collection(PRIVATE_COLLECTION).doc(uid);
   const existing = await publicRef.get();
