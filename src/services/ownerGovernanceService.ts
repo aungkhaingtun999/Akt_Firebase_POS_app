@@ -93,8 +93,8 @@ export async function verifyOwnerTotp(code: string, method: 'totp' | 'recovery')
 
 export async function completeOwnerTwoFactorSession(customToken: string): Promise<void> {
   if (!customToken) throw new Error('The server did not issue a verified Owner session.');
-  const credential = await signInWithCustomToken(auth, customToken);
-  await credential.user.getIdToken(true);
+  // Preserve the short-lived custom-token claims issued only after server verification.
+  await signInWithCustomToken(auth, customToken);
 }
 
 export async function disableOwnerTotp(code: string, method: 'totp' | 'recovery' = 'totp'): Promise<boolean> {
