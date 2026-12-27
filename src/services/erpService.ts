@@ -1659,6 +1659,32 @@ async function diagnoseCheckoutPermission(params: {
     if (typeof salePayload.subtotal !== 'number' || salePayload.subtotal < 0 || salePayload.subtotal > 10000000000) {
       notes.push(`sale.subtotal-bad=${String(salePayload.subtotal)}`);
     }
+    if (typeof salePayload.total !== 'number' || salePayload.total < 0 || salePayload.total > 10000000000) {
+      notes.push(`sale.total-bad=${String(salePayload.total)}`);
+    }
+    if (typeof salePayload.totalCogs !== 'number' || salePayload.totalCogs < 0 || salePayload.totalCogs > 10000000000) {
+      notes.push(`sale.totalCogs-bad=${String(salePayload.totalCogs)}`);
+    }
+    if (typeof salePayload.grossProfit !== 'number' || !Number.isFinite(salePayload.grossProfit)) {
+      notes.push(`sale.grossProfit-bad=${String(salePayload.grossProfit)}`);
+    }
+    if (typeof salePayload.taxAmount !== 'number' || salePayload.taxAmount < 0 || salePayload.taxAmount > 10000000000) {
+      notes.push(`sale.taxAmount-bad=${String(salePayload.taxAmount)}`);
+    }
+    if (!['cash', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'mmqr', 'bank', 'credit', 'split'].includes(String(salePayload.paymentMethod))) {
+      notes.push(`sale.pm-bad=${String(salePayload.paymentMethod)}`);
+    }
+    for (const nf of ['cashReceived', 'changeGiven', 'voidedAtMs', 'version'] as const) {
+      if (nf in salePayload && salePayload[nf] !== null && (typeof salePayload[nf] !== 'number' || !Number.isFinite(salePayload[nf] as number))) {
+        notes.push(`sale.${nf}-bad=${typeof salePayload[nf]}:${String(salePayload[nf])}`);
+      }
+    }
+    if ('splitPayments' in salePayload) {
+      const sp = salePayload.splitPayments;
+      if (!Array.isArray(sp) || sp.length < 2 || sp.length > 6 || typeof sp[0] !== 'object' || sp[0] === null || Array.isArray(sp[0])) {
+        notes.push('sale.splitPayments-bad');
+      }
+    }
     if (typeof salePayload.discountAmount !== 'number' || salePayload.discountAmount < 0 || salePayload.discountAmount > Number(salePayload.subtotal)) {
       notes.push(`sale.discount-bad=${String(salePayload.discountAmount)}/${String(salePayload.subtotal)}`);
     }
@@ -1677,7 +1703,14 @@ async function diagnoseCheckoutPermission(params: {
     if (typeof salePayload.idempotencyKey === 'string' && salePayload.idempotencyKey.length > 120) {
       notes.push(`sale.idem-len=${salePayload.idempotencyKey.length}`);
     }
-    if (!Array.isArray(salePayload.items) || salePayload.items.length === 0 || salePayload.items.length > 50) {
+    if (
+      !Array.isArray(salePayload.items) ||
+      salePayload.items.length === 0 ||
+      salePayload.items.length > 50 ||
+      typeof salePayload.items[0] !== 'object' ||
+      salePayload.items[0] === null ||
+      Array.isArray(salePayload.items[0])
+    ) {
       notes.push(`sale.items-bad=${Array.isArray(salePayload.items) ? salePayload.items.length : typeof salePayload.items}`);
     }
     if ('taxRate' in salePayload && (typeof salePayload.taxRate !== 'number' || salePayload.taxRate < 0 || salePayload.taxRate > 50)) {
@@ -1708,6 +1741,7 @@ async function diagnoseCheckoutPermission(params: {
 
   for (let i = 0; i < movementPayloads.length; i += 1) {
     const mp = movementPayloads[i];
+    const idRe = /^[a-zA-Z0-9_-]{1,128}$/;
     checkKeys(
       `mov${i}`,
       mp,
@@ -1715,15 +1749,24 @@ async function diagnoseCheckoutPermission(params: {
       ['ownerId', 'productId', 'productName', 'warehouseId', 'type', 'qtyChange', 'unitCost', 'refNo', 'note', 'actorEmail', 'actorName', 'balanceAfter', 'idempotencyKey', 'createdAt'],
     );
     if (mp.ownerId !== storeId) notes.push(`mov${i}.ownerId-mismatch`);
-    if (mp.qtyChange === 0) notes.push(`mov${i}.qtyChange=0`);
+    if (typeof mp.productId !== 'string' || !idRe.test(mp.productId)) notes.push(`mov${i}.pid-bad=${String(mp.productId)}`);
+    if (typeof mp.warehouseId !== 'string' || !idRe.test(mp.warehouseId)) notes.push(`mov${i}.wh-bad=${String(mp.warehouseId)}`);
+    if (!['sale', 'purchase', 'adjustment_in', 'adjustment_out', 'refund', 'void_restock', 'opening'].includes(String(mp.type))) {
+      notes.push(`mov${i}.type-bad=${String(mp.type)}`);
+    }
+    if (typeof mp.qtyChange !== 'number' || mp.qtyChange === 0 || !Number.isFinite(mp.qtyChange)) notes.push(`mov${i}.qtyChange=${String(mp.qtyChange)}`);
+    if (typeof mp.unitCost !== 'number' || mp.unitCost < 0 || !Number.isFinite(mp.unitCost)) notes.push(`mov${i}.unitCost=${String(mp.unitCost)}`);
     if (typeof mp.productName !== 'string' || mp.productName.length < 1 || mp.productName.length > 140) {
       notes.push(`mov${i}.productName-bad`);
     }
-    if (typeof mp.refNo === 'string' && mp.refNo.length > 80) notes.push(`mov${i}.refNo-len`);
-    if (typeof mp.actorName === 'string' && mp.actorName.length > 120) notes.push(`mov${i}.actorName-len`);
-    if (typeof mp.actorEmail === 'string' && mp.actorEmail.length > 120) notes.push(`mov${i}.actorEmail-len`);
-    if (typeof mp.idempotencyKey === 'string' && mp.idempotencyKey.length > 128) notes.push(`mov${i}.idem-len`);
-    if (typeof mp.note === 'string' && mp.note.length > 200) notes.push(`mov${i}.note-len=${mp.note.length}`);
+    if ('balanceAfter' in mp && mp.balanceAfter !== null && (typeof mp.balanceAfter !== 'number' || !Number.isFinite(mp.balanceAfter))) {
+      notes.push(`mov${i}.bal-bad=${typeof mp.balanceAfter}`);
+    }
+    for (const [f, maxLen] of [['refNo', 80], ['note', 200], ['actorEmail', 120], ['actorName', 120], ['idempotencyKey', 128]] as const) {
+      if (f in mp && (typeof mp[f] !== 'string' || (mp[f] as string).length > maxLen)) {
+        notes.push(`mov${i}.${f}-bad`);
+      }
+    }
   }
 
   if (auditPayload) {
@@ -1734,6 +1777,18 @@ async function diagnoseCheckoutPermission(params: {
       ['ownerId', 'action', 'entity', 'entityRef', 'summary', 'actorEmail', 'createdAt'],
     );
     if (auditPayload.ownerId !== storeId) notes.push('audit.ownerId-mismatch');
+    if (typeof auditPayload.action !== 'string' || auditPayload.action.length < 1 || auditPayload.action.length > 64) {
+      notes.push(`audit.action-bad=${String(auditPayload.action)}`);
+    }
+    if (typeof auditPayload.entity !== 'string' || auditPayload.entity.length < 1 || auditPayload.entity.length > 64) {
+      notes.push(`audit.entity-bad=${String(auditPayload.entity)}`);
+    }
+    if ('entityRef' in auditPayload && (typeof auditPayload.entityRef !== 'string' || auditPayload.entityRef.length > 80)) {
+      notes.push(`audit.entityRef-bad`);
+    }
+    if ('actorEmail' in auditPayload && (typeof auditPayload.actorEmail !== 'string' || auditPayload.actorEmail.length > 120)) {
+      notes.push(`audit.actorEmail-bad`);
+    }
     if (typeof auditPayload.summary !== 'string' || auditPayload.summary.length < 1 || auditPayload.summary.length > 300) {
       notes.push(`audit.summary-bad=${typeof auditPayload.summary === 'string' ? auditPayload.summary.length : typeof auditPayload.summary}`);
     }
@@ -4161,22 +4216,40 @@ async function diagnoseRefundPermission(params: {
     const keys = Object.keys(existingSale);
     const missing = saleHasAll.filter((k) => !(k in existingSale));
     const extra = keys.filter((k) => !saleHasOnly.includes(k));
+    if (!idRe.test(saleId)) notes.push(`saleId-bad=${saleId}`);
     if (missing.length > 0) notes.push(`existingSale.missing=[${missing.join(',')}]`);
     if (extra.length > 0) notes.push(`existingSale.extra=[${extra.join(',')}]`);
     if (existingSale.ownerId !== storeId) notes.push(`existingSale.ownerId=${String(existingSale.ownerId)}`);
     if (existingSale.status === 'refunded' || existingSale.status === 'voided') {
       notes.push(`existingSale.terminal=${String(existingSale.status)}`);
+    } else if (existingSale.status !== 'completed' && existingSale.status !== 'partial_refund') {
+      notes.push(`existingSale.status-bad=${String(existingSale.status)}`);
     }
     if (tsKind(existingSale.createdAt) !== 'timestamp') notes.push(`existingSale.createdAt=${tsKind(existingSale.createdAt)}`);
+    if (tsKind(existingSale.updatedAt) !== 'timestamp') notes.push(`existingSale.updatedAt=${tsKind(existingSale.updatedAt)}`);
+    if (typeof existingSale.invoiceNo !== 'string' || existingSale.invoiceNo.length < 1 || existingSale.invoiceNo.length > 48) {
+      notes.push(`existingSale.invoiceNo-bad=${typeof existingSale.invoiceNo}:${String(existingSale.invoiceNo)}`);
+    }
     if (typeof existingSale.warehouseId !== 'string' || !idRe.test(existingSale.warehouseId)) {
       notes.push(`existingSale.warehouseId-bad=${String(existingSale.warehouseId)}`);
     }
     if (typeof existingSale.saleDate !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(existingSale.saleDate)) {
       notes.push(`existingSale.saleDate-bad=${String(existingSale.saleDate)}`);
     }
-    for (const sf of ['customerName', 'cashierName', 'cashierEmail', 'discountReason', 'taxLabel', 'taxExemptReason', 'paymentRef', 'note', 'voidReason', 'idempotencyKey']) {
-      if (sf in existingSale && typeof existingSale[sf] !== 'string') {
-        notes.push(`existingSale.${sf}-type=${existingSale[sf] === null ? 'null' : typeof existingSale[sf]}`);
+    for (const [sf, maxLen] of [
+      ['customerName', 120],
+      ['cashierName', 120],
+      ['cashierEmail', 120],
+      ['discountReason', 160],
+      ['taxLabel', 40],
+      ['taxExemptReason', 160],
+      ['paymentRef', 80],
+      ['note', 240],
+      ['voidReason', 300],
+      ['idempotencyKey', 120],
+    ] as const) {
+      if (sf in existingSale && (typeof existingSale[sf] !== 'string' || (existingSale[sf] as string).length > maxLen)) {
+        notes.push(`existingSale.${sf}-bad=${existingSale[sf] === null ? 'null' : typeof existingSale[sf]}:${typeof existingSale[sf] === 'string' ? (existingSale[sf] as string).length : String(existingSale[sf])}`);
       }
     }
     if ('customerId' in existingSale && (typeof existingSale.customerId !== 'string' || !idRe.test(existingSale.customerId))) {
@@ -4185,10 +4258,46 @@ async function diagnoseRefundPermission(params: {
     if ('approvalRequestId' in existingSale && (typeof existingSale.approvalRequestId !== 'string' || !idRe.test(existingSale.approvalRequestId))) {
       notes.push(`existingSale.approvalRequestId-bad=${String(existingSale.approvalRequestId)}`);
     }
-    if (Number(existingSale.discountAmount) > Number(existingSale.subtotal)) {
-      notes.push(`existingSale.disc>sub(${String(existingSale.discountAmount)}>${String(existingSale.subtotal)})`);
+    for (const [nf, minV, maxV] of [
+      ['subtotal', 0, 10000000000],
+      ['taxAmount', 0, 10000000000],
+      ['total', 0, 10000000000],
+      ['totalCogs', 0, 10000000000],
+      ['refundedAmount', 0, 10000000000],
+    ] as const) {
+      const v = existingSale[nf];
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < minV || v > maxV) {
+        notes.push(`existingSale.${nf}-bad=${typeof v}:${String(v)}`);
+      }
     }
-    if (!Array.isArray(existingSale.items) || existingSale.items.length === 0 || existingSale.items.length > 50 || typeof existingSale.items[0] !== 'object' || existingSale.items[0] === null) {
+    if (typeof existingSale.grossProfit !== 'number' || !Number.isFinite(existingSale.grossProfit)) {
+      notes.push(`existingSale.grossProfit-bad=${typeof existingSale.grossProfit}:${String(existingSale.grossProfit)}`);
+    }
+    if (typeof existingSale.discountAmount !== 'number' || !Number.isFinite(existingSale.discountAmount) || existingSale.discountAmount < 0 || existingSale.discountAmount > Number(existingSale.subtotal)) {
+      notes.push(`existingSale.disc-bad(${typeof existingSale.discountAmount}:${String(existingSale.discountAmount)}/${String(existingSale.subtotal)})`);
+    }
+    if (typeof existingSale.refundedAmount === 'number' && typeof existingSale.total === 'number' && existingSale.refundedAmount > existingSale.total) {
+      notes.push(`existingSale.ref>tot(${existingSale.refundedAmount}>${existingSale.total})`);
+    }
+    if (!['cash', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'mmqr', 'bank', 'credit', 'split'].includes(String(existingSale.paymentMethod))) {
+      notes.push(`existingSale.pm-bad=${String(existingSale.paymentMethod)}`);
+    }
+    for (const nf of ['cashReceived', 'changeGiven', 'voidedAtMs', 'version'] as const) {
+      if (nf in existingSale && existingSale[nf] !== null && (typeof existingSale[nf] !== 'number' || !Number.isFinite(existingSale[nf] as number))) {
+        notes.push(`existingSale.${nf}-bad=${typeof existingSale[nf]}:${String(existingSale[nf])}`);
+      }
+    }
+    for (const nf of ['lineDiscountTotal', 'discountValue', 'taxableAmount'] as const) {
+      if (nf in existingSale && (typeof existingSale[nf] !== 'number' || !Number.isFinite(existingSale[nf] as number) || (existingSale[nf] as number) < 0 || (existingSale[nf] as number) > 10000000000)) {
+        notes.push(`existingSale.${nf}-bad=${typeof existingSale[nf]}:${String(existingSale[nf])}`);
+      }
+    }
+    for (const bf of ['manualModeOverride', 'taxExempt'] as const) {
+      if (bf in existingSale && typeof existingSale[bf] !== 'boolean') {
+        notes.push(`existingSale.${bf}-type=${typeof existingSale[bf]}`);
+      }
+    }
+    if (!Array.isArray(existingSale.items) || existingSale.items.length === 0 || existingSale.items.length > 50 || typeof existingSale.items[0] !== 'object' || existingSale.items[0] === null || Array.isArray(existingSale.items[0])) {
       notes.push(`existingSale.items-bad`);
     }
     if (existingSale.pricingTier !== 'retail' && existingSale.pricingTier !== 'wholesale') {
@@ -4206,10 +4315,7 @@ async function diagnoseRefundPermission(params: {
     if ('taxRate' in existingSale && (typeof existingSale.taxRate !== 'number' || existingSale.taxRate < 0 || existingSale.taxRate > 50)) {
       notes.push(`existingSale.taxRate=${String(existingSale.taxRate)}`);
     }
-    if ('version' in existingSale && existingSale.version !== null && typeof existingSale.version !== 'number') {
-      notes.push(`existingSale.version=${typeof existingSale.version}`);
-    }
-    if ('splitPayments' in existingSale && (!Array.isArray(existingSale.splitPayments) || existingSale.splitPayments.length < 2 || existingSale.splitPayments.length > 6 || typeof existingSale.splitPayments[0] !== 'object' || existingSale.splitPayments[0] === null)) {
+    if ('splitPayments' in existingSale && (!Array.isArray(existingSale.splitPayments) || existingSale.splitPayments.length < 2 || existingSale.splitPayments.length > 6 || typeof existingSale.splitPayments[0] !== 'object' || existingSale.splitPayments[0] === null || Array.isArray(existingSale.splitPayments[0]))) {
       notes.push('existingSale.splitPayments-bad');
     }
     if (salePatch) {
@@ -4303,11 +4409,16 @@ async function diagnoseRefundPermission(params: {
     const rExtra = rKeys.filter((k) => !rAll.includes(k));
     if (rMissing.length) notes.push(`refund.missing=[${rMissing.join(',')}]`);
     if (rExtra.length) notes.push(`refund.extra=[${rExtra.join(',')}]`);
+    if (refundPayload.ownerId !== storeId) notes.push('refund.ownerId-mismatch');
     if (typeof refundPayload.saleId !== 'string' || !idRe.test(refundPayload.saleId)) notes.push('refund.saleId-bad');
-    if (!Array.isArray(refundPayload.items) || refundPayload.items.length === 0 || refundPayload.items.length > 50 || typeof refundPayload.items[0] !== 'object' || refundPayload.items[0] === null) {
+    if (typeof refundPayload.invoiceNo !== 'string' || refundPayload.invoiceNo.length < 1 || refundPayload.invoiceNo.length > 48) notes.push('refund.invoiceNo-bad');
+    if (typeof refundPayload.restock !== 'boolean') notes.push('refund.restock-type');
+    if (!Array.isArray(refundPayload.items) || refundPayload.items.length === 0 || refundPayload.items.length > 50 || typeof refundPayload.items[0] !== 'object' || refundPayload.items[0] === null || Array.isArray(refundPayload.items[0])) {
       notes.push('refund.items-bad');
     }
-    if (!(Number(refundPayload.refundAmount) > 0)) notes.push(`refund.amount-bad=${String(refundPayload.refundAmount)}`);
+    if (typeof refundPayload.refundAmount !== 'number' || !(refundPayload.refundAmount > 0) || refundPayload.refundAmount > 10000000000) {
+      notes.push(`refund.amount-bad=${String(refundPayload.refundAmount)}`);
+    }
     if (typeof refundPayload.reason !== 'string' || refundPayload.reason.length < 1 || refundPayload.reason.length > 240) {
       notes.push(`refund.reason-bad`);
     }
@@ -4321,10 +4432,14 @@ async function diagnoseRefundPermission(params: {
     const lExtra = Object.keys(lp).filter((k) => !lOnly.includes(k));
     if (lMissing.length) notes.push(`lot${i}.missing=[${lMissing.join(',')}]`);
     if (lExtra.length) notes.push(`lot${i}.extra=[${lExtra.join(',')}]`);
-    if (!(Number(lp.qtyInitial) > 0) || Number(lp.qtyRemaining) !== Number(lp.qtyInitial)) {
+    if (lp.ownerId !== storeId) notes.push(`lot${i}.ownerId-mismatch`);
+    if (!['opening', 'purchase', 'adjustment', 'refund'].includes(String(lp.sourceType))) notes.push(`lot${i}.srcType=${String(lp.sourceType)}`);
+    if ('sourceRef' in lp && (typeof lp.sourceRef !== 'string' || lp.sourceRef.length > 80)) notes.push(`lot${i}.srcRef-bad`);
+    if (typeof lp.unitCost !== 'number' || lp.unitCost < 0 || lp.unitCost > 1000000000) notes.push(`lot${i}.uc-bad=${String(lp.unitCost)}`);
+    if (typeof lp.qtyInitial !== 'number' || !(lp.qtyInitial > 0) || lp.qtyRemaining !== lp.qtyInitial) {
       notes.push(`lot${i}.qty-bad(${String(lp.qtyRemaining)}/${String(lp.qtyInitial)})`);
     }
-    if (!(Number(lp.receivedAtMs) > 0)) notes.push(`lot${i}.recvMs-bad`);
+    if (typeof lp.receivedAtMs !== 'number' || !(lp.receivedAtMs > 0)) notes.push(`lot${i}.recvMs-bad`);
     if (typeof lp.warehouseId !== 'string' || !idRe.test(lp.warehouseId)) {
       notes.push(`lot${i}.wh-bad=${String(lp.warehouseId)}`);
     }
@@ -4341,10 +4456,16 @@ async function diagnoseRefundPermission(params: {
     const extra = Object.keys(mp).filter((k) => !mOnly.includes(k));
     if (missing.length) notes.push(`mov${i}.missing=[${missing.join(',')}]`);
     if (extra.length) notes.push(`mov${i}.extra=[${extra.join(',')}]`);
-    if (typeof mp.qtyChange !== 'number' || mp.qtyChange === 0) notes.push(`mov${i}.qty-bad=${String(mp.qtyChange)}`);
-    if (typeof mp.unitCost !== 'number' || mp.unitCost < 0) notes.push(`mov${i}.uc-bad=${String(mp.unitCost)}`);
-    if (typeof mp.note === 'string' && mp.note.length > 200) notes.push(`mov${i}.note-len=${mp.note.length}`);
-    if (typeof mp.idempotencyKey === 'string' && mp.idempotencyKey.length > 128) notes.push(`mov${i}.idem-len=${mp.idempotencyKey.length}`);
+    if (mp.ownerId !== storeId) notes.push(`mov${i}.ownerId-mismatch`);
+    if (typeof mp.productId !== 'string' || !idRe.test(mp.productId)) notes.push(`mov${i}.pid-bad`);
+    if (typeof mp.warehouseId !== 'string' || !idRe.test(mp.warehouseId)) notes.push(`mov${i}.wh-bad`);
+    if (typeof mp.productName !== 'string' || mp.productName.length < 1 || mp.productName.length > 140) notes.push(`mov${i}.name-bad`);
+    if (!['sale', 'purchase', 'adjustment_in', 'adjustment_out', 'refund', 'void_restock', 'opening'].includes(String(mp.type))) notes.push(`mov${i}.type-bad`);
+    if (typeof mp.qtyChange !== 'number' || mp.qtyChange === 0 || !Number.isFinite(mp.qtyChange)) notes.push(`mov${i}.qty-bad=${String(mp.qtyChange)}`);
+    if (typeof mp.unitCost !== 'number' || mp.unitCost < 0 || !Number.isFinite(mp.unitCost)) notes.push(`mov${i}.uc-bad=${String(mp.unitCost)}`);
+    for (const [f, maxLen] of [['refNo', 80], ['note', 200], ['actorEmail', 120], ['actorName', 120], ['idempotencyKey', 128]] as const) {
+      if (f in mp && (typeof mp[f] !== 'string' || (mp[f] as string).length > maxLen)) notes.push(`mov${i}.${f}-bad`);
+    }
   }
 
   if (auditPayload) {
@@ -4354,6 +4475,11 @@ async function diagnoseRefundPermission(params: {
     const aExtra = Object.keys(auditPayload).filter((k) => !aOnly.includes(k));
     if (aMissing.length) notes.push(`audit.missing=[${aMissing.join(',')}]`);
     if (aExtra.length) notes.push(`audit.extra=[${aExtra.join(',')}]`);
+    if (auditPayload.ownerId !== storeId) notes.push('audit.ownerId-mismatch');
+    if (typeof auditPayload.action !== 'string' || auditPayload.action.length < 1 || auditPayload.action.length > 64) notes.push('audit.action-bad');
+    if (typeof auditPayload.entity !== 'string' || auditPayload.entity.length < 1 || auditPayload.entity.length > 64) notes.push('audit.entity-bad');
+    if ('entityRef' in auditPayload && (typeof auditPayload.entityRef !== 'string' || auditPayload.entityRef.length > 80)) notes.push('audit.entityRef-bad');
+    if ('actorEmail' in auditPayload && (typeof auditPayload.actorEmail !== 'string' || auditPayload.actorEmail.length > 120)) notes.push('audit.actorEmail-bad');
     if (typeof auditPayload.summary !== 'string' || auditPayload.summary.length < 1 || auditPayload.summary.length > 300) {
       notes.push(`audit.summary-bad`);
     }
