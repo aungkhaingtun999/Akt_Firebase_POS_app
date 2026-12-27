@@ -420,7 +420,7 @@ export const disableOwnerTotp = onCall({ maxInstances: 10 }, async (request) => 
       transaction.update(publicRef, { failedAttempts: attempts, lockUntilMs: lock, updatedAt: FieldValue.serverTimestamp() });
       return false;
     }
-    transaction.update(publicRef, { totpEnabled: false, recoveryCodesRemaining: 0, failedAttempts: 0, lockUntilMs: 0, updatedAt: FieldValue.serverTimestamp() });
+    transaction.update(publicRef, { totpEnabled: false, recoveryCodesRemaining: 0, failedAttempts: 0, lockUntilMs: 0, verifiedSessions: {}, updatedAt: FieldValue.serverTimestamp() });
     transaction.delete(privateRef);
     return true;
   });
