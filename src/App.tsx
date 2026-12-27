@@ -451,21 +451,21 @@ function NexoraWorkspace() {
     setOwnerSecurityReady(false);
     setTwoFactorVerified(false);
 
-    const sessionKey = `akt_ass_2fa_ok_${uid}`;
-    const hasSessionVerified = () => {
-      try {
-        return sessionStorage.getItem(sessionKey) === '1';
-      } catch {
-        return false;
-      }
-    };
-
     fetchOwnerSecurity(uid)
-      .then((cfg) => {
+      .then(async (cfg) => {
+        if (!active) return;
+        let verified = !cfg?.totpEnabled;
+        if (cfg?.totpEnabled && auth.currentUser?.uid === uid) {
+          // UI state is derived from a server-issued Firebase custom claim, never
+          // from mutable browser storage. Firestore Rules independently enforce it.
+          const token = await auth.currentUser.getIdTokenResult();
+          const expiresAtMs = Number(token.claims.owner2faExpiresAtMs || 0);
+          verified = token.claims.owner2faVerified === true && expiresAtMs > Date.now();
+        }
         if (!active) return;
         setOwnerSecurity(cfg);
         setOwnerSecurityReady(true);
-        setTwoFactorVerified(!cfg?.totpEnabled || hasSessionVerified());
+        setTwoFactorVerified(verified);
       })
       .catch((error: unknown) => {
         if (!active) return;
@@ -1476,11 +1476,6 @@ function NexoraWorkspace() {
         lang={lang}
         onVerified={(updated) => {
           if (updated) setOwnerSecurity(updated);
-          try {
-            sessionStorage.setItem(`akt_ass_2fa_ok_${uid}`, '1');
-          } catch {
-            // ignore
-          }
           setTwoFactorVerified(true);
         }}
         onSignOut={() => void logOut()}
@@ -1498,11 +1493,6 @@ function NexoraWorkspace() {
         lang={lang}
         onVerified={(updated) => {
           if (updated) setOwnerSecurity(updated);
-          try {
-            sessionStorage.setItem(`akt_ass_2fa_ok_${uid}`, '1');
-          } catch {
-            // ignore
-          }
           setTwoFactorVerified(true);
           setEnroll2FAOpen(false);
         }}
