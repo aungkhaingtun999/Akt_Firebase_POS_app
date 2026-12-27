@@ -245,3 +245,41 @@ The helper definition itself is at line 51. It currently returns true when the s
 ### Optional tenant 2FA implementation boundary
 
 No existing tenant path is to be gated merely because a tenant has opted in. The optional feature requires a separate design decision defining the exact protected actions. Until that is separately specified and implemented, tenant opt-in must not alter existing authorization behavior; the present task is to isolate mandatory Platform Owner 2FA without regressing tenants.
+
+
+## Existing Emulator test coverage and identified policy gaps (Staging baseline)
+
+Reviewed `tests/firestore-rules.test.mjs` (blob SHA `ce80a0c6a287609916485d2f3a9965dec7c12bf3`, 1,343 lines) and `.github/workflows/firestore-rules-emulator.yml` (blob SHA `b7951d3e89ed0826737609693664068395bdc1e9`). No tests were changed in this documentation-only review.
+
+Existing relevant tests:
+
+- `Owner 2FA private state is server-only and public security status is read-only`: confirms clients cannot write security status or read/write private TOTP/recovery state.
+- `Owner with enabled 2FA needs a valid unexpired server-created session proof`: currently checks a tenant Store Owner with `totpEnabled: true` cannot read the store without a valid session, and can after a server-created session is seeded.
+- `Platform Admin privileges require a valid server-created MFA session when 2FA is enabled`: currently checks a Platform Admin with enabled 2FA cannot read a store or create a tenant email mapping until a valid session exists.
+- `enabled Owner 2FA gates direct and queried tenant financial and audit records`: currently checks the tenant Owner with enabled 2FA cannot read tenant license/payment/owner audit records until verified.
+- `Owner with enabled 2FA cannot complete POS checkout until this auth session is verified`: explicitly checks tenant POS owner checkout is denied without a valid session and succeeds with a valid server-created session.
+- `tests/owner-security-fail-closed.test.ts` checks client-side security lookup failure does not imply disabled/verified, and explicit retry/sign-out UI is available.
+
+### Important interpretation of the new policy
+
+The user has selected optional tenant 2FA. The existing conditional behavior is compatible with opt-in semantics only if enrollment itself is genuinely optional and secure: a tenant without an enabled 2FA record continues to use existing tenant workflows; a tenant who deliberately enables 2FA must satisfy the existing protected-action verification requirements. This policy must never make enrollment mandatory for tenants. Do not silently change which tenant actions are protected when opted in; document any proposed scope change separately.
+
+### Test gaps to close before any rules refactor
+
+1. Add a tenant Store Owner regression test with no `ownerSecurity` document proving ordinary tenant access and Complete Sale continue to work under the optional-by-default state.
+2. Add a tenant Store Owner regression test with an explicit `totpEnabled: false` record proving ordinary tenant access and Complete Sale remain available.
+3. Retain the existing tenant opted-in tests: no session denied for the protected action; valid server-created session allowed. Add negative expired/replayed/malformed session cases as needed.
+4. Add a Platform Owner mandatory-policy test where the trusted Platform Owner identity has no security document: protected admin reads/writes must deny (unlike current shared helper behavior).
+5. Add a Platform Owner mandatory-policy test where the security document exists but `totpEnabled` is false: protected admin actions must deny; only a narrowly scoped enrollment bootstrap action may proceed.
+6. Add Platform Owner wrong UID / same email / wrong email / unverified email identity tests. The Platform Owner UID must come from trusted Staging Firebase Auth metadata, not be inferred from this test's email alone.
+7. Add tests proving a tenant Owner UID can never gain Platform Admin rights by setting or inheriting any tenant 2FA state, profile field, email mapping, or store ID.
+8. Add tenant Complete Sale, refund, inventory, FIFO/FEFO, and license regressions for both default-off and opted-in states. Use only emulator fixtures/test sales; never production/customer data.
+9. Add tests that Platform Owner 2FA enforcement does not alter tenant staff/member role authorization.
+
+### CI workflow note
+
+The existing Firestore Rules Emulator workflow runs on pull requests targeting the Staging branch and includes Firestore Rules tests, Complete Sale and refund service integration tests, FIFO/FEFO allocation, refund safety, tenant email, and offline queue integrity. PR #49 remains a documentation-only draft; no claim is made that these new policy-specific test gaps have been implemented or run.
+
+### Trusted identity verification blocker
+
+The GitHub repository connector can inspect source and CI metadata but cannot read Firebase Authentication user records or the Staging project's trusted UID configuration. Therefore the actual Platform Owner UID has not been verified from Firebase Auth. Do not hard-code a guessed UID, use the email address alone as an immutable identity, or proceed to mandatory enforcement until the UID is obtained through an authorized Firebase Console/Admin inspection performed by the project owner or a properly authorized Firebase integration.
