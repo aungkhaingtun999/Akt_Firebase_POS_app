@@ -62,3 +62,8 @@ jobs:
       - name: Run service integration tests against local Firestore and Auth emulators
         if: always()
         run: npx firebase emulators:exec --only firestore,auth --project gen-lang-client-0297552690 --config firebase.json "npx tsx --test tests/complete-sale.integration.test.mjs"
+      # Bulk retail pricing Maker–Checker tests exercise the real application service
+      # against local emulators only; no live Firebase project or customer data is used.
+      - name: Run bulk retail pricing Maker-Checker integration tests
+        if: always()
+        run: npx firebase emulators:exec --only firestore,auth --project gen-lang-client-0297552690 --config firebase.json "npx tsx --test tests/bulk-retail-price.integration.test.mjs"
