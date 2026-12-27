@@ -1,4 +1,5 @@
 name: Deploy Refund Safety to Firebase Staging
+# Staging-only deploy trigger refreshed after approved PR #51 merge.
 
 on:
   workflow_dispatch:
