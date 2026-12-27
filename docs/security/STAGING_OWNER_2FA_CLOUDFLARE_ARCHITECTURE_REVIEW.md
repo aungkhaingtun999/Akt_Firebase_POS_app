@@ -209,3 +209,39 @@ Use three explicit authorization concepts rather than a shared Owner 2FA helper:
 3. Optional tenant 2FA state — separate opt-in capability, disabled by default, with its own enrollment/verification policy and clearly scoped protected actions. It cannot grant Platform Owner privileges and cannot be used to bypass tenant role/license checks.
 
 The Firestore Rules call-site inventory must now classify each existing shared-helper use into Platform Owner-only, tenant ordinary authorization, optional tenant-2FA candidate, or ambiguous. Unless a tenant action is explicitly selected for optional 2FA in a separately approved design, preserve the existing tenant authorization behavior and do not gate it on tenant 2FA.
+
+
+## Exact shared-helper occurrence audit (23 occurrences)
+
+The Staging baseline Firestore Rules blob SHA remains `620f243c06d16884fef9b5b4d88d7f180e518d56`. A source scan found 23 textual occurrences of `isOwnerTwoFactorSatisfied()` including its definition. The 22 call sites are classified below. Line numbers refer to this exact baseline blob and must be refreshed if the file changes.
+
+| Line | Caller / rule context | Classification under confirmed policy |
+|---:|---|---|
+| 67 | isPlatformAdmin() | Platform Owner mandatory gate — retain but replace with strict Platform Owner-specific predicate. |
+| 134 | isStoreOwner(storeId) | Tenant owner identity helper — remove Platform Owner 2FA dependency; preserve verified tenant owner identity. |
+| 159 | isStoreMember(storeId) owner branch | Tenant owner path — no Platform Owner 2FA dependency. |
+| 166 | isStoreOwnerOrAdmin(storeId) owner branch | Tenant owner path — no Platform Owner 2FA dependency. |
+| 183 | isManagerUp(storeId) owner branch | Tenant owner path — no Platform Owner 2FA dependency. |
+| 189 | canSell(storeId) owner branch | Tenant owner/POS path — no Platform Owner 2FA dependency; preserve role checks. |
+| 195 | canCreateInventoryMovement(storeId) owner branch | Tenant inventory path — no Platform Owner 2FA dependency; preserve role checks. |
+| 210 | isSyncAndOwnerOrRole(storeId, ...) owner branch | Tenant sync path — no Platform Owner 2FA dependency; preserve license and role checks. |
+| 227 | canCreatePosSale(storeId) owner branch | Critical tenant Complete Sale path — no Platform Owner 2FA dependency; preserve every existing sale/license/owner/member predicate. |
+| 239 | canManageStock(storeId) owner branch | Tenant stock path — no Platform Owner 2FA dependency; preserve role checks. |
+| 457 | canApplyPosStockUpdate(...) owner branch | Critical tenant stock update path — no Platform Owner 2FA dependency; preserve license, owner, stock and role checks. |
+| 473 | canUpdateRetailPriceRole(storeId) owner branch | Tenant pricing path — no Platform Owner 2FA dependency; preserve maker-checker and role checks. |
+| 487 | canManageOrConsumeFifoLot(...) owner branch | Tenant FIFO path — no Platform Owner 2FA dependency; preserve quantity and role checks. |
+| 892 | storeInvites list, existing().ownerId == request.auth.uid branch | Tenant owner read path — no Platform Owner 2FA dependency; preserve exact owner binding. |
+| 948 | tenantLicenses get owner branch | Tenant license read — no Platform Owner 2FA dependency; preserve verified identity and ownership. |
+| 952 | tenantLicenses list ownerEmail branch | Tenant license list — no Platform Owner 2FA dependency; preserve exact ownerEmail binding. |
+| 992 | tenantPayments get, storeId owner branch | Tenant payment read — no Platform Owner 2FA dependency; preserve verified identity and exact store ownership. |
+| 993 | tenantPayments get, ownerEmail branch | Tenant payment read — no Platform Owner 2FA dependency; preserve verified identity and exact ownerEmail binding. |
+| 997 | tenantPayments list, storeId owner branch | Tenant payment list — no Platform Owner 2FA dependency; preserve verified identity and exact store ownership. |
+| 998 | tenantPayments list, ownerEmail branch | Tenant payment list — no Platform Owner 2FA dependency; preserve verified identity and exact ownerEmail binding. |
+| 1119 | ownerChangeLogs get, ownerUid self-read branch | Tenant/owner self-read — no Platform Owner 2FA dependency; preserve verified identity and exact ownerUid binding. |
+| 1121 | ownerChangeLogs list, ownerUid self-read branch | Tenant/owner self-read — no Platform Owner 2FA dependency; preserve verified identity and exact ownerUid binding. |
+
+The helper definition itself is at line 51. It currently returns true when the security document is absent or TOTP is not enabled; that behavior is unacceptable for the mandatory Platform Owner gate. Do not simply change this shared helper to strict mode, because 21 tenant-oriented call sites above would then inherit mandatory 2FA and could block tenant workflows. Do not simply make the helper always true, because that would bypass Platform Owner 2FA.
+
+### Optional tenant 2FA implementation boundary
+
+No existing tenant path is to be gated merely because a tenant has opted in. The optional feature requires a separate design decision defining the exact protected actions. Until that is separately specified and implemented, tenant opt-in must not alter existing authorization behavior; the present task is to isolate mandatory Platform Owner 2FA without regressing tenants.
