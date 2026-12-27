@@ -1,10 +1,12 @@
 import { randomBytes, createHmac, timingSafeEqual, scryptSync } from "node:crypto";
+import { getApps, initializeApp } from "firebase-admin/app";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
 import { HttpsError, onCall, type CallableRequest } from "firebase-functions/v2/https";
 
-const db = getFirestore();
-const authAdmin = getAuth();
+const adminApp = getApps()[0] ?? initializeApp();
+const db = getFirestore(adminApp);
+const authAdmin = getAuth(adminApp);
 const PUBLIC_COLLECTION = "ownerSecurity";
 const PRIVATE_COLLECTION = "ownerSecurityPrivate";
 const SESSION_TTL_MS = 15 * 60 * 1000;
