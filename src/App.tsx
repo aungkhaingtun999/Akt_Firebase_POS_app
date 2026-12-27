@@ -2201,6 +2201,8 @@ function NexoraWorkspace() {
               rules={pricingRules}
               categories={categories}
               products={products}
+              branchId={warehouses.find((warehouse) => warehouse.isDefault)?.id ?? warehouses[0]?.id ?? 'wh_main'}
+              maker={currentMakerActor}
             />
           )}
           {route === 'purchases' && effectivePermissions.purchases && (
