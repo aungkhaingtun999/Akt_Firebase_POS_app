@@ -1136,9 +1136,22 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
+            // Fast path for Maker–Checker bulk retail price execution. Product documents
+            // were validated on creation; this branch changes only retailPrice + version.
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['retailPrice', 'version', 'updatedAt'])
+              && incoming().retailPrice is number
+              && incoming().retailPrice >= 0
+              && incoming().retailPrice <= 1000000000
+              && incoming().version is number
+              && (
+                ((!('version' in existing()) || existing().version == null) && incoming().version == 1)
+                || (('version' in existing()) && existing().version is number && incoming().version == existing().version + 1)
+              )
+            )
             // Fast path for atomic POS stock deductions: keep the common checkout predicate
             // ahead of full product validation to avoid Firestore's 1,000-expression cap.
-            (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000)
+            || (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000)
             || (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000 && incoming().lastCost is number && incoming().lastCost >= 0 && incoming().lastCost <= 1000000000)
             || (canManageStock(storeId) && isValidProduct(incoming(), storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt']))
           );
@@ -1524,81 +1537,49 @@ service cloud.firestore {
         // for bulk pricing decisions. Bulk payloads were validated on create and remain
         // byte-for-byte immutable; only the bounded decision fields may change.
         allow update: if isValidId(requestId)
+          && isValidApprovalRequest(incoming(), storeId)
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
           && existing().status == 'PENDING'
+          && incoming().ownerId == existing().ownerId
+          && incoming().tenantId == existing().tenantId
+          && incoming().branchId == existing().branchId
+          && incoming().actionType == existing().actionType
+          && incoming().entityType == existing().entityType
+          && incoming().entityId == existing().entityId
+          && incoming().payloadJson == existing().payloadJson
+          && incoming().reason == existing().reason
+          && incoming().makerUserId == existing().makerUserId
+          && incoming().makerRole == existing().makerRole
+          && incoming().idempotencyKey == existing().idempotencyKey
+          && incoming().createdAtMs == existing().createdAtMs
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
           && (
-            existing().actionType == 'BULK_RETAIL_PRICE'
-              ? (
-                existing().entityType == 'bulk_retail_price'
-                && !isPlatformAdmin()
-                && isTenantSyncAuthorized(storeId)
-                && incoming().status in ['APPROVED', 'REJECTED']
-                && isManagerUp(storeId)
-                && ('checkerUserId' in incoming())
-                && incoming().checkerUserId is string
-                && incoming().checkerUserId.size() >= 1
-                && incoming().checkerUserId.size() <= 160
-                && incoming().checkerUserId != existing().makerUserId
-                && ('checkerRole' in incoming())
-                && incoming().checkerRole in ['owner', 'admin', 'manager']
-                && ('decidedAtMs' in incoming())
-                && incoming().decidedAtMs is number
-                && incoming().approvalMode in ['queue', 'pin']
-                && ('checkerName' in incoming())
-                && incoming().checkerName is string
-                && incoming().checkerName.size() >= 1
-                && incoming().checkerName.size() <= 120
-                && optStr(incoming(), 'checkerEmail', 120)
-                && optStr(incoming(), 'checkerNote', 400)
-                && optNum(incoming(), 'executedAtMs')
-                && optStr(incoming(), 'executionError', 300)
-                && incoming().updatedAt == request.time
-                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvalMode', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'decidedAtMs', 'executedAtMs', 'executionError', 'updatedAt'])
-              )
-              : (
-                isValidApprovalRequest(incoming(), storeId)
-                && !isPlatformAdmin()
-                && isTenantSyncAuthorized(storeId)
-                && incoming().ownerId == existing().ownerId
-                && incoming().tenantId == existing().tenantId
-                && incoming().branchId == existing().branchId
-                && incoming().actionType == existing().actionType
-                && incoming().entityType == existing().entityType
-                && incoming().entityId == existing().entityId
-                && incoming().payloadJson == existing().payloadJson
-                && incoming().reason == existing().reason
-                && incoming().makerUserId == existing().makerUserId
-                && incoming().makerRole == existing().makerRole
-                && incoming().idempotencyKey == existing().idempotencyKey
-                && incoming().createdAtMs == existing().createdAtMs
-                && incoming().createdAt == existing().createdAt
-                && incoming().updatedAt == request.time
-                && (
-                  (
-                    incoming().status in ['APPROVED', 'REJECTED']
-                    && isManagerUp(storeId)
-                    && ('checkerUserId' in incoming())
-                    && incoming().checkerUserId is string
-                    && incoming().checkerUserId.size() >= 1
-                    && incoming().checkerUserId != existing().makerUserId
-                    && ('checkerRole' in incoming())
-                    && incoming().checkerRole in ['owner', 'admin', 'manager']
-                    && ('decidedAtMs' in incoming())
-                    && incoming().decidedAtMs is number
-                    && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvalMode', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'decidedAtMs', 'executedAtMs', 'executionError', 'updatedAt'])
-                  )
-                  || (
-                    incoming().status == 'CANCELLED'
-                    && (existing().makerUserId == request.auth.uid || isManagerUp(storeId))
-                    && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkerNote', 'decidedAtMs', 'updatedAt'])
-                  )
-                  || (
-                    incoming().status == 'EXPIRED'
-                    && isStoreMember(storeId)
-                    && existing().expiresAtMs <= request.time.toMillis()
-                    && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decidedAtMs', 'updatedAt'])
-                  )
-                )
-              )
+            (
+              incoming().status in ['APPROVED', 'REJECTED']
+              && isManagerUp(storeId)
+              && ('checkerUserId' in incoming())
+              && incoming().checkerUserId is string
+              && incoming().checkerUserId.size() >= 1
+              && incoming().checkerUserId != existing().makerUserId
+              && ('checkerRole' in incoming())
+              && incoming().checkerRole in ['owner', 'admin', 'manager']
+              && ('decidedAtMs' in incoming())
+              && incoming().decidedAtMs is number
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvalMode', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'decidedAtMs', 'executedAtMs', 'executionError', 'updatedAt'])
+            )
+            || (
+              incoming().status == 'CANCELLED'
+              && (existing().makerUserId == request.auth.uid || isManagerUp(storeId))
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkerNote', 'decidedAtMs', 'updatedAt'])
+            )
+            || (
+              incoming().status == 'EXPIRED'
+              && isStoreMember(storeId)
+              && existing().expiresAtMs <= request.time.toMillis()
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decidedAtMs', 'updatedAt'])
+            )
           );
         allow delete: if isValidId(requestId) && canPlatformAdminPurgeStore(storeId);
       }
