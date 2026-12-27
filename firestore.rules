@@ -801,7 +801,11 @@ service cloud.firestore {
         && hasAuthEmail()
         && (isPlatformAdmin() || (resource != null && existing().ownerId == existing().storeId && (isStoreOwnerOrAdmin(existing().storeId) || existing().email == authEmailLower())));
       allow list: if hasAuthEmail()
-        && (existing().ownerId == request.auth.uid || existing().email == authEmailLower() || isPlatformAdmin());
+        && (
+          isPlatformAdmin()
+          || (existing().ownerId == request.auth.uid && isOwnerTwoFactorSatisfied())
+          || existing().email == authEmailLower()
+        );
       allow create: if isValidId(inviteId)
         && isValidStoreInvite(incoming())
         && isStoreOwnerOrAdmin(incoming().storeId)
@@ -854,12 +858,12 @@ service cloud.firestore {
       allow get: if isValidId(storeId) && (
         isPlatformAdmin()
         || (isVerified() && (
-          request.auth.uid == storeId
-          || (hasAuthEmail() && existing().ownerEmail == authEmailLower())
+          (request.auth.uid == storeId && isOwnerTwoFactorSatisfied())
+          || (hasAuthEmail() && existing().ownerEmail == authEmailLower() && isOwnerTwoFactorSatisfied())
         ))
         || isActiveMember(storeId)
       );
-      allow list: if isPlatformAdmin() || (hasAuthEmail() && existing().ownerEmail == authEmailLower());
+      allow list: if isPlatformAdmin() || (hasAuthEmail() && existing().ownerEmail == authEmailLower() && isOwnerTwoFactorSatisfied());
       allow create: if isValidId(storeId)
         && isValidTenantLicense(incoming(), storeId)
         && incoming().createdAt == request.time
@@ -899,13 +903,13 @@ service cloud.firestore {
     match /tenantPayments/{paymentId} {
       allow get: if isValidId(paymentId) && isVerified() && (
         isPlatformAdmin()
-        || existing().storeId == request.auth.uid
-        || (hasAuthEmail() && existing().ownerEmail == authEmailLower())
+        || (existing().storeId == request.auth.uid && isOwnerTwoFactorSatisfied())
+        || (hasAuthEmail() && existing().ownerEmail == authEmailLower() && isOwnerTwoFactorSatisfied())
       );
       allow list: if isVerified() && (
         isPlatformAdmin()
-        || existing().storeId == request.auth.uid
-        || (hasAuthEmail() && existing().ownerEmail == authEmailLower())
+        || (existing().storeId == request.auth.uid && isOwnerTwoFactorSatisfied())
+        || (hasAuthEmail() && existing().ownerEmail == authEmailLower() && isOwnerTwoFactorSatisfied())
       );
       allow create: if isValidId(paymentId)
         && isValidTenantPayment(incoming())
@@ -1029,8 +1033,10 @@ service cloud.firestore {
 
     // Immutable Owner Governance & Critical Change Audit Trail
     match /ownerChangeLogs/{logId} {
-      allow get: if isValidId(logId) && isVerified() && (existing().ownerUid == request.auth.uid || isPlatformAdmin());
-      allow list: if isVerified() && (existing().ownerUid == request.auth.uid || isPlatformAdmin());
+      allow get: if isValidId(logId) && isVerified()
+        && ((existing().ownerUid == request.auth.uid && isOwnerTwoFactorSatisfied()) || isPlatformAdmin());
+      allow list: if isVerified()
+        && ((existing().ownerUid == request.auth.uid && isOwnerTwoFactorSatisfied()) || isPlatformAdmin());
       allow create: if isValidId(logId)
         && isVerified()
         && isValidOwnerChangeLog(incoming())
