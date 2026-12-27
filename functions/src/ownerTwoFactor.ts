@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { getApps, initializeApp } from "firebase-admin/app";
-import { FieldValue, getFirestore, type Transaction } from "firebase-admin/firestore";
+import { FieldValue, Timestamp, getFirestore, type Transaction } from "firebase-admin/firestore";
 import { HttpsError, onCall, type CallableRequest } from "firebase-functions/v2/https";
 import {
   base32Decode,
@@ -64,6 +64,7 @@ function writeOwnerMfaSession(
     ownerUid: uid,
     authTime,
     expiresAtMs,
+    expiresAt: Timestamp.fromMillis(expiresAtMs),
     verifiedAt: FieldValue.serverTimestamp(),
   });
   return expiresAtMs;
