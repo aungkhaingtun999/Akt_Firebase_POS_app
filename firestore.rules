@@ -48,14 +48,11 @@ service cloud.firestore {
       return /databases/$(database)/documents/ownerSecurity/$(ownerUid);
     }
 
-    function ownerTwoFactorSessionPath(ownerUid) {
-      return /databases/$(database)/documents/ownerSecuritySessions/$(ownerUid)/ownerMfaSessions/$(request.auth.token.auth_time);
-    }
-
     function isOwnerTwoFactorSatisfied() {
-      return !exists(ownerSecurityPath(request.auth.uid))
-        || get(ownerSecurityPath(request.auth.uid)).data.totpEnabled != true
-        || get(ownerTwoFactorSessionPath(request.auth.uid)).data.expiresAtMs > request.time.toMillis();
+      let security = get(ownerSecurityPath(request.auth.uid)).data;
+      return security == null
+        || security.totpEnabled != true
+        || security.verifiedSessions[string(request.auth.token.auth_time)] > request.time.toMillis();
     }
 
     function isPlatformAdminIdentity() {
@@ -1008,11 +1005,7 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    match /ownerSecuritySessions/{ownerUid}/ownerMfaSessions/{authTime} {
-      // Session proofs are created atomically by trusted callables and cannot be
-      // forged, read, or modified by clients.
-      allow read, write: if false;
-    }
+
 
     function isValidUserSession(data, userUid) {
       return data.keys().hasAll(['userId', 'sessionId', 'deviceLabel', 'deviceType', 'loginAtMs', 'lastActivityAtMs', 'leaseExpiresAtMs', 'idleTimeoutMinutes', 'createdAt', 'updatedAt'])
