@@ -587,7 +587,8 @@ export type ApprovalActionType =
   | 'PRICE_OVERRIDE'
   | 'SUPPLIER_PAYMENT'
   | 'BATCH_IMPORT'
-  | 'PURCHASE_RECEIVE';
+  | 'PURCHASE_RECEIVE'
+  | 'BULK_RETAIL_PRICE';
 
 export type ApprovalStatus =
   | 'PENDING'
@@ -605,7 +606,8 @@ export type ApprovalEntityType =
   | 'product'
   | 'supplier_payment'
   | 'batch_import'
-  | 'purchase';
+  | 'purchase'
+  | 'bulk_retail_price';
 
 export type StockAdjustmentCategory =
   | 'damage'
