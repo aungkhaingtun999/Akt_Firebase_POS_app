@@ -444,7 +444,9 @@ service cloud.firestore {
       let license = get(licensePath(storeId)).data;
       let ownerIdentity = request.auth.uid == storeId
         || (hasAuthEmail() && license.ownerEmail is string && license.ownerEmail.lower() == authEmailLower());
-      return license.syncEnabled == true
+      return oldStock is number
+        && oldStock >= 0
+        && license.syncEnabled == true
         && license.status in ['trial', 'active']
         && license.expiresAtMs is number
         && license.expiresAtMs > request.time.toMillis()
@@ -1224,6 +1226,11 @@ service cloud.firestore {
               && incoming().stock is number
               && incoming().stock >= 0
               && incoming().stock <= 100000000
+              && existing().isActive == true
+              && existing().retailPrice is number
+              && existing().retailPrice >= 0
+              && existing().lastCost is number
+              && existing().lastCost >= 0
               && canApplyPosStockUpdate(storeId, incoming().stock, existing().stock)
             )
             // All non-POS mutations keep full product schema validation.
