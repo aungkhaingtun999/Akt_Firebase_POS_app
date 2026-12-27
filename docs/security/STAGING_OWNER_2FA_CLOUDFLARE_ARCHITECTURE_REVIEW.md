@@ -86,3 +86,18 @@ References:
 - Google Cloud Firestore IAM permissions and custom roles: https://firebase.google.com/docs/firestore/security/iam
 - Firebase custom-token security warning: https://firebase.google.com/docs/auth/admin/create-custom-tokens
 - Firebase custom claims are privileged server-side operations: https://firebase.google.com/docs/auth/admin/custom-claims
+
+## Additional authorization-boundary findings from exact source review
+
+The current implementation has a broader Owner scope than the Platform Owner-only proposal:
+
+- In `firestore.rules`, `isOwnerTwoFactorSatisfied()` is referenced by both `isPlatformAdmin()` and multiple Store Owner paths, including Store Owner role checks, sales/inventory authorization, FIFO/FEFO operations, tenant-license/payment reads, and owner-change logs. It is therefore a shared Owner gate, not an isolated Platform Admin-only gate.
+- `requireVerifiedOwner()` in `functions/src/ownerTwoFactor.ts` checks that a caller is authenticated and has a verified email, then returns the caller UID. It does not itself restrict calls to the App Owner UID/email. This may be appropriate if 2FA is intended for all tenant Store Owners, but it must be an explicit product/security decision before changing the authorization boundary.
+- The Firebase Rules identity check for the Platform Admin is hard-coded to the App Owner email, while the Store Owner identity is resolved through UID/store ID or tenant license ownerEmail. These are different identity classes and must not be conflated.
+
+Required design decision before implementation:
+1. Is mandatory 2FA required only for the App/Platform Owner, or for every tenant Store Owner as well?
+2. If only Platform Owner, change the rule helper usage by explicit identity-specific functions and test every Store Owner path to prove tenant owners are not accidentally locked out.
+3. If all Store Owners, the Cloudflare service must support per-owner enrollment and sessions, not just a single hard-coded App Owner identity.
+
+Do not alter the current rules in this design-only PR. Preserve existing tenant login, POS, and refund behavior until this scope is explicitly settled and regression-tested.
