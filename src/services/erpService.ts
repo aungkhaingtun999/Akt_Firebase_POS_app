@@ -1794,6 +1794,8 @@ async function diagnoseCheckoutPermission(params: {
   };
 
   let prodProbe = 'skip';
+  let prodVerProbe = 'skip';
+  let probedProd: { id: string; stock: number; version: unknown } | null = null;
   const prodInfo: string[] = [];
   for (const pid of productIds.slice(0, 3)) {
     try {
@@ -1813,12 +1815,21 @@ async function diagnoseCheckoutPermission(params: {
       if (typeof pd.stock !== 'number' || !Number.isFinite(pd.stock)) {
         notes.push(`prod/${pid}.stock=${typeof pd.stock}`);
       } else if (prodProbe === 'skip' && pd.ownerId === storeId && pd.stock >= 0) {
+        probedProd = { id: pid, stock: pd.stock, version: pd.version };
         // Strictly non-destructive probe: keeps exact stock & version, only tests products:update rule.
         try {
           await updateDoc(pRef, { stock: pd.stock, updatedAt: serverTimestamp() });
           prodProbe = 'ok';
         } catch (probeErr) {
           prodProbe = `ERR:${extractErrorCode(probeErr)}`;
+        }
+        if (typeof pd.version === 'number') {
+          try {
+            await updateDoc(pRef, { stock: pd.stock, version: pd.version, updatedAt: serverTimestamp() });
+            prodVerProbe = 'ok';
+          } catch (probeErr) {
+            prodVerProbe = `ERR:${extractErrorCode(probeErr)}`;
+          }
         }
       }
       prodInfo.push(`${pid}(s=${String(pd.stock)},v=${String(pd.version ?? 'none')},c=${cKind},act=${String(pd.isActive)})`);
@@ -1828,6 +1839,8 @@ async function diagnoseCheckoutPermission(params: {
   }
 
   let lotProbe = 'skip';
+  let lotVerProbe = 'skip';
+  let probedLot: { id: string; qtyRemaining: number; version: unknown } | null = null;
   const lotInfo: string[] = [];
   for (const lid of lotIds.slice(0, 3)) {
     try {
@@ -1848,12 +1861,21 @@ async function diagnoseCheckoutPermission(params: {
       if (typeof ld.qtyRemaining !== 'number' || typeof ld.qtyInitial !== 'number') {
         notes.push(`lot/${lid}.qty-type-invalid`);
       } else if (lotProbe === 'skip' && ld.ownerId === storeId && ld.qtyRemaining >= 0) {
+        probedLot = { id: lid, qtyRemaining: ld.qtyRemaining, version: ld.version };
         // Strictly non-destructive probe: keeps exact qtyRemaining & version, only tests fifoLots:update rule.
         try {
           await updateDoc(lRef, { qtyRemaining: ld.qtyRemaining, updatedAt: serverTimestamp() });
           lotProbe = 'ok';
         } catch (probeErr) {
           lotProbe = `ERR:${extractErrorCode(probeErr)}`;
+        }
+        if (typeof ld.version === 'number') {
+          try {
+            await updateDoc(lRef, { qtyRemaining: ld.qtyRemaining, version: ld.version, updatedAt: serverTimestamp() });
+            lotVerProbe = 'ok';
+          } catch (probeErr) {
+            lotVerProbe = `ERR:${extractErrorCode(probeErr)}`;
+          }
         }
       }
       lotInfo.push(`${lid}(rem=${String(ld.qtyRemaining)}/${String(ld.qtyInitial)},v=${String(ld.version ?? 'none')},c=${cKind})`);
@@ -1862,6 +1884,35 @@ async function diagnoseCheckoutPermission(params: {
     }
   }
 
+  let txProbe = 'skip';
+  if (probedProd && probedLot && prodProbe === 'ok' && lotProbe === 'ok') {
+    const pRef = doc(subCol(storeId, 'products'), probedProd.id);
+    const lRef = doc(subCol(storeId, 'fifoLots'), probedLot.id);
+    try {
+      await runTransaction(db, async (tx) => {
+        const [pSnap, lSnap] = await Promise.all([tx.get(pRef), tx.get(lRef)]);
+        if (!pSnap.exists() || !lSnap.exists()) return;
+        const pd = pSnap.data();
+        const ld = lSnap.data();
+        if (pd.ownerId !== storeId || ld.ownerId !== storeId) return;
+        tx.update(pRef, {
+          stock: pd.stock,
+          ...(typeof pd.version === 'number' ? { version: pd.version } : {}),
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(lRef, {
+          qtyRemaining: ld.qtyRemaining,
+          ...(typeof ld.version === 'number' ? { version: ld.version } : {}),
+          updatedAt: serverTimestamp(),
+        });
+      });
+      txProbe = 'ok';
+    } catch (probeErr) {
+      txProbe = `ERR:${extractErrorCode(probeErr)}`;
+    }
+  }
+
+  const probeHead = `p=${prodProbe},pv=${prodVerProbe},l=${lotProbe},lv=${lotVerProbe},tx=${txProbe}`;
   if (notes.length === 0) {
     const host = typeof window !== 'undefined' ? window.location.host : 'node';
     const dbShort = String(firebaseConfig.firestoreDatabaseId || 'default').slice(-12);
@@ -1879,10 +1930,10 @@ async function diagnoseCheckoutPermission(params: {
       ? `aud[a=${String(auditPayload.action)},len=${typeof auditPayload.summary === 'string' ? auditPayload.summary.length : 0},keys=${Object.keys(auditPayload).length}]`
       : 'aud[none]';
     notes.push(
-      `prodProbe=${prodProbe};lotProbe=${lotProbe};all-client-checks-passed(host=${host};db=${dbShort};uid=${user.uid.slice(0, 8)};ops=${txOps.length};legacyCompat=${triedLegacyMov};licOwner=${licOwner || 'none'};lic[${licTypes}];${saleSnap};${movSnap};${audSnap};p=${prodInfo.join(',')};l=${lotInfo.join(',')})`,
+      `${probeHead};all-client-checks-passed(host=${host};db=${dbShort};uid=${user.uid.slice(0, 8)};ops=${txOps.length};legacyCompat=${triedLegacyMov};licOwner=${licOwner || 'none'};lic[${licTypes}];${saleSnap};${movSnap};${audSnap};p=${prodInfo.join(',')};l=${lotInfo.join(',')})`,
     );
   } else {
-    notes.unshift(`prodProbe=${prodProbe};lotProbe=${lotProbe}`);
+    notes.unshift(probeHead);
   }
   return notes.join('; ');
 }
@@ -4178,6 +4229,8 @@ async function diagnoseRefundPermission(params: {
   }
 
   let prodProbe = 'skip';
+  let prodVerProbe = 'skip';
+  let prodTxProbe = 'skip';
   for (const pm of productSnapsMeta) {
     if (pm.ownerId !== storeId) notes.push(`prod/${pm.id}.ownerId=${String(pm.ownerId)}`);
     if (pm.createdAtKind !== 'timestamp') notes.push(`prod/${pm.id}.createdAt=${pm.createdAtKind}`);
@@ -4187,10 +4240,11 @@ async function diagnoseRefundPermission(params: {
     if (typeof pm.stock !== 'number' || !Number.isFinite(pm.stock)) {
       notes.push(`prod/${pm.id}.stock=${typeof pm.stock}`);
     } else if (prodProbe === 'skip' && pm.ownerId === storeId && pm.stock >= 0) {
+      const pRef = doc(subCol(storeId, 'products'), pm.id);
       // Strictly non-destructive probe: keeps exact stock & version, only tests products:update rule.
       try {
         await withRefundTimeout(
-          updateDoc(doc(subCol(storeId, 'products'), pm.id), {
+          updateDoc(pRef, {
             stock: pm.stock,
             updatedAt: serverTimestamp(),
           }),
@@ -4200,6 +4254,44 @@ async function diagnoseRefundPermission(params: {
         prodProbe = 'ok';
       } catch (probeErr) {
         prodProbe = `ERR:${extractErrorCode(probeErr)}`;
+      }
+      if (typeof pm.version === 'number') {
+        try {
+          await withRefundTimeout(
+            updateDoc(pRef, {
+              stock: pm.stock,
+              version: pm.version,
+              updatedAt: serverTimestamp(),
+            }),
+            5000,
+            'Product version probe',
+          );
+          prodVerProbe = 'ok';
+        } catch (probeErr) {
+          prodVerProbe = `ERR:${extractErrorCode(probeErr)}`;
+        }
+      }
+      if (prodProbe === 'ok') {
+        try {
+          await withRefundTimeout(
+            runTransaction(db, async (tx) => {
+              const pSnap = await tx.get(pRef);
+              if (!pSnap.exists()) return;
+              const pd = pSnap.data();
+              if (pd.ownerId !== storeId) return;
+              tx.update(pRef, {
+                stock: pd.stock,
+                ...(typeof pd.version === 'number' ? { version: pd.version } : {}),
+                updatedAt: serverTimestamp(),
+              });
+            }),
+            5000,
+            'Product tx probe',
+          );
+          prodTxProbe = 'ok';
+        } catch (probeErr) {
+          prodTxProbe = `ERR:${extractErrorCode(probeErr)}`;
+        }
       }
     }
   }
@@ -4294,6 +4386,7 @@ async function diagnoseRefundPermission(params: {
     notes.push(`license.read-err=${extractErrorCode(e)}`);
   }
 
+  const probeHead = `p=${prodProbe},pv=${prodVerProbe},tx=${prodTxProbe}`;
   if (notes.length === 0) {
     const dbShort = String(firebaseConfig.firestoreDatabaseId || 'default').slice(-12);
     const saleSnap = existingSale
@@ -4302,9 +4395,9 @@ async function diagnoseRefundPermission(params: {
     const patchSnap = salePatch
       ? `patch[ref=${String(salePatch.refundedAmount)},st=${String(salePatch.status)}]`
       : 'patch[none]';
-    notes.push(`prodProbe=${prodProbe};all-client-checks-passed(db=${dbShort};ops=${txOps.length};lic[${licInfo}];${saleSnap};${patchSnap};movKeys=${movPayloads[0] ? Object.keys(movPayloads[0]).length : 0})`);
+    notes.push(`${probeHead};all-client-checks-passed(db=${dbShort};ops=${txOps.length};lic[${licInfo}];${saleSnap};${patchSnap};movKeys=${movPayloads[0] ? Object.keys(movPayloads[0]).length : 0})`);
   } else {
-    notes.unshift(`prodProbe=${prodProbe}`);
+    notes.unshift(probeHead);
   }
   return notes.join('; ');
 }
