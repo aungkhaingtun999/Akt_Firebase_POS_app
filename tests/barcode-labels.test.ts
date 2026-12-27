@@ -26,7 +26,7 @@ test('clampLabelSizeMm clamps custom label sizes within safe thermal bounds', ()
   });
 });
 
-test('labelMmToCanvasPx matches preset DPI and preserves aspect ratio on large labels', () => {
+test('labelMmToCanvasPx matches presets and preserves landscape and portrait aspect ratios', () => {
   assert.deepEqual(labelMmToCanvasPx(50, 30), {
     widthPx: 600,
     heightPx: 360,
@@ -43,6 +43,11 @@ test('labelMmToCanvasPx matches preset DPI and preserves aspect ratio on large l
   assert.equal(large.widthPx, 1800);
   assert.equal(large.heightPx, 900);
   assert.equal(large.widthPx / large.heightPx, 2);
+
+  const portrait = labelMmToCanvasPx(20, 200);
+  assert.equal(portrait.widthPx, 180);
+  assert.equal(portrait.heightPx, 1800);
+  assert.equal(portrait.widthPx / portrait.heightPx, 0.1);
 });
 
 test('resolveProductBarcode uses barcode first, then SKU, then ID fallback', () => {
