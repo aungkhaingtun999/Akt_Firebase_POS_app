@@ -339,3 +339,28 @@ Official reference:
 ### Current decision
 
 The preferred next technical proof is a **keyless OIDC + Firebase Auth custom-claim prototype**, with strict IAM review before any setup. This remains a design candidate, not a selected production architecture. Do not create a service account, IAM binding, Workload Identity Pool, Worker, custom claim, or Firestore Rules change yet. No billing upgrade is assumed. All further work remains Staging-only and requires explicit approval before any cloud-side configuration or deployment.
+
+## Follow-up decision — keyless federation does not solve authorization scope (2026-12-28)
+
+Official documentation confirms Cloudflare Workers can use OIDC federated credentials to obtain short-lived Google credentials without storing service-account private keys. This is a meaningful credential-hygiene improvement, but it is not a least-privilege authorization solution by itself.
+
+The Firebase/Identity Platform documentation confirms:
+- `setCustomUserClaims` is a privileged Admin SDK operation; claims propagate only when a new ID token is issued or the client force-refreshes.
+- Identity Toolkit `SetAccountInfo` requires `firebaseauth.users.update`.
+- Firebase IAM describes `firebaseauth.users.update` as permission to update existing Authentication users. The reviewed documentation does not establish a per-UID IAM resource boundary or condition for this operation.
+- A static service-account key or permission to sign Firebase custom tokens can enable impersonation of any UID in the project and bypass MFA; this remains prohibited.
+
+Therefore, the previously explored keyless OIDC + custom-claim design is **rejected for the current shared Firebase project** unless Google documents and a controlled proof demonstrates a strict per-UID authorization boundary. OIDC federation must not be mistaken for permission scoping.
+
+### Remaining architecture paths to evaluate
+
+1. **No-cloud-write Worker + separate authorization proxy:** Cloudflare Worker verifies 2FA, but the application must route all Platform Owner-only operations through a trusted server endpoint, and Firestore Rules must deny direct client access to those operations. The proxy must have narrowly isolated data access. This is a significant control-plane refactor; it must not be mixed into tenant POS paths.
+2. **Isolated Platform Owner control-plane datastore/project:** Move only Platform Owner-exclusive control-plane records/actions into a separately isolated project or database whose IAM boundary can be granted to the Worker without access to tenant/customer/sales data. This requires a data-flow and migration design; no move is authorized.
+3. **Firebase-native trusted backend:** Firebase Functions / other Google-hosted trusted backend may offer the natural Admin SDK bridge, but the current Functions deployment path requires a billing upgrade the project owner has declined. Do not enable billing.
+4. **Keep existing 2FA enrollment paused:** Until one of the above paths is proven, do not activate mandatory enforcement or create a client-side-only substitute. Existing tenant logins and tenant workflows must continue unchanged. Platform Owner privileged actions must not be represented as protected by the new Worker until the full gate is implemented.
+
+### Mandatory next proof before code
+
+Produce a call graph of every Platform Owner-only action and the data it reads/writes, separate from tenant Owner and staff workflows. For each action, identify whether it can be moved behind a narrow proxy or isolated control-plane store without changing Complete Sale, Refund, Inventory, FIFO/FEFO, licensing, or payment flows. Then select one architecture and threat-model it before implementation.
+
+No Cloudflare Worker source, Wrangler config, Firebase Auth claims, IAM roles, Firestore Rules, secrets, or deployments were changed by this review.
