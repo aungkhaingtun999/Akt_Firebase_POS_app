@@ -1,8 +1,7 @@
 import {
   collection,
   doc,
-  getDoc,
-  getDocFromCache,
+  getDocFromServer,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -14,7 +13,6 @@ import {
   db,
   handleFirestoreError,
 } from '../lib/firebase';
-import { syncManager } from '../lib/syncManager';
 import type { RecoveryCodeEntry } from '../lib/totp';
 import type { OwnerChangeLog, OwnerSecurityConfig } from '../types/erp';
 
@@ -39,29 +37,21 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 export async function fetchOwnerSecurity(ownerUid: string): Promise<OwnerSecurityConfig | null> {
-  if (!ownerUid) return null;
+  if (!ownerUid) {
+    throw new Error('Owner security verification requires an authenticated UID.');
+  }
+
   const ref = securityDocRef(ownerUid);
   try {
-    let snap;
-    if (!syncManager.isEffectivelyOnline()) {
-      snap = await withTimeout(getDocFromCache(ref), 3000);
-    } else {
-      try {
-        snap = await withTimeout(getDoc(ref), 5000);
-      } catch (err) {
-        try {
-          snap = await withTimeout(getDocFromCache(ref), 2500);
-        } catch {
-          throw err;
-        }
-      }
-    }
+    // Security-critical state must be server-confirmed. An empty or stale cache
+    // must never be interpreted as proof that Owner 2FA is disabled.
+    const snap = await withTimeout(getDocFromServer(ref), 10000);
     if (!snap.exists()) return null;
     return { id: snap.id, ...(snap.data() as Omit<OwnerSecurityConfig, 'id'>) };
   } catch (err) {
-    // Missing document in cache when offline, timeout, or permission-denied returns null cleanly
-    console.warn('Could not fetch owner 2FA security config:', err);
-    return null;
+    console.error('Could not verify owner 2FA security config from server:', err);
+    // Propagate read failures so the caller can fail closed and offer a retry.
+    throw err;
   }
 }
 
