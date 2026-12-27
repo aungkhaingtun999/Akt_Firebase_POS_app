@@ -176,6 +176,57 @@ export const beginOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (requ
   return { totpSecret: secret, recoveryCodes: plainCodes, expiresAtMs: now + PENDING_TTL_MS };
 });
 
+export const beginOwnerTotpRekey = onCall({ maxInstances: 10 }, async (request) => {
+  const uid = requireVerifiedOwner(request);
+  const code = validateCode(request.data?.currentCode);
+  const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
+  const privateRef = db.collection(PRIVATE_COLLECTION).doc(uid);
+  const now = Date.now();
+  let setup: { totpSecret: string; recoveryCodes: string[]; expiresAtMs: number } | null = null;
+
+  const result = await db.runTransaction(async (transaction) => {
+    const [publicSnap, privateSnap] = await Promise.all([
+      transaction.get(publicRef),
+      transaction.get(privateRef),
+    ]);
+    const publicData = publicSnap.data() as PublicSecurity | undefined;
+    const privateData = privateSnap.data();
+    if (!publicSnap.exists || publicData?.totpEnabled !== true || !privateSnap.exists) {
+      throw new HttpsError("failed-precondition", "Owner 2FA is not configured.");
+    }
+    const failedAttempts = Number(publicData.failedAttempts || 0);
+    const lockUntilMs = Number(publicData.lockUntilMs || 0);
+    if (lockUntilMs > now) return { started: false, failedAttempts, lockUntilMs };
+
+    const step = verifyTotp(String(privateData.totpSecret || ""), code, now);
+    if (step === null || step <= Number(privateData.lastTotpStep ?? -1)) {
+      const attempts = Math.min(100, failedAttempts + 1);
+      const nextLock = attempts >= MAX_ATTEMPTS && attempts % MAX_ATTEMPTS === 0 ? now + LOCK_DURATION_MS : 0;
+      transaction.update(publicRef, { failedAttempts: attempts, lockUntilMs: nextLock, updatedAt: FieldValue.serverTimestamp() });
+      return { started: false, failedAttempts: attempts, lockUntilMs: nextLock };
+    }
+
+    const secret = base32Encode(randomBytes(20));
+    const generated = makeRecoveryCodes();
+    const expiresAtMs = now + PENDING_TTL_MS;
+    setup = { totpSecret: secret, recoveryCodes: generated.plainCodes, expiresAtMs };
+    transaction.set(privateRef, {
+      pendingTotpSecret: secret,
+      pendingRecoveryCodeHashes: generated.entries,
+      pendingExpiresAtMs: expiresAtMs,
+      pendingFailedAttempts: 0,
+      pendingLockUntilMs: 0,
+      lastTotpStep: step,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+    transaction.update(publicRef, { failedAttempts: 0, lockUntilMs: 0, updatedAt: FieldValue.serverTimestamp() });
+    return { started: true, failedAttempts: 0, lockUntilMs: 0 };
+  });
+
+  if (!result.started || !setup) return result;
+  return { ...result, ...setup };
+});
+
 export const confirmOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (request) => {
   const uid = requireVerifiedOwner(request);
   const code = validateCode(request.data?.code);
