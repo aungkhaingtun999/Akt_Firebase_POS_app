@@ -1286,3 +1286,46 @@ test("enabled Owner 2FA gates direct and queried tenant financial and audit reco
   await assertSucceeds(getDocs(query(collection(verifiedDb, "tenantPayments"), where("ownerEmail", "==", OWNER_EMAIL))));
   await assertSucceeds(getDocs(query(collection(verifiedDb, "ownerChangeLogs"), where("ownerUid", "==", OWNER_UID))));
 });
+
+
+test("Owner with enabled 2FA cannot complete POS checkout until this auth session is verified", async () => {
+  await seedPosCheckoutScenario(1);
+  const authTime = Math.floor(Date.now() / 1000);
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecurity", "pos-owner-uid"), {
+      ownerUid: "pos-owner-uid",
+      email: POS_OWNER_EMAIL,
+      totpEnabled: true,
+      recoveryCodesRemaining: 8,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  const ownerWithoutMfa = env.authenticatedContext("pos-owner-uid", {
+    email: POS_OWNER_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assert.rejects(
+    commitTestCheckout(ownerWithoutMfa, "pos_sale_owner_mfa_blocked", "pos_idem_owner_mfa_blocked")
+  );
+
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecuritySessions", "pos-owner-uid", "ownerMfaSessions", String(authTime)), {
+      ownerUid: "pos-owner-uid",
+      authTime,
+      expiresAtMs: Date.now() + 60_000,
+      expiresAt: Timestamp.fromMillis(Date.now() + 60_000),
+      verifiedAt: Timestamp.now()
+    });
+  });
+  const ownerWithMfa = env.authenticatedContext("pos-owner-uid", {
+    email: POS_OWNER_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  assert.equal(await commitTestCheckout(ownerWithMfa, "pos_sale_owner_mfa_verified", "pos_idem_owner_mfa_verified"), "created");
+});
