@@ -1,8 +1,8 @@
-import { randomBytes, createHmac, timingSafeEqual, scryptSync } from "node:crypto";
+import { randomBytes, createHash, createHmac, timingSafeEqual, scryptSync } from "node:crypto";
 
 const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
-export type RecoveryEntry = { salt: string; hash: string; used: boolean };
+export type RecoveryEntry = { salt: string; hash: string; used: boolean; algorithm?: "scrypt-v1" | "sha256-v1" };
 
 export function base32Encode(input: Uint8Array): string {
   let bits = 0;
@@ -70,8 +70,16 @@ export function normalizeRecoveryCode(code: string): string {
   return code.toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
 
-export function hashRecoveryCode(code: string, saltHex: string): Buffer {
-  return scryptSync(normalizeRecoveryCode(code), Buffer.from(saltHex, "hex"), 32);
+export function hashRecoveryCode(
+  code: string,
+  saltHex: string,
+  algorithm: "scrypt-v1" | "sha256-v1" = "scrypt-v1",
+): Buffer {
+  const normalized = normalizeRecoveryCode(code);
+  if (algorithm === "sha256-v1") {
+    return createHash("sha256").update(`${saltHex}:${normalized}`).digest();
+  }
+  return scryptSync(normalized, Buffer.from(saltHex, "hex"), 32);
 }
 
 export function makeRecoveryCodes(): { plainCodes: string[]; entries: RecoveryEntry[] } {
@@ -83,19 +91,28 @@ export function makeRecoveryCodes(): { plainCodes: string[]; entries: RecoveryEn
     const salt = randomBytes(16).toString("hex");
     const hash = hashRecoveryCode(code, salt).toString("hex");
     plainCodes.push(code);
-    entries.push({ salt, hash, used: false });
+    entries.push({ salt, hash, used: false, algorithm: "scrypt-v1" });
   }
   return { plainCodes, entries };
 }
 
 export function matchRecoveryCode(code: string, entries: RecoveryEntry[]): number {
-  if (normalizeRecoveryCode(code).length < 12) return -1;
+  if (normalizeRecoveryCode(code).length < 8) return -1;
+  let matchedIndex = -1;
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
-    if (!entry || entry.used !== false || !/^[a-f0-9]{32}$/i.test(entry.salt) || !/^[a-f0-9]{64}$/i.test(entry.hash)) continue;
-    const candidate = hashRecoveryCode(code, entry.salt);
+    if (!entry || entry.used !== false) continue;
+    const algorithm = entry.algorithm
+      ?? (entry.salt.length === 24 ? "sha256-v1" : "scrypt-v1");
+    if (
+      (algorithm !== "sha256-v1" && algorithm !== "scrypt-v1")
+      || !/^(?:[a-f0-9]{24}|[a-f0-9]{32})$/i.test(entry.salt)
+      || !/^[a-f0-9]{64}$/i.test(entry.hash)
+    ) continue;
+    const candidate = hashRecoveryCode(code, entry.salt, algorithm);
     const expected = Buffer.from(entry.hash, "hex");
-    if (candidate.length === expected.length && timingSafeEqual(candidate, expected)) return i;
+    const matches = candidate.length === expected.length && timingSafeEqual(candidate, expected);
+    if (matches && matchedIndex < 0) matchedIndex = i;
   }
-  return -1;
+  return matchedIndex;
 }
