@@ -107,6 +107,14 @@ function getStaleReason(
     }
   }
 
+  if (payload.kind === 'BULK_RETAIL_PRICE') {
+    const stale = payload.items.find((item) => {
+      const product = products.find((candidate) => candidate.id === item.productId);
+      return !product || product.ownerId !== req.ownerId || product.retailPrice !== item.expectedRetailPrice;
+    });
+    if (stale) return `Product ${stale.sku} changed or is unavailable. Cancel and resubmit the batch.`;
+  }
+
   if (payload.kind === 'STOCK_ADJUSTMENT') {
     const prod = products.find((p) => p.id === payload.productId);
     if (!prod) return `Product ${payload.sku} no longer exists.`;
