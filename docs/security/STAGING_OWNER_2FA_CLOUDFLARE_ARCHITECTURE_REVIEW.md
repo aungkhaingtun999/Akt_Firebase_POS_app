@@ -425,3 +425,72 @@ This is a first-pass code-path inventory, not yet a complete collection-by-colle
 7. Only after code review and all tests pass may a separate Staging-only runtime PR be proposed. No deploy without explicit approval.
 
 No runtime source, Firestore Rules, Firebase Auth users/claims, IAM, Worker configuration, secrets, or deployments were changed in this audit.
+
+## SaaS Admin service-to-Firestore data-flow audit — Staging baseline (2026-12-28)
+
+Inspected:
+- `src/services/saasService.ts` — blob `c3d0ead3b835da0647c5ff5edd32f2ddc49b8d1f`
+- `src/services/approvalService.ts` — blob `0242cb2b0edb84b72516c6018a24348800e7a4c3`
+- `src/services/ownerGovernanceService.ts` — blob `30a5f85010dde7485dcf3418c359bb4fb110826d`
+- `src/views/SaasAdminView.tsx` — blob `43eed20320e025cf09951531ca3b748c1a66b6f6`
+- Relevant Rules sections in `firestore.rules` at the Staging baseline SHA recorded above.
+
+### 1. SaaS control-plane candidates currently written directly by the browser
+
+`src/services/saasService.ts`:
+- `saveTenantLicense()`: reads `signupRequests/{requestId}`, queries `tenantLicenses` by owner email, reads `tenantEmails/{emailKey}`, then batches writes to `tenantLicenses/{storeId}`, optional `tenantEmails/{emailKey}`, and `signupRequests/{requestId}`. This is an atomic cross-collection provisioning operation; moving only one write behind a proxy would break consistency. Duplicate-email checks and request binding must be repeated server-side in a transaction.
+- `renewTenantLicense()`: atomically updates `tenantLicenses/{storeId}` and creates `tenantPayments/{paymentId}`. This is a high-integrity financial/license operation; server implementation must be idempotent and transactionally bind payment to the exact license and expiry change.
+- `setTenantStatus()`, `setTenantSyncEnabled()`, `deleteTenantLicense()`: direct updates/deletion of `tenantLicenses`; these are privileged control-plane mutations.
+- `purgeTenantStoreData()`: deletes store subcollection documents, invites, and root store record; destructive, broad tenant data deletion. Must remain out of scope for initial proxy migration. Requires explicit confirmation, backup/restore, audit, tenant isolation, resumability, and idempotency.
+- `submitSignupRequest()`: public signup create to deterministic `signupRequests/{emailKey}`; should remain a narrowly constrained public create path and must not be routed through the Platform Owner 2FA Worker.
+- `fetchSignupRequestsFromServer()`, `updateSignupRequestStatus()`, `deleteSignupRequest()`: App Owner queue read/update/delete; these are privileged approval operations.
+- `saveSaasPlanConfig()`, `resetSaasPlansToDefault()`: writes global `saasPlans`; these are privileged configuration mutations. Reads are public to signed-in users under Rules.
+
+### 2. Rules authorization and implications
+
+- `saasPlans`: signed-in users may read; only `isPlatformAdmin()` may create/update. Do not put ordinary plan reads behind a Worker.
+- `signupRequests`: public create is narrowly validated; get/list/update/delete are Platform Admin gated. Keep public request creation separate from owner approval.
+- `tenantLicenses`: tenant owner/member reads are intentionally allowed under tenant identity/role rules; Platform Admin gets administrative reads. Keep tenant license reads and tenant operational workflows out of the mandatory Platform Owner 2FA path.
+- `tenantEmails`: contains email-to-store ownership mapping and is sensitive; administrative access must not become a broad client read/write path. Preserve duplicate-owner prevention and legacy mapping compatibility.
+- `tenantPayments`: payment records are financial audit data; reads/writes must be limited to intended owner/tenant contexts, immutable where possible, and atomically linked to license renewal.
+- Rules for tenant license/payment/mapping are shared with tenant access paths in places. A global rewrite of the shared Owner helper would risk tenant workflows.
+
+### 3. Store approval service is not the same as Platform signup approval
+
+`src/services/approvalService.ts` primarily operates under `stores/{storeId}/...`:
+- Store-scoped `approvalRequests`, `auditLogs`, products, sales, customers, FIFO lots, inventory movements, suppliers, shifts, purchases, supplier payments, and cash drawer transactions.
+- It includes Maker-Checker business approval flows that can trigger real tenant operational writes (stock and financial records).
+- This service must **not** be moved behind the Platform Owner 2FA Worker. It belongs to tenant business authorization and must retain its existing Maker-Checker and tenant role rules.
+- This distinction is critical: “Approval” in tenant inventory/purchase workflow is not Platform SaaS signup approval.
+
+### 4. Owner governance audit writes
+
+`src/services/ownerGovernanceService.ts`:
+- Reads only the caller's `ownerSecurity/{uid}` public status document.
+- Calls Cloud Functions for enrollment, verification, recovery, and session status.
+- Writes `ownerChangeLogs` and, when a store ID is supplied, mirrors logs to `stores/{storeId}/auditLogs` using the current authenticated client.
+- Audit-log writes are not proof of 2FA and must not be accepted as an authorization signal. Keep the authoritative verified session in trusted server-controlled state.
+- Consider moving only Platform Owner global governance logs to a dedicated control-plane audit sink; do not change tenant store audit logging in the same migration.
+
+### 5. Recommended phased boundary (design only; not approved implementation)
+
+**Phase A — narrow, low-blast-radius Platform Owner control plane**
+- signup request queue review (read/list, approve/reject, delete only if product policy requires)
+- SaaS plan configuration
+- tenant license create/edit/status/sync changes
+- tenant license renewal + tenant payment append as one atomic/idempotent operation
+- tenant email ownership lock creation during provisioning
+
+These operations should be exposed as explicit server endpoints with schema validation, exact Platform Owner UID authorization, fresh Firebase ID-token verification, trusted 2FA proof, CSRF/origin protections as applicable, replay/idempotency keys, audit trail, rate limits, and fail-closed behavior. Do not grant a Worker a broad service-account credential to the existing shared Firestore database.
+
+**Phase B — defer**
+- store purge and all cross-collection tenant data deletion
+- tenant Maker-Checker approval workflows
+- POS sales, refunds, inventory, FIFO/FEFO, stock movements, supplier payments, offline sync
+- tenant Owner optional 2FA implementation
+
+### 6. Architecture consequence
+
+A Worker proxy alone cannot protect operations while the browser still has direct Firestore Rules permission to perform the same privileged writes. For every Phase A mutation, Rules must deny direct client writes and allow only a separately proven trusted backend path. The proxy must own the full atomic business operation; splitting the existing multi-document batches across client and Worker is not safe.
+
+No client service, Firestore Rules, Functions, Worker code, credentials, or deployments were changed by this audit. This is a source-level data-flow review; emulator tests and a complete rule matrix are still required before implementation.
