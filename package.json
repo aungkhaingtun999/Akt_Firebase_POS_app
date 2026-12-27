@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist release server.js",
     "lint": "tsc --noEmit",
-    "test:refund": "tsx --test tests/refund-safety.test.ts"
+    "test:refund": "tsx --test tests/refund-safety.test.ts",
+    "test:pricing": "tsx --test tests/barcode-labels.test.ts tests/bulk-pricing-engine.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
