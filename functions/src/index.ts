@@ -17,3 +17,14 @@ export const initializeTenantTrialLicense = onCall(
     );
   },
 );
+
+export {
+  beginOwnerTotpEnrollment,
+  migrateOwnerTwoFactorState,
+  beginOwnerTotpRekey,
+  confirmOwnerTotpEnrollment,
+  verifyOwnerTotp,
+  disableOwnerTotp,
+  getOwnerTwoFactorSessionStatus,
+  regenerateOwnerRecoveryCodes,
+} from "./ownerTwoFactor.js";

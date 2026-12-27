@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { onAuthStateChanged, onIdTokenChanged, type User } from 'firebase/auth';
 import {
   collection,
   doc,
@@ -68,7 +68,6 @@ import {
 import {
   OperationType,
   auth,
-  clearTwoFactorSessionFlags,
   completeGoogleRedirectSignIn,
   db,
   handleFirestoreError,
@@ -142,7 +141,7 @@ import {
   saveLocalTrialSample,
   seedSampleData,
 } from './services/erpService';
-import { fetchOwnerSecurity, sortOwnerLogsDesc } from './services/ownerGovernanceService';
+import { fetchOwnerSecurity, fetchOwnerTwoFactorSessionStatus, sortOwnerLogsDesc } from './services/ownerGovernanceService';
 import {
   ensureTenantTrialLicense,
   fetchSignupRequestsFromServer,
@@ -270,6 +269,7 @@ function NexoraWorkspace() {
   const [ownerSecurityError, setOwnerSecurityError] = useState<string | null>(null);
   const [ownerSecurityRetryTick, setOwnerSecurityRetryTick] = useState(0);
   const [twoFactorVerified, setTwoFactorVerified] = useState(false);
+  const [ownerTwoFactorExpiresAtMs, setOwnerTwoFactorExpiresAtMs] = useState(0);
   const [enroll2FAOpen, setEnroll2FAOpen] = useState(false);
   const [twoFaBannerDismissed, setTwoFaBannerDismissed] = useState(false);
   const [expiryBannerDismissed, setExpiryBannerDismissed] = useState(false);
@@ -348,7 +348,6 @@ function NexoraWorkspace() {
         setPlatformSessionPolicy(DEFAULT_SESSION_POLICY);
         setActiveUserSessions([]);
         registerBeforeSignOutHook(null);
-        clearTwoFactorSessionFlags();
         syncManager.setSyncAuthorized(true, null, { skipNetwork: true });
         syncManager.clearCollectionMeta();
         clearWorkspaceCache();
@@ -442,6 +441,7 @@ function NexoraWorkspace() {
       setOwnerSecurityError(null);
       setOwnerSecurityReady(false);
       setTwoFactorVerified(false);
+      setOwnerTwoFactorExpiresAtMs(0);
       return;
     }
 
@@ -451,21 +451,22 @@ function NexoraWorkspace() {
     setOwnerSecurityReady(false);
     setTwoFactorVerified(false);
 
-    const sessionKey = `akt_ass_2fa_ok_${uid}`;
-    const hasSessionVerified = () => {
-      try {
-        return sessionStorage.getItem(sessionKey) === '1';
-      } catch {
-        return false;
-      }
-    };
-
     fetchOwnerSecurity(uid)
-      .then((cfg) => {
+      .then(async (cfg) => {
+        if (!active) return;
+        let verified = !cfg?.totpEnabled;
+        let expiresAtMs = 0;
+        if (cfg?.totpEnabled && auth.currentUser?.uid === uid) {
+          // The server checks a private MFA proof bound to this Firebase auth_time.
+          const session = await fetchOwnerTwoFactorSessionStatus();
+          expiresAtMs = session.expiresAtMs;
+          verified = session.verified;
+        }
         if (!active) return;
         setOwnerSecurity(cfg);
         setOwnerSecurityReady(true);
-        setTwoFactorVerified(!cfg?.totpEnabled || hasSessionVerified());
+        setOwnerTwoFactorExpiresAtMs(expiresAtMs);
+        setTwoFactorVerified(verified);
       })
       .catch((error: unknown) => {
         if (!active) return;
@@ -482,6 +483,36 @@ function NexoraWorkspace() {
       active = false;
     };
   }, [authReady, uid, ownerSecurityRetryTick]);
+
+  useEffect(() => {
+    if (!authReady || !uid || !ownerSecurity?.totpEnabled) return;
+    return onIdTokenChanged(auth, async (user) => {
+      if (!user || user.uid !== uid) {
+        setTwoFactorVerified(false);
+        setOwnerTwoFactorExpiresAtMs(0);
+        return;
+      }
+      try {
+        const session = await fetchOwnerTwoFactorSessionStatus();
+        setOwnerTwoFactorExpiresAtMs(session.expiresAtMs);
+        setTwoFactorVerified(session.verified);
+      } catch (error) {
+        console.error('Could not verify Owner MFA token claims:', error);
+        setOwnerTwoFactorExpiresAtMs(0);
+        setTwoFactorVerified(false);
+      }
+    });
+  }, [authReady, uid, ownerSecurity?.totpEnabled]);
+
+  useEffect(() => {
+    if (!ownerSecurity?.totpEnabled || !twoFactorVerified || ownerTwoFactorExpiresAtMs <= 0) return;
+    const delay = Math.max(0, ownerTwoFactorExpiresAtMs - Date.now());
+    const timer = window.setTimeout(() => {
+      setTwoFactorVerified(false);
+      setOwnerTwoFactorExpiresAtMs(0);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [ownerSecurity?.totpEnabled, twoFactorVerified, ownerTwoFactorExpiresAtMs]);
 
   // Immutable Owner Change Governance Logs (client-sorted to avoid composite index)
   useEffect(() => {
@@ -1474,14 +1505,10 @@ function NexoraWorkspace() {
         ownerEmail={userEmail}
         securityConfig={ownerSecurity}
         lang={lang}
-        onVerified={(updated) => {
+        onVerified={(updated, expiresAtMs) => {
           if (updated) setOwnerSecurity(updated);
-          try {
-            sessionStorage.setItem(`akt_ass_2fa_ok_${uid}`, '1');
-          } catch {
-            // ignore
-          }
-          setTwoFactorVerified(true);
+          setOwnerTwoFactorExpiresAtMs(expiresAtMs ?? 0);
+          setTwoFactorVerified(Boolean(expiresAtMs && expiresAtMs > Date.now()));
         }}
         onSignOut={() => void logOut()}
       />
@@ -1496,14 +1523,10 @@ function NexoraWorkspace() {
         ownerEmail={userEmail}
         securityConfig={ownerSecurity}
         lang={lang}
-        onVerified={(updated) => {
+        onVerified={(updated, expiresAtMs) => {
           if (updated) setOwnerSecurity(updated);
-          try {
-            sessionStorage.setItem(`akt_ass_2fa_ok_${uid}`, '1');
-          } catch {
-            // ignore
-          }
-          setTwoFactorVerified(true);
+          setOwnerTwoFactorExpiresAtMs(expiresAtMs ?? 0);
+          setTwoFactorVerified(Boolean(expiresAtMs && expiresAtMs > Date.now()));
           setEnroll2FAOpen(false);
         }}
         onCancelEnroll={() => setEnroll2FAOpen(false)}

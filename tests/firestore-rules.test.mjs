@@ -17,6 +17,8 @@ import {
   Timestamp,
   collection,
   getDocs,
+  query,
+  where,
   runTransaction
 } from "firebase/firestore";
 
@@ -1042,4 +1044,299 @@ test("tenant members cannot read a store root whose ownerId does not match its s
   });
 
   await assertFails(getDoc(doc(ownerDb(), "stores", SHOP_ID)));
+});
+
+
+test("Owner 2FA private state is server-only and public security status is read-only", async () => {
+  const now = Timestamp.now();
+  const ref = doc(ownerDb(), "ownerSecurity", OWNER_UID);
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecurity", OWNER_UID), {
+      ownerUid: OWNER_UID,
+      email: OWNER_EMAIL,
+      totpEnabled: true,
+      verifiedSessions: {},
+      recoveryCodesRemaining: 8,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(context.firestore(), "ownerSecurityPrivate", OWNER_UID), {
+      ownerUid: OWNER_UID,
+      totpSecret: "SERVER_ONLY_SECRET",
+      recoveryCodeHashes: []
+    });
+  });
+
+  await assertSucceeds(getDoc(ref));
+  await assertFails(updateDoc(ref, {
+    failedAttempts: 99,
+    lockUntilMs: 0,
+    updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(ref, {
+    totpEnabled: false,
+    updatedAt: serverTimestamp()
+  }));
+  await assertFails(getDoc(doc(ownerDb(), "ownerSecurityPrivate", OWNER_UID)));
+  await assertFails(setDoc(doc(ownerDb(), "ownerSecurityPrivate", OWNER_UID), {
+    ownerUid: OWNER_UID,
+    totpSecret: "attacker-controlled"
+  }));
+  await assertFails(updateDoc(ref, { verifiedSessions: { "123456": Date.now() + 60_000 } }));
+});
+
+test("Owner with enabled 2FA needs a valid unexpired server-created session proof", async () => {
+  await seedExistingShop();
+  const authTime = Math.floor(Date.now() / 1000);
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "ownerSecurity", OWNER_UID), {
+      ownerUid: OWNER_UID,
+      email: OWNER_EMAIL,
+      totpEnabled: true,
+      verifiedSessions: {},
+      recoveryCodesRemaining: 8,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  const ownerWithoutMfa = env.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assertFails(getDoc(doc(ownerWithoutMfa, "stores", SHOP_ID)));
+
+  await env.withSecurityRulesDisabled(async (context) => {
+    await updateDoc(doc(context.firestore(), "ownerSecurity", OWNER_UID), {
+      verifiedSessions: { [String(authTime)]: Date.now() + 60_000 }
+    });
+  });
+  const validMfaDb = env.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assertSucceeds(getDoc(doc(validMfaDb, "stores", SHOP_ID)));
+
+  const differentSessionDb = env.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+    auth_time: authTime + 2
+  }).firestore();
+  await assertFails(getDoc(doc(differentSessionDb, "stores", SHOP_ID)));
+
+  const expiredAuthTime = authTime + 1;
+  await env.withSecurityRulesDisabled(async (context) => {
+    await updateDoc(doc(context.firestore(), "ownerSecurity", OWNER_UID), {
+      verifiedSessions: { [String(expiredAuthTime)]: Date.now() - 1 }
+    });
+  });
+  const expiredMfaDb = env.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+    auth_time: expiredAuthTime
+  }).firestore();
+  await assertFails(getDoc(doc(expiredMfaDb, "stores", SHOP_ID)));
+});
+
+
+test("legacy Owner 2FA documents containing secrets are not client-readable before server migration", async () => {
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecurity", OWNER_UID), {
+      ownerUid: OWNER_UID,
+      email: OWNER_EMAIL,
+      totpEnabled: true,
+      totpSecret: "LEGACY_PRIVATE_SECRET",
+      recoveryCodeHashes: [{ salt: "0123456789abcdef0123456789abcdef", hash: "a".repeat(64), used: false }],
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  await assertFails(getDoc(doc(ownerDb(), "ownerSecurity", OWNER_UID)));
+});
+
+
+test("Platform Admin privileges require a valid server-created MFA session when 2FA is enabled", async () => {
+  await seedExistingShop();
+  const authTime = Math.floor(Date.now() / 1000);
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "stores", SHOP_ID, "members", "aungkhaingtun_999_gmail_com"), {
+      ownerId: SHOP_ID,
+      email: ADMIN_EMAIL,
+      displayName: "Platform Admin",
+      role: "admin",
+      status: "active",
+      permissions: {},
+      maxDiscountPct: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+    await setDoc(doc(db, "ownerSecurity", "platform-admin-test-uid"), {
+      ownerUid: "platform-admin-test-uid",
+      email: ADMIN_EMAIL,
+      totpEnabled: true,
+      verifiedSessions: {},
+      recoveryCodesRemaining: 8,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  const unverifiedAdmin = env.authenticatedContext("platform-admin-test-uid", {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assertFails(getDoc(doc(unverifiedAdmin, "stores", SHOP_ID)));
+  await assertFails(setDoc(doc(unverifiedAdmin, "tenantEmails", "mfa_admin_example_com"), {
+    ownerEmail: "mfa-admin@example.com",
+    storeId: "mfa_admin_store",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+
+  await env.withSecurityRulesDisabled(async (context) => {
+    await updateDoc(doc(context.firestore(), "ownerSecurity", "platform-admin-test-uid"), {
+      verifiedSessions: { [String(authTime)]: Date.now() + 60_000 }
+    });
+  });
+  const verifiedAdmin = env.authenticatedContext("platform-admin-test-uid", {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assertSucceeds(getDoc(doc(verifiedAdmin, "stores", SHOP_ID)));
+  await assertSucceeds(setDoc(doc(verifiedAdmin, "tenantEmails", "mfa_admin_example_com"), {
+    ownerEmail: "mfa-admin@example.com",
+    storeId: "mfa_admin_store",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
+
+test("enabled Owner 2FA gates direct and queried tenant financial and audit records", async () => {
+  await seedExistingShop();
+  const authTime = Math.floor(Date.now() / 1000);
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    const now = Timestamp.now();
+    await setDoc(doc(db, "ownerSecurity", OWNER_UID), {
+      ownerUid: OWNER_UID,
+      email: OWNER_EMAIL,
+      totpEnabled: true,
+      verifiedSessions: {},
+      recoveryCodesRemaining: 8,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "tenantPayments", "owner_payment_mfa_001"), {
+      storeId: SHOP_ID,
+      ownerEmail: OWNER_EMAIL,
+      amount: 1000,
+      currency: "MMK",
+      createdAt: now
+    });
+    await setDoc(doc(db, "ownerChangeLogs", "owner_log_mfa_001"), {
+      ownerUid: OWNER_UID,
+      storeId: SHOP_ID,
+      action: "TEST_AUDIT",
+      description: "MFA access test",
+      createdAt: now
+    });
+  });
+
+  const noMfaDb = env.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assertFails(getDoc(doc(noMfaDb, "tenantLicenses", SHOP_ID)));
+  await assertFails(getDoc(doc(noMfaDb, "tenantPayments", "owner_payment_mfa_001")));
+  await assertFails(getDoc(doc(noMfaDb, "ownerChangeLogs", "owner_log_mfa_001")));
+  await assertFails(getDocs(query(collection(noMfaDb, "tenantLicenses"), where("ownerEmail", "==", OWNER_EMAIL))));
+  await assertFails(getDocs(query(collection(noMfaDb, "tenantPayments"), where("ownerEmail", "==", OWNER_EMAIL))));
+  await assertFails(getDocs(query(collection(noMfaDb, "ownerChangeLogs"), where("ownerUid", "==", OWNER_UID))));
+
+  await env.withSecurityRulesDisabled(async (context) => {
+    await updateDoc(doc(context.firestore(), "ownerSecurity", OWNER_UID), {
+      verifiedSessions: { [String(authTime)]: Date.now() + 60_000 }
+    });
+  });
+  const verifiedDb = env.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assertSucceeds(getDoc(doc(verifiedDb, "tenantLicenses", SHOP_ID)));
+  await assertSucceeds(getDoc(doc(verifiedDb, "tenantPayments", "owner_payment_mfa_001")));
+  await assertSucceeds(getDoc(doc(verifiedDb, "ownerChangeLogs", "owner_log_mfa_001")));
+  await assertSucceeds(getDocs(query(collection(verifiedDb, "tenantLicenses"), where("ownerEmail", "==", OWNER_EMAIL))));
+  await assertSucceeds(getDocs(query(collection(verifiedDb, "tenantPayments"), where("ownerEmail", "==", OWNER_EMAIL))));
+  await assertSucceeds(getDocs(query(collection(verifiedDb, "ownerChangeLogs"), where("ownerUid", "==", OWNER_UID))));
+});
+
+
+test("Owner with enabled 2FA cannot complete POS checkout until this auth session is verified", async () => {
+  await seedPosCheckoutScenario(1);
+  const authTime = Math.floor(Date.now() / 1000);
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecurity", "pos-owner-uid"), {
+      ownerUid: "pos-owner-uid",
+      email: POS_OWNER_EMAIL,
+      totpEnabled: true,
+      verifiedSessions: {},
+      recoveryCodesRemaining: 8,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+    await setDoc(doc(context.firestore(), "stores", POS_SHOP_ID, "members", "pos_owner_example_com"), {
+      ownerId: POS_SHOP_ID,
+      email: POS_OWNER_EMAIL,
+      displayName: "POS Owner",
+      role: "manager",
+      status: "active",
+      permissions: {},
+      maxDiscountPct: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  const ownerWithoutMfa = env.authenticatedContext("pos-owner-uid", {
+    email: POS_OWNER_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assert.rejects(
+    commitTestCheckout(ownerWithoutMfa, "pos_sale_owner_mfa_blocked", "pos_idem_owner_mfa_blocked")
+  );
+
+  await env.withSecurityRulesDisabled(async (context) => {
+    await updateDoc(doc(context.firestore(), "ownerSecurity", "pos-owner-uid"), {
+      verifiedSessions: { [String(authTime)]: Date.now() + 60_000 }
+    });
+  });
+  const ownerWithMfa = env.authenticatedContext("pos-owner-uid", {
+    email: POS_OWNER_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  assert.equal(await commitTestCheckout(ownerWithMfa, "pos_sale_owner_mfa_verified", "pos_idem_owner_mfa_verified"), "created");
 });

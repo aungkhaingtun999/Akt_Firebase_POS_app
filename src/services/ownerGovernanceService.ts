@@ -1,19 +1,13 @@
-import {
-  collection,
-  doc,
-  getDocFromServer,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-} from 'firebase/firestore';
+import { collection, doc, getDocFromServer, serverTimestamp, setDoc } from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
 import {
   OperationType,
   auth,
   commitOfflineSafe,
   db,
+  functions,
   handleFirestoreError,
 } from '../lib/firebase';
-import type { RecoveryCodeEntry } from '../lib/totp';
 import type { OwnerChangeLog, OwnerSecurityConfig } from '../types/erp';
 
 function securityDocRef(ownerUid: string) {
@@ -37,172 +31,92 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 export async function fetchOwnerSecurity(ownerUid: string): Promise<OwnerSecurityConfig | null> {
-  if (!ownerUid) {
-    throw new Error('Owner security verification requires an authenticated UID.');
+  if (!ownerUid || auth.currentUser?.uid !== ownerUid) {
+    throw new Error('Owner security verification requires the matching authenticated UID.');
   }
-
   const ref = securityDocRef(ownerUid);
   try {
-    // Security-critical state must be server-confirmed. An empty or stale cache
-    // must never be interpreted as proof that Owner 2FA is disabled.
+    // Move legacy secret material out of the readable document before fetching
+    // its public status. The callable returns no secret material to the client.
+    await migrateOwnerTwoFactorState();
+    // Only the public 2FA status is client-readable. Secrets and recovery hashes
+    // live in the server-only ownerSecurityPrivate collection.
     const snap = await withTimeout(getDocFromServer(ref), 10000);
     if (!snap.exists()) return null;
     return { id: snap.id, ...(snap.data() as Omit<OwnerSecurityConfig, 'id'>) };
   } catch (err) {
     console.error('Could not verify owner 2FA security config from server:', err);
-    // Propagate read failures so the caller can fail closed and offer a retry.
     throw err;
   }
 }
 
-export async function enableOwnerTotp(params: {
-  ownerUid: string;
-  email: string;
+export interface OwnerTotpEnrollment {
   totpSecret: string;
-  recoveryCodeHashes: RecoveryCodeEntry[];
-  isExistingDoc: boolean;
-}): Promise<OwnerSecurityConfig> {
-  const { ownerUid, email, totpSecret, recoveryCodeHashes, isExistingDoc } = params;
-  const ref = securityDocRef(ownerUid);
-  try {
-    if (isExistingDoc) {
-      await commitOfflineSafe(
-        updateDoc(ref, {
-          totpEnabled: true,
-          totpSecret,
-          recoveryCodeHashes,
-          failedAttempts: 0,
-          lockUntilMs: 0,
-          updatedAt: serverTimestamp(),
-        }),
-        'Enable Owner 2FA (TOTP)',
-      );
-    } else {
-      await commitOfflineSafe(
-        setDoc(ref, {
-          ownerUid,
-          email: email.trim().toLowerCase().slice(0, 120),
-          totpEnabled: true,
-          totpSecret,
-          recoveryCodeHashes,
-          failedAttempts: 0,
-          lockUntilMs: 0,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-        'Enable Owner 2FA (TOTP)',
-      );
-    }
-    return {
-      id: ownerUid,
-      ownerUid,
-      email: email.trim().toLowerCase(),
-      totpEnabled: true,
-      totpSecret,
-      recoveryCodeHashes,
-      failedAttempts: 0,
-      lockUntilMs: 0,
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `ownerSecurity/${ownerUid}`);
-  }
+  recoveryCodes: string[];
+  expiresAtMs: number;
 }
 
-export async function updateRecoveryCodes(params: {
-  ownerUid: string;
-  recoveryCodeHashes: RecoveryCodeEntry[];
-}): Promise<void> {
-  const { ownerUid, recoveryCodeHashes } = params;
-  try {
-    await commitOfflineSafe(
-      updateDoc(securityDocRef(ownerUid), {
-        recoveryCodeHashes,
-        updatedAt: serverTimestamp(),
-      }),
-      'Regenerate 2FA recovery codes',
-    );
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `ownerSecurity/${ownerUid}`);
-  }
+export async function migrateOwnerTwoFactorState(): Promise<void> {
+  const callable = httpsCallable<void, { migrated: boolean }>(functions, 'migrateOwnerTwoFactorState');
+  await callable();
 }
 
-export async function recordTwoFactorFailure(
-  ownerUid: string,
-  currentAttempts: number,
-): Promise<{ failedAttempts: number; lockUntilMs: number }> {
-  const nextAttempts = Math.min(100, currentAttempts + 1);
-  // Lock verification for 60 seconds after every 5 consecutive invalid codes
-  const lockUntilMs = nextAttempts >= 5 && nextAttempts % 5 === 0 ? Date.now() + 60000 : 0;
-  try {
-    await commitOfflineSafe(
-      updateDoc(securityDocRef(ownerUid), {
-        failedAttempts: nextAttempts,
-        lockUntilMs,
-        updatedAt: serverTimestamp(),
-      }),
-      '2FA failed attempt lock check',
-    );
-  } catch {
-    // non-fatal if offline cache missing
-  }
-  return { failedAttempts: nextAttempts, lockUntilMs };
+export interface OwnerTotpResult {
+  verified: boolean;
+  failedAttempts: number;
+  lockUntilMs: number;
+  expiresAtMs?: number;
 }
 
-export async function resetTwoFactorFailures(ownerUid: string): Promise<void> {
-  try {
-    await commitOfflineSafe(
-      updateDoc(securityDocRef(ownerUid), {
-        failedAttempts: 0,
-        lockUntilMs: 0,
-        updatedAt: serverTimestamp(),
-      }),
-      '2FA verification success',
-    );
-  } catch {
-    // ignore
-  }
+export async function beginOwnerTotpEnrollment(): Promise<OwnerTotpEnrollment> {
+  const callable = httpsCallable<void, OwnerTotpEnrollment>(functions, 'beginOwnerTotpEnrollment');
+  return (await callable()).data;
 }
 
-export async function consumeRecoveryCode(
-  ownerUid: string,
-  entries: RecoveryCodeEntry[],
-  matchedIndex: number,
-): Promise<RecoveryCodeEntry[]> {
-  const next = entries.map((entry, idx) =>
-    idx === matchedIndex ? { ...entry, used: true } : entry,
-  );
-  try {
-    await commitOfflineSafe(
-      updateDoc(securityDocRef(ownerUid), {
-        recoveryCodeHashes: next,
-        failedAttempts: 0,
-        lockUntilMs: 0,
-        updatedAt: serverTimestamp(),
-      }),
-      'Use 2FA recovery code',
-    );
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `ownerSecurity/${ownerUid}`);
-  }
-  return next;
+export interface OwnerTotpRekeyResult {
+  started: boolean;
+  failedAttempts: number;
+  lockUntilMs: number;
+  totpSecret?: string;
+  recoveryCodes?: string[];
+  expiresAtMs?: number;
 }
 
-export async function disableOwnerTotp(ownerUid: string): Promise<void> {
-  try {
-    await commitOfflineSafe(
-      updateDoc(securityDocRef(ownerUid), {
-        totpEnabled: false,
-        totpSecret: '',
-        recoveryCodeHashes: [],
-        failedAttempts: 0,
-        lockUntilMs: 0,
-        updatedAt: serverTimestamp(),
-      }),
-      'Disable Owner 2FA',
-    );
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `ownerSecurity/${ownerUid}`);
-  }
+export async function beginOwnerTotpRekey(currentCode: string): Promise<OwnerTotpRekeyResult> {
+  const callable = httpsCallable<{ currentCode: string }, OwnerTotpRekeyResult>(functions, 'beginOwnerTotpRekey');
+  return (await callable({ currentCode })).data;
+}
+
+export async function confirmOwnerTotpEnrollment(code: string): Promise<OwnerTotpResult> {
+  const callable = httpsCallable<{ code: string }, OwnerTotpResult>(functions, 'confirmOwnerTotpEnrollment');
+  return (await callable({ code })).data;
+}
+
+export async function verifyOwnerTotp(code: string, method: 'totp' | 'recovery'): Promise<OwnerTotpResult> {
+  const callable = httpsCallable<{ code: string; method: 'totp' | 'recovery' }, OwnerTotpResult>(functions, 'verifyOwnerTotp');
+  return (await callable({ code, method })).data;
+}
+
+export async function fetchOwnerTwoFactorSessionStatus(): Promise<{ verified: boolean; expiresAtMs: number }> {
+  const callable = httpsCallable<void, { verified: boolean; expiresAtMs: number }>(functions, 'getOwnerTwoFactorSessionStatus');
+  return (await callable()).data;
+}
+
+export async function disableOwnerTotp(code: string, method: 'totp' | 'recovery' = 'totp'): Promise<boolean> {
+  const callable = httpsCallable<{ code: string; method: 'totp' | 'recovery' }, { disabled: boolean }>(functions, 'disableOwnerTotp');
+  return (await callable({ code, method })).data.disabled;
+}
+
+export interface OwnerRecoveryRotationResult {
+  regenerated: boolean;
+  failedAttempts: number;
+  lockUntilMs: number;
+  recoveryCodes: string[];
+}
+
+export async function regenerateOwnerRecoveryCodes(code: string): Promise<OwnerRecoveryRotationResult> {
+  const callable = httpsCallable<{ code: string }, OwnerRecoveryRotationResult>(functions, 'regenerateOwnerRecoveryCodes');
+  return (await callable({ code })).data;
 }
 
 export interface LogOwnerChangeInput {

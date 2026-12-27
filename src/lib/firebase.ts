@@ -191,19 +191,6 @@ export async function completeGoogleRedirectSignIn() {
   }
 }
 
-export function clearTwoFactorSessionFlags(): void {
-  try {
-    for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
-      const k = sessionStorage.key(i);
-      if (k && k.startsWith('akt_ass_2fa_ok_')) {
-        sessionStorage.removeItem(k);
-      }
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
 let beforeSignOutHook: (() => Promise<void>) | null = null;
 
 export function registerBeforeSignOutHook(hook: (() => Promise<void>) | null): void {
@@ -213,7 +200,6 @@ export function registerBeforeSignOutHook(hook: (() => Promise<void>) | null): v
 export async function logOut() {
   if (signingOutInProgress) return;
   signingOutInProgress = true;
-  clearTwoFactorSessionFlags();
   try {
     if (beforeSignOutHook) {
       await Promise.race([
