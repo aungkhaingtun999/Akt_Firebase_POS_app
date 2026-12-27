@@ -16,7 +16,8 @@ import {
   generateApprovalIdempotencyKey,
   isSelfApproval,
 } from '../lib/approvalPolicy';
-import { assertTenantScope } from '../lib/resilience';
+import { assertTenantScope, toSafeDocId } from '../lib/resilience';
+import { CHART_OF_ACCOUNTS, buildSupplierPaymentJournalEntry } from '../lib/accounting';
 import type {
   ApprovalActor,
   CashDrawerTxType,
@@ -365,6 +366,26 @@ export async function executeSupplierPaymentInTx(
     ),
   );
 
+  const supJe = buildSupplierPaymentJournalEntry({
+    storeId: input.storeId,
+    paymentId: paymentRef.id,
+    paymentNo,
+    paymentDate: String(paymentDoc.paymentDate),
+    supplierName: supplier.name,
+    parts: cleanParts,
+    totalAmount,
+    creditAdded: overpayment,
+    shiftId: input.shiftId && cashFromDrawer > 0 ? input.shiftId : undefined,
+    idempotencyKey,
+    actorEmail: input.actor.email || auth.currentUser?.email || undefined,
+  });
+  if (supJe) {
+    tx.set(doc(subCol(input.storeId, 'journalEntries'), toSafeDocId(`je_suppay_${paymentRef.id}`, 'je')), {
+      ...supJe,
+      createdAt: serverTimestamp(),
+    });
+  }
+
   return { paymentId: paymentRef.id, paymentNo };
 }
 
@@ -639,6 +660,69 @@ export async function voidSupplierPayment(params: {
           actor.email,
         ),
       );
+
+      // 6. Immutable reversal GL entry (mirrored debits/credits)
+      const creditAdded = Math.max(0, Number(live.creditAdded) || 0);
+      const apRestored = Math.max(0, live.totalAmount - creditAdded);
+      const revLines: Array<{ accountCode: '1010' | '1020' | '1030' | '2010' | '2200'; accountName: string; debit: number; credit: number; memo?: string }> = [];
+      for (const part of live.parts || []) {
+        const amt = Math.max(0, Math.round(Number(part.amount) || 0));
+        if (amt <= 0) continue;
+        const drAcct: '1010' | '1020' | '1030' | '2200' =
+          part.method === 'credit_note'
+            ? '2200'
+            : part.method === 'cash'
+              ? part.fundingSource === 'DRAWER'
+                ? '1010'
+                : '1030'
+              : '1020';
+        revLines.push({
+          accountCode: drAcct,
+          accountName: CHART_OF_ACCOUNTS[drAcct].name,
+          debit: amt,
+          credit: 0,
+          memo: `Void ${live.paymentNo}`.slice(0, 120),
+        });
+      }
+      if (apRestored > 0) {
+        revLines.push({
+          accountCode: '2010',
+          accountName: CHART_OF_ACCOUNTS['2010'].name,
+          debit: 0,
+          credit: apRestored,
+          memo: `AP restored: ${live.supplierName}`.slice(0, 120),
+        });
+      }
+      if (creditAdded > 0) {
+        revLines.push({
+          accountCode: '2200',
+          accountName: CHART_OF_ACCOUNTS['2200'].name,
+          debit: 0,
+          credit: creditAdded,
+          memo: 'Advance reversed',
+        });
+      }
+      const totalDr = revLines.reduce((s, l) => s + l.debit, 0);
+      const totalCr = revLines.reduce((s, l) => s + l.credit, 0);
+      if (revLines.length >= 2 && totalDr > 0 && totalDr === totalCr) {
+        tx.set(doc(subCol(storeId, 'journalEntries'), toSafeDocId(`je_supvoid_${live.id}`, 'je')), {
+          ownerId: storeId,
+          entryNo: generateDocCode('JE').slice(0, 48),
+          entryType: 'supplier_payment_void',
+          refType: 'supplierPayment',
+          refId: live.id,
+          refNo: live.paymentNo,
+          entryDate: todayIsoDate(),
+          memo: `Void supplier payment ${live.paymentNo}: ${cleanReason}`.slice(0, 240),
+          lines: revLines,
+          totalDebit: totalDr,
+          totalCredit: totalCr,
+          status: 'reversal',
+          idempotencyKey: `JE_SUPVOID_${live.id}`.slice(0, 120),
+          ...(actor.email?.trim() ? { actorEmail: actor.email.trim().slice(0, 120) } : {}),
+          createdAt: serverTimestamp(),
+        });
+      }
     });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);

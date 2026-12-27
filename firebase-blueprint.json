@@ -670,6 +670,31 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "sessionId", "pairToken", "barcode", "scannerName", "scannedAtMs", "createdAt"]
+    },
+    "JournalEntry": {
+      "title": "JournalEntry",
+      "description": "Immutable append-only double-entry general ledger posting (totalDebit === totalCredit).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "entryNo": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "entryType": { "type": "string", "enum": ["sale", "refund", "void_reversal", "grn", "supplier_payment", "supplier_payment_void", "stock_adjust_in", "stock_adjust_out", "shift_variance", "expense", "manual_reversal"] },
+        "refType": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "refId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "refNo": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "entryDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "shiftId": { "type": "string", "maxLength": 128 },
+        "reversesEntryId": { "type": "string", "maxLength": 128 },
+        "memo": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "lines": { "type": "array", "minItems": 2, "maxItems": 40 },
+        "totalDebit": { "type": "number" },
+        "totalCredit": { "type": "number" },
+        "status": { "type": "string", "enum": ["posted", "reversal"] },
+        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "actorEmail": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "entryNo", "entryType", "refType", "refId", "refNo", "entryDate", "memo", "lines", "totalDebit", "totalCredit", "status", "idempotencyKey", "createdAt"]
     }
   },
   "firestore": {
@@ -690,6 +715,7 @@
     "/stores/{storeId}/shifts/{shiftId}": { "schema": { "$ref": "#/entities/Shift" }, "description": "Cash register shift records." },
     "/stores/{storeId}/supplierPayments/{paymentId}": { "schema": { "$ref": "#/entities/SupplierPayment" }, "description": "Accounts payable supplier payment records." },
     "/stores/{storeId}/cashDrawerTransactions/{txId}": { "schema": { "$ref": "#/entities/CashDrawerTransaction" }, "description": "Immutable cash drawer Pay In / Pay Out ledger entries." },
+    "/stores/{storeId}/journalEntries/{entryId}": { "schema": { "$ref": "#/entities/JournalEntry" }, "description": "Immutable append-only double-entry general ledger postings (DR === CR)." },
     "/stores/{storeId}/members/{memberId}": { "schema": { "$ref": "#/entities/StoreMember" }, "description": "Store team members, RBAC roles, permissions, and operator PINs (PII isolated to owner/admins/self)." },
     "/stores/{storeId}/approvalRequests/{requestId}": { "schema": { "$ref": "#/entities/ApprovalRequest" }, "description": "Maker-Checker approval requests with strict separation of duties and terminal-state immutability." },
     "/stores/{storeId}/customerDisplays/{terminalId}": { "schema": { "$ref": "#/entities/CustomerDisplay" }, "description": "Real-time Customer-Facing Display (CFD) live cart state per register terminal." },

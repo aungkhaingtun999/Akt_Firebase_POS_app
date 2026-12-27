@@ -164,6 +164,7 @@ import type {
   ApprovalRequest,
   AuditLog,
   CashDrawerTransaction,
+  JournalEntry,
   Category,
   Customer,
   EffectiveRole,
@@ -253,6 +254,7 @@ function NexoraWorkspace() {
   const [shifts, setShifts] = useState<Shift[]>([]);
   const [supplierPayments, setSupplierPayments] = useState<SupplierPayment[]>([]);
   const [cashDrawerTransactions, setCashDrawerTransactions] = useState<CashDrawerTransaction[]>([]);
+  const [journalEntries, setJournalEntries] = useState<JournalEntry[]>([]);
   const [approvalRequests, setApprovalRequests] = useState<ApprovalRequest[]>([]);
   const [cloudSyncConflicts, setCloudSyncConflicts] = useState<SyncConflict[]>([]);
   const [stockCacheTick, setStockCacheTick] = useState(0);
@@ -729,6 +731,7 @@ function NexoraWorkspace() {
     setCloudSyncConflicts([]);
     setSupplierPayments([]);
     setCashDrawerTransactions([]);
+    setJournalEntries([]);
     setExpenses([]);
     setAuditLogs([]);
 
@@ -789,6 +792,7 @@ function NexoraWorkspace() {
       if (isManagerUpRole(role) || isPlatformAdmin) {
         listen<Expense>('expenses', setExpenses, 200);
         listen<AuditLog>('auditLogs', setAuditLogs, 200, 'createdAt');
+        listen<JournalEntry>('journalEntries', setJournalEntries, 300, 'createdAt');
       }
       if (isOwnerOrAdminRole(role) || isPlatformAdmin) {
         listen<StoreMember>('members', setMembers, 100);
@@ -2243,6 +2247,10 @@ function NexoraWorkspace() {
               supplierPayments={supplierPayments}
               shifts={shifts}
               refunds={refunds}
+              journalEntries={journalEntries}
+              movements={movements}
+              cashDrawerTransactions={cashDrawerTransactions}
+              canReverseEntries={isManagerUpRole(effectiveRole) || isPlatformAdmin}
             />
           )}
           {route === 'import_backup' && effectivePermissions.importBackup && (

@@ -35,8 +35,9 @@ import {
 import { generateDocCode, todayIsoDate } from '../lib/format';
 import { sortLotsByMethod } from '../lib/expiry';
 import { normalizeDateInput } from '../lib/expiry';
-import { assertTenantScope } from '../lib/resilience';
+import { assertTenantScope, toSafeDocId } from '../lib/resilience';
 import { computeRemainingRestockLines } from '../lib/refund';
+import { buildVoidReversalJournalEntry } from '../lib/accounting';
 import {
   batchImportCustomers,
   batchImportProducts,
@@ -739,6 +740,24 @@ async function executeVoidInTx(
       totalSpent: Math.max(0, (Number(customerData.totalSpent) || 0) - remaining),
       points: Math.max(0, (Number(customerData.points) || 0) - deductPoints),
       updatedAt: serverTimestamp(),
+    });
+  }
+
+  const restockCogs = snap.restock
+    ? productRefs.reduce((sum, { item }) => sum + Math.round(Math.max(0, item.unitCost || 0) * item.qty), 0)
+    : 0;
+  const voidJe = buildVoidReversalJournalEntry({
+    storeId,
+    sale,
+    restockCogs,
+    voidReason,
+    approvalRequestId,
+    actorEmail: checker.email || auth.currentUser?.email || undefined,
+  });
+  if (voidJe) {
+    tx.set(doc(subCol(storeId, 'journalEntries'), toSafeDocId(`je_void_${sale.id}_${approvalRequestId}`, 'je')), {
+      ...voidJe,
+      createdAt: serverTimestamp(),
     });
   }
 }

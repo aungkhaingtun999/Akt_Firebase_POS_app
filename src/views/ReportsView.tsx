@@ -21,6 +21,7 @@ import {
 import { ReportExportModal } from '../components/ReportExportModal';
 import { SalesAnalyticsPanel } from '../components/SalesAnalyticsPanel';
 import { TaxDiscountReportPanel } from '../components/TaxDiscountReportPanel';
+import { AccountingReconciliationPanel } from '../components/AccountingReconciliationPanel';
 import { summarizeExpiryAlerts } from '../lib/expiry';
 import {
   aggregateTaxDiscountReport,
@@ -56,10 +57,13 @@ import {
   type ReportSectionKey,
 } from '../lib/reportExport';
 import type {
+  CashDrawerTransaction,
   Category,
   Customer,
   Expense,
   FifoLot,
+  InventoryMovement,
+  JournalEntry,
   PaymentMethod,
   Product,
   Purchase,
@@ -88,10 +92,15 @@ interface ReportsViewProps {
   supplierPayments?: SupplierPayment[];
   shifts?: Shift[];
   refunds?: Refund[];
+  journalEntries?: JournalEntry[];
+  movements?: InventoryMovement[];
+  cashDrawerTransactions?: CashDrawerTransaction[];
+  canReverseEntries?: boolean;
 }
 
 type ReportTab =
   | 'pnl'
+  | 'accounting'
   | 'tax_discount'
   | 'analytics'
   | 'daily'
@@ -161,6 +170,10 @@ export function ReportsView({
   supplierPayments = [],
   shifts = [],
   refunds = [],
+  journalEntries = [],
+  movements = [],
+  cashDrawerTransactions = [],
+  canReverseEntries = false,
 }: ReportsViewProps) {
   const [tab, setTab] = useState<ReportTab>('pnl');
   const [preset, setPreset] = useState<RangePreset>('30d');
@@ -1212,6 +1225,7 @@ export function ReportsView({
 
   const tabs: { id: ReportTab; label: string }[] = [
     { id: 'pnl', label: 'Profit & Loss' },
+    { id: 'accounting', label: 'GL & Reconciliation' },
     { id: 'tax_discount', label: 'Tax & Discounts' },
     { id: 'analytics', label: 'Sales Analytics' },
     { id: 'daily', label: 'Daily Trend' },
@@ -1345,6 +1359,22 @@ export function ReportsView({
 
       {/* Tab Content (Hidden during print; #nexora-print-report takes over for crisp A4 output) */}
       <div className="print:hidden space-y-5">
+        {tab === 'accounting' && (
+          <AccountingReconciliationPanel
+            store={store}
+            journalEntries={journalEntries}
+            sales={sales}
+            refunds={refunds}
+            purchases={purchases}
+            products={products}
+            fifoLots={fifoLots}
+            movements={movements}
+            shifts={shifts}
+            cashDrawerTransactions={cashDrawerTransactions}
+            canReverse={canReverseEntries}
+          />
+        )}
+
         {tab === 'tax_discount' && (
           <TaxDiscountReportPanel
             store={store}

@@ -14,9 +14,10 @@ import {
   db,
   handleFirestoreError,
 } from '../lib/firebase';
-import { sanitizeId } from '../lib/format';
+import { sanitizeId, todayIsoDate } from '../lib/format';
 import { normalizeDateInput } from '../lib/expiry';
-import { assertTenantScope } from '../lib/resilience';
+import { assertTenantScope, toSafeDocId } from '../lib/resilience';
+import { buildShiftVarianceJournalEntry } from '../lib/accounting';
 import type {
   Category,
   Customer,
@@ -279,6 +280,20 @@ export async function closeShift(
         `Closed shift · Expected ${expected}, Counted ${actual}, Variance ${variance} (SupPayOut ${payOutSupplierCash})`,
       ),
     );
+    const varJe = buildShiftVarianceJournalEntry({
+      storeId,
+      shiftId: shift.id,
+      variance,
+      closeDate: todayIsoDate(),
+      note: note.trim() || 'Register close variance',
+      actorEmail: auth.currentUser?.email || undefined,
+    });
+    if (varJe) {
+      batch.set(doc(subCol(storeId, 'journalEntries'), toSafeDocId(`je_shift_var_${shift.id}`, 'je')), {
+        ...varJe,
+        createdAt: serverTimestamp(),
+      });
+    }
     await commitOfflineSafe(batch.commit(), `Close shift (${actual})`);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}/shifts/${shift.id}`);

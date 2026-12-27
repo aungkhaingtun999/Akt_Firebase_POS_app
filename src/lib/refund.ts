@@ -22,6 +22,7 @@ export interface SaleRefundState {
   invoiceNo: string;
   status: SaleStatus;
   saleTotal: number;
+  saleTaxAmount: number;
   liveRefundedAmount: number;
   priorRefundSum: number;
   effectiveRefundedAmount: number;
@@ -40,6 +41,8 @@ export interface SaleRefundState {
 export interface ComputedRefundPlan {
   items: RefundItem[];
   totalRefund: number;
+  taxPortion: number;
+  netRevenuePortion: number;
   isFullRemainingReturn: boolean;
   newRefundedAmount: number;
   newStatus: 'partial_refund' | 'refunded';
@@ -79,10 +82,11 @@ export function resolveRefundDocId(idempotencyKey?: string): {
  * aggregating duplicate SKU lines and accounting for all prior refunds on that sale.
  */
 export function computeSaleRefundState(
-  sale: Pick<Sale, 'id' | 'invoiceNo' | 'status' | 'total' | 'refundedAmount' | 'items'>,
+  sale: Pick<Sale, 'id' | 'invoiceNo' | 'status' | 'total' | 'refundedAmount' | 'items'> & { taxAmount?: number },
   priorRefunds: readonly Pick<Refund, 'saleId' | 'items' | 'refundAmount' | 'restock'>[] = [],
 ): SaleRefundState {
   const saleTotal = safeNonNegMoney(sale.total);
+  const saleTaxAmount = Math.min(saleTotal, safeNonNegMoney(sale.taxAmount));
   const liveRefundedAmount = safeNonNegMoney(sale.refundedAmount);
 
   const matchingRefunds = priorRefunds.filter((r) => r.saleId === sale.id);
@@ -195,6 +199,7 @@ export function computeSaleRefundState(
     invoiceNo: sale.invoiceNo,
     status: sale.status,
     saleTotal,
+    saleTaxAmount,
     liveRefundedAmount,
     priorRefundSum,
     effectiveRefundedAmount,
@@ -313,9 +318,17 @@ export function buildRefundPlanFromQuantities(
   const newStatus: 'partial_refund' | 'refunded' =
     newRefundedAmount >= state.saleTotal ? 'refunded' : 'partial_refund';
 
+  const taxPortion =
+    state.saleTotal > 0 && state.saleTaxAmount > 0
+      ? Math.min(totalRefund, Math.round((state.saleTaxAmount * totalRefund) / state.saleTotal))
+      : 0;
+  const netRevenuePortion = Math.max(0, totalRefund - taxPortion);
+
   return {
     items,
     totalRefund,
+    taxPortion,
+    netRevenuePortion,
     isFullRemainingReturn,
     newRefundedAmount,
     newStatus,
@@ -431,9 +444,17 @@ export function validateRefundSubmission(
   const newStatus: 'partial_refund' | 'refunded' =
     newRefundedAmount >= state.saleTotal ? 'refunded' : 'partial_refund';
 
+  const taxPortion =
+    state.saleTotal > 0 && state.saleTaxAmount > 0
+      ? Math.min(totalRefund, Math.round((state.saleTaxAmount * totalRefund) / state.saleTotal))
+      : 0;
+  const netRevenuePortion = Math.max(0, totalRefund - taxPortion);
+
   return {
     items: normalizedItems,
     totalRefund,
+    taxPortion,
+    netRevenuePortion,
     isFullRemainingReturn,
     newRefundedAmount,
     newStatus,

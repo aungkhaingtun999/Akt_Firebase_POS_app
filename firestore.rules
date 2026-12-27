@@ -756,6 +756,28 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidJournalEntry(data, storeId) {
+      return data.keys().hasAll(['ownerId', 'entryNo', 'entryType', 'refType', 'refId', 'refNo', 'entryDate', 'memo', 'lines', 'totalDebit', 'totalCredit', 'status', 'idempotencyKey', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'entryNo', 'entryType', 'refType', 'refId', 'refNo', 'entryDate', 'shiftId', 'reversesEntryId', 'memo', 'lines', 'totalDebit', 'totalCredit', 'status', 'idempotencyKey', 'actorEmail', 'createdAt'])
+        && data.ownerId == storeId
+        && data.entryNo is string && data.entryNo.size() >= 1 && data.entryNo.size() <= 48
+        && data.entryType in ['sale', 'refund', 'void_reversal', 'grn', 'supplier_payment', 'supplier_payment_void', 'stock_adjust_in', 'stock_adjust_out', 'shift_variance', 'expense', 'manual_reversal']
+        && data.refType is string && data.refType.size() >= 1 && data.refType.size() <= 40
+        && data.refId is string && data.refId.size() >= 1 && data.refId.size() <= 128
+        && data.refNo is string && data.refNo.size() >= 1 && data.refNo.size() <= 64
+        && data.entryDate is string && data.entryDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && optStr(data, 'shiftId', 128)
+        && optStr(data, 'reversesEntryId', 128)
+        && data.memo is string && data.memo.size() >= 1 && data.memo.size() <= 240
+        && data.lines is list && data.lines.size() >= 2 && data.lines.size() <= 40 && data.lines[0] is map
+        && data.totalDebit is number && data.totalDebit > 0 && data.totalDebit <= 100000000000
+        && data.totalCredit is number && data.totalCredit > 0 && data.totalCredit == data.totalDebit
+        && data.status in ['posted', 'reversal']
+        && data.idempotencyKey is string && data.idempotencyKey.size() >= 1 && data.idempotencyKey.size() <= 120
+        && optStr(data, 'actorEmail', 120)
+        && data.createdAt is timestamp;
+    }
+
     function isValidApprovalRequest(data, storeId) {
       return data.keys().hasAll(['ownerId', 'tenantId', 'branchId', 'actionType', 'entityType', 'entityId', 'summary', 'payloadJson', 'reason', 'status', 'approvalMode', 'makerUserId', 'makerName', 'makerRole', 'idempotencyKey', 'createdAtMs', 'expiresAtMs', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['ownerId', 'tenantId', 'branchId', 'actionType', 'entityType', 'entityId', 'entityRef', 'summary', 'payloadJson', 'reason', 'status', 'approvalMode', 'makerUserId', 'makerEmail', 'makerName', 'makerRole', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'idempotencyKey', 'createdAtMs', 'decidedAtMs', 'executedAtMs', 'expiresAtMs', 'executionError', 'createdAt', 'updatedAt'])
@@ -1547,6 +1569,19 @@ service cloud.firestore {
           && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier']);
         allow update: if false;
         allow delete: if isValidId(txId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Immutable Double-Entry General Ledger (append-only; corrections MUST post reversal entries)
+      match /journalEntries/{entryId} {
+        allow get: if isValidId(entryId) && isMissingOrInTenant(storeId) && (isManagerUp(storeId) || isPlatformAdmin());
+        allow list: if isManagerUp(storeId) || isPlatformAdmin();
+        allow create: if isValidId(entryId)
+          && isValidJournalEntry(incoming(), storeId)
+          && incoming().createdAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier', 'warehouse']);
+        allow update: if false;
+        allow delete: if isValidId(entryId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
 
       // Maker-Checker Approval Requests (strict Separation of Duties + terminal-state immutability)

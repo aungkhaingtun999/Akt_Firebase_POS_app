@@ -65,6 +65,13 @@ import {
   type DiscountType,
   type TaxMode,
 } from '../lib/discount-tax';
+import {
+  buildGrnJournalEntry,
+  buildRefundJournalEntry,
+  buildSaleJournalEntry,
+  buildStockAdjustmentJournalEntry,
+  computeMultiTenderSettlement,
+} from '../lib/accounting';
 import type {
   Category,
   Customer,
@@ -1506,48 +1513,22 @@ function normalizeSaleTotals(params: {
   const revenueExTax = calc.taxExempt ? calc.netAfterDiscount : calc.taxableAmount;
   const grossProfit = Math.round(revenueExTax - roundedCogs);
 
-  let normalizedSplit: SplitPaymentPart[] | undefined;
-  let safeCash = total;
-  let changeGiven = 0;
-  let addedBalance = 0;
-
-  if (params.paymentMethod === 'split') {
-    normalizedSplit = (params.splitPayments || [])
-      .map((p) => {
-        const cleanAmt = Math.round(Math.max(0, Number(p.amount) || 0));
-        const cleanRef = p.ref?.trim().slice(0, 80);
-        return cleanRef
-          ? { method: p.method, amount: cleanAmt, ref: cleanRef }
-          : { method: p.method, amount: cleanAmt };
-      })
-      .filter((p) => p.amount > 0);
-    if (normalizedSplit.length < 2 || normalizedSplit.length > 6) {
-      throw new Error('Split payment requires between 2 and 6 payment methods with positive amounts.');
-    }
-    const splitTotal = normalizedSplit.reduce((acc, p) => acc + p.amount, 0);
-    if (splitTotal < total) {
-      throw new Error(`Split payment total (${splitTotal}) is less than grand total (${total}).`);
-    }
-    const nonCashTotal = normalizedSplit
-      .filter((p) => p.method !== 'cash')
-      .reduce((acc, p) => acc + p.amount, 0);
-    if (nonCashTotal > total) {
-      throw new Error('Non-cash split amounts cannot exceed the grand total.');
-    }
-    const creditTotal = normalizedSplit
-      .filter((p) => p.method === 'credit')
-      .reduce((acc, p) => acc + p.amount, 0);
-    if (creditTotal > 0 && !params.customer) {
-      throw new Error('Please select a customer when including Credit in a split payment.');
-    }
-    safeCash = splitTotal;
-    changeGiven = Math.max(0, splitTotal - total);
-    addedBalance = creditTotal;
-  } else {
-    safeCash = params.paymentMethod === 'cash' ? Math.max(0, params.cashReceived ?? total) : total;
-    changeGiven = params.paymentMethod === 'cash' ? Math.max(0, safeCash - total) : 0;
-    addedBalance = params.paymentMethod === 'credit' ? total : 0;
-  }
+  const settlement = computeMultiTenderSettlement({
+    total,
+    paymentMethod: params.paymentMethod,
+    splitPayments: params.splitPayments,
+    cashReceived: params.cashReceived,
+    hasCustomer: Boolean(params.customer),
+  });
+  const normalizedSplit = settlement.normalizedSplit;
+  const safeCash =
+    params.paymentMethod === 'split'
+      ? settlement.grossCashTendered + settlement.digitalTotal + settlement.creditTotal
+      : params.paymentMethod === 'cash'
+        ? settlement.grossCashTendered
+        : total;
+  const changeGiven = settlement.changeGiven;
+  const addedBalance = settlement.creditTotal;
 
   return {
     calc,
@@ -1560,6 +1541,7 @@ function normalizeSaleTotals(params: {
     safeCash,
     changeGiven,
     addedBalance,
+    settlement,
   };
 }
 
@@ -2645,6 +2627,27 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
           lastAuditPayload = auditPayload;
           tx.set(doc(subCol(storeId, 'auditLogs'), toSafeDocId(`sale_aud_${effectiveKey}`, 'aud')), auditPayload);
 
+          const saleJe = buildSaleJournalEntry({
+            storeId,
+            saleId: saleRef.id,
+            invoiceNo,
+            saleDate: todayIsoDate(),
+            settlement: totals.settlement,
+            grossExTaxRevenue: totals.calc.taxExempt ? totals.calc.netAfterDiscount : totals.calc.taxableAmount,
+            orderDiscountAmount: totals.safeOrderDiscount,
+            taxAmount: totals.taxAmount,
+            totalCogs: totals.roundedCogs,
+            idempotencyKey: effectiveKey,
+            actorEmail: cashierEmail || auth.currentUser?.email || undefined,
+          });
+          if (saleJe) {
+            txOps.push('journalEntries:create');
+            tx.set(doc(subCol(storeId, 'journalEntries'), toSafeDocId(`je_sale_${effectiveKey}`, 'je')), {
+              ...saleJe,
+              createdAt: serverTimestamp(),
+            });
+          }
+
           if (totals.calc.totalDiscountAmount > 0) {
             txOps.push('auditLogs:discount_compliance');
             tx.set(
@@ -3507,6 +3510,27 @@ export async function receivePurchase(params: ReceivePurchaseParams) {
         poNumber,
       ),
     );
+
+    const grnJe = buildGrnJournalEntry({
+      storeId,
+      purchaseId: poRef.id,
+      poNumber,
+      grnNumber,
+      purchaseDate,
+      total,
+      paidAmount: safePaid,
+      paidMethod,
+      fundingSource: resolvedSource,
+      shiftId: cashFromDrawer > 0 && activeShift ? activeShift.id : undefined,
+      supplierName: supplier.name,
+      actorEmail: auth.currentUser?.email || undefined,
+    });
+    if (grnJe) {
+      writer.set(doc(subCol(storeId, 'journalEntries'), toSafeDocId(`je_grn_${poRef.id}`, 'je')), {
+        ...grnJe,
+        createdAt: serverTimestamp(),
+      });
+    }
   };
 
   try {
@@ -3789,6 +3813,27 @@ export async function adjustStock(params: {
                 product.sku,
               ),
             );
+
+            const adjTs = Date.now();
+            const adjJe = buildStockAdjustmentJournalEntry({
+              storeId,
+              productId: product.id,
+              sku: product.sku,
+              direction,
+              qty: amount,
+              unitCost: Math.max(0, unitCost),
+              note: note.trim() || 'Manual adjustment',
+              refNo: direction === 'in' ? 'ADJ-IN' : 'ADJ-OUT',
+              entryDate: todayIsoDate(),
+              idempotencyKey: `${product.id}_${adjTs}`,
+              actorEmail: auth.currentUser?.email || undefined,
+            });
+            if (adjJe) {
+              tx.set(doc(subCol(storeId, 'journalEntries'), toSafeDocId(`je_adj_${product.id}_${adjTs}`, 'je')), {
+                ...adjJe,
+                createdAt: serverTimestamp(),
+              });
+            }
           }),
         { maxAttempts: 3, baseDelayMs: 120, label: 'adjustStock' },
       );
@@ -4796,6 +4841,39 @@ export async function processRefund(params: {
             lastAuditPayload = auditPayload;
             txOps.push(`auditLogs/${auditDocId}:create`);
             tx.set(doc(subCol(storeId, 'auditLogs'), auditDocId), auditPayload);
+
+            const restockCogs = restock
+              ? plan.items.reduce((sum, ri) => {
+                  const prod = products.find((p) => p.id === ri.productId);
+                  const lineMeta = refundState.lineMap.get(ri.productId);
+                  const unitCost = Math.max(0, Number(lineMeta?.unitCogs ?? prod?.lastCost ?? 0) || 0);
+                  return sum + Math.round(unitCost * ri.qty);
+                }, 0)
+              : 0;
+            const refundMethod: PaymentMethod =
+              liveSale.paymentMethod === 'split' ? 'cash' : liveSale.paymentMethod;
+            const refJe = buildRefundJournalEntry({
+              storeId,
+              refundId: refundDocId,
+              saleId: sale.id,
+              invoiceNo: liveSale.invoiceNo,
+              refundDate: todayIsoDate(),
+              refundAmount: plan.totalRefund,
+              taxPortion: plan.taxPortion,
+              refundMethod,
+              restockCogs,
+              reason: reason.trim() || 'Customer return',
+              idempotencyKey,
+              actorEmail: auth.currentUser?.email || undefined,
+            });
+            if (refJe) {
+              const jeDocId = toSafeDocId(`je_ref_${idempotencyKey}`, 'je');
+              txOps.push(`journalEntries/${jeDocId}:create`);
+              tx.set(doc(subCol(storeId, 'journalEntries'), jeDocId), {
+                ...refJe,
+                createdAt: serverTimestamp(),
+              });
+            }
 
             return {
               refundId: refundDocId,

@@ -70,7 +70,10 @@ function finiteNonNeg(value: unknown): number {
 }
 
 function roundMoney(value: number): number {
-  return Math.round(value);
+  const n = Number(value);
+  if (!Number.isFinite(n) || n === 0) return 0;
+  const sign = n < 0 ? -1 : 1;
+  return sign * Math.floor(Math.abs(n) + 0.5 + 1e-9);
 }
 
 function roundPct(value: number): number {

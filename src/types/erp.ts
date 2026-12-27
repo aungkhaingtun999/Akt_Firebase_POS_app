@@ -379,6 +379,67 @@ export interface AuditLog {
   createdAt?: { seconds: number; nanoseconds: number } | unknown;
 }
 
+export type JournalAccountCode =
+  | '1010'
+  | '1020'
+  | '1030'
+  | '1200'
+  | '1300'
+  | '2010'
+  | '2100'
+  | '2200'
+  | '3010'
+  | '4010'
+  | '4020'
+  | '4030'
+  | '4090'
+  | '5010'
+  | '5020'
+  | '5030'
+  | '5040';
+
+export type JournalEntryType =
+  | 'sale'
+  | 'refund'
+  | 'void_reversal'
+  | 'grn'
+  | 'supplier_payment'
+  | 'supplier_payment_void'
+  | 'stock_adjust_in'
+  | 'stock_adjust_out'
+  | 'expense'
+  | 'shift_variance'
+  | 'manual_reversal';
+
+export interface JournalEntryLine {
+  accountCode: JournalAccountCode;
+  accountName: string;
+  debit: number;
+  credit: number;
+  memo?: string;
+}
+
+export interface JournalEntry {
+  id: string;
+  ownerId: string;
+  entryNo: string;
+  entryType: JournalEntryType;
+  refType: string;
+  refId: string;
+  refNo: string;
+  entryDate: string;
+  shiftId?: string;
+  reversesEntryId?: string;
+  memo: string;
+  lines: JournalEntryLine[];
+  totalDebit: number;
+  totalCredit: number;
+  status: 'posted' | 'reversal';
+  idempotencyKey: string;
+  actorEmail?: string;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+}
+
 export type SyncConflictStatus = 'open' | 'resolved';
 export type SyncConflictResolution = 'void' | 'fulfill_from_stock' | 'partial_refund';
 
