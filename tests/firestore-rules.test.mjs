@@ -1128,6 +1128,13 @@ test("Owner with enabled 2FA needs a valid unexpired server-created session proo
   }).firestore();
   await assertSucceeds(getDoc(doc(validMfaDb, "stores", SHOP_ID)));
 
+  const differentSessionDb = env.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+    auth_time: authTime + 2
+  }).firestore();
+  await assertFails(getDoc(doc(differentSessionDb, "stores", SHOP_ID)));
+
   const expiredAuthTime = authTime + 1;
   await env.withSecurityRulesDisabled(async (context) => {
     await setDoc(doc(context.firestore(), "ownerSecuritySessions", OWNER_UID, "ownerMfaSessions", String(expiredAuthTime)), {
