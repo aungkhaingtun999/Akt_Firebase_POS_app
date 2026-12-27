@@ -979,3 +979,67 @@ test("POS checkout atomically updates sale, stock, FIFO, customer, movement and 
   const auditDb = adminDb();
   assert.equal((await getDocs(collection(auditDb, "stores", POS_SHOP_ID, "auditLogs"))).size, 1);
 });
+
+
+test("tenant members cannot read, update, or delete nested documents owned by another tenant", async () => {
+  await seedExistingShop();
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    const now = Timestamp.now();
+    await setDoc(doc(db, "stores", SHOP_ID, "products", "foreign_product"), {
+      ownerId: "another_tenant",
+      sku: "FOREIGN-001",
+      name: "Foreign Product",
+      categoryId: "cat_1",
+      unit: "PCS",
+      retailPrice: 100,
+      wholesalePrice: 90,
+      lastCost: 50,
+      stock: 10,
+      minStock: 0,
+      isActive: true,
+      version: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", SHOP_ID, "products", "owned_product"), {
+      ownerId: SHOP_ID,
+      sku: "OWNED-001",
+      name: "Owned Product",
+      categoryId: "cat_1",
+      unit: "PCS",
+      retailPrice: 100,
+      wholesalePrice: 90,
+      lastCost: 50,
+      stock: 10,
+      minStock: 0,
+      isActive: true,
+      version: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+  });
+
+  const db = ownerDb();
+  const foreignRef = doc(db, "stores", SHOP_ID, "products", "foreign_product");
+  const ownedRef = doc(db, "stores", SHOP_ID, "products", "owned_product");
+
+  await assertSucceeds(getDoc(ownedRef));
+  await assertFails(getDoc(foreignRef));
+  await assertFails(updateDoc(foreignRef, {
+    stock: 9,
+    version: 2,
+    updatedAt: serverTimestamp()
+  }));
+  await assertFails(deleteDoc(foreignRef));
+});
+
+test("tenant members cannot read a store root whose ownerId does not match its store ID", async () => {
+  await seedExistingShop();
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await updateDoc(doc(db, "stores", SHOP_ID), { ownerId: "another_tenant" });
+  });
+
+  await assertFails(getDoc(doc(ownerDb(), "stores", SHOP_ID)));
+});
