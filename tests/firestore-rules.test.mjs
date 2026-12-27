@@ -1173,9 +1173,22 @@ test("legacy Owner 2FA documents containing secrets are not client-readable befo
 
 
 test("Platform Admin privileges require a valid server-created MFA session when 2FA is enabled", async () => {
+  await seedExistingShop();
   const authTime = Math.floor(Date.now() / 1000);
   await env.withSecurityRulesDisabled(async (context) => {
-    await setDoc(doc(context.firestore(), "ownerSecurity", "platform-admin-test-uid"), {
+    const db = context.firestore();
+    await setDoc(doc(db, "stores", SHOP_ID, "members", "aungkhaingtun_999_gmail_com"), {
+      ownerId: SHOP_ID,
+      email: ADMIN_EMAIL,
+      displayName: "Platform Admin",
+      role: "admin",
+      status: "active",
+      permissions: {},
+      maxDiscountPct: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+    await setDoc(doc(db, "ownerSecurity", "platform-admin-test-uid"), {
       ownerUid: "platform-admin-test-uid",
       email: ADMIN_EMAIL,
       totpEnabled: true,
@@ -1192,6 +1205,7 @@ test("Platform Admin privileges require a valid server-created MFA session when 
     email_verified: true,
     auth_time: authTime
   }).firestore();
+  await assertFails(getDoc(doc(unverifiedAdmin, "stores", SHOP_ID)));
   await assertFails(setDoc(doc(unverifiedAdmin, "tenantEmails", "mfa_admin_example_com"), {
     ownerEmail: "mfa-admin@example.com",
     storeId: "mfa_admin_store",
@@ -1212,6 +1226,7 @@ test("Platform Admin privileges require a valid server-created MFA session when 
     email_verified: true,
     auth_time: authTime
   }).firestore();
+  await assertSucceeds(getDoc(doc(verifiedAdmin, "stores", SHOP_ID)));
   await assertSucceeds(setDoc(doc(verifiedAdmin, "tenantEmails", "mfa_admin_example_com"), {
     ownerEmail: "mfa-admin@example.com",
     storeId: "mfa_admin_store",
@@ -1299,6 +1314,17 @@ test("Owner with enabled 2FA cannot complete POS checkout until this auth sessio
       recoveryCodesRemaining: 8,
       failedAttempts: 0,
       lockUntilMs: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+    await setDoc(doc(context.firestore(), "stores", POS_SHOP_ID, "members", "pos_owner_example_com"), {
+      ownerId: POS_SHOP_ID,
+      email: POS_OWNER_EMAIL,
+      displayName: "POS Owner",
+      role: "manager",
+      status: "active",
+      permissions: {},
+      maxDiscountPct: 0,
       createdAt: Timestamp.now(),
       updatedAt: Timestamp.now()
     });
