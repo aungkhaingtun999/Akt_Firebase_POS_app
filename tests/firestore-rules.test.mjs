@@ -1081,6 +1081,12 @@ test("Owner 2FA private state is server-only and public security status is read-
     ownerUid: OWNER_UID,
     totpSecret: "attacker-controlled"
   }));
+  await assertFails(getDoc(doc(ownerDb(), "ownerSecuritySessions", OWNER_UID, "sessions", "123456")));
+  await assertFails(setDoc(doc(ownerDb(), "ownerSecuritySessions", OWNER_UID, "sessions", "123456"), {
+    ownerUid: OWNER_UID,
+    authTime: 123456,
+    expiresAtMs: Date.now() + 60_000
+  }));
 });
 
 test("Owner with enabled 2FA needs a valid unexpired server-created session proof", async () => {
