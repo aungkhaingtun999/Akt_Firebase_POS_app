@@ -15,7 +15,6 @@ import {
 import {
   beginOwnerTotpEnrollment,
   beginOwnerTotpRekey,
-  completeOwnerTwoFactorSession,
   confirmOwnerTotpEnrollment,
   verifyOwnerTotp,
 } from '../services/ownerGovernanceService';
@@ -27,7 +26,7 @@ interface OwnerTwoFactorGateProps {
   ownerEmail: string;
   securityConfig: OwnerSecurityConfig | null;
   lang?: LanguageCode;
-  onVerified: (updated?: OwnerSecurityConfig) => void;
+  onVerified: (updated?: OwnerSecurityConfig, expiresAtMs?: number) => void;
   onCancelEnroll?: () => void;
   onSignOut: () => void;
 }
@@ -106,7 +105,7 @@ export function OwnerTwoFactorGate({
       const result = await verifyOwnerTotp(codeInput, useRecovery ? 'recovery' : 'totp');
       setFailedAttempts(result.failedAttempts);
       setLockUntilMs(result.lockUntilMs);
-      if (!result.verified || !result.customToken) {
+      if (!result.verified || !result.expiresAtMs) {
         setError(
           result.lockUntilMs > Date.now()
             ? isMy
@@ -122,8 +121,7 @@ export function OwnerTwoFactorGate({
         );
         return;
       }
-      await completeOwnerTwoFactorSession(result.customToken);
-      onVerified({ ...securityConfig, failedAttempts: 0, lockUntilMs: 0 });
+      onVerified({ ...securityConfig, failedAttempts: 0, lockUntilMs: 0 }, result.expiresAtMs);
     } catch (err) {
       setError(
         err instanceof Error
@@ -185,7 +183,7 @@ export function OwnerTwoFactorGate({
       const result = await confirmOwnerTotpEnrollment(codeInput);
       setFailedAttempts(result.failedAttempts);
       setLockUntilMs(result.lockUntilMs);
-      if (!result.verified || !result.customToken) {
+      if (!result.verified || !result.expiresAtMs) {
         setError(
           result.lockUntilMs > Date.now()
             ? `Too many attempts. Try again in ${Math.ceil((result.lockUntilMs - Date.now()) / 1000)} seconds.`
@@ -195,7 +193,6 @@ export function OwnerTwoFactorGate({
         );
         return;
       }
-      await completeOwnerTwoFactorSession(result.customToken);
       onVerified({
         id: ownerUid,
         ownerUid,
@@ -203,7 +200,7 @@ export function OwnerTwoFactorGate({
         totpEnabled: true,
         failedAttempts: 0,
         lockUntilMs: 0,
-      });
+      }, result.expiresAtMs);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not activate 2FA right now. Please retry.');
     } finally {
