@@ -392,7 +392,7 @@ export function OwnerTwoFactorGate({
               )}
               <button
                 type="submit"
-                disabled={busy || codeInput.length !== 6}
+                disabled={busy || !setupSecret || plainCodes.length !== 8 || codeInput.length !== 6}
                 className="px-5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
               >
                 {busy ? 'Activating...' : isMy ? '2FA အသက်သွင်းမည်' : 'Verify & Activate 2FA'}
