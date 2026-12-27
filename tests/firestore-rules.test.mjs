@@ -1232,6 +1232,15 @@ test("legacy Owner 2FA documents containing secrets are not client-readable befo
 test("Platform Admin privileges fail closed when Owner MFA status is missing or disabled", async () => {
   await seedExistingShop();
   const authTime = Math.floor(Date.now() / 1000);
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "platformAdminAuthorizations", "platform-admin-no-mfa-status"), {
+      ownerUid: "platform-admin-no-mfa-status",
+      role: "platform_owner",
+      active: true,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
   const adminWithoutStatus = env.authenticatedContext("platform-admin-no-mfa-status", {
     email: ADMIN_EMAIL,
     email_verified: true,
@@ -1252,6 +1261,13 @@ test("Platform Admin privileges fail closed when Owner MFA status is missing or 
       email: ADMIN_EMAIL,
       totpEnabled: false,
       verifiedSessions: {},
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+    await setDoc(doc(context.firestore(), "platformAdminAuthorizations", "platform-admin-disabled-mfa"), {
+      ownerUid: "platform-admin-disabled-mfa",
+      role: "platform_owner",
+      active: true,
       createdAt: Timestamp.now(),
       updatedAt: Timestamp.now()
     });
