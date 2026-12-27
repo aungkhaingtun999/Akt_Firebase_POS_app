@@ -33,8 +33,8 @@ test("TOTP accepts only the current step or one adjacent 30-second step", () => 
   const outsideWindow = hotp(secret, currentStep + 3);
   assert.equal(verifyTotp(secret, current, nowMs), currentStep);
   assert.equal(verifyTotp(secret, adjacent, nowMs), currentStep - 1);
-  assert.equal(verifyTotp(secret, twoBehind, nowMs), currentStep - 2);
-  assert.equal(verifyTotp(secret, twoAhead, nowMs), currentStep + 2);
+  assert.equal(verifyTotp(secret, twoBehind, nowMs), null);
+  assert.equal(verifyTotp(secret, twoAhead, nowMs), null);
   assert.equal(verifyTotp(secret, outsideWindow, nowMs), null);
   assert.equal(verifyTotp(secret, "12345", nowMs), null);
   assert.equal(verifyTotp(secret, "abcdef", nowMs), null);
