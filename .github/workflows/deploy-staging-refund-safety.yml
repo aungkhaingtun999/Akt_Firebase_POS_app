@@ -30,8 +30,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node -e "const c=require('./firebase.staging.json'); if (!Array.isArray(c.firestore) || c.firestore.length !== 1 || c.firestore[0].database !== '(default)' || c.firestore[0].rules !== 'firestore.rules') process.exit(1); console.log('Staging Firestore target verified.')"
-          test "${{ github.ref }}" = "refs/heads/staging/firebase-isolation-20261225"
+          node -e "const c=require('./firebase.staging.json'); if (!Array.isArray(c.firestore) || c.firestore.length !== 1 || c.firestore[0].database !== '(default)' || c.firestore[0].rules !== 'firestore.rules' || !Array.isArray(c.functions) || c.functions.length !== 1 || !c.hosting || c.hosting.public !== 'dist') process.exit(1); console.log('Staging Hosting, Functions and Firestore targets verified.')"
+          test "$GITHUB_REF" = "refs/heads/staging/firebase-isolation-20261225"
+          test "$GITHUB_REPOSITORY" = "aungkhaingtun999/Akt_Firebase_POS_app"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -41,20 +42,28 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Install dependencies from committed lockfile
+      - name: Install root dependencies from committed lockfile
         run: bun install --frozen-lockfile
 
       - name: Build Staging client
         env:
           VITE_FIREBASE_TARGET: staging
-          VITE_FIREBASE_API_KEY: AIzaSyCLWfdJWyZRRBhols0fqtP0UEZKc16XaAk
-          VITE_FIREBASE_AUTH_DOMAIN: akt-firebase-pos-staging.web.app
+          VITE_FIREBASE_API_KEY: ${{ secrets.STAGING_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: akt-firebase-pos-staging.firebaseapp.com
           VITE_FIREBASE_PROJECT_ID: akt-firebase-pos-staging
           VITE_FIREBASE_APP_ID: 1:19094174085:web:90a7a6bc1bdccb20f26cec
           VITE_FIREBASE_STORAGE_BUCKET: akt-firebase-pos-staging.firebasestorage.app
           VITE_FIREBASE_MESSAGING_SENDER_ID: "19094174085"
           VITE_FIRESTORE_DATABASE_ID: (default)
         run: bun run build
+
+      - name: Verify built PWA assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s dist/index.html
+          test -s dist/manifest.webmanifest
+          test -s dist/sw.js
 
       - name: Authenticate with Staging service account
         shell: bash
@@ -67,8 +76,25 @@ jobs:
           printf '%s' "$FIREBASE_STAGING_SERVICE_ACCOUNT" > "$RUNNER_TEMP/firebase-staging-sa.json"
           echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-staging-sa.json" >> "$GITHUB_ENV"
 
-      - name: Deploy ONLY Staging Hosting and Firestore Rules
-        env:
-          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/firebase-staging-sa.json
+      - name: Install and build Cloud Functions
         run: |
-          npx --yes firebase-tools deploy --only hosting,firestore:rules --project akt-firebase-pos-staging --config firebase.staging.json --non-interactive
+          npm --prefix functions install --no-audit --no-fund
+          npm --prefix functions run build
+
+      - name: Deploy updated Owner 2FA and trial callable functions to Staging
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes firebase-tools deploy --only functions:beginOwnerTotpEnrollment,functions:migrateOwnerTwoFactorState,functions:beginOwnerTotpRekey,functions:confirmOwnerTotpEnrollment,functions:verifyOwnerTotp,functions:disableOwnerTotp,functions:getOwnerTwoFactorSessionStatus,functions:regenerateOwnerRecoveryCodes,functions:initializeTenantTrialLicense --project akt-firebase-pos-staging --config firebase.staging.json --non-interactive
+
+      - name: Deploy Staging Hosting only
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes firebase-tools deploy --only hosting --project akt-firebase-pos-staging --config firebase.staging.json --non-interactive
+
+      - name: Deploy Staging Firestore Rules last
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes firebase-tools deploy --only firestore:rules --project akt-firebase-pos-staging --config firebase.staging.json --non-interactive
