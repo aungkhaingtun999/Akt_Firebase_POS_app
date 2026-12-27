@@ -20,6 +20,15 @@ const SESSION_TTL_MS = 15 * 60 * 1000;
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const LOCK_DURATION_MS = 60 * 1000;
 const MAX_ATTEMPTS = 5;
+
+function requireVerifiedOwner(request: CallableRequest<unknown>): string {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Sign in before using Owner security.");
+  if (request.auth.token.email_verified !== true) {
+    throw new HttpsError("permission-denied", "A verified account is required for Owner security.");
+  }
+  return uid;
+}
 function makeSessionToken(uid: string) {
   const expiresAtMs = Date.now() + SESSION_TTL_MS;
   return authAdmin.createCustomToken(uid, {
