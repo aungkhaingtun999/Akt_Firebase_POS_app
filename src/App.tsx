@@ -372,14 +372,19 @@ function NexoraWorkspace() {
   const userEmail = user?.email ?? '';
   const uid = user?.uid ?? '';
   const isPlatformAdminEmailAccount = isPlatformAdminEmail(userEmail);
-  const isPlatformAdmin = platformAdminAuthorized;
+  const isPlatformAdmin = isPlatformAdminEmailAccount;
 
-  // Every signed-in UID checks only its own server-side authorization record.
-  // A missing record, stale cache, offline state, or failed read never grants access.
+  // Only the existing Platform Owner candidate performs this server-side UID check.
+  // Tenant sign-in and offline-first tenant workflows do not depend on this read.
   useEffect(() => {
     if (!authReady || !uid) {
       setPlatformAdminAuthorizationReady(false);
       setPlatformAdminAuthorized(false);
+      return;
+    }
+    if (!isPlatformAdminEmailAccount) {
+      setPlatformAdminAuthorized(false);
+      setPlatformAdminAuthorizationReady(true);
       return;
     }
 
@@ -409,14 +414,14 @@ function NexoraWorkspace() {
     return () => {
       active = false;
     };
-  }, [authReady, uid]);
+  }, [authReady, uid, isPlatformAdminEmailAccount]);
   const isOwnerReadOnly = isPlatformAdmin;
   const isSyncAuthorized = isTenantSyncAuthorized(storeLicense, userEmail);
   const [checkingSyncAuth, setCheckingSyncAuth] = useState(false);
 
   // Resolve the signed-in owner's store ID (supports pre-approved auto-generated store IDs)
   useEffect(() => {
-    if (!authReady || !uid || !platformAdminAuthorizationReady) return;
+    if (!authReady || !uid) return;
     let active = true;
     const resolveOwnStore = async () => {
       try {
@@ -454,7 +459,7 @@ function NexoraWorkspace() {
     return () => {
       active = false;
     };
-  }, [authReady, uid, userEmail, isPlatformAdmin, platformAdminAuthorizationReady, licenseCheckTick]);
+  }, [authReady, uid, userEmail, isPlatformAdmin, licenseCheckTick]);
 
   useEffect(() => {
     if (!authReady || !uid || !userEmail) return;
