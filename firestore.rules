@@ -55,11 +55,7 @@ service cloud.firestore {
     function isOwnerTwoFactorSatisfied() {
       return !exists(ownerSecurityPath(request.auth.uid))
         || get(ownerSecurityPath(request.auth.uid)).data.totpEnabled != true
-        || (
-          exists(ownerTwoFactorSessionPath(request.auth.uid))
-          && get(ownerTwoFactorSessionPath(request.auth.uid)).data.expiresAtMs is number
-          && get(ownerTwoFactorSessionPath(request.auth.uid)).data.expiresAtMs > request.time.toMillis()
-        );
+        || get(ownerTwoFactorSessionPath(request.auth.uid)).data.expiresAtMs > request.time.toMillis();
     }
 
     function isPlatformAdminIdentity() {
@@ -124,6 +120,7 @@ service cloud.firestore {
         request.auth.uid == storeId
         || (
           hasAuthEmail()
+          && exists(licensePath(storeId))
           && get(licensePath(storeId)).data.ownerEmail is string
           && get(licensePath(storeId)).data.ownerEmail.lower() == authEmailLower()
         )
@@ -206,14 +203,14 @@ service cloud.firestore {
     // owner/member and live-license checks avoids repeatedly expanding the
     // general-purpose role and tenant helpers in one multi-document commit.
     function canCreatePosSale(storeId) {
+      let license = get(licensePath(storeId)).data;
       return hasAuthEmail()
         && authEmailLower() != 'aungkhaingtun.999@gmail.com'
-        && exists(licensePath(storeId))
-        && get(licensePath(storeId)).data.syncEnabled == true
-        && get(licensePath(storeId)).data.status in ['trial', 'active']
-        && get(licensePath(storeId)).data.expiresAtMs > request.time.toMillis()
+        && license.syncEnabled == true
+        && license.status in ['trial', 'active']
+        && license.expiresAtMs > request.time.toMillis()
         && (
-          isStoreOwnerIdentity(storeId)
+          (request.auth.uid == storeId || license.ownerEmail == authEmailLower())
             ? isOwnerTwoFactorSatisfied()
             : (
               !isPlatformAdminIdentity()
