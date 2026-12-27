@@ -37,6 +37,9 @@ export async function fetchOwnerSecurity(ownerUid: string): Promise<OwnerSecurit
   }
   const ref = securityDocRef(ownerUid);
   try {
+    // Move legacy secret material out of the readable document before fetching
+    // its public status. The callable returns no secret material to the client.
+    await migrateOwnerTwoFactorState();
     // Only the public 2FA status is client-readable. Secrets and recovery hashes
     // live in the server-only ownerSecurityPrivate collection.
     const snap = await withTimeout(getDocFromServer(ref), 10000);
@@ -52,6 +55,11 @@ export interface OwnerTotpEnrollment {
   totpSecret: string;
   recoveryCodes: string[];
   expiresAtMs: number;
+}
+
+export async function migrateOwnerTwoFactorState(): Promise<void> {
+  const callable = httpsCallable<void, { migrated: boolean }>(functions, 'migrateOwnerTwoFactorState');
+  await callable();
 }
 
 export interface OwnerTotpResult {
