@@ -142,7 +142,7 @@ import {
   saveLocalTrialSample,
   seedSampleData,
 } from './services/erpService';
-import { fetchOwnerSecurity, fetchOwnerTwoFactorSessionStatus, sortOwnerLogsDesc } from './services/ownerGovernanceService';
+import { fetchOwnerSecurity, fetchOwnerTwoFactorSessionStatus, migrateOwnerTwoFactorState, sortOwnerLogsDesc } from './services/ownerGovernanceService';
 import {
   ensureTenantTrialLicense,
   fetchSignupRequestsFromServer,
@@ -524,7 +524,11 @@ function NexoraWorkspace() {
     setOwnerSecurityReady(false);
     setTwoFactorVerified(false);
 
-    fetchOwnerSecurity(uid)
+    // Migrate any legacy public 2FA secret material through the trusted Admin SDK
+    // before attempting the client read (Firestore Rules intentionally deny legacy secret documents).
+    // If the callable is unavailable or migration fails, keep the Platform Owner gate closed.
+    void migrateOwnerTwoFactorState()
+      .then(() => fetchOwnerSecurity(uid))
       .then(async (cfg) => {
         if (!active) return;
         // Platform Owner access is never verified by a missing or disabled MFA config.
