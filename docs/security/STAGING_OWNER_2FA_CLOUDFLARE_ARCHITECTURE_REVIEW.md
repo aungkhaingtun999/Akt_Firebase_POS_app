@@ -364,3 +364,64 @@ Therefore, the previously explored keyless OIDC + custom-claim design is **rejec
 Produce a call graph of every Platform Owner-only action and the data it reads/writes, separate from tenant Owner and staff workflows. For each action, identify whether it can be moved behind a narrow proxy or isolated control-plane store without changing Complete Sale, Refund, Inventory, FIFO/FEFO, licensing, or payment flows. Then select one architecture and threat-model it before implementation.
 
 No Cloudflare Worker source, Wrangler config, Firebase Auth claims, IAM roles, Firestore Rules, secrets, or deployments were changed by this review.
+
+## Platform Owner authorization call-graph audit — Staging baseline (2026-12-28)
+
+Inspected the following Staging baseline files and recorded their blob SHAs for reproducibility:
+- `firestore.rules` — `620f243c06d16884fef9b5b4d88d7f180e518d56`
+- `functions/src/index.ts` — `12db91d9d2dd7bcb899125a9bd483b1d020eef49`
+- `functions/src/ownerTwoFactor.ts` — `4c5e9401a9180d110e6d8a30ef8400375fc60548`
+- `src/App.tsx` — `2de952ddc750ce5235d2e35ccead746106b830a8`
+- `src/services/ownerGovernanceService.ts` — `30a5f85010dde7485dcf3418c359bb4fb110826d`
+
+### A. Current Platform Admin UI path
+
+- `src/App.tsx:369-370`: derives `isPlatformAdmin` and read-only mode from the client-side email helper.
+- `src/App.tsx:449-495`: fetches Owner security status and fails closed on fetch error; for Platform Admin with enabled TOTP, it asks the Functions session-status endpoint.
+- `src/App.tsx:498-515`: polls/refreshes the 2FA session status only when the Platform Admin has `totpEnabled`.
+- `src/App.tsx:587-651`: Platform Admin data loading is gated by auth readiness, Platform Admin status, owner-security readiness, and `twoFactorVerified`.
+- `src/App.tsx:1358,1450-1454,1690-1734,2353`: SaaS Admin route/navigation/UI visibility is gated by the client-side Platform Admin flag.
+- Important distinction: client UI gating is not a security boundary. Firestore Rules or a trusted server must enforce every protected operation.
+
+### B. Firestore Rules authorization helpers and blast radius
+
+- `firestore.rules:51-60` — `isOwnerTwoFactorSatisfied()` is a shared helper. It currently treats a missing `ownerSecurity/{uid}` document or `totpEnabled != true` as satisfied; this is the default-off behavior for tenant Owners and is not yet an acceptable mandatory Platform Owner policy.
+- `firestore.rules:62-67` — `isPlatformAdminIdentity()` identifies Platform Admin by verified email string only; `isPlatformAdmin()` adds the shared 2FA helper. This must be hardened to the confirmed single Staging UID before mandatory enforcement, with the email retained only as a secondary consistency check if appropriate.
+- `firestore.rules:92-240` — shared tenant helpers call Platform Admin and/or Owner 2FA logic: tenant operational/sync authorization, store owner, store member, manager, selling, inventory movement, POS sale, and stock management.
+- `firestore.rules:457-489` — additional tenant owner/role authorization paths call the same Owner 2FA helper.
+- Platform Admin-specific direct authorization call sites appear in the rules for signup requests, tenant license/payment/tenant email mapping, account/owner audit records, and administrative read/list/delete actions (including lines 888-1121).
+- `canPlatformAdminPurgeStore()` is referenced across store-scoped collections for purge/delete authorization (including lines 1154, 1188, 1211, 1233, 1308, 1334, 1360, 1388, 1433, 1461, 1477, 1490, 1504, 1535, 1558, 1581, 1615, 1645, 1659, 1742, 1778, 1782, 1843, 1860). It is a cross-cutting tenant-data deletion gate, not a narrow control-plane-only operation.
+- Conclusion: replacing or tightening the shared helper globally would affect tenant Store Owner operations and may block POS checkout, inventory, refunds, FIFO/FEFO, and other tenant workflows. Do not change it globally. Introduce a distinct Platform Owner gate and keep tenant Owner optional 2FA separate.
+
+### C. Cloud Functions Owner 2FA endpoint authorization defect
+
+- `functions/src/index.ts:19-31` exports the Owner 2FA callables.
+- `functions/src/ownerTwoFactor.ts:35-52` — `requireVerifiedOwner()` checks authentication, verified email, and valid `auth_time`, then returns the caller UID. It does **not** restrict callers to the one Platform Owner UID.
+- All exported endpoints call this generic helper: session status (69-70), migration (88-89), enrollment (166-167), rekey (197-198), confirmation (249-250), verification (313-314), disable (391-392), recovery regeneration (434-435).
+- Before any endpoint is deployed or re-enabled for the Platform Owner policy, authorization must be restricted server-side to the exact configured Staging Platform Owner UID. Tenant Owner optional 2FA, if later built, must use a separate endpoint and separate policy.
+
+### D. Data-flow classification and proxy feasibility
+
+| Capability | Current data plane | Proposed treatment |
+|---|---|---|
+| Platform SaaS Admin UI / route | Client UI + Firestore Rules | UI only; authoritative checks remain server/Rules-side |
+| Signup request review/approval | Firestore administrative collections | Candidate control-plane proxy, subject to collection inventory and write semantics |
+| Tenant license and payment administration | Shared Firestore collections | Candidate control-plane proxy; preserve tenant read/sync paths and avoid broad Admin credentials |
+| Tenant email mapping / ownership governance | Shared mapping and audit collections | Candidate control-plane proxy only after data ownership and recovery semantics are mapped |
+| Store purge / tenant-data delete | Store-scoped tenant collections | Do not proxy or change until explicit destructive-action design, approval workflow, backup/restore and per-tenant isolation are proven |
+| POS sales, refunds, inventory, FIFO/FEFO | Tenant operational Firestore collections | Keep on existing tenant authorization path; no Platform Owner 2FA dependency |
+| Owner TOTP private state | `ownerSecurityPrivate` + public status/session metadata | Keep private state server-only; do not let Worker write tenant operational collections |
+
+This is a first-pass code-path inventory, not yet a complete collection-by-collection data-flow proof. The next audit must inspect the exact match blocks and client service calls for signup/license/payment/email mapping before selecting any proxy boundary.
+
+### E. Required remediation before runtime implementation
+
+1. Replace email-only Platform Admin identity with the exact confirmed Staging UID plus verified-email consistency check. Never copy the raw UID into this document or a client bundle.
+2. Split `isPlatformAdmin()` from tenant `isOwnerTwoFactorSatisfied()`; do not apply mandatory Platform Owner 2FA to tenant Owner paths.
+3. Harden every 2FA callable to the one Platform Owner UID, or keep these endpoints disabled until that restriction is implemented.
+4. Enumerate exact Firestore collections, service methods, callable endpoints, reads/writes, and destructive operations for SaaS Admin.
+5. Define a dedicated narrow control-plane authorization path that does not grant Cloudflare access to the shared tenant operational database.
+6. Add emulator tests proving: Platform Owner wrong UID denied; matching UID without proof denied; matching UID with valid unexpired proof allowed; tenant Owner without opt-in remains unaffected; tenant Owner optional 2FA never becomes Platform Owner; tenant staff unaffected; POS Complete Sale/refund/inventory/FIFO/FEFO remain unchanged.
+7. Only after code review and all tests pass may a separate Staging-only runtime PR be proposed. No deploy without explicit approval.
+
+No runtime source, Firestore Rules, Firebase Auth users/claims, IAM, Worker configuration, secrets, or deployments were changed in this audit.
