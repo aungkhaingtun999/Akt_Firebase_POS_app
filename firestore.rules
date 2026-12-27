@@ -49,10 +49,14 @@ service cloud.firestore {
     }
 
     function isOwnerTwoFactorSatisfied() {
-      let security = get(ownerSecurityPath(request.auth.uid)).data;
-      return security == null
-        || security.totpEnabled != true
-        || security.verifiedSessions[string(request.auth.token.auth_time)] > request.time.toMillis();
+      return !exists(ownerSecurityPath(request.auth.uid))
+        || get(ownerSecurityPath(request.auth.uid)).data.totpEnabled != true
+        || (
+          request.auth.token.auth_time is int
+          && ('verifiedSessions' in get(ownerSecurityPath(request.auth.uid)).data)
+          && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] is number
+          && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] > request.time.toMillis()
+        );
     }
 
     function isPlatformAdminIdentity() {
