@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { onAuthStateChanged, onIdTokenChanged, type User } from 'firebase/auth';
 import {
   collection,
   doc,
@@ -484,6 +484,28 @@ function NexoraWorkspace() {
       active = false;
     };
   }, [authReady, uid, ownerSecurityRetryTick]);
+
+  useEffect(() => {
+    if (!authReady || !uid || !ownerSecurity?.totpEnabled) return;
+    return onIdTokenChanged(auth, async (user) => {
+      if (!user || user.uid !== uid) {
+        setTwoFactorVerified(false);
+        setOwnerTwoFactorExpiresAtMs(0);
+        return;
+      }
+      try {
+        const token = await user.getIdTokenResult();
+        const expiry = Number(token.claims.owner2faExpiresAtMs || 0);
+        const verified = token.claims.owner2faVerified === true && expiry > Date.now();
+        setOwnerTwoFactorExpiresAtMs(expiry);
+        setTwoFactorVerified(verified);
+      } catch (error) {
+        console.error('Could not verify Owner MFA token claims:', error);
+        setOwnerTwoFactorExpiresAtMs(0);
+        setTwoFactorVerified(false);
+      }
+    });
+  }, [authReady, uid, ownerSecurity?.totpEnabled]);
 
   useEffect(() => {
     if (!ownerSecurity?.totpEnabled || !twoFactorVerified || ownerTwoFactorExpiresAtMs <= 0) return;
