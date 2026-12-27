@@ -17,6 +17,7 @@ const db = getFirestore(adminApp);
 const authAdmin = getAuth(adminApp);
 const PUBLIC_COLLECTION = "ownerSecurity";
 const PRIVATE_COLLECTION = "ownerSecurityPrivate";
+const SESSION_COLLECTION = "ownerSecuritySessions";
 const SESSION_TTL_MS = 15 * 60 * 1000;
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const LOCK_DURATION_MS = 60 * 1000;
@@ -43,13 +44,40 @@ function requireVerifiedOwner(request: CallableRequest<unknown>): string {
   }
   return authenticated.uid;
 }
-function makeSessionToken(uid: string) {
-  const expiresAtMs = Date.now() + SESSION_TTL_MS;
-  return authAdmin.createCustomToken(uid, {
-    owner2faVerified: true,
-    owner2faExpiresAtMs: expiresAtMs,
-  }).then((customToken) => ({ customToken, expiresAtMs }));
+function requireAuthTime(request: CallableRequest<unknown>): number {
+  const authTime = Number(request.auth?.token.auth_time ?? 0);
+  if (!Number.isSafeInteger(authTime) || authTime <= 0) {
+    throw new HttpsError("unauthenticated", "The authenticated session is missing a valid auth_time.");
+  }
+  return authTime;
 }
+
+function ownerSessionRef(uid: string, authTime: number) {
+  return db.collection(SESSION_COLLECTION).doc(uid).collection("sessions").doc(String(authTime));
+}
+
+function writeOwnerMfaSession(
+  transaction: FirebaseFirestore.Transaction,
+  uid: string,
+  authTime: number,
+): number {
+  const expiresAtMs = Date.now() + SESSION_TTL_MS;
+  transaction.set(ownerSessionRef(uid, authTime), {
+    ownerUid: uid,
+    authTime,
+    expiresAtMs,
+    verifiedAt: FieldValue.serverTimestamp(),
+  });
+  return expiresAtMs;
+}
+
+export const getOwnerTwoFactorSessionStatus = onCall({ maxInstances: 20 }, async (request) => {
+  const uid = requireVerifiedOwner(request);
+  const authTime = requireAuthTime(request);
+  const snapshot = await ownerSessionRef(uid, authTime).get();
+  const expiresAtMs = Number(snapshot.get("expiresAtMs") || 0);
+  return { verified: snapshot.exists && expiresAtMs > Date.now(), expiresAtMs };
+});
 
 function validateCode(code: unknown): string {
   if (typeof code !== "string" || code.length > 64 || code.trim().length < 6) {
@@ -221,6 +249,7 @@ export const beginOwnerTotpRekey = onCall({ maxInstances: 10 }, async (request) 
 
 export const confirmOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (request) => {
   const uid = requireVerifiedOwner(request);
+  const authTime = requireAuthTime(request);
   const code = validateCode(request.data?.code);
   const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
   const privateRef = db.collection(PRIVATE_COLLECTION).doc(uid);
@@ -274,15 +303,16 @@ export const confirmOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (re
       pendingLockUntilMs: FieldValue.delete(),
       updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true });
-    return { verified: true, failedAttempts: 0, lockUntilMs: 0 };
+    const expiresAtMs = writeOwnerMfaSession(transaction, uid, authTime);
+    return { verified: true, failedAttempts: 0, lockUntilMs: 0, expiresAtMs };
   });
 
-  if (!result.verified) return result;
-  return { ...result, ...(await makeSessionToken(uid)) };
+  return result;
 });
 
 export const verifyOwnerTotp = onCall({ maxInstances: 20 }, async (request) => {
   const uid = requireVerifiedOwner(request);
+  const authTime = requireAuthTime(request);
   const code = validateCode(request.data?.code);
   const method = request.data?.method === "recovery" ? "recovery" : "totp";
   const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
@@ -347,11 +377,11 @@ export const verifyOwnerTotp = onCall({ maxInstances: 20 }, async (request) => {
         transaction.update(privateRef, { lastTotpStep: nextStep, updatedAt: FieldValue.serverTimestamp() });
       }
     }
-    return { verified: true, failedAttempts: 0, lockUntilMs: 0 };
+    const expiresAtMs = writeOwnerMfaSession(transaction, uid, authTime);
+    return { verified: true, failedAttempts: 0, lockUntilMs: 0, expiresAtMs };
   });
 
-  if (!result.verified) return result;
-  return { ...result, ...(await makeSessionToken(uid)) };
+  return result;
 });
 
 export const disableOwnerTotp = onCall({ maxInstances: 10 }, async (request) => {
