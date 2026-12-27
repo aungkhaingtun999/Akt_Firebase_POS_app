@@ -258,6 +258,58 @@ export async function createApprovalRequest(
   }
 }
 
+export async function submitBulkRetailPriceApproval(params: {
+  store: StoreSettings;
+  branchId: string;
+  maker: ApprovalActor;
+  items: { product: Product; nextRetailPrice: number }[];
+  reason: string;
+}): Promise<ApprovalRequest> {
+  if (!Array.isArray(params.items) || params.items.length < 1 || params.items.length > 100) {
+    throw new Error('Select between 1 and 100 products for one approval request.');
+  }
+  const seen = new Set<string>();
+  const snapshot: BulkRetailPricePayloadSnapshot = {
+    kind: 'BULK_RETAIL_PRICE',
+    items: params.items.map(({ product, nextRetailPrice }) => {
+      if (!product || product.ownerId !== params.store.id) {
+        throw new Error('Bulk pricing can only include products owned by the active store.');
+      }
+      if (seen.has(product.id)) throw new Error('Bulk pricing contains a duplicate product.');
+      seen.add(product.id);
+      if (!Number.isFinite(product.retailPrice) || product.retailPrice < 0
+        || !Number.isFinite(nextRetailPrice) || nextRetailPrice < 0 || nextRetailPrice > 1000000000) {
+        throw new Error(`Invalid retail price for ${product.sku || product.id}.`);
+      }
+      return {
+        productId: product.id,
+        sku: String(product.sku || '').slice(0, 80),
+        name: String(product.name || '').slice(0, 120),
+        expectedRetailPrice: product.retailPrice,
+        nextRetailPrice,
+      };
+    }),
+  };
+  if (!snapshot.items.some((item) => item.expectedRetailPrice !== item.nextRetailPrice)) {
+    throw new Error('The pricing preview contains no price changes.');
+  }
+  const payloadJson = JSON.stringify(snapshot);
+  if (payloadJson.length > MAX_APPROVAL_PAYLOAD_LEN) {
+    throw new Error('This pricing batch is too large. Reduce the selection and submit smaller batches.');
+  }
+  return createApprovalRequest({
+    store: params.store,
+    branchId: params.branchId,
+    actionType: 'BULK_RETAIL_PRICE',
+    entityType: 'bulk_retail_price',
+    entityId: `bulk_price_${Date.now().toString(36)}`,
+    summary: `Update retail prices for ${snapshot.items.length} product(s)`,
+    payloadJson,
+    reason: params.reason,
+    maker: params.maker,
+  });
+}
+
 export async function recordInlinePinApproval(params: {
   store: StoreSettings;
   branchId: string;
