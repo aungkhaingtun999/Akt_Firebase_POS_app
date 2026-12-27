@@ -1,0 +1,85 @@
+name: Deploy Platform Owner MFA Functions to Staging
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-platform-owner-mfa-functions
+  cancel-in-progress: false
+
+jobs:
+  deploy-owner-mfa-functions:
+    if: github.ref == 'refs/heads/fix/staging-platform-owner-2fa-backend-20261228'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: staging
+    steps:
+      - name: Checkout approved Staging-only feature branch
+        uses: actions/checkout@v4
+        with:
+          ref: fix/staging-platform-owner-2fa-backend-20261228
+
+      - name: Verify explicit Staging target and selected MFA exports
+        shell: bash
+        env:
+          FIREBASE_PROJECT_ID: akt-firebase-pos-staging
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/fix/staging-platform-owner-2fa-backend-20261228"
+          test "$FIREBASE_PROJECT_ID" = "akt-firebase-pos-staging"
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const config = JSON.parse(fs.readFileSync('firebase.staging.json', 'utf8'));
+          if (!Array.isArray(config.functions) || config.functions[0]?.source !== 'functions') {
+            throw new Error('Staging Functions source configuration is missing.');
+          }
+          const source = fs.readFileSync('functions/src/index.ts', 'utf8');
+          const required = [
+            'beginOwnerTotpEnrollment',
+            'beginOwnerTotpRekey',
+            'confirmOwnerTotpEnrollment',
+            'verifyOwnerTotp',
+            'getOwnerTwoFactorSessionStatus',
+            'disableOwnerTotp',
+            'regenerateOwnerRecoveryCodes',
+            'migrateOwnerTwoFactorState',
+          ];
+          for (const name of required) {
+            if (!source.includes(name)) throw new Error('Missing expected MFA export: ' + name);
+          }
+          NODE
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Functions dependencies
+        run: npm install --prefix functions --no-package-lock --ignore-scripts
+
+      - name: Build trusted MFA Functions
+        run: npm run build --prefix functions
+
+      - name: Authenticate with Staging service account
+        shell: bash
+        env:
+          FIREBASE_STAGING_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_STAGING_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          test -n "$FIREBASE_STAGING_SERVICE_ACCOUNT" || { echo "Missing FIREBASE_STAGING_SERVICE_ACCOUNT"; exit 1; }
+          umask 077
+          printf '%s' "$FIREBASE_STAGING_SERVICE_ACCOUNT" > "$RUNNER_TEMP/firebase-staging-sa.json"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-staging-sa.json" >> "$GITHUB_ENV"
+
+      - name: Deploy ONLY Platform Owner MFA Functions to Staging
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes firebase-tools deploy \
+            --only functions:beginOwnerTotpEnrollment,functions:beginOwnerTotpRekey,functions:confirmOwnerTotpEnrollment,functions:verifyOwnerTotp,functions:getOwnerTwoFactorSessionStatus,functions:disableOwnerTotp,functions:regenerateOwnerRecoveryCodes,functions:migrateOwnerTwoFactorState \
+            --project akt-firebase-pos-staging \
+            --config firebase.staging.json \
+            --non-interactive
