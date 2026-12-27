@@ -277,6 +277,7 @@ export const confirmOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (re
     }
 
     const publicData = publicSnap.data() as PublicSecurity | undefined;
+    const expiresAtMs = now + SESSION_TTL_MS;
     transaction.set(publicRef, {
       ownerUid: uid,
       email: typeof request.auth?.token.email === "string" ? request.auth.token.email.toLowerCase().slice(0, 120) : "",
@@ -284,6 +285,7 @@ export const confirmOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (re
       recoveryCodesRemaining: 8,
       failedAttempts: 0,
       lockUntilMs: 0,
+      verifiedSessions: buildVerifiedSessions(publicData?.verifiedSessions, authTime, expiresAtMs, now),
       createdAt: publicData?.createdAt ?? FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });
@@ -299,7 +301,6 @@ export const confirmOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (re
       pendingLockUntilMs: FieldValue.delete(),
       updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true });
-    const expiresAtMs = writeOwnerMfaSession(transaction, uid, authTime);
     return { verified: true, failedAttempts: 0, lockUntilMs: 0, expiresAtMs };
   });
 
@@ -353,6 +354,9 @@ export const verifyOwnerTotp = onCall({ maxInstances: 20 }, async (request) => {
       return { verified: false, failedAttempts: attempts, lockUntilMs: nextLock };
     }
 
+    const expiresAtMs = now + SESSION_TTL_MS;
+    const verifiedSessions = buildVerifiedSessions(publicData.verifiedSessions, authTime, expiresAtMs, now);
+
     if (method === "recovery") {
       const entries = [...(privateData.recoveryCodeHashes as RecoveryEntry[])];
       entries[recoveryIndex] = { ...entries[recoveryIndex], used: true };
@@ -360,6 +364,7 @@ export const verifyOwnerTotp = onCall({ maxInstances: 20 }, async (request) => {
         failedAttempts: 0,
         lockUntilMs: 0,
         recoveryCodesRemaining: entries.filter((entry) => entry.used === false).length,
+        verifiedSessions,
         updatedAt: FieldValue.serverTimestamp(),
       });
       transaction.update(privateRef, { recoveryCodeHashes: entries, updatedAt: FieldValue.serverTimestamp() });
@@ -367,13 +372,13 @@ export const verifyOwnerTotp = onCall({ maxInstances: 20 }, async (request) => {
       transaction.update(publicRef, {
         failedAttempts: 0,
         lockUntilMs: 0,
+        verifiedSessions,
         updatedAt: FieldValue.serverTimestamp(),
       });
       if (nextStep !== null) {
         transaction.update(privateRef, { lastTotpStep: nextStep, updatedAt: FieldValue.serverTimestamp() });
       }
     }
-    const expiresAtMs = writeOwnerMfaSession(transaction, uid, authTime);
     return { verified: true, failedAttempts: 0, lockUntilMs: 0, expiresAtMs };
   });
 
