@@ -558,6 +558,7 @@ export interface OwnerSecurityConfig {
   ownerUid: string;
   email: string;
   totpEnabled: boolean;
+  recoveryCodesRemaining?: number;
   failedAttempts: number;
   lockUntilMs: number;
   createdAt?: unknown;
