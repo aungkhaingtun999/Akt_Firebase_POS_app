@@ -211,6 +211,70 @@ test('transient replay failure stays pending with backoff and can succeed on a l
   assert.equal(queue.getStats().total, 0);
 });
 
+test('batch replay groups only the active tenant and removes committed companion operations', async () => {
+  values.clear();
+  const queue = new DurableOfflineQueue();
+  queue.setActiveStore(null);
+  queue.enqueue({ ...operation('audit-a1'), kind: 'test_audit', payload: { storeId: 'offline_queue_test_store' } });
+  queue.enqueue({
+    ...operation('audit-b1'),
+    storeId: 'offline_queue_other_store',
+    kind: 'test_audit',
+    payload: { storeId: 'offline_queue_other_store' },
+  });
+  queue.enqueue({ ...operation('audit-a2'), kind: 'test_audit', payload: { storeId: 'offline_queue_test_store' } });
+
+  const calls = [];
+  queue.registerBatchHandler('test_audit', async (ops) => {
+    calls.push(ops.map((op) => op.idempotencyKey));
+  });
+
+  queue.setActiveStore('offline_queue_test_store');
+  const first = await queue.flush();
+  assert.equal(first.replayed, 2);
+  assert.deepEqual(calls, [['audit-a1', 'audit-a2']]);
+  assert.equal(queue.getStoreStats('offline_queue_other_store').total, 1);
+
+  queue.setActiveStore('offline_queue_other_store');
+  const second = await queue.flush();
+  assert.equal(second.replayed, 1);
+  assert.deepEqual(calls[1], ['audit-b1']);
+  assert.equal(queue.getStats().total, 0);
+});
+
+test('batch replay permanent failure dead-letters every operation and supports manual retry', async () => {
+  values.clear();
+  await syncManager.setManualOffline(true);
+  const queue = makeTestQueue();
+  queue.enqueue({ ...operation('audit-fail-1'), kind: 'test_audit' });
+  queue.enqueue({ ...operation('audit-fail-2'), kind: 'test_audit' });
+  let shouldFail = true;
+  let batchCalls = 0;
+  queue.registerBatchHandler('test_audit', async (ops) => {
+    batchCalls += 1;
+    assert.equal(ops.length, 2);
+    if (shouldFail) {
+      const error = new Error('permission denied');
+      error.code = 'permission-denied';
+      throw error;
+    }
+  });
+
+  await syncManager.setManualOffline(false);
+  const failed = await queue.flush();
+  assert.equal(failed.failed, 2);
+  assert.equal(queue.getStats().deadLetter, 2);
+
+  shouldFail = false;
+  await syncManager.setManualOffline(true);
+  queue.retryDeadLetters();
+  await syncManager.setManualOffline(false);
+  const retried = await queue.flush();
+  assert.equal(retried.replayed, 2);
+  assert.equal(batchCalls, 2);
+  assert.equal(queue.getStats().total, 0);
+});
+
 test('permanent replay failure becomes dead letter and can be manually retried', async () => {
   values.clear();
   await syncManager.setManualOffline(true);
