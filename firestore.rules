@@ -49,7 +49,7 @@ service cloud.firestore {
     }
 
     function ownerTwoFactorSessionPath(ownerUid) {
-      return /databases/$(database)/documents/ownerSecuritySessions/$(ownerUid)/sessions/$(request.auth.token.auth_time);
+      return /databases/$(database)/documents/ownerSecuritySessions/$(ownerUid)/ownerMfaSessions/$(request.auth.token.auth_time);
     }
 
     function isOwnerTwoFactorSatisfied() {
@@ -953,7 +953,7 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    match /ownerSecuritySessions/{ownerUid}/sessions/{authTime} {
+    match /ownerSecuritySessions/{ownerUid}/ownerMfaSessions/{authTime} {
       // Session proofs are created atomically by trusted callables and cannot be
       // forged, read, or modified by clients.
       allow read, write: if false;
