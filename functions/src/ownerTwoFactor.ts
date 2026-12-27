@@ -4,6 +4,7 @@ import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
 import { HttpsError, onCall, type CallableRequest } from "firebase-functions/v2/https";
 import {
+  base32Decode,
   base32Encode,
   makeRecoveryCodes,
   matchRecoveryCode,
@@ -57,6 +58,9 @@ export const migrateOwnerTwoFactorState = onCall({ maxInstances: 10 }, async (re
     if (!publicSnap.exists) return { migrated: false };
     const publicData = publicSnap.data() ?? {};
     const privateData = privateSnap.data() ?? {};
+    if (publicData.ownerUid !== uid || (privateSnap.exists && privateData.ownerUid !== uid)) {
+      throw new HttpsError("permission-denied", "Owner security identity does not match the authenticated account.");
+    }
     const hasLegacySecret = typeof publicData.totpSecret === "string" && publicData.totpSecret.length > 0;
     const hasLegacyRecovery = Array.isArray(publicData.recoveryCodeHashes);
     if (!hasLegacySecret && !hasLegacyRecovery) return { migrated: false };
@@ -68,20 +72,34 @@ export const migrateOwnerTwoFactorState = onCall({ maxInstances: 10 }, async (re
       const recoveryEntries = Array.isArray(privateData.recoveryCodeHashes)
         ? privateData.recoveryCodeHashes
         : (Array.isArray(publicData.recoveryCodeHashes) ? publicData.recoveryCodeHashes : []);
-      if (typeof secret !== "string" || secret.length < 16 || recoveryEntries.length > 16) {
+      const validSecret = typeof secret === "string"
+        && secret.length >= 16
+        && secret.length <= 128
+        && base32Decode(secret).length >= 16;
+      const validRecoveryEntries = recoveryEntries.length <= 16
+        && recoveryEntries.every((entry: unknown) => {
+          if (!entry || typeof entry !== "object") return false;
+          const candidate = entry as Record<string, unknown>;
+          return typeof candidate.salt === "string"
+            && /^[a-f0-9]{32}$/i.test(candidate.salt)
+            && typeof candidate.hash === "string"
+            && /^[a-f0-9]{64}$/i.test(candidate.hash)
+            && typeof candidate.used === "boolean";
+        });
+      if (!validSecret || !validRecoveryEntries) {
         throw new HttpsError("failed-precondition", "Legacy Owner 2FA data is incomplete. Access remains locked pending secure recovery.");
       }
       transaction.set(privateRef, {
         ownerUid: uid,
         totpSecret: secret,
-        recoveryCodeHashes: recoveryEntries,
+        recoveryCodeHashes: recoveryEntries as RecoveryEntry[],
         lastTotpStep: Number(privateData.lastTotpStep ?? -1),
         updatedAt: FieldValue.serverTimestamp(),
       }, { merge: true });
       transaction.update(publicRef, {
         totpSecret: FieldValue.delete(),
         recoveryCodeHashes: FieldValue.delete(),
-        recoveryCodesRemaining: recoveryEntries.filter((entry: any) => entry && entry.used === false).length,
+        recoveryCodesRemaining: (recoveryEntries as RecoveryEntry[]).filter((entry) => entry.used === false).length,
         updatedAt: FieldValue.serverTimestamp(),
       });
     } else {
