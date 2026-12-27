@@ -1259,10 +1259,11 @@ service cloud.firestore {
               && incoming().retailPrice >= 0
               && incoming().retailPrice <= 1000000000
               && canUpdateRetailPriceRole(storeId)
+              && isTenantSyncAuthorized(storeId)
             )
             // POS stock fast path: validate only the fields that may change.
             // Cashiers may deduct stock, but cannot inflate stock through checkout.
-            (
+            || (
               incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt'])
               && incoming().stock is number
               && incoming().stock >= 0
