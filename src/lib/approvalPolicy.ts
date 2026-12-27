@@ -915,11 +915,12 @@ export function buildApprovalDiffRows(
 
   if (payload.kind === 'BULK_RETAIL_PRICE') {
     const changed = payload.items.filter((item) => item.expectedRetailPrice !== item.nextRetailPrice);
-    return [
-      { label: 'Products to update', before: 'Current retail prices', after: `${changed.length} product(s)`, highlight: 'warning' },
-      { label: 'Price changes', before: `${changed.length} unchanged / changed rows`, after: changed.slice(0, 8).map((item) => `${item.sku}: ${formatMoney(item.expectedRetailPrice, currency)} → ${formatMoney(item.nextRetailPrice, currency)}`).join('; ') || 'No changes', highlight: 'warning' },
-      ...(changed.length > 8 ? [{ label: 'Additional changes', before: '', after: `${changed.length - 8} more product(s)`, highlight: 'neutral' as const }] : []),
-    ];
+    return changed.map((item) => ({
+      label: `${item.sku} · ${item.name}`.slice(0, 160),
+      before: formatMoney(item.expectedRetailPrice, currency),
+      after: formatMoney(item.nextRetailPrice, currency),
+      highlight: 'warning' as const,
+    }));
   }
 
   if (payload.kind === 'PURCHASE_RECEIVE') {
