@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { getApps, initializeApp } from "firebase-admin/app";
-import { FieldValue, getFirestore } from "firebase-admin/firestore";
-import { getAuth } from "firebase-admin/auth";
+import { FieldValue, getFirestore, type Transaction } from "firebase-admin/firestore";
 import { HttpsError, onCall, type CallableRequest } from "firebase-functions/v2/https";
 import {
   base32Decode,
@@ -14,7 +13,6 @@ import {
 
 const adminApp = getApps()[0] ?? initializeApp();
 const db = getFirestore(adminApp);
-const authAdmin = getAuth(adminApp);
 const PUBLIC_COLLECTION = "ownerSecurity";
 const PRIVATE_COLLECTION = "ownerSecurityPrivate";
 const SESSION_COLLECTION = "ownerSecuritySessions";
@@ -57,7 +55,7 @@ function ownerSessionRef(uid: string, authTime: number) {
 }
 
 function writeOwnerMfaSession(
-  transaction: FirebaseFirestore.Transaction,
+  transaction: Transaction,
   uid: string,
   authTime: number,
 ): number {
