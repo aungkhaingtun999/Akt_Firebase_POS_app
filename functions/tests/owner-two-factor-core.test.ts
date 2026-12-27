@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import {
   base32Decode,
@@ -52,4 +53,17 @@ test("Recovery codes are random, salted, hashed, and one-time", () => {
 
   generated.entries[matched].used = true;
   assert.equal(matchRecoveryCode(sample, generated.entries), -1);
+});
+
+test("legacy SHA-256 recovery codes remain usable after server migration", () => {
+  const salt = "0123456789abcdef01234567";
+  const legacyCode = "ABCD-EFGH";
+  const hash = createHash("sha256")
+    .update(`${salt}:ABCDEFGH`)
+    .digest("hex");
+  const entries = [{ salt, hash, used: false }];
+
+  assert.equal(matchRecoveryCode(legacyCode, entries), 0);
+  entries[0].used = true;
+  assert.equal(matchRecoveryCode(legacyCode, entries), -1);
 });
