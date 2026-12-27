@@ -35,6 +35,59 @@ function validateCode(code: unknown): string {
   return code.trim();
 }
 
+export const migrateOwnerTwoFactorState = onCall({ maxInstances: 10 }, async (request) => {
+  const uid = requireVerifiedOwner(request);
+  const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
+  const privateRef = db.collection(PRIVATE_COLLECTION).doc(uid);
+
+  return db.runTransaction(async (transaction) => {
+    const [publicSnap, privateSnap] = await Promise.all([
+      transaction.get(publicRef),
+      transaction.get(privateRef),
+    ]);
+    if (!publicSnap.exists) return { migrated: false };
+    const publicData = publicSnap.data() ?? {};
+    const privateData = privateSnap.data() ?? {};
+    const hasLegacySecret = typeof publicData.totpSecret === "string" && publicData.totpSecret.length > 0;
+    const hasLegacyRecovery = Array.isArray(publicData.recoveryCodeHashes);
+    if (!hasLegacySecret && !hasLegacyRecovery) return { migrated: false };
+
+    if (publicData.totpEnabled === true) {
+      const secret = typeof privateData.totpSecret === "string" && privateData.totpSecret.length > 0
+        ? privateData.totpSecret
+        : publicData.totpSecret;
+      const recoveryEntries = Array.isArray(privateData.recoveryCodeHashes)
+        ? privateData.recoveryCodeHashes
+        : (Array.isArray(publicData.recoveryCodeHashes) ? publicData.recoveryCodeHashes : []);
+      if (typeof secret !== "string" || secret.length < 16 || recoveryEntries.length > 16) {
+        throw new HttpsError("failed-precondition", "Legacy Owner 2FA data is incomplete. Access remains locked pending secure recovery.");
+      }
+      transaction.set(privateRef, {
+        ownerUid: uid,
+        totpSecret: secret,
+        recoveryCodeHashes: recoveryEntries,
+        lastTotpStep: Number(privateData.lastTotpStep ?? -1),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      transaction.update(publicRef, {
+        totpSecret: FieldValue.delete(),
+        recoveryCodeHashes: FieldValue.delete(),
+        recoveryCodesRemaining: recoveryEntries.filter((entry: any) => entry && entry.used === false).length,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    } else {
+      transaction.delete(privateRef);
+      transaction.update(publicRef, {
+        totpSecret: FieldValue.delete(),
+        recoveryCodeHashes: FieldValue.delete(),
+        recoveryCodesRemaining: 0,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+    return { migrated: true };
+  });
+});
+
 export const beginOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (request) => {
   const uid = requireVerifiedOwner(request);
   const email = typeof request.auth?.token.email === "string" ? request.auth.token.email.toLowerCase().slice(0, 120) : "";
