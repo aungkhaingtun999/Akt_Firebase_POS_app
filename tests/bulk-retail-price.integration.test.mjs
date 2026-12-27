@@ -2,7 +2,7 @@ import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { initializeApp } from 'firebase/app';
+import { deleteApp, initializeApp } from 'firebase/app';
 import { connectAuthEmulator, getAuth, signInWithEmailAndPassword, signOut } from 'firebase/auth';
 import { collection, connectFirestoreEmulator, doc, getDocs, initializeFirestore, memoryLocalCache, updateDoc } from 'firebase/firestore';
 import { initializeApp as initializeAdminApp } from 'firebase-admin/app';
@@ -63,7 +63,7 @@ before(async () => {
 after(async () => {
   if (auth?.currentUser) await signOut(auth).catch(() => undefined);
   if (adminApp) await adminApp.delete();
-  if (app) await app.delete();
+  if (app) await deleteApp(app);
 });
 
 async function signInAsMaker() { await signInWithEmailAndPassword(auth, OWNER_EMAIL, OWNER_PASSWORD); }
