@@ -68,7 +68,6 @@ import {
 import {
   OperationType,
   auth,
-  clearTwoFactorSessionFlags,
   completeGoogleRedirectSignIn,
   db,
   handleFirestoreError,
@@ -348,7 +347,6 @@ function NexoraWorkspace() {
         setPlatformSessionPolicy(DEFAULT_SESSION_POLICY);
         setActiveUserSessions([]);
         registerBeforeSignOutHook(null);
-        clearTwoFactorSessionFlags();
         syncManager.setSyncAuthorized(true, null, { skipNetwork: true });
         syncManager.clearCollectionMeta();
         clearWorkspaceCache();
