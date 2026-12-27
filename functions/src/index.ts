@@ -25,5 +25,6 @@ export {
   confirmOwnerTotpEnrollment,
   verifyOwnerTotp,
   disableOwnerTotp,
+  getOwnerTwoFactorSessionStatus,
   regenerateOwnerRecoveryCodes,
 } from "./ownerTwoFactor.js";
