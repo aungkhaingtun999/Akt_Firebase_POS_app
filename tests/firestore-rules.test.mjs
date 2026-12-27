@@ -1083,10 +1083,12 @@ test("Owner 2FA private state is server-only and public security status is read-
   }));
 });
 
-test("Owner with enabled 2FA needs a valid unexpired server-issued verification claim", async () => {
+test("Owner with enabled 2FA needs a valid unexpired server-created session proof", async () => {
   await seedExistingShop();
+  const authTime = Math.floor(Date.now() / 1000);
   await env.withSecurityRulesDisabled(async (context) => {
-    await setDoc(doc(context.firestore(), "ownerSecurity", OWNER_UID), {
+    const db = context.firestore();
+    await setDoc(doc(db, "ownerSecurity", OWNER_UID), {
       ownerUid: OWNER_UID,
       email: OWNER_EMAIL,
       totpEnabled: true,
@@ -1098,21 +1100,41 @@ test("Owner with enabled 2FA needs a valid unexpired server-issued verification 
     });
   });
 
-  await assertFails(getDoc(doc(ownerDb(), "stores", SHOP_ID)));
+  const ownerWithoutMfa = env.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assertFails(getDoc(doc(ownerWithoutMfa, "stores", SHOP_ID)));
 
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecuritySessions", OWNER_UID, "sessions", String(authTime)), {
+      ownerUid: OWNER_UID,
+      authTime,
+      expiresAtMs: Date.now() + 60_000,
+      verifiedAt: Timestamp.now()
+    });
+  });
   const validMfaDb = env.authenticatedContext(OWNER_UID, {
     email: OWNER_EMAIL,
     email_verified: true,
-    owner2faVerified: true,
-    owner2faExpiresAtMs: Date.now() + 60_000
+    auth_time: authTime
   }).firestore();
   await assertSucceeds(getDoc(doc(validMfaDb, "stores", SHOP_ID)));
 
+  const expiredAuthTime = authTime + 1;
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecuritySessions", OWNER_UID, "sessions", String(expiredAuthTime)), {
+      ownerUid: OWNER_UID,
+      authTime: expiredAuthTime,
+      expiresAtMs: Date.now() - 1,
+      verifiedAt: Timestamp.now()
+    });
+  });
   const expiredMfaDb = env.authenticatedContext(OWNER_UID, {
     email: OWNER_EMAIL,
     email_verified: true,
-    owner2faVerified: true,
-    owner2faExpiresAtMs: Date.now() - 1
+    auth_time: expiredAuthTime
   }).firestore();
   await assertFails(getDoc(doc(expiredMfaDb, "stores", SHOP_ID)));
 });
@@ -1137,7 +1159,8 @@ test("legacy Owner 2FA documents containing secrets are not client-readable befo
 });
 
 
-test("Platform Admin privileges require a valid Owner MFA claim once 2FA is enabled", async () => {
+test("Platform Admin privileges require a valid server-created MFA session when 2FA is enabled", async () => {
+  const authTime = Math.floor(Date.now() / 1000);
   await env.withSecurityRulesDisabled(async (context) => {
     await setDoc(doc(context.firestore(), "ownerSecurity", "platform-admin-test-uid"), {
       ownerUid: "platform-admin-test-uid",
@@ -1151,7 +1174,11 @@ test("Platform Admin privileges require a valid Owner MFA claim once 2FA is enab
     });
   });
 
-  const unverifiedAdmin = adminDb();
+  const unverifiedAdmin = env.authenticatedContext("platform-admin-test-uid", {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
   await assertFails(setDoc(doc(unverifiedAdmin, "tenantEmails", "mfa_admin_example_com"), {
     ownerEmail: "mfa-admin@example.com",
     storeId: "mfa_admin_store",
@@ -1159,11 +1186,18 @@ test("Platform Admin privileges require a valid Owner MFA claim once 2FA is enab
     updatedAt: serverTimestamp()
   }));
 
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecuritySessions", "platform-admin-test-uid", "sessions", String(authTime)), {
+      ownerUid: "platform-admin-test-uid",
+      authTime,
+      expiresAtMs: Date.now() + 60_000,
+      verifiedAt: Timestamp.now()
+    });
+  });
   const verifiedAdmin = env.authenticatedContext("platform-admin-test-uid", {
     email: ADMIN_EMAIL,
     email_verified: true,
-    owner2faVerified: true,
-    owner2faExpiresAtMs: Date.now() + 60_000
+    auth_time: authTime
   }).firestore();
   await assertSucceeds(setDoc(doc(verifiedAdmin, "tenantEmails", "mfa_admin_example_com"), {
     ownerEmail: "mfa-admin@example.com",
