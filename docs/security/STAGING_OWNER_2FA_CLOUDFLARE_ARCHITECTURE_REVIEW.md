@@ -290,3 +290,52 @@ The GitHub repository connector can inspect source and CI metadata but cannot re
 The project owner supplied the Platform Owner UID after being asked to open the account in the `akt-firebase-pos-staging` Firebase Authentication Users list and copy its UID. The supplied value matches the candidate UID previously provided in this conversation. Treat this as project-owner confirmation for the Staging configuration review; this session still cannot independently query Firebase Auth metadata because no Firebase Auth connector is available.
 
 Do not copy the raw UID into this design document, source control, logs, screenshots, or client-visible bundles. Before enforcement, place the confirmed UID only in the approved trusted server-side / Rules configuration location with reviewable change control, and verify that the account's verified App Owner identity is consistent. Email alone is not a substitute. This confirmation does not authorize any Production change.
+
+## New bridge candidate review — Cloudflare OIDC federation and Firebase Auth custom claims (2026-12-28)
+
+A further official-documentation review identified a potentially better bridge to prototype than a Firestore service-account writer. This is a candidate only; no credentials, IAM bindings, APIs, Worker, Firebase Auth claims, or runtime rules were changed.
+
+### 1. Keyless Cloudflare-to-Google federation
+
+Cloudflare now documents a native Google Cloud federated-credentials binding. A deployed Worker can obtain short-lived Google API credentials through Cloudflare OIDC and Google Security Token Service without storing a service-account JSON private key. The provider can be constrained to the exact Worker subject and deployed execution. This removes the exported-key/custom-token-minting risk associated with a static service-account key, but it does not by itself make the resulting Google permissions narrow. A service-account impersonation design must also avoid granting `iam.serviceAccounts.signBlob` / `signJwt` or broad Token Creator access.
+
+Official references:
+- Cloudflare Google Cloud federation: https://developers.cloudflare.com/workers/configuration/federated-credentials/google-cloud/
+- Google Workload Identity Federation: https://cloud.google.com/iam/docs/workload-identity-federation
+
+### 2. Candidate: short-lived Platform Owner 2FA custom claim
+
+Firebase documents that trusted server-side Admin SDK code can set custom user claims, and Firestore Rules can inspect those claims in `request.auth.token`. Updated claims appear in a newly issued/refreshed ID token; clients can force-refresh with `getIdToken(true)`. Firebase IAM exposes `firebaseauth.users.update` as a permission.
+
+Possible sequence to prove in an isolated prototype:
+1. Cloudflare Worker verifies the Firebase ID token and binds it to the single trusted Staging Platform Owner UID.
+2. Worker validates TOTP/recovery, anti-replay, brute-force limits, and current enrollment state.
+3. Worker obtains a short-lived Google credential using Cloudflare OIDC federation (no exported service-account key).
+4. A narrowly authorized Firebase Auth update operation sets a dedicated claim such as `platformOwner2faExp` to a short expiry timestamp. It must preserve all existing unrelated custom claims.
+5. Client force-refreshes its Firebase ID token. Firestore Rules check the trusted claim and require its expiry to be in the future, in addition to the exact Platform Owner UID and existing authorization checks.
+6. On every new protected action, Rules evaluate the expiry from the token; absent, malformed, stale, or expired claims deny. Worker failure or quota exhaustion cannot mint/refresh the claim.
+
+This may avoid writing a session document to Firestore and therefore avoid a Worker-held Firestore data writer. It is not yet approved because the precise IAM boundary and revocation semantics remain to be proven.
+
+### 3. Critical unresolved risks / proof gates
+
+- Firebase's documented `firebaseauth.users.update` permission is broad at the user-account update surface. A custom IAM role can reduce permissions, but no document/UID-level condition has yet been proven for Firebase Auth user updates. Verify whether IAM Conditions can bind this principal to exactly one Auth UID. If not, the Worker credential could alter other users' Auth records/custom claims and this candidate must be rejected or further isolated.
+- Do not grant `roles/firebaseauth.admin`; it includes broad Auth permissions. Do not grant service-account Token Creator or signing permissions.
+- Verify the exact REST/Admin SDK call needed to set custom claims and its required IAM permissions without using service-account private-key signing or custom-token minting.
+- Custom claims are stored on the user and propagate on token issuance/refresh, not instantaneously into an already issued ID token. Use an explicit numeric expiry checked by Rules; a short expiry limits stale-token exposure. Test clock skew, forced refresh failure, concurrent verification, and replay.
+- A custom claim is not a substitute for the exact UID allowlist. Rules must check both the trusted Platform Owner UID and the claim; tenant users must never be able to set or inherit the claim.
+- Confirm claim replacement/merge semantics so existing custom claims are not accidentally erased.
+- Test revocation: a previously issued token with a still-valid expiry remains usable until expiry unless the design has a separate revocation mechanism. Choose a deliberately short TTL and document the maximum revocation delay.
+- This design must never set a Platform Owner claim for a tenant UID, use an email-only identity check, or allow any client to write claims.
+- No Platform Owner mandatory gate may be enabled until enrollment, recovery, expiry, revocation, and fail-closed behavior are fully tested together.
+
+### 4. Firestore database-scoped IAM finding
+
+Official Firestore Native documentation confirms IAM Conditions can scope access to a particular Firestore database resource. That is narrower than project-wide access, but still does not create document/collection-level ACLs. It could be useful only if a dedicated database were architecturally isolated; current Firestore Rules cannot use a document in a separate database as an authorization proof for the existing default database. Do not treat database scoping as sufficient for a Worker writing only `ownerSecurity/{uid}` in the current shared database.
+
+Official reference:
+- Firestore Native database-level IAM conditions: https://docs.cloud.google.com/firestore/native/docs/manage-databases
+
+### Current decision
+
+The preferred next technical proof is a **keyless OIDC + Firebase Auth custom-claim prototype**, with strict IAM review before any setup. This remains a design candidate, not a selected production architecture. Do not create a service account, IAM binding, Workload Identity Pool, Worker, custom claim, or Firestore Rules change yet. No billing upgrade is assumed. All further work remains Staging-only and requires explicit approval before any cloud-side configuration or deployment.
