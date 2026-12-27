@@ -44,6 +44,9 @@ jobs:
       - name: Run tenant-scope isolation tests
         if: github.event_name == 'pull_request'
         run: npx tsx --test tests/tenant-scope-isolation.test.ts
+      - name: Run tenant cleanup safety tests
+        if: github.event_name == 'pull_request'
+        run: npx tsx --test tests/tenant-cleanup.test.ts
       - name: Run Pricing Engine and Barcode tests
         if: github.event_name == 'pull_request'
         run: npm run test:pricing
