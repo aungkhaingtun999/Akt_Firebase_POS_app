@@ -189,6 +189,16 @@ service cloud.firestore {
         : (!isPlatformAdminIdentity() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'cashier']);
     }
 
+    function canCreateInventoryMovement(storeId) {
+      return isStoreOwnerIdentity(storeId)
+        ? isOwnerTwoFactorSatisfied()
+        : (
+          !isPlatformAdminIdentity()
+          && isActiveMember(storeId)
+          && memberRole(storeId) in ['admin', 'manager', 'cashier', 'warehouse']
+        );
+    }
+
     function isSyncAndOwnerOrRole(storeId, lic, roles) {
       return !isPlatformAdmin()
         && lic.syncEnabled == true
@@ -1387,7 +1397,7 @@ service cloud.firestore {
         allow list: if isStoreMember(storeId);
         allow create: if isValidId(movementId)
           && isValidMovement(incoming(), storeId)
-          && (canManageStock(storeId) || canSell(storeId))
+          && canCreateInventoryMovement(storeId)
           && isTenantSyncAuthorized(storeId)
           && incoming().createdAt == request.time;
         allow update: if false;
