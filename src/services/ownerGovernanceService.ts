@@ -88,6 +88,18 @@ export async function disableOwnerTotp(code: string, method: 'totp' | 'recovery'
   return (await callable({ code, method })).data.disabled;
 }
 
+export interface OwnerRecoveryRotationResult {
+  regenerated: boolean;
+  failedAttempts: number;
+  lockUntilMs: number;
+  recoveryCodes: string[];
+}
+
+export async function regenerateOwnerRecoveryCodes(code: string): Promise<OwnerRecoveryRotationResult> {
+  const callable = httpsCallable<{ code: string }, OwnerRecoveryRotationResult>(functions, 'regenerateOwnerRecoveryCodes');
+  return (await callable({ code })).data;
+}
+
 export interface LogOwnerChangeInput {
   ownerUid: string;
   storeId?: string;
