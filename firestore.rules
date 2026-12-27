@@ -159,7 +159,8 @@ service cloud.firestore {
     }
 
     function isDocInTenant(storeId) {
-      return ('ownerId' in existing()) && existing().ownerId == storeId;
+      // Missing ownerId evaluates false; no extra key-existence check is needed.
+      return existing().ownerId == storeId;
     }
 
     function isMissingOrInTenant(storeId) {
@@ -1326,6 +1327,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow update: if isValidPurchase(incoming(), storeId)
           && isValidId(purchaseId)
+          && isDocInTenant(storeId)
           && canManageStock(storeId)
           && isTenantSyncAuthorized(storeId)
           && existing().status != 'cancelled'
@@ -1427,6 +1429,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow update: if isValidPricingRule(incoming(), storeId)
           && isValidId(ruleId)
+          && isDocInTenant(storeId)
           && isManagerUp(storeId)
           && isTenantSyncAuthorized(storeId)
           && incoming().ownerId == existing().ownerId
@@ -1449,6 +1452,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow update: if isValidExpense(incoming(), storeId)
           && isValidId(expenseId)
+          && isDocInTenant(storeId)
           && isManagerUp(storeId)
           && isTenantSyncAuthorized(storeId)
           && incoming().ownerId == existing().ownerId
@@ -1472,6 +1476,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow update: if isValidShift(incoming(), storeId)
           && isValidId(shiftId)
+          && isDocInTenant(storeId)
           && canSell(storeId)
           && isTenantSyncAuthorized(storeId)
           && existing().status == 'open'
@@ -1703,6 +1708,7 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(sessionId)
+          && isDocInTenant(storeId)
           && isValidRemoteScanner(incoming(), storeId)
           && canSell(storeId)
           && !isPlatformAdmin()
