@@ -1165,6 +1165,47 @@ test("legacy Owner 2FA documents containing secrets are not client-readable befo
 });
 
 
+test("Platform Admin privileges fail closed when Owner MFA status is missing or disabled", async () => {
+  await seedExistingShop();
+  const authTime = Math.floor(Date.now() / 1000);
+  const adminWithoutStatus = env.authenticatedContext("platform-admin-no-mfa-status", {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+
+  await assertFails(getDoc(doc(adminWithoutStatus, "stores", SHOP_ID)));
+  await assertFails(setDoc(doc(adminWithoutStatus, "tenantEmails", "admin_no_status_example_com"), {
+    ownerEmail: "admin-no-status@example.com",
+    storeId: "admin_no_status_store",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecurity", "platform-admin-disabled-mfa"), {
+      ownerUid: "platform-admin-disabled-mfa",
+      email: ADMIN_EMAIL,
+      totpEnabled: false,
+      verifiedSessions: {},
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+  const adminWithDisabledMfa = env.authenticatedContext("platform-admin-disabled-mfa", {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assertFails(getDoc(doc(adminWithDisabledMfa, "stores", SHOP_ID)));
+  await assertFails(setDoc(doc(adminWithDisabledMfa, "tenantEmails", "admin_disabled_example_com"), {
+    ownerEmail: "admin-disabled@example.com",
+    storeId: "admin_disabled_store",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
 test("Platform Admin privileges require a valid server-created MFA session when 2FA is enabled", async () => {
   await seedExistingShop();
   const authTime = Math.floor(Date.now() / 1000);
