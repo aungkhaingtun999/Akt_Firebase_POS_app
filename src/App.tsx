@@ -464,7 +464,8 @@ function NexoraWorkspace() {
     fetchOwnerSecurity(uid)
       .then(async (cfg) => {
         if (!active) return;
-        let verified = !cfg?.totpEnabled;
+        // Platform Owner access is never verified by a missing or disabled MFA config.
+        let verified = false;
         let expiresAtMs = 0;
         if (cfg?.totpEnabled && auth.currentUser?.uid === uid) {
           // The server checks a private MFA proof bound to this Firebase auth_time.
@@ -1506,6 +1507,32 @@ function NexoraWorkspace() {
     );
   }
 
+  // Platform Owner access remains locked until mandatory MFA is enrolled.
+  // Enrollment is intentionally unavailable until a trusted backend exists.
+  if (isPlatformAdmin && !ownerSecurity?.totpEnabled) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
+        <div className="w-full max-w-xl rounded-2xl border border-amber-200 bg-white p-8 shadow-sm">
+          <h1 className="text-xl font-semibold text-slate-900">
+            {lang === 'my' ? 'Platform Owner 2FA လိုအပ်ပါသည်' : 'Platform Owner MFA required'}
+          </h1>
+          <p className="mt-3 text-slate-600">
+            {lang === 'my'
+              ? 'Platform Admin လုပ်ဆောင်ချက်များကို အသုံးပြုရန် မဖြစ်မနေ 2FA ဖွင့်ထားရပါမည်။ လုံခြုံသော MFA backend မရရှိသေးသဖြင့် enrollment ကို ယာယီပိတ်ထားပြီး access ကို lock လုပ်ထားပါသည်။'
+              : 'Platform Admin actions require mandatory 2FA. Enrollment is paused until a trusted MFA backend is available, so privileged access remains locked.'}
+          </p>
+          <button
+            type="button"
+            className="mt-6 rounded-lg border border-slate-300 px-5 py-3 font-medium text-slate-700 hover:bg-slate-50"
+            onClick={() => void logOut()}
+          >
+            {lang === 'my' ? 'Sign out' : 'Sign out'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   // Strict Owner 2FA Challenge Gate before rendering workspace
   if (ownerSecurity?.totpEnabled && !twoFactorVerified) {
     return (
@@ -2406,8 +2433,9 @@ function NexoraWorkspace() {
               onRequestEnroll2FA={() => setEnroll2FAOpen(true)}
               onOwnerSecurityChanged={(next) => {
                 setOwnerSecurity(next);
-                if (next && !next.totpEnabled) {
-                  setTwoFactorVerified(true);
+                if (isPlatformAdmin && !next?.totpEnabled) {
+                  setTwoFactorVerified(false);
+                  setOwnerTwoFactorExpiresAtMs(0);
                 }
               }}
               onCheckSyncAuthorization={handleCheckSyncAuthorization}
