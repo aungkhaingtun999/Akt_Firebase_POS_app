@@ -440,6 +440,28 @@ service cloud.firestore {
         );
     }
 
+    function canApplyPosStockUpdate(storeId, newStock, oldStock) {
+      let license = get(licensePath(storeId)).data;
+      let ownerIdentity = request.auth.uid == storeId
+        || (hasAuthEmail() && license.ownerEmail is string && license.ownerEmail.lower() == authEmailLower());
+      return license.syncEnabled == true
+        && license.status in ['trial', 'active']
+        && license.expiresAtMs is number
+        && license.expiresAtMs > request.time.toMillis()
+        && (
+          ownerIdentity
+            ? isOwnerTwoFactorSatisfied()
+            : (
+              !isPlatformAdminIdentity()
+              && isActiveMember(storeId)
+              && (
+                memberRole(storeId) in ['admin', 'manager', 'warehouse']
+                || (memberRole(storeId) == 'cashier' && newStock <= oldStock)
+              )
+            )
+        );
+    }
+
     function isValidProduct(data, storeId) {
       return data.keys().hasAll(['ownerId', 'sku', 'name', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'stock', 'minStock', 'isActive', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['ownerId', 'sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'stock', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'createdAt', 'updatedAt'])
@@ -1189,35 +1211,50 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(productId)
-          // Reject cross-tenant products and cashier stock increases before expensive predicates.
           && existing().ownerId == storeId
-          && (canManageStock(storeId) || (canSell(storeId) && incoming().stock <= existing().stock))
-          && isTenantSyncAuthorized(storeId)
-          && isValidVersionBump()
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && isValidVersionBump()
           && (
-            // Fast path for atomic POS stock deductions. Evaluate this common Cashier
-            // checkout path first so pricing-only manager checks are not evaluated during POS.
-            (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000)
-            // Only Owner/Admin/Manager may use the bulk pricing fast path; Cashier
-            // must not gain retail-price write access through the canSell stock path.
+            // POS stock fast path: validate only the fields that may change.
+            // Cashiers may deduct stock, but cannot inflate stock through checkout.
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt'])
+              && incoming().stock is number
+              && incoming().stock >= 0
+              && incoming().stock <= 100000000
+              && canApplyPosStockUpdate(storeId, incoming().stock, existing().stock)
+            )
+            // All non-POS mutations keep full product schema validation.
             || (
-              isManagerUp(storeId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['retailPrice', 'version', 'updatedAt'])
-              && incoming().retailPrice is number
-              && incoming().retailPrice >= 0
-              && incoming().retailPrice <= 1000000000
-              && incoming().version is number
+              isTenantSyncAuthorized(storeId)
+              && isValidProduct(incoming(), storeId)
               && (
-                ((!('version' in existing()) || existing().version == null) && incoming().version == 1)
-                || (('version' in existing()) && existing().version is number && incoming().version == existing().version + 1)
+                (
+                  isManagerUp(storeId)
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['retailPrice', 'version', 'updatedAt'])
+                  && incoming().retailPrice is number
+                  && incoming().retailPrice >= 0
+                  && incoming().retailPrice <= 1000000000
+                )
+                || (
+                  canManageStock(storeId)
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt'])
+                  && incoming().stock is number
+                  && incoming().stock >= 0
+                  && incoming().stock <= 100000000
+                  && incoming().lastCost is number
+                  && incoming().lastCost >= 0
+                  && incoming().lastCost <= 1000000000
+                )
+                || (
+                  canManageStock(storeId)
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt'])
+                )
               )
             )
-            || (canManageStock(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt']) && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000 && incoming().lastCost is number && incoming().lastCost >= 0 && incoming().lastCost <= 1000000000)
-            || (canManageStock(storeId) && isValidProduct(incoming(), storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'updatedAt']))
-          );
+          )
         allow delete: if isDocInTenant(storeId) && isValidId(productId)
           && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
       }
