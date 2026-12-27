@@ -63,7 +63,7 @@ service cloud.firestore {
     }
 
     function isPlatformAdminIdentity() {
-      return hasAuthEmail() && authEmailLower() == 'aungkhaingtun.999@gmail.com';
+      return isVerified() && hasAuthEmail() && authEmailLower() == 'aungkhaingtun.999@gmail.com';
     }
 
     function isPlatformAdmin() {
