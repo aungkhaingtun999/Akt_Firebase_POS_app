@@ -1081,8 +1081,8 @@ test("Owner 2FA private state is server-only and public security status is read-
     ownerUid: OWNER_UID,
     totpSecret: "attacker-controlled"
   }));
-  await assertFails(getDoc(doc(ownerDb(), "ownerSecuritySessions", OWNER_UID, "sessions", "123456")));
-  await assertFails(setDoc(doc(ownerDb(), "ownerSecuritySessions", OWNER_UID, "sessions", "123456"), {
+  await assertFails(getDoc(doc(ownerDb(), "ownerSecuritySessions", OWNER_UID, "ownerMfaSessions", "123456")));
+  await assertFails(setDoc(doc(ownerDb(), "ownerSecuritySessions", OWNER_UID, "ownerMfaSessions", "123456"), {
     ownerUid: OWNER_UID,
     authTime: 123456,
     expiresAtMs: Date.now() + 60_000
@@ -1114,7 +1114,7 @@ test("Owner with enabled 2FA needs a valid unexpired server-created session proo
   await assertFails(getDoc(doc(ownerWithoutMfa, "stores", SHOP_ID)));
 
   await env.withSecurityRulesDisabled(async (context) => {
-    await setDoc(doc(context.firestore(), "ownerSecuritySessions", OWNER_UID, "sessions", String(authTime)), {
+    await setDoc(doc(context.firestore(), "ownerSecuritySessions", OWNER_UID, "ownerMfaSessions", String(authTime)), {
       ownerUid: OWNER_UID,
       authTime,
       expiresAtMs: Date.now() + 60_000,
@@ -1130,7 +1130,7 @@ test("Owner with enabled 2FA needs a valid unexpired server-created session proo
 
   const expiredAuthTime = authTime + 1;
   await env.withSecurityRulesDisabled(async (context) => {
-    await setDoc(doc(context.firestore(), "ownerSecuritySessions", OWNER_UID, "sessions", String(expiredAuthTime)), {
+    await setDoc(doc(context.firestore(), "ownerSecuritySessions", OWNER_UID, "ownerMfaSessions", String(expiredAuthTime)), {
       ownerUid: OWNER_UID,
       authTime: expiredAuthTime,
       expiresAtMs: Date.now() - 1,
@@ -1193,7 +1193,7 @@ test("Platform Admin privileges require a valid server-created MFA session when 
   }));
 
   await env.withSecurityRulesDisabled(async (context) => {
-    await setDoc(doc(context.firestore(), "ownerSecuritySessions", "platform-admin-test-uid", "sessions", String(authTime)), {
+    await setDoc(doc(context.firestore(), "ownerSecuritySessions", "platform-admin-test-uid", "ownerMfaSessions", String(authTime)), {
       ownerUid: "platform-admin-test-uid",
       authTime,
       expiresAtMs: Date.now() + 60_000,
