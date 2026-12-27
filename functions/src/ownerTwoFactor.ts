@@ -51,7 +51,7 @@ function requireAuthTime(request: CallableRequest<unknown>): number {
 }
 
 function ownerSessionRef(uid: string, authTime: number) {
-  return db.collection(SESSION_COLLECTION).doc(uid).collection("sessions").doc(String(authTime));
+  return db.collection(SESSION_COLLECTION).doc(uid).collection("ownerMfaSessions").doc(String(authTime));
 }
 
 function writeOwnerMfaSession(
