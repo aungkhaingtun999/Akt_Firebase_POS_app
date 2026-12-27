@@ -57,10 +57,13 @@ function buildVerifiedSessions(
   now: number,
 ): Record<string, number> {
   const active = Object.entries(current ?? {})
-    .filter(([key, expiry]) => /^\\d+$/.test(key) && Number.isFinite(expiry) && expiry > now)
+    .filter(([key, expiry]) => /^\d+$/.test(key) && Number.isFinite(expiry) && expiry > now)
     .sort((a, b) => Number(a[0]) - Number(b[0]))
     .slice(-9);
-  return Object.fromEntries([...active, [String(authTime), expiresAtMs]]);
+  const result: Record<string, number> = {};
+  for (const [key, expiry] of active) result[key] = expiry;
+  result[String(authTime)] = expiresAtMs;
+  return result;
 }
 
 export const getOwnerTwoFactorSessionStatus = onCall({ maxInstances: 20 }, async (request) => {
