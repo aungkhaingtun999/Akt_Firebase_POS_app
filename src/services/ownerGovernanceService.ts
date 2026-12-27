@@ -67,6 +67,20 @@ export async function beginOwnerTotpEnrollment(): Promise<OwnerTotpEnrollment> {
   return (await callable()).data;
 }
 
+export interface OwnerTotpRekeyResult {
+  started: boolean;
+  failedAttempts: number;
+  lockUntilMs: number;
+  totpSecret?: string;
+  recoveryCodes?: string[];
+  expiresAtMs?: number;
+}
+
+export async function beginOwnerTotpRekey(currentCode: string): Promise<OwnerTotpRekeyResult> {
+  const callable = httpsCallable<{ currentCode: string }, OwnerTotpRekeyResult>(functions, 'beginOwnerTotpRekey');
+  return (await callable({ currentCode })).data;
+}
+
 export async function confirmOwnerTotpEnrollment(code: string): Promise<OwnerTotpResult> {
   const callable = httpsCallable<{ code: string }, OwnerTotpResult>(functions, 'confirmOwnerTotpEnrollment');
   return (await callable({ code })).data;
