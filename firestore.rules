@@ -466,6 +466,40 @@ service cloud.firestore {
         );
     }
 
+    // Narrow Maker-Checker retail-price updates avoid re-running the full product
+    // schema validator for fields that are already trusted and unchanged.
+    function canUpdateRetailPriceRole(storeId) {
+      return isStoreOwnerIdentity(storeId)
+        ? isOwnerTwoFactorSatisfied()
+        : (
+          !isPlatformAdminIdentity()
+          && hasAuthEmail()
+          && exists(memberPath(storeId))
+          && get(memberPath(storeId)).data.status == 'active'
+          && get(memberPath(storeId)).data.role in ['admin', 'manager']
+        );
+    }
+
+    // A FIFO lot may be consumed by a cashier, but only managers/warehouse
+    // roles may increase or otherwise replenish its remaining quantity.
+    function canManageOrConsumeFifoLot(storeId, newQty, oldQty) {
+      return isStoreOwnerIdentity(storeId)
+        ? isOwnerTwoFactorSatisfied()
+        : (
+          !isPlatformAdminIdentity()
+          && hasAuthEmail()
+          && exists(memberPath(storeId))
+          && get(memberPath(storeId)).data.status == 'active'
+          && (
+            get(memberPath(storeId)).data.role in ['admin', 'manager', 'warehouse']
+            || (
+              get(memberPath(storeId)).data.role == 'cashier'
+              && newQty <= oldQty
+            )
+          )
+        );
+    }
+
     function isValidProduct(data, storeId) {
       return data.keys().hasAll(['ownerId', 'sku', 'name', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'stock', 'minStock', 'isActive', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['ownerId', 'sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit', 'retailPrice', 'wholesalePrice', 'lastCost', 'stock', 'minStock', 'imageUrl', 'brand', 'batchNo', 'mfgDate', 'expiryDate', 'location', 'supplierName', 'description', 'isActive', 'version', 'createdAt', 'updatedAt'])
@@ -1217,6 +1251,15 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && isValidVersionBump()
           && (
+            // Maker-Checker retail-price fast path: the existing product schema is
+            // trusted; only retailPrice/version/updatedAt can change on this path.
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['retailPrice', 'version', 'updatedAt'])
+              && incoming().retailPrice is number
+              && incoming().retailPrice >= 0
+              && incoming().retailPrice <= 1000000000
+              && canUpdateRetailPriceRole(storeId)
+            )
             // POS stock fast path: validate only the fields that may change.
             // Cashiers may deduct stock, but cannot inflate stock through checkout.
             (
@@ -1276,7 +1319,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow update: if isValidId(lotId)
           && existing().ownerId == storeId
-          && (canManageStock(storeId) || (canSell(storeId) && incoming().qtyRemaining <= existing().qtyRemaining))
+          && canManageOrConsumeFifoLot(storeId, incoming().qtyRemaining, existing().qtyRemaining)
           && isTenantSyncAuthorized(storeId)
           && isValidVersionBump()
           && incoming().ownerId == existing().ownerId
