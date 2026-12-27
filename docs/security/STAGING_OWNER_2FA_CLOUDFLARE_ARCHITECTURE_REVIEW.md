@@ -101,3 +101,54 @@ Required design decision before implementation:
 3. If all Store Owners, the Cloudflare service must support per-owner enrollment and sessions, not just a single hard-coded App Owner identity.
 
 Do not alter the current rules in this design-only PR. Preserve existing tenant login, POS, and refund behavior until this scope is explicitly settled and regression-tested.
+
+
+## Confirmed policy decision — Platform Owner only (2026-12-27)
+
+The user has explicitly selected this policy:
+
+- Mandatory 2FA applies to exactly one identity: the App Owner / Platform Owner account.
+- Tenant Store Owners, tenant staff, and other tenant users are not subject to mandatory 2FA under this policy.
+- Do not extend the mandatory 2FA gate to tenant login, Store Owner POS, checkout, refunds, inventory, FIFO/FEFO, tenant licensing, or tenant payment workflows.
+- Existing tenant authentication and authorization behavior must remain unchanged by the Platform Owner 2FA implementation.
+
+### Identity binding requirements
+
+- The Platform Owner must be identified by a server-controlled, immutable Firebase UID allowlist/configuration for the Staging project, with the expected verified App Owner identity checked as an additional consistency condition.
+- The email string alone, client-supplied role, client-supplied UID, tenant ownerEmail, store ID, or a mutable Firestore profile field is not sufficient to designate the Platform Owner.
+- The Staging Platform Owner identity must be verified from trusted Firebase Authentication/project configuration before implementation. Never infer identity from a login form or user-provided request body.
+- Production identity/configuration must never be copied into Staging automatically.
+
+### Authorization-boundary redesign requirements
+
+- Split the current shared helper into explicit policy functions, e.g. a Platform Owner 2FA predicate and tenant Store Owner authorization predicates that do not call the Platform Owner 2FA gate.
+- Apply the mandatory 2FA predicate only to Platform Owner-only administrative operations.
+- Preserve tenant Store Owner authorization checks and all existing tenant business paths; do not remove unrelated role, store-membership, tenant-license, or ownership checks while separating the 2FA predicate.
+- Review every existing isOwnerTwoFactorSatisfied() call site individually. Classify each as Platform Owner-only, tenant Store Owner, shared, or ambiguous. Shared/ambiguous operations must be split or explicitly resolved before changing rules.
+- On the Platform Owner path, a missing security record, totpEnabled != true, missing/expired/malformed verified session, failed verification, unavailable verification service, or bridge error must deny protected Platform Owner operations. Enrollment is a restricted bootstrap-only state; it must not grant access to protected admin operations.
+- A tenant Store Owner with no Platform Owner identity must not be blocked by the Platform Owner 2FA state, and must still pass the original tenant-specific authorization requirements.
+
+### Required regression matrix
+
+| Identity / state | Platform Owner admin actions | Tenant Store Owner business actions |
+|---|---|---|
+| Authorized Platform Owner, not enrolled | Deny protected admin actions; allow only the narrowly scoped enrollment/bootstrap flow | Not applicable |
+| Authorized Platform Owner, valid current 2FA session | Allow subject to all existing admin authorization checks | Not applicable |
+| Authorized Platform Owner, invalid/expired/replayed OTP or stale session | Deny protected admin actions | Not applicable |
+| Non-Platform tenant Store Owner, no 2FA record | Not applicable; must not gain Platform Owner privileges | Preserve existing access when original tenant checks pass |
+| Non-Platform tenant Store Owner, unrelated 2FA record | Deny Platform Owner privileges | Preserve existing tenant access; ignore Platform Owner 2FA state |
+| Tenant staff / unauthenticated / wrong identity | Deny | Preserve existing role-based denial/allowance exactly as before |
+
+### Implementation sequence (must remain Staging-only)
+
+1. Inventory all isOwnerTwoFactorSatisfied() rule call sites and all client/backend 2FA call sites; produce a call-site classification before editing.
+2. Verify the Staging Platform Owner UID from trusted Firebase Auth metadata; do not use email-only authorization.
+3. Define separate Platform Owner and tenant authorization helpers without changing behavior yet; add Firestore Rules Emulator tests for every classified path.
+4. Solve and security-review a supported trusted verification/session bridge. Cloudflare Free may host only 2FA endpoints; D1 or Worker state alone cannot authorize Firestore Rules.
+5. Implement enrollment bootstrap and mandatory Platform Owner gate as one coordinated change across backend, rules, and client UI. Never enable mandatory enforcement before secure enrollment and recovery are operable, but once policy is active, no bypass/fail-open path is allowed.
+6. Run all existing tenant login, POS checkout, refund, inventory, FIFO/FEFO, license, and staff regression tests plus the Platform Owner 2FA negative/positive matrix.
+7. Deploy to Staging only after all gates pass and the user explicitly approves deployment. Main and Production remain untouched.
+
+### Current status after policy confirmation
+
+Policy scope is settled. This document remains design-only. No runtime code, Firestore Rules, client gate, Firebase configuration, secrets, or deployment has been changed by this policy update. The trusted Firestore authorization bridge remains unresolved; do not create a Worker or weaken rules until that blocker is solved.
