@@ -200,7 +200,6 @@ export function registerBeforeSignOutHook(hook: (() => Promise<void>) | null): v
 export async function logOut() {
   if (signingOutInProgress) return;
   signingOutInProgress = true;
-  clearTwoFactorSessionFlags();
   try {
     if (beforeSignOutHook) {
       await Promise.race([
