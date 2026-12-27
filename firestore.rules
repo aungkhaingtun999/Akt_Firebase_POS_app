@@ -1536,24 +1536,14 @@ service cloud.firestore {
         // Use a conditional expression so the large legacy validator is not evaluated
         // for bulk pricing decisions. Bulk payloads were validated on create and remain
         // byte-for-byte immutable; only the bounded decision fields may change.
+        // Requests are fully validated on create. On decision, immutable identity,
+        // tenant, maker, reason and payload fields are protected by the strict affected-key
+        // allowlists below; re-validating the large serialized payload here needlessly
+        // exhausts Firestore's per-operation expression budget.
         allow update: if isValidId(requestId)
-          && isValidApprovalRequest(incoming(), storeId)
+          && existing().status == 'PENDING'
           && !isPlatformAdmin()
           && isTenantSyncAuthorized(storeId)
-          && existing().status == 'PENDING'
-          && incoming().ownerId == existing().ownerId
-          && incoming().tenantId == existing().tenantId
-          && incoming().branchId == existing().branchId
-          && incoming().actionType == existing().actionType
-          && incoming().entityType == existing().entityType
-          && incoming().entityId == existing().entityId
-          && incoming().payloadJson == existing().payloadJson
-          && incoming().reason == existing().reason
-          && incoming().makerUserId == existing().makerUserId
-          && incoming().makerRole == existing().makerRole
-          && incoming().idempotencyKey == existing().idempotencyKey
-          && incoming().createdAtMs == existing().createdAtMs
-          && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
             (
@@ -1562,22 +1552,37 @@ service cloud.firestore {
               && ('checkerUserId' in incoming())
               && incoming().checkerUserId is string
               && incoming().checkerUserId.size() >= 1
+              && incoming().checkerUserId.size() <= 160
               && incoming().checkerUserId != existing().makerUserId
               && ('checkerRole' in incoming())
               && incoming().checkerRole in ['owner', 'admin', 'manager']
+              && ('checkerName' in incoming())
+              && incoming().checkerName is string
+              && incoming().checkerName.size() >= 1
+              && incoming().checkerName.size() <= 120
               && ('decidedAtMs' in incoming())
               && incoming().decidedAtMs is number
+              && incoming().approvalMode in ['queue', 'pin']
+              && optStr(incoming(), 'checkerEmail', 120)
+              && optStr(incoming(), 'checkerNote', 400)
+              && optNum(incoming(), 'executedAtMs')
+              && optStr(incoming(), 'executionError', 300)
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvalMode', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'decidedAtMs', 'executedAtMs', 'executionError', 'updatedAt'])
             )
             || (
               incoming().status == 'CANCELLED'
               && (existing().makerUserId == request.auth.uid || isManagerUp(storeId))
+              && ('decidedAtMs' in incoming())
+              && incoming().decidedAtMs is number
+              && optStr(incoming(), 'checkerNote', 400)
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkerNote', 'decidedAtMs', 'updatedAt'])
             )
             || (
               incoming().status == 'EXPIRED'
               && isStoreMember(storeId)
               && existing().expiresAtMs <= request.time.toMillis()
+              && ('decidedAtMs' in incoming())
+              && incoming().decidedAtMs is number
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decidedAtMs', 'updatedAt'])
             )
           );
