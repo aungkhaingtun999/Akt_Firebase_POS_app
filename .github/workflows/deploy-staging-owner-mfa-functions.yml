@@ -57,11 +57,13 @@ jobs:
         with:
           node-version: 24
 
-      - name: Install Functions dependencies
-        run: npm install --prefix functions --no-package-lock --ignore-scripts
+      - name: Install Functions dependencies (same process as Staging validation)
+        working-directory: functions
+        run: npm install --no-audit --no-fund
 
       - name: Build trusted MFA Functions
-        run: npm run build --prefix functions
+        working-directory: functions
+        run: npm run build
 
       - name: Authenticate with Staging service account
         shell: bash
