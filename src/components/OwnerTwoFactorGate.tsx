@@ -266,7 +266,7 @@ export function OwnerTwoFactorGate({
                   autoComplete="one-time-code"
                   maxLength={6}
                   value={rekeyCodeInput}
-                  onChange={(event) => setRekeyCodeInput(event.target.value.replace(/\\D/g, '').slice(0, 6))}
+                  onChange={(event) => setRekeyCodeInput(event.target.value.replace(/\D/g, '').slice(0, 6))}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono tracking-widest"
                   placeholder="000000"
                 />
