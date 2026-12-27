@@ -189,31 +189,43 @@ export const beginOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (requ
   const uid = await requirePlatformOwner(request);
   const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
   const privateRef = db.collection(PRIVATE_COLLECTION).doc(uid);
-  const existing = await publicRef.get();
-  if (existing.exists && existing.get("totpEnabled") === true) {
-    throw new HttpsError("failed-precondition", "Owner 2FA is already enabled. Verify the current authenticator before changing it.");
+  const authTime = requireAuthTime(request);
+  const now = Date.now();
+  // Enrollment can only be initiated from a recently authenticated Owner session.
+  // This prevents an old, unattended Firebase session from minting a new secret.
+  if (now - authTime * 1000 > 10 * 60 * 1000 || authTime * 1000 > now + 60_000) {
+    throw new HttpsError("unauthenticated", "Re-authenticate before starting Owner 2FA enrollment.");
   }
 
   const secret = base32Encode(randomBytes(20));
   const { plainCodes, entries } = makeRecoveryCodes();
-  const now = Date.now();
+  const expiresAtMs = now + PENDING_TTL_MS;
   await db.runTransaction(async (transaction) => {
-    const latest = await transaction.get(publicRef);
-    if (latest.exists && latest.get("totpEnabled") === true) {
-      throw new HttpsError("failed-precondition", "Owner 2FA is already enabled.");
+    const [latestPublic, latestPrivate] = await Promise.all([
+      transaction.get(publicRef),
+      transaction.get(privateRef),
+    ]);
+    if (latestPublic.exists && latestPublic.get("totpEnabled") === true) {
+      throw new HttpsError("failed-precondition", "Owner 2FA is already enabled. Verify the current authenticator before changing it.");
+    }
+    const pendingExpiry = Number(latestPrivate.get("pendingExpiresAtMs") || 0);
+    const hasPendingSecret = typeof latestPrivate.get("pendingTotpSecret") === "string"
+      && latestPrivate.get("pendingTotpSecret").length >= 16;
+    if (hasPendingSecret && pendingExpiry > now) {
+      throw new HttpsError("failed-precondition", "An Owner 2FA enrollment is already active. Complete it or wait for it to expire.");
     }
     transaction.set(privateRef, {
       ownerUid: uid,
       pendingTotpSecret: secret,
       pendingRecoveryCodeHashes: entries,
-      pendingExpiresAtMs: now + PENDING_TTL_MS,
+      pendingExpiresAtMs: expiresAtMs,
       pendingFailedAttempts: 0,
       pendingLockUntilMs: 0,
       updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true });
   });
 
-  return { totpSecret: secret, recoveryCodes: plainCodes, expiresAtMs: now + PENDING_TTL_MS };
+  return { totpSecret: secret, recoveryCodes: plainCodes, expiresAtMs };
 });
 
 export const beginOwnerTotpRekey = onCall({ maxInstances: 10 }, async (request) => {
