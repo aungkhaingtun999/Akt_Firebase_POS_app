@@ -1116,3 +1116,22 @@ test("Owner with enabled 2FA needs a valid unexpired server-issued verification 
   }).firestore();
   await assertFails(getDoc(doc(expiredMfaDb, "stores", SHOP_ID)));
 });
+
+
+test("legacy Owner 2FA documents containing secrets are not client-readable before server migration", async () => {
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecurity", OWNER_UID), {
+      ownerUid: OWNER_UID,
+      email: OWNER_EMAIL,
+      totpEnabled: true,
+      totpSecret: "LEGACY_PRIVATE_SECRET",
+      recoveryCodeHashes: [{ salt: "0123456789abcdef0123456789abcdef", hash: "a".repeat(64), used: false }],
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  await assertFails(getDoc(doc(ownerDb(), "ownerSecurity", OWNER_UID)));
+});
