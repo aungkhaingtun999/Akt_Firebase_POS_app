@@ -206,6 +206,12 @@ test('firestore.rules allows cashierName and cashierEmail on Sale documents', ()
   const rules = fs.readFileSync('firestore.rules', 'utf8');
   assert.ok(rules.includes("'cashierName'"));
   assert.ok(rules.includes("'cashierEmail'"));
-  assert.ok(rules.includes("optStr(data, 'cashierName', 120)"));
-  assert.ok(rules.includes("optStr(data, 'cashierEmail', 120)"));
+  assert.ok(
+    rules.includes("optStr(data, 'cashierName', 120)") ||
+      rules.includes("isStrMax(data.get('cashierName', ''), 120)"),
+  );
+  assert.ok(
+    rules.includes("optStr(data, 'cashierEmail', 120)") ||
+      rules.includes("isStrMax(data.get('cashierEmail', ''), 120)"),
+  );
 });

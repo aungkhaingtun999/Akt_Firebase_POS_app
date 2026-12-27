@@ -232,3 +232,13 @@ test('processRefund supports legacy-compatible movement/version fallback and mat
   assert.equal(liveCalc.total, 19425);
 });
 
+test('sales:update validates mutated/immutable fields without re-running full isValidSale', () => {
+  const salesMatch = RULES.match(/match \/sales\/\{saleId\}[\s\S]*?allow delete:/);
+  assert.ok(salesMatch, 'Expected match /sales/{saleId} block');
+  const updateClause = salesMatch[0].match(/allow update:[\s\S]*?allow delete:/);
+  assert.ok(updateClause, 'Expected allow update clause in sales rules');
+  assert.equal(updateClause[0].includes('isValidSale('), false, 'sales:update must not re-evaluate full 43-field isValidSale');
+  for (const guard of ['ownerId', 'invoiceNo', 'total', 'createdAt', 'updatedAt', 'refundedAmount', 'affectedKeys().hasOnly']) {
+    assert.ok(updateClause[0].includes(guard), `sales:update must enforce ${guard}`);
+  }
+});
