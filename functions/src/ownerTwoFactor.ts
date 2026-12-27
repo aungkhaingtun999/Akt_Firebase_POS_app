@@ -93,26 +93,34 @@ export const migrateOwnerTwoFactorState = onCall({ maxInstances: 10 }, async (re
         && recoveryEntries.every((entry: unknown) => {
           if (!entry || typeof entry !== "object") return false;
           const candidate = entry as Record<string, unknown>;
+          const validAlgorithm = candidate.algorithm === undefined
+            || candidate.algorithm === "sha256-v1"
+            || candidate.algorithm === "scrypt-v1";
           return typeof candidate.salt === "string"
-            && /^[a-f0-9]{32}$/i.test(candidate.salt)
+            && /^(?:[a-f0-9]{24}|[a-f0-9]{32})$/i.test(candidate.salt)
             && typeof candidate.hash === "string"
             && /^[a-f0-9]{64}$/i.test(candidate.hash)
-            && typeof candidate.used === "boolean";
+            && typeof candidate.used === "boolean"
+            && validAlgorithm;
         });
       if (!validSecret || !validRecoveryEntries) {
         throw new HttpsError("failed-precondition", "Legacy Owner 2FA data is incomplete. Access remains locked pending secure recovery.");
       }
+      const normalizedRecoveryEntries = (recoveryEntries as RecoveryEntry[]).map((entry) => ({
+        ...entry,
+        algorithm: entry.algorithm ?? (entry.salt.length === 24 ? "sha256-v1" as const : "scrypt-v1" as const),
+      }));
       transaction.set(privateRef, {
         ownerUid: uid,
         totpSecret: secret,
-        recoveryCodeHashes: recoveryEntries as RecoveryEntry[],
+        recoveryCodeHashes: normalizedRecoveryEntries,
         lastTotpStep: Number(privateData.lastTotpStep ?? -1),
         updatedAt: FieldValue.serverTimestamp(),
       }, { merge: true });
       transaction.update(publicRef, {
         totpSecret: FieldValue.delete(),
         recoveryCodeHashes: FieldValue.delete(),
-        recoveryCodesRemaining: (recoveryEntries as RecoveryEntry[]).filter((entry) => entry.used === false).length,
+        recoveryCodesRemaining: normalizedRecoveryEntries.filter((entry) => entry.used === false).length,
         updatedAt: FieldValue.serverTimestamp(),
       });
     } else {
