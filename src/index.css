@@ -160,6 +160,11 @@
     padding: 1mm;
     gap: 2mm;
   }
+  #nexora-print-barcodes.barcode-sheet-custom {
+    display: block !important;
+    padding: 0;
+    gap: 0;
+  }
   .barcode-print-item {
     break-inside: avoid;
     page-break-inside: avoid;
