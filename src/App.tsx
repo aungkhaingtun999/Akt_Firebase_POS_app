@@ -268,6 +268,8 @@ function NexoraWorkspace() {
   const [ownerSecurityReady, setOwnerSecurityReady] = useState(false);
   const [ownerSecurityError, setOwnerSecurityError] = useState<string | null>(null);
   const [ownerSecurityRetryTick, setOwnerSecurityRetryTick] = useState(0);
+  const [platformAdminAuthorizationReady, setPlatformAdminAuthorizationReady] = useState(false);
+  const [platformAdminAuthorized, setPlatformAdminAuthorized] = useState(false);
   const [twoFactorVerified, setTwoFactorVerified] = useState(false);
   const [ownerTwoFactorExpiresAtMs, setOwnerTwoFactorExpiresAtMs] = useState(0);
   const [enroll2FAOpen, setEnroll2FAOpen] = useState(false);
@@ -319,6 +321,8 @@ function NexoraWorkspace() {
 
       unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
+      setPlatformAdminAuthorizationReady(false);
+      setPlatformAdminAuthorized(false);
       setAuthReady(true);
       if (currentUser) {
         setOwnStoreReady(false);
@@ -366,7 +370,50 @@ function NexoraWorkspace() {
   // Discover invited stores when signed in
   const userEmail = user?.email ?? '';
   const uid = user?.uid ?? '';
-  const isPlatformAdmin = isPlatformAdminEmail(userEmail);
+  const isPlatformAdminEmailAccount = isPlatformAdminEmail(userEmail);
+  const isPlatformAdmin = isPlatformAdminEmailAccount;
+  
+  // UI access follows the same trusted UID allowlist enforced by Firestore Rules.
+  // A missing record or a failed read never grants Platform Owner UI access.
+  useEffect(() => {
+    if (!authReady || !uid) {
+      setPlatformAdminAuthorizationReady(false);
+      setPlatformAdminAuthorized(false);
+      return;
+    }
+    if (!isPlatformAdminEmailAccount) {
+      setPlatformAdminAuthorized(false);
+      setPlatformAdminAuthorizationReady(true);
+      return;
+    }
+
+    let active = true;
+    setPlatformAdminAuthorizationReady(false);
+    setPlatformAdminAuthorized(false);
+    getDoc(doc(db, 'platformAdminAuthorizations', uid))
+      .then((snapshot) => {
+        if (!active) return;
+        const data = snapshot.data();
+        setPlatformAdminAuthorized(
+          snapshot.exists()
+            && data?.ownerUid === uid
+            && data?.role === 'platform_owner'
+            && data?.active === true,
+        );
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        console.error('Platform Owner authorization could not be verified:', error);
+        setPlatformAdminAuthorized(false);
+      })
+      .finally(() => {
+        if (active) setPlatformAdminAuthorizationReady(true);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [authReady, uid, isPlatformAdminEmailAccount]);
   const isOwnerReadOnly = isPlatformAdmin;
   const isSyncAuthorized = isTenantSyncAuthorized(storeLicense, userEmail);
   const [checkingSyncAuth, setCheckingSyncAuth] = useState(false);
@@ -585,7 +632,7 @@ function NexoraWorkspace() {
 
   // Platform Landlord Admin real-time tenant, request & payment feeds (only after 2FA passes)
   useEffect(() => {
-    if (!authReady || !uid || !isPlatformAdmin || !ownerSecurityReady || !twoFactorVerified) {
+    if (!authReady || !uid || !isPlatformAdmin || !platformAdminAuthorizationReady || !platformAdminAuthorized || !ownerSecurityReady || !twoFactorVerified) {
       setAllLicenses([]);
       setAllPayments([]);
       setSignupRequests([]);
@@ -1464,6 +1511,38 @@ function NexoraWorkspace() {
 
   if (!user) {
     return <AuthGate redirectError={redirectError} />;
+  }
+
+  if (isPlatformAdminEmailAccount && !platformAdminAuthorizationReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
+        <div className="text-sm text-slate-500">Checking Platform Owner authorization...</div>
+      </div>
+    );
+  }
+
+  if (isPlatformAdminEmailAccount && platformAdminAuthorizationReady && !platformAdminAuthorized) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
+        <div className="w-full max-w-xl rounded-2xl border border-amber-200 bg-white p-8 shadow-sm">
+          <h1 className="text-xl font-semibold text-slate-900">
+            {lang === 'my' ? 'Platform Owner ခွင့်ပြုချက် မရှိပါ' : 'Platform Owner authorization required'}
+          </h1>
+          <p className="mt-3 text-slate-600">
+            {lang === 'my'
+              ? 'ဤအကောင့်၏ Firebase UID ကို Staging Platform Owner အဖြစ် ယုံကြည်စိတ်ချရသောနည်းလမ်းဖြင့် မှတ်ပုံတင်ထားခြင်း မရှိပါ။ ကိုယ်တိုင်ခွင့်ပြုချက် ဖန်တီး၍မရပါ။'
+              : 'This Firebase UID is not provisioned as a Staging Platform Owner. Authorization must be added through a trusted administrator path.'}
+          </p>
+          <button
+            type="button"
+            className="mt-6 rounded-lg border border-slate-300 px-5 py-3 font-medium text-slate-700 hover:bg-slate-50"
+            onClick={() => void logOut()}
+          >
+            {lang === 'my' ? 'Sign out' : 'Sign out'}
+          </button>
+        </div>
+      </div>
+    );
   }
 
   if (!ownerSecurityReady) {
