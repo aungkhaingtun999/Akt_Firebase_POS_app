@@ -57,7 +57,7 @@ export function verifyTotp(secret: string, token: string, nowMs = Date.now()): n
   if (!/^\d{6}$/.test(clean)) return null;
   const currentStep = Math.floor(nowMs / 30_000);
   const supplied = Buffer.from(clean);
-  for (let offset = -2; offset <= 2; offset += 1) {
+  for (let offset = -1; offset <= 1; offset += 1) {
     const step = currentStep + offset;
     if (step < 0) continue;
     const expected = Buffer.from(hotp(secret, step));
