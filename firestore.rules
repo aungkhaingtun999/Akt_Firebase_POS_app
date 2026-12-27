@@ -48,13 +48,17 @@ service cloud.firestore {
       return /databases/$(database)/documents/ownerSecurity/$(ownerUid);
     }
 
+    function ownerTwoFactorSessionPath(ownerUid) {
+      return /databases/$(database)/documents/ownerSecuritySessions/$(ownerUid)/sessions/$(request.auth.token.auth_time);
+    }
+
     function isOwnerTwoFactorSatisfied() {
       return !exists(ownerSecurityPath(request.auth.uid))
         || get(ownerSecurityPath(request.auth.uid)).data.totpEnabled != true
         || (
-          request.auth.token.owner2faVerified == true
-          && request.auth.token.owner2faExpiresAtMs is number
-          && request.auth.token.owner2faExpiresAtMs > request.time.toMillis()
+          exists(ownerTwoFactorSessionPath(request.auth.uid))
+          && get(ownerTwoFactorSessionPath(request.auth.uid)).data.expiresAtMs is number
+          && get(ownerTwoFactorSessionPath(request.auth.uid)).data.expiresAtMs > request.time.toMillis()
         );
     }
 
@@ -945,6 +949,12 @@ service cloud.firestore {
     match /ownerSecurityPrivate/{ownerUid} {
       // TOTP secrets, recovery-code hashes, replay state, and enrollment state
       // are server-only. No client read or write path is permitted.
+      allow read, write: if false;
+    }
+
+    match /ownerSecuritySessions/{ownerUid}/sessions/{authTime} {
+      // Session proofs are created atomically by trusted callables and cannot be
+      // forged, read, or modified by clients.
       allow read, write: if false;
     }
 
