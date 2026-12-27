@@ -141,7 +141,7 @@ import {
   saveLocalTrialSample,
   seedSampleData,
 } from './services/erpService';
-import { fetchOwnerSecurity, sortOwnerLogsDesc } from './services/ownerGovernanceService';
+import { fetchOwnerSecurity, fetchOwnerTwoFactorSessionStatus, sortOwnerLogsDesc } from './services/ownerGovernanceService';
 import {
   ensureTenantTrialLicense,
   fetchSignupRequestsFromServer,
@@ -457,11 +457,10 @@ function NexoraWorkspace() {
         let verified = !cfg?.totpEnabled;
         let expiresAtMs = 0;
         if (cfg?.totpEnabled && auth.currentUser?.uid === uid) {
-          // UI state is derived from a server-issued Firebase custom claim, never
-          // from mutable browser storage. Firestore Rules independently enforce it.
-          const token = await auth.currentUser.getIdTokenResult();
-          expiresAtMs = Number(token.claims.owner2faExpiresAtMs || 0);
-          verified = token.claims.owner2faVerified === true && expiresAtMs > Date.now();
+          // The server checks a private MFA proof bound to this Firebase auth_time.
+          const session = await fetchOwnerTwoFactorSessionStatus();
+          expiresAtMs = session.expiresAtMs;
+          verified = session.verified;
         }
         if (!active) return;
         setOwnerSecurity(cfg);
@@ -494,11 +493,9 @@ function NexoraWorkspace() {
         return;
       }
       try {
-        const token = await user.getIdTokenResult();
-        const expiry = Number(token.claims.owner2faExpiresAtMs || 0);
-        const verified = token.claims.owner2faVerified === true && expiry > Date.now();
-        setOwnerTwoFactorExpiresAtMs(expiry);
-        setTwoFactorVerified(verified);
+        const session = await fetchOwnerTwoFactorSessionStatus();
+        setOwnerTwoFactorExpiresAtMs(session.expiresAtMs);
+        setTwoFactorVerified(session.verified);
       } catch (error) {
         console.error('Could not verify Owner MFA token claims:', error);
         setOwnerTwoFactorExpiresAtMs(0);
@@ -1508,13 +1505,10 @@ function NexoraWorkspace() {
         ownerEmail={userEmail}
         securityConfig={ownerSecurity}
         lang={lang}
-        onVerified={(updated) => {
+        onVerified={(updated, expiresAtMs) => {
           if (updated) setOwnerSecurity(updated);
-          void auth.currentUser?.getIdTokenResult().then((token) => {
-            const expiry = Number(token.claims.owner2faExpiresAtMs || 0);
-            setOwnerTwoFactorExpiresAtMs(expiry);
-            setTwoFactorVerified(token.claims.owner2faVerified === true && expiry > Date.now());
-          });
+          setOwnerTwoFactorExpiresAtMs(expiresAtMs ?? 0);
+          setTwoFactorVerified(Boolean(expiresAtMs && expiresAtMs > Date.now()));
         }}
         onSignOut={() => void logOut()}
       />
@@ -1529,13 +1523,10 @@ function NexoraWorkspace() {
         ownerEmail={userEmail}
         securityConfig={ownerSecurity}
         lang={lang}
-        onVerified={(updated) => {
+        onVerified={(updated, expiresAtMs) => {
           if (updated) setOwnerSecurity(updated);
-          void auth.currentUser?.getIdTokenResult().then((token) => {
-            const expiry = Number(token.claims.owner2faExpiresAtMs || 0);
-            setOwnerTwoFactorExpiresAtMs(expiry);
-            setTwoFactorVerified(token.claims.owner2faVerified === true && expiry > Date.now());
-          });
+          setOwnerTwoFactorExpiresAtMs(expiresAtMs ?? 0);
+          setTwoFactorVerified(Boolean(expiresAtMs && expiresAtMs > Date.now()));
           setEnroll2FAOpen(false);
         }}
         onCancelEnroll={() => setEnroll2FAOpen(false)}
