@@ -18,7 +18,7 @@ const OWNER_PASSWORD = randomBytes(24).toString('base64url');
 const CHECKER_PASSWORD = randomBytes(24).toString('base64url');
 const STORE_ID = 'bulk_pricing_emulator_store';
 let app, auth, db, adminApp, adminAuth, adminDb, ownerUid, checkerUid;
-let submitBulkRetailPriceApproval, approveAndExecuteRequest, store, maker, checker;
+let submitBulkRetailPriceApproval, createApprovalRequest, approveAndExecuteRequest, store, maker, checker;
 
 before(async () => {
   if (typeof globalThis.navigator !== 'undefined') Object.defineProperty(globalThis.navigator, 'onLine', { configurable: true, value: true });
@@ -46,6 +46,7 @@ before(async () => {
   assert.equal(syncManager.isEffectivelyOnline(), true);
   const service = await import('../src/services/approvalService.ts');
   submitBulkRetailPriceApproval = service.submitBulkRetailPriceApproval;
+  createApprovalRequest = service.createApprovalRequest;
   approveAndExecuteRequest = service.approveAndExecuteRequest;
 
   const now = Timestamp.now();
@@ -106,9 +107,25 @@ test('Checker rejects a missing product and leaves request pending', async () =>
   assert.equal((await readRequest(request.id)).status, 'PENDING');
 });
 
-test('Checker rejects a cross-tenant product', async () => {
+test('Checker rejects a cross-tenant product even if a forged request bypasses Maker validation', async () => {
   const item = product('cross_tenant', 'another_tenant_store'); await seedProduct(item);
-  const request = await makeRequest([{ item, nextRetailPrice: 130 }], 'cross-tenant');
+  await signInAsMaker();
+  const payloadJson = JSON.stringify({
+    kind: 'BULK_RETAIL_PRICE',
+    items: [{ productId: item.id, sku: item.sku, name: item.name, expectedRetailPrice: 100, nextRetailPrice: 130 }],
+  });
+  const request = await createApprovalRequest({
+    store,
+    branchId: 'wh_main',
+    actionType: 'BULK_RETAIL_PRICE',
+    entityType: 'bulk_retail_price',
+    entityId: 'bulk_price_cross_tenant',
+    summary: 'Cross-tenant emulator security test',
+    payloadJson,
+    reason: 'Emulator forged payload test',
+    maker,
+    idempotencyKey: 'bulk_cross_tenant_test_001',
+  });
   await assert.rejects(approve(request), /Cross-tenant product/i);
   assert.equal((await readProduct(item.id)).retailPrice, 100);
   assert.equal((await readRequest(request.id)).status, 'PENDING');
