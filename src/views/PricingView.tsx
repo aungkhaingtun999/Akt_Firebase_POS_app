@@ -86,6 +86,9 @@ export function PricingView({ store, rules, products, categories, branchId, make
     bulkPreview.summary.changedCount > 0 &&
     bulkPreview.summary.belowGuardrailCount === 0 &&
     bulkPreview.rows.length <= 100 &&
+    Number.isFinite(bulkFormulaValue) &&
+    Number.isFinite(bulkMinMargin) &&
+    Object.values(bulkOverrides).every((value) => value === undefined || (Number.isFinite(value) && value >= 0 && value <= 1000000000)) &&
     bulkPreview.rows.every((row) => Number.isFinite(row.newPrice) && row.newPrice >= 0 && row.newPrice <= 1000000000);
 
   const toggleBulkProduct = (productId: string) => {
