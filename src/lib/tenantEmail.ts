@@ -14,7 +14,7 @@ export function assertTenantOwnerEmailUnchanged(
 ): void {
   const previous = normalizeTenantEmail(previousOwnerEmail);
   const next = normalizeTenantEmail(nextOwnerEmail);
-  if (previous && previous !== next) {
+  if (!previous || previous !== next) {
     throw new Error(
       `Tenant owner email (${previous}) cannot be changed in a normal license edit. Use the reviewed recovery workflow instead.`,
     );
