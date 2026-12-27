@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { getApps, initializeApp } from "firebase-admin/app";
-import { FieldValue, Timestamp, getFirestore, type Transaction } from "firebase-admin/firestore";
+import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { HttpsError, onCall, type CallableRequest } from "firebase-functions/v2/https";
 import {
   base32Decode,
@@ -15,7 +15,6 @@ const adminApp = getApps()[0] ?? initializeApp();
 const db = getFirestore(adminApp);
 const PUBLIC_COLLECTION = "ownerSecurity";
 const PRIVATE_COLLECTION = "ownerSecurityPrivate";
-const SESSION_COLLECTION = "ownerSecuritySessions";
 const SESSION_TTL_MS = 15 * 60 * 1000;
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const LOCK_DURATION_MS = 60 * 1000;
@@ -30,6 +29,7 @@ type PublicSecurity = {
   lockUntilMs: number;
   createdAt?: unknown;
   updatedAt?: unknown;
+  verifiedSessions?: Record<string, number>;
 };
 
 function requireVerifiedOwner(request: CallableRequest<unknown>): string {
@@ -50,32 +50,29 @@ function requireAuthTime(request: CallableRequest<unknown>): number {
   return authTime;
 }
 
-function ownerSessionRef(uid: string, authTime: number) {
-  return db.collection(SESSION_COLLECTION).doc(uid).collection("ownerMfaSessions").doc(String(authTime));
-}
-
-function writeOwnerMfaSession(
-  transaction: Transaction,
-  uid: string,
+function buildVerifiedSessions(
+  current: Record<string, number> | undefined,
   authTime: number,
-): number {
-  const expiresAtMs = Date.now() + SESSION_TTL_MS;
-  transaction.set(ownerSessionRef(uid, authTime), {
-    ownerUid: uid,
-    authTime,
-    expiresAtMs,
-    expiresAt: Timestamp.fromMillis(expiresAtMs),
-    verifiedAt: FieldValue.serverTimestamp(),
-  });
-  return expiresAtMs;
+  expiresAtMs: number,
+  now: number,
+): Record<string, number> {
+  const active = Object.entries(current ?? {})
+    .filter(([key, expiry]) => /^\\d+$/.test(key) && Number.isFinite(expiry) && expiry > now)
+    .sort((a, b) => Number(a[0]) - Number(b[0]))
+    .slice(-9);
+  return Object.fromEntries([...active, [String(authTime), expiresAtMs]]);
 }
 
 export const getOwnerTwoFactorSessionStatus = onCall({ maxInstances: 20 }, async (request) => {
   const uid = requireVerifiedOwner(request);
   const authTime = requireAuthTime(request);
-  const snapshot = await ownerSessionRef(uid, authTime).get();
-  const expiresAtMs = Number(snapshot.get("expiresAtMs") || 0);
-  return { verified: snapshot.exists && expiresAtMs > Date.now(), expiresAtMs };
+  const snapshot = await db.collection(PUBLIC_COLLECTION).doc(uid).get();
+  const publicData = snapshot.data() as PublicSecurity | undefined;
+  const expiresAtMs = Number(publicData?.verifiedSessions?.[String(authTime)] || 0);
+  return {
+    verified: snapshot.exists && publicData?.totpEnabled === true && expiresAtMs > Date.now(),
+    expiresAtMs,
+  };
 });
 
 function validateCode(code: unknown): string {
