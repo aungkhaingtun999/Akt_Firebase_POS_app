@@ -72,8 +72,7 @@ service cloud.firestore {
     function isTenantOperational(storeId) {
       return isPlatformAdmin()
         || (
-          exists(licensePath(storeId))
-          && get(licensePath(storeId)).data.status in ['trial', 'active']
+          get(licensePath(storeId)).data.status in ['trial', 'active']
           && get(licensePath(storeId)).data.expiresAtMs is number
           && get(licensePath(storeId)).data.expiresAtMs > request.time.toMillis()
         );
@@ -82,10 +81,9 @@ service cloud.firestore {
     function isTenantSyncAuthorized(storeId) {
       return isPlatformAdmin()
         || (
-          exists(licensePath(storeId))
-          && ('syncEnabled' in get(licensePath(storeId)).data)
-          && get(licensePath(storeId)).data.syncEnabled == true
+          get(licensePath(storeId)).data.syncEnabled == true
           && get(licensePath(storeId)).data.status in ['trial', 'active']
+          && get(licensePath(storeId)).data.expiresAtMs is number
           && get(licensePath(storeId)).data.expiresAtMs > request.time.toMillis()
         );
     }
@@ -104,8 +102,6 @@ service cloud.firestore {
         request.auth.uid == storeId
         || (
           hasAuthEmail()
-          && exists(licensePath(storeId))
-          && ('ownerEmail' in get(licensePath(storeId)).data)
           && get(licensePath(storeId)).data.ownerEmail is string
           && get(licensePath(storeId)).data.ownerEmail.lower() == authEmailLower()
         )
@@ -143,7 +139,9 @@ service cloud.firestore {
     }
 
     function isMissingOrInTenant(storeId) {
-      return resource == null || isDocInTenant(storeId);
+      // Missing point-reads remain distinguishable from foreign tenant records.
+      // A missing ownerId fails closed for existing documents.
+      return resource == null || resource.data.ownerId == storeId;
     }
 
     function isManagerUp(storeId) {
