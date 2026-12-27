@@ -707,6 +707,22 @@ function posOwnerDb() {
   }).firestore();
 }
 
+test("cashier cannot change retail price through the bulk pricing fast path", async () => {
+  await seedPosCheckoutScenario(2);
+  const cashier = posCashierDb();
+  const productRef = doc(cashier, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID);
+
+  await assertFails(updateDoc(productRef, {
+    retailPrice: 125,
+    version: 2,
+    updatedAt: serverTimestamp()
+  }));
+
+  const persisted = (await getDoc(doc(adminDb(), "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID))).data();
+  assert.equal(persisted.retailPrice, 100);
+  assert.equal(persisted.version, 1);
+});
+
 test("cashier cannot increase product or FIFO lot stock", async () => {
   await seedPosCheckoutScenario(2);
   const admin = adminDb();
