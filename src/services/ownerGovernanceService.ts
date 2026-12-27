@@ -1,6 +1,5 @@
 import { collection, doc, getDocFromServer, serverTimestamp, setDoc } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
-import { signInWithCustomToken } from 'firebase/auth';
 import {
   OperationType,
   auth,
@@ -66,7 +65,6 @@ export interface OwnerTotpResult {
   verified: boolean;
   failedAttempts: number;
   lockUntilMs: number;
-  customToken?: string;
   expiresAtMs?: number;
 }
 
@@ -99,10 +97,9 @@ export async function verifyOwnerTotp(code: string, method: 'totp' | 'recovery')
   return (await callable({ code, method })).data;
 }
 
-export async function completeOwnerTwoFactorSession(customToken: string): Promise<void> {
-  if (!customToken) throw new Error('The server did not issue a verified Owner session.');
-  // Preserve the short-lived custom-token claims issued only after server verification.
-  await signInWithCustomToken(auth, customToken);
+export async function fetchOwnerTwoFactorSessionStatus(): Promise<{ verified: boolean; expiresAtMs: number }> {
+  const callable = httpsCallable<void, { verified: boolean; expiresAtMs: number }>(functions, 'getOwnerTwoFactorSessionStatus');
+  return (await callable()).data;
 }
 
 export async function disableOwnerTotp(code: string, method: 'totp' | 'recovery' = 'totp'): Promise<boolean> {
