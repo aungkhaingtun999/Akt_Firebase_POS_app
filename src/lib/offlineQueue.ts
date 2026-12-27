@@ -27,11 +27,13 @@ export interface DurableQueuedOp {
 }
 
 export type QueueReplayHandler = (op: DurableQueuedOp) => Promise<void>;
+export type QueueBatchReplayHandler = (ops: DurableQueuedOp[]) => Promise<void>;
 
 export class DurableOfflineQueue {
   private items: DurableQueuedOp[] = [];
   private activeStoreId: string | null = null;
   private handlers = new Map<string, QueueReplayHandler>();
+  private batchHandlers = new Map<string, QueueBatchReplayHandler>();
   private replaying = false;
   private retryTimer: number | null = null;
   private listeners = new Set<() => void>();
@@ -160,6 +162,15 @@ export class DurableOfflineQueue {
   registerHandler(kind: string, handler: QueueReplayHandler): void {
     this.handlers.set(kind, handler);
     // Wait until the authenticated workspace is bound before replaying any tenant data.
+    if (this.activeStoreId && syncManager.isEffectivelyOnline()) void this.flush();
+  }
+
+  /**
+   * Registers a batch replay handler for explicitly batch-safe companion operations.
+   * Transactional operations (especially POS sales) must use registerHandler().
+   */
+  registerBatchHandler(kind: string, handler: QueueBatchReplayHandler): void {
+    this.batchHandlers.set(kind, handler);
     if (this.activeStoreId && syncManager.isEffectivelyOnline()) void this.flush();
   }
 
@@ -305,7 +316,61 @@ export class DurableOfflineQueue {
     try {
       const now = Date.now();
       const snapshot = this.items.filter((item) => item.storeId === this.activeStoreId);
+      const handledKeys = new Set<string>();
+      const batchGroups = new Map<string, DurableQueuedOp[]>();
+
+      // Batch only kinds explicitly registered as safe for grouped writes.
+      // Grouping includes tenant identity so operations can never cross store boundaries.
       for (const item of snapshot) {
+        if (item.status === 'dead_letter' || item.nextRetryAtMs > now) continue;
+        if (!this.batchHandlers.has(item.kind)) continue;
+        const groupKey = `${item.kind}::${item.storeId}`;
+        const group = batchGroups.get(groupKey) ?? [];
+        group.push(item);
+        batchGroups.set(groupKey, group);
+      }
+
+      for (const group of batchGroups.values()) {
+        if (!firestoreCircuitBreaker.canExecute()) break;
+        const handler = this.batchHandlers.get(group[0].kind);
+        if (!handler) continue;
+        for (const item of group) {
+          item.status = 'replaying';
+          handledKeys.add(item.idempotencyKey);
+        }
+        this.emit();
+        try {
+          await retryWithBackoff(() => handler(group), {
+            maxAttempts: 3,
+            baseDelayMs: 200,
+            maxDelayMs: 2500,
+            jitter: true,
+          });
+          firestoreCircuitBreaker.recordSuccess();
+          const completedKeys = new Set(group.map((item) => item.idempotencyKey));
+          this.items = this.items.filter((item) => !completedKeys.has(item.idempotencyKey));
+          replayed += group.length;
+        } catch (err) {
+          failed += group.length;
+          for (const item of group) {
+            item.attempts += 1;
+            item.lastError = err instanceof Error ? err.message.slice(0, 180) : 'Replay failed';
+            if (item.attempts >= MAX_ATTEMPTS || !isTransientError(err)) {
+              item.status = 'dead_letter';
+            } else {
+              item.status = 'pending';
+              item.nextRetryAtMs = Date.now() + Math.min(30000, 1000 * Math.pow(2, item.attempts));
+            }
+          }
+          firestoreCircuitBreaker.recordFailure(err);
+        }
+      }
+
+      // Keep sales and all unregistered operations on the original sequential path.
+      for (const item of snapshot) {
+        if (handledKeys.has(item.idempotencyKey)) continue;
+        if (!this.items.some((queued) => queued.idempotencyKey === item.idempotencyKey)) continue;
+        if (!firestoreCircuitBreaker.canExecute()) break;
         if (item.status === 'dead_letter') continue;
         if (item.nextRetryAtMs > now) continue;
         const handler = this.handlers.get(item.kind);
