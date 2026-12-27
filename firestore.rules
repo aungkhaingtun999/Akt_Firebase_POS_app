@@ -1139,7 +1139,10 @@ service cloud.firestore {
             // Fast path for Maker–Checker bulk retail price execution. Product documents
             // were validated on creation; this branch changes only retailPrice + version.
             (
-              incoming().diff(existing()).affectedKeys().hasOnly(['retailPrice', 'version', 'updatedAt'])
+              // Only Owner/Admin/Manager may use the bulk pricing fast path; Cashier
+              // must not gain retail-price write access through the canSell stock path.
+              isManagerUp(storeId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['retailPrice', 'version', 'updatedAt'])
               && incoming().retailPrice is number
               && incoming().retailPrice >= 0
               && incoming().retailPrice <= 1000000000
