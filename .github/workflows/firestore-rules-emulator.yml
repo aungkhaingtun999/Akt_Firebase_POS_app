@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - staging/firebase-isolation-20261225
+      - hardening/staging-integrity-audit-20261227
       - main
       - fix/firestore-rules-deduplicate-email-lock-20261219
       - fix/complete-sale-rules-expression-budget-20261225

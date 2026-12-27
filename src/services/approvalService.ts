@@ -662,7 +662,15 @@ async function executeBulkRetailPriceInTx(
     return { item, ref: doc(subCol(storeId, 'products'), item.productId) };
   });
 
-  const snapshots = await Promise.all(targets.map(({ ref }) => tx.get(ref)));
+  const snapshots = await Promise.all(targets.map(({ ref }) => tx.get(ref))).catch((error: unknown) => {
+    const code = error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+    if (code.includes('permission-denied')) {
+      throw new Error('Cross-tenant product or inaccessible product read rejected.');
+    }
+    throw error;
+  });
   const updates: { ref: ReturnType<typeof doc>; nextPrice: number; nextVersion: number }[] = [];
   for (let i = 0; i < targets.length; i += 1) {
     const { item, ref } = targets[i];
