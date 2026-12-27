@@ -152,3 +152,37 @@ The user has explicitly selected this policy:
 ### Current status after policy confirmation
 
 Policy scope is settled. This document remains design-only. No runtime code, Firestore Rules, client gate, Firebase configuration, secrets, or deployment has been changed by this policy update. The trusted Firestore authorization bridge remains unresolved; do not create a Worker or weaken rules until that blocker is solved.
+
+
+## First-pass Firestore Rules call-site inventory (Staging baseline)
+
+Source reviewed: firestore.rules on staging/firebase-isolation-20261225 (blob SHA 620f243c06d16884fef9b5b4d88d7f180e518d56). This is a classification of the observed helper dependencies, not authorization approval to edit them.
+
+| Rule helper / call-site family | Observed use | Policy classification / required treatment |
+|---|---|---|
+| isPlatformAdmin() / isPlatformAdminIdentity() | Platform admin identity and privileged SaaS administration | Platform Owner-only. Platform admin identity must be strongly bound to the trusted Staging UID; privileged actions require mandatory 2FA. |
+| isStoreOwner(storeId) | Store-owner identity currently ANDs the shared 2FA helper | Tenant Store Owner path. Remove dependency on Platform Owner 2FA while preserving verified identity and store ownership checks. |
+| isStoreMember(), isStoreOwnerOrAdmin(), isManagerUp(), canSell(), canCreateInventoryMovement(), canManageStock(), canUpdateRetailPriceRole(), canManageOrConsumeFifoLot() | Tenant role/owner authorization and business operations | Tenant paths. Must not call Platform Owner 2FA for a non-Platform tenant identity. Preserve existing role and membership checks. |
+| isSyncAndOwnerOrRole(), canCreatePosSale(), canApplyPosStockUpdate() | Tenant sync, atomic POS sale, and stock updates | Critical tenant business paths. Remove only the accidental shared 2FA dependency from tenant-owner branches; retain license, owner, membership, stock and role validations unchanged. |
+| storeInvites owner read/list branches | Tenant owner invite access; one list branch directly calls the shared helper | Tenant owner branch must not require Platform Owner 2FA. Platform admin branch remains protected through isPlatformAdmin(). |
+| tenantLicenses get/list | Platform admin management plus tenant owner/member reads | Platform admin management remains 2FA-protected. Tenant owner get/list must not be gated by Platform Owner 2FA; retain ownerEmail, active-member, and verified identity checks. |
+| tenantPayments get/list | Platform admin access plus tenant owner reads currently calling the shared helper | Platform admin branch remains protected. Tenant owner read branch must retain isVerified() and exact storeId/ownerEmail ownership but must not require Platform Owner 2FA. |
+| ownerChangeLogs get/list | Platform admin access plus ownerUid self-read currently calling the shared helper | Platform admin branch remains protected. Tenant owner self-read must not require Platform Owner 2FA; retain verified identity and exact ownerUid binding. |
+| saasPlans, tenantEmails, signupRequests, platformSettings, and other Platform Admin writes | Privileged platform administration uses isPlatformAdmin() | Platform Owner-only; mandatory 2FA remains required through the hardened Platform Owner predicate. |
+
+### First-pass findings requiring careful refactor
+
+1. The current helper is embedded in generic Store Owner and tenant-owner paths. Simply changing isOwnerTwoFactorSatisfied() to require 2FA would lock out tenant owners; simply making it always true would bypass Platform Owner 2FA. Neither is acceptable.
+2. The most sensitive regression target is canCreatePosSale(): its tenant owner branch currently calls the shared helper. A careless refactor could break or weaken Complete Sale. Preserve every existing sale payload, license, store ownership, and member-role condition.
+3. canApplyPosStockUpdate() and the inventory/FIFO/FEFO helpers also use the shared helper for tenant-owner paths. Keep all stock-integrity and role constraints intact.
+4. Tenant payment/license/owner audit reads contain explicit shared-helper calls and need distinct tenant-self authorization branches.
+5. Every call site must be rechecked after refactoring with Firestore Rules Emulator tests; this first-pass table does not replace a complete line-by-line audit of all nested helper dependencies.
+
+## First-pass client/backend boundary inventory
+
+- src/App.tsx currently derives Platform Admin UI identity using isPlatformAdminEmail(userEmail), loads owner security/session state for that UI identity, and has a UI path that treats a missing totpEnabled state as verified. That missing-enrollment behavior must be removed for the designated Platform Owner only, but only in the same release that secure enrollment/bootstrap and the trusted session bridge are ready.
+- src/services/ownerGovernanceService.ts currently invokes Firebase callable Functions for enrollment, rekey, verification, session status, disable, and recovery rotation. These are Platform Owner security operations under the confirmed policy; they must not be invoked for tenant login or normal tenant workflows.
+- functions/src/ownerTwoFactor.ts currently accepts any authenticated, email-verified caller through requireVerifiedOwner(); it does not enforce the single authorized Platform Owner UID. All 2FA callable endpoints must enforce the Staging Platform Owner UID server-side before processing requests.
+- The existing Functions implementation is not deployed to Staging. No alternate Worker bridge is approved until it can safely establish the Firestore authorization state without a broadly privileged project credential.
+
+This inventory is preliminary and based on the exact Staging baseline files fetched above. It must be completed and tested before any runtime/rules change.
