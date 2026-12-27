@@ -271,6 +271,7 @@ function NexoraWorkspace() {
   const [ownerSecurityRetryTick, setOwnerSecurityRetryTick] = useState(0);
   const [platformAdminAuthorizationReady, setPlatformAdminAuthorizationReady] = useState(false);
   const [platformAdminAuthorized, setPlatformAdminAuthorized] = useState(false);
+  const [platformAdminAuthorizationIssue, setPlatformAdminAuthorizationIssue] = useState<string | null>(null);
   const [twoFactorVerified, setTwoFactorVerified] = useState(false);
   const [ownerTwoFactorExpiresAtMs, setOwnerTwoFactorExpiresAtMs] = useState(0);
   const [enroll2FAOpen, setEnroll2FAOpen] = useState(false);
@@ -391,20 +392,34 @@ function NexoraWorkspace() {
     let active = true;
     setPlatformAdminAuthorizationReady(false);
     setPlatformAdminAuthorized(false);
+    setPlatformAdminAuthorizationIssue(null);
     getDocFromServer(doc(db, 'platformAdminAuthorizations', uid))
       .then((snapshot) => {
         if (!active) return;
         const data = snapshot.data();
-        setPlatformAdminAuthorized(
-          snapshot.exists()
-            && data?.ownerUid === uid
-            && data?.role === 'platform_owner'
-            && data?.active === true,
-        );
+        if (!snapshot.exists()) {
+          setPlatformAdminAuthorizationIssue('authorization-document-missing');
+          setPlatformAdminAuthorized(false);
+          return;
+        }
+        const mismatchedFields = [
+          data?.ownerUid !== uid ? 'ownerUid' : null,
+          data?.role !== 'platform_owner' ? 'role' : null,
+          data?.active !== true ? 'active' : null,
+        ].filter((field): field is string => field !== null);
+        if (mismatchedFields.length > 0) {
+          setPlatformAdminAuthorizationIssue(`authorization-fields-mismatch:${mismatchedFields.join(',')}`);
+          setPlatformAdminAuthorized(false);
+          return;
+        }
+        setPlatformAdminAuthorized(true);
       })
       .catch((error: unknown) => {
         if (!active) return;
-        console.error('Platform Owner authorization could not be verified:', error);
+        const details = error && typeof error === 'object' ? error as { code?: unknown; message?: unknown } : {};
+        const code = typeof details.code === 'string' ? details.code : 'unknown';
+        console.error('Platform Owner authorization read failed:', { code });
+        setPlatformAdminAuthorizationIssue(`authorization-read-failed:${code}`);
         setPlatformAdminAuthorized(false);
       })
       .finally(() => {
@@ -1531,8 +1546,11 @@ function NexoraWorkspace() {
           </h1>
           <p className="mt-3 text-slate-600">
             {lang === 'my'
-              ? 'ဤအကောင့်၏ Firebase UID ကို Staging Platform Owner အဖြစ် ယုံကြည်စိတ်ချရသောနည်းလမ်းဖြင့် မှတ်ပုံတင်ထားခြင်း မရှိပါ။ ကိုယ်တိုင်ခွင့်ပြုချက် ဖန်တီး၍မရပါ။'
-              : 'This Firebase UID is not provisioned as a Staging Platform Owner. Authorization must be added through a trusted administrator path.'}
+              ? 'Staging Platform Owner ခွင့်ပြုချက်ကို အတည်မပြုနိုင်ပါ။ အောက်ပါ အမျိုးအစားကို Support အတွက် အသုံးပြုပါ။'
+              : 'Staging Platform Owner authorization could not be verified. Use the diagnostic category below for support.'}
+          </p>
+          <p className="mt-2 rounded-lg bg-slate-50 p-3 font-mono text-xs text-slate-700" role="status">
+            {platformAdminAuthorizationIssue ?? 'authorization-status-unavailable'}
           </p>
           <button
             type="button"
