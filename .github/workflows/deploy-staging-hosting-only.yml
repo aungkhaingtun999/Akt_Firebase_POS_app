@@ -1,4 +1,5 @@
 name: Deploy Firebase Hosting to Staging (Hosting Only)
+# Trigger approved Platform Owner 2FA diagnostics Hosting-only rollout.
 
 on:
   push:
