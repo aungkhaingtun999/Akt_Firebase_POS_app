@@ -746,6 +746,7 @@ service cloud.firestore {
         && isValidId(data.branchId)
         && data.actionType in ['VOID', 'DISCOUNT', 'STOCK_ADJUSTMENT', 'PRICE_OVERRIDE', 'SUPPLIER_PAYMENT', 'BATCH_IMPORT', 'PURCHASE_RECEIVE', 'BULK_RETAIL_PRICE']
         && data.entityType in ['sale', 'cart', 'inventory', 'product', 'supplier_payment', 'batch_import', 'purchase', 'bulk_retail_price']
+         && (data.actionType != 'BULK_RETAIL_PRICE' || data.entityType == 'bulk_retail_price')
         && isValidId(data.entityId)
         && optStr(data, 'entityRef', 80)
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
