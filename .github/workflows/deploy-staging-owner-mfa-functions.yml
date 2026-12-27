@@ -2,6 +2,11 @@ name: Deploy Platform Owner MFA Functions to Staging
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - fix/staging-platform-owner-2fa-backend-20261228
+    paths:
+      - .github/workflows/deploy-staging-owner-mfa-functions.yml
 
 permissions:
   contents: read
@@ -12,7 +17,7 @@ concurrency:
 
 jobs:
   deploy-owner-mfa-functions:
-    if: github.ref == 'refs/heads/fix/staging-platform-owner-2fa-backend-20261228'
+    if: github.ref == 'refs/heads/fix/staging-platform-owner-2fa-backend-20261228' && github.event.head_commit.message == 'DEPLOY_STAGING_OWNER_MFA_8_FUNCTIONS_ONCE'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: staging
