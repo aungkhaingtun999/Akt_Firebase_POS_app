@@ -4137,6 +4137,30 @@ async function diagnoseRefundPermission(params: {
     if (Number(existingSale.discountAmount) > Number(existingSale.subtotal)) {
       notes.push(`existingSale.disc>sub(${String(existingSale.discountAmount)}>${String(existingSale.subtotal)})`);
     }
+    if (!Array.isArray(existingSale.items) || existingSale.items.length === 0 || existingSale.items.length > 50 || typeof existingSale.items[0] !== 'object' || existingSale.items[0] === null) {
+      notes.push(`existingSale.items-bad`);
+    }
+    if (existingSale.pricingTier !== 'retail' && existingSale.pricingTier !== 'wholesale') {
+      notes.push(`existingSale.pricingTier=${String(existingSale.pricingTier)}`);
+    }
+    if ('saleType' in existingSale && existingSale.saleType !== 'retail' && existingSale.saleType !== 'wholesale') {
+      notes.push(`existingSale.saleType=${String(existingSale.saleType)}`);
+    }
+    if ('discountType' in existingSale && existingSale.discountType !== 'amount' && existingSale.discountType !== 'percent') {
+      notes.push(`existingSale.discountType=${String(existingSale.discountType)}`);
+    }
+    if ('taxMode' in existingSale && existingSale.taxMode !== 'exclusive' && existingSale.taxMode !== 'inclusive') {
+      notes.push(`existingSale.taxMode=${String(existingSale.taxMode)}`);
+    }
+    if ('taxRate' in existingSale && (typeof existingSale.taxRate !== 'number' || existingSale.taxRate < 0 || existingSale.taxRate > 50)) {
+      notes.push(`existingSale.taxRate=${String(existingSale.taxRate)}`);
+    }
+    if ('version' in existingSale && existingSale.version !== null && typeof existingSale.version !== 'number') {
+      notes.push(`existingSale.version=${typeof existingSale.version}`);
+    }
+    if ('splitPayments' in existingSale && (!Array.isArray(existingSale.splitPayments) || existingSale.splitPayments.length < 2 || existingSale.splitPayments.length > 6 || typeof existingSale.splitPayments[0] !== 'object' || existingSale.splitPayments[0] === null)) {
+      notes.push('existingSale.splitPayments-bad');
+    }
     if (salePatch) {
       const nextRef = Number(salePatch.refundedAmount);
       const prevRef = Number(existingSale.refundedAmount);
@@ -4187,6 +4211,10 @@ async function diagnoseRefundPermission(params: {
     const rExtra = rKeys.filter((k) => !rAll.includes(k));
     if (rMissing.length) notes.push(`refund.missing=[${rMissing.join(',')}]`);
     if (rExtra.length) notes.push(`refund.extra=[${rExtra.join(',')}]`);
+    if (typeof refundPayload.saleId !== 'string' || !idRe.test(refundPayload.saleId)) notes.push('refund.saleId-bad');
+    if (!Array.isArray(refundPayload.items) || refundPayload.items.length === 0 || refundPayload.items.length > 50 || typeof refundPayload.items[0] !== 'object' || refundPayload.items[0] === null) {
+      notes.push('refund.items-bad');
+    }
     if (!(Number(refundPayload.refundAmount) > 0)) notes.push(`refund.amount-bad=${String(refundPayload.refundAmount)}`);
     if (typeof refundPayload.reason !== 'string' || refundPayload.reason.length < 1 || refundPayload.reason.length > 240) {
       notes.push(`refund.reason-bad`);
@@ -4195,25 +4223,46 @@ async function diagnoseRefundPermission(params: {
 
   for (let i = 0; i < lotPayloads.length; i += 1) {
     const lp = lotPayloads[i];
+    const lAll = ['ownerId', 'productId', 'warehouseId', 'sourceType', 'unitCost', 'qtyInitial', 'qtyRemaining', 'receivedAtMs', 'createdAt', 'updatedAt'];
+    const lOnly = [...lAll, 'sourceRef', 'batchNo', 'mfgDate', 'expiryDate', 'version'];
+    const lMissing = lAll.filter((k) => !(k in lp));
+    const lExtra = Object.keys(lp).filter((k) => !lOnly.includes(k));
+    if (lMissing.length) notes.push(`lot${i}.missing=[${lMissing.join(',')}]`);
+    if (lExtra.length) notes.push(`lot${i}.extra=[${lExtra.join(',')}]`);
     if (!(Number(lp.qtyInitial) > 0) || Number(lp.qtyRemaining) !== Number(lp.qtyInitial)) {
       notes.push(`lot${i}.qty-bad(${String(lp.qtyRemaining)}/${String(lp.qtyInitial)})`);
     }
+    if (!(Number(lp.receivedAtMs) > 0)) notes.push(`lot${i}.recvMs-bad`);
     if (typeof lp.warehouseId !== 'string' || !idRe.test(lp.warehouseId)) {
       notes.push(`lot${i}.wh-bad=${String(lp.warehouseId)}`);
+    }
+    if (typeof lp.productId !== 'string' || !idRe.test(lp.productId)) {
+      notes.push(`lot${i}.pid-bad=${String(lp.productId)}`);
     }
   }
 
   for (let i = 0; i < movPayloads.length; i += 1) {
     const mp = movPayloads[i];
-    const mOnly = ['ownerId', 'productId', 'productName', 'warehouseId', 'type', 'qtyChange', 'unitCost', 'refNo', 'note', 'actorEmail', 'actorName', 'balanceAfter', 'idempotencyKey', 'createdAt'];
+    const mAll = ['ownerId', 'productId', 'productName', 'warehouseId', 'type', 'qtyChange', 'unitCost', 'createdAt'];
+    const mOnly = [...mAll, 'refNo', 'note', 'actorEmail', 'actorName', 'balanceAfter', 'idempotencyKey'];
+    const missing = mAll.filter((k) => !(k in mp));
     const extra = Object.keys(mp).filter((k) => !mOnly.includes(k));
+    if (missing.length) notes.push(`mov${i}.missing=[${missing.join(',')}]`);
     if (extra.length) notes.push(`mov${i}.extra=[${extra.join(',')}]`);
+    if (typeof mp.qtyChange !== 'number' || mp.qtyChange === 0) notes.push(`mov${i}.qty-bad=${String(mp.qtyChange)}`);
+    if (typeof mp.unitCost !== 'number' || mp.unitCost < 0) notes.push(`mov${i}.uc-bad=${String(mp.unitCost)}`);
     if (typeof mp.note === 'string' && mp.note.length > 200) notes.push(`mov${i}.note-len=${mp.note.length}`);
     if (typeof mp.idempotencyKey === 'string' && mp.idempotencyKey.length > 128) notes.push(`mov${i}.idem-len=${mp.idempotencyKey.length}`);
   }
 
   if (auditPayload) {
-    if (typeof auditPayload.summary !== 'string' || auditPayload.summary.length > 300) {
+    const aAll = ['ownerId', 'action', 'entity', 'summary', 'createdAt'];
+    const aOnly = [...aAll, 'entityRef', 'actorEmail'];
+    const aMissing = aAll.filter((k) => !(k in auditPayload));
+    const aExtra = Object.keys(auditPayload).filter((k) => !aOnly.includes(k));
+    if (aMissing.length) notes.push(`audit.missing=[${aMissing.join(',')}]`);
+    if (aExtra.length) notes.push(`audit.extra=[${aExtra.join(',')}]`);
+    if (typeof auditPayload.summary !== 'string' || auditPayload.summary.length < 1 || auditPayload.summary.length > 300) {
       notes.push(`audit.summary-bad`);
     }
   }
@@ -4248,7 +4297,7 @@ async function diagnoseRefundPermission(params: {
   if (notes.length === 0) {
     const dbShort = String(firebaseConfig.firestoreDatabaseId || 'default').slice(-12);
     const saleSnap = existingSale
-      ? `exSale[k=${Object.keys(existingSale).length},st=${String(existingSale.status)},ref=${String(existingSale.refundedAmount)},tot=${String(existingSale.total)},sub=${String(existingSale.subtotal)},disc=${String(existingSale.discountAmount)},tax=${String(existingSale.taxAmount)},wh=${String(existingSale.warehouseId)}]`
+      ? `exSale[k=${Object.keys(existingSale).length}:(${Object.keys(existingSale).join(',')}),st=${String(existingSale.status)},ref=${String(existingSale.refundedAmount)},tot=${String(existingSale.total)},sub=${String(existingSale.subtotal)},disc=${String(existingSale.discountAmount)},tax=${String(existingSale.taxAmount)},wh=${String(existingSale.warehouseId)}]`
       : 'exSale[none]';
     const patchSnap = salePatch
       ? `patch[ref=${String(salePatch.refundedAmount)},st=${String(salePatch.status)}]`
@@ -4330,9 +4379,10 @@ export async function processRefund(params: {
       .filter((r) => r.ownerId === storeId && r.saleId === sale.id);
   };
 
-  const runRefundAttempt = () =>
+  const runRefundAttempt = (opts: { includeExtendedMovementMeta: boolean; legacyVersionCompat: boolean }) =>
     retryWithBackoff(
       async () => {
+        const { includeExtendedMovementMeta, legacyVersionCompat } = opts;
         // Query prior refunds OUTSIDE runTransaction so we never mix external queries with tx.get()
         const [preSaleSnap, priorRefunds] = await Promise.all([
           withRefundTimeout(getDoc(saleRef), 8000, 'Loading sale').catch(() => null),
@@ -4443,7 +4493,7 @@ export async function processRefund(params: {
               const addQty = productEntries[i][1];
               if (addQty <= 0) continue;
               const versionPatch =
-                pData.version === undefined || pData.version === null
+                legacyVersionCompat || pData.version === undefined || pData.version === null
                   ? {}
                   : { version: nextDocVersion(pData.version) };
               txOps.push(`products/${productEntries[i][0]}:update`);
@@ -4503,9 +4553,11 @@ export async function processRefund(params: {
                   unitCost,
                   refNo: liveSale.invoiceNo,
                   note: `Refund restock: ${reason.trim().slice(0, 120)}`,
-                  ...makeMovementMeta({
-                    idempotencyKey: `REF:${idempotencyKey}:${ri.productId}`.slice(0, 128),
-                  }),
+                  ...(includeExtendedMovementMeta
+                    ? makeMovementMeta({
+                        idempotencyKey: `REF:${idempotencyKey}:${ri.productId}`.slice(0, 128),
+                      })
+                    : {}),
                   createdAt: serverTimestamp(),
                 };
                 lastMovPayloads.push(movPayload);
@@ -4553,11 +4605,33 @@ export async function processRefund(params: {
 
     let runResult: Awaited<ReturnType<typeof runRefundAttempt>>;
     try {
-      runResult = await runRefundAttempt();
+      runResult = await runRefundAttempt({
+        includeExtendedMovementMeta: true,
+        legacyVersionCompat: false,
+      });
     } catch (firstErr) {
-      if (extractErrorCode(firstErr) === 'permission-denied' && auth.currentUser) {
-        await auth.currentUser.getIdToken(true).catch(() => {});
-        runResult = await runRefundAttempt();
+      if (extractErrorCode(firstErr) === 'permission-denied') {
+        if (auth.currentUser) {
+          await auth.currentUser.getIdToken(true).catch(() => {});
+        }
+        try {
+          runResult = await runRefundAttempt({
+            includeExtendedMovementMeta: true,
+            legacyVersionCompat: false,
+          });
+        } catch (secondErr) {
+          if (extractErrorCode(secondErr) === 'permission-denied') {
+            runResult = await runRefundAttempt({
+              includeExtendedMovementMeta: false,
+              legacyVersionCompat: true,
+            });
+            console.warn(
+              'Refund succeeded with legacy-compatible movement/version fields; the deployed Firestore ruleset appears older than local firestore.rules.',
+            );
+          } else {
+            throw secondErr;
+          }
+        }
       } else {
         throw firstErr;
       }

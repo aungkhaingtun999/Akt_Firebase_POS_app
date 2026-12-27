@@ -194,3 +194,41 @@ test('cleanItems in erpService.ts never spreads unexpected properties onto SaleI
   assert.ok(fn, 'Expected cleanItems mapping in erpService.ts');
   assert.ok(!fn[0].includes('...item'), 'cleanItems must explicitly pick fields rather than spreading ...item');
 });
+
+test('processRefund supports legacy-compatible movement/version fallback and matches diagnoseRefundPermission rules contract', () => {
+  const refundFn = ERP_SVC.match(/export async function processRefund[\s\S]*$/);
+  assert.ok(refundFn, 'Expected processRefund in erpService.ts');
+  assert.ok(refundFn[0].includes('includeExtendedMovementMeta: false'));
+  assert.ok(refundFn[0].includes('legacyVersionCompat: true'));
+
+  const saleRule = extractRuleFn('isValidSale');
+  const refundDiag = ERP_SVC.match(/async function diagnoseRefundPermission[\s\S]*?\/\/ Refund Processing/);
+  assert.ok(refundDiag, 'Expected diagnoseRefundPermission in erpService.ts');
+  const saleAllM = refundDiag[0].match(/const saleHasAll = \[([^\]]+)\];/);
+  const saleOnlyM = refundDiag[0].match(/const saleHasOnly = \[([^\]]+)\];/);
+  assert.ok(saleAllM && saleOnlyM);
+  assert.deepEqual(
+    [...saleAllM[1].matchAll(/'([^']+)'/g)].map((x) => x[1]),
+    saleRule.hasAll,
+  );
+  assert.deepEqual(
+    [...saleOnlyM[1].matchAll(/'([^']+)'/g)].map((x) => x[1]),
+    saleRule.hasOnly,
+  );
+
+  // Verify exact checkout scenario from live report (18,500 + 5% excl. tax = 19,425)
+  const liveCalc = calculateDiscountAndTax({
+    subtotal: 18500,
+    items: [{ unitPrice: 18500, qty: 1, discount: 0 }],
+    orderDiscountValue: 0,
+    orderDiscountType: 'amount',
+    taxRate: 5,
+    taxMode: 'exclusive',
+    taxLabel: 'Commercial Tax',
+    taxExempt: false,
+  });
+  assert.equal(liveCalc.taxableAmount, 18500);
+  assert.equal(liveCalc.taxAmount, 925);
+  assert.equal(liveCalc.total, 19425);
+});
+
