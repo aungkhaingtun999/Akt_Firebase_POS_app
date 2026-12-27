@@ -444,7 +444,8 @@ service cloud.firestore {
       let license = get(licensePath(storeId)).data;
       let ownerIdentity = request.auth.uid == storeId
         || (hasAuthEmail() && license.ownerEmail is string && license.ownerEmail.lower() == authEmailLower());
-      return oldStock is number
+      return isVerified()
+        && oldStock is number
         && oldStock >= 0
         && license.syncEnabled == true
         && license.status in ['trial', 'active']
