@@ -242,7 +242,13 @@ service cloud.firestore {
     }
 
     function canManageStock(storeId) {
-      return isStoreWriter(storeId) || (!isPlatformAdmin() && isActiveMember(storeId) && memberRole(storeId) in ['admin', 'manager', 'warehouse']);
+      return isStoreOwner(storeId)
+        || (
+          !isPlatformAdminIdentity()
+          && !isStoreOwnerIdentity(storeId)
+          && isActiveMember(storeId)
+          && memberRole(storeId) in ['admin', 'manager', 'warehouse']
+        );
     }
 
     function optStr(data, field, maxLen) {
@@ -893,7 +899,11 @@ service cloud.firestore {
           (request.auth.uid == storeId && isOwnerTwoFactorSatisfied())
           || (hasAuthEmail() && existing().ownerEmail == authEmailLower() && isOwnerTwoFactorSatisfied())
         ))
-        || isActiveMember(storeId)
+        || (
+          !isPlatformAdminIdentity()
+          && !isStoreOwnerIdentity(storeId)
+          && isActiveMember(storeId)
+        )
       );
       allow list: if isPlatformAdmin() || (hasAuthEmail() && existing().ownerEmail == authEmailLower() && isOwnerTwoFactorSatisfied());
       allow create: if isValidId(storeId)
