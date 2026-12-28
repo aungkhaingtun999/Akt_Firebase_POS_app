@@ -597,7 +597,7 @@ function NexoraWorkspace() {
   // Tenant 2FA is per Firebase UID and remains separate from Platform Owner MFA.
   // Read the caller's own public status first; only enabled accounts call the server session verifier.
   useEffect(() => {
-    if (!authReady || !uid || isPlatformAdmin || !activeStoreId || !ownerSecurityReady || !twoFactorVerified || !tenantTwoFactorReady || !tenantTwoFactorVerified) {
+    if (!authReady || !uid || isPlatformAdmin || !activeStoreId || !ownerSecurityReady || !twoFactorVerified) {
       setTenantTwoFactorReady(false);
       setTenantTwoFactorEnabled(false);
       setTenantTwoFactorVerified(false);
@@ -776,7 +776,7 @@ function NexoraWorkspace() {
 
   // Enforce Single Active Session Lock BEFORE attaching heavy store listeners
   useEffect(() => {
-    if (!authReady || !uid || !ownStoreReady || !activeStoreId || !ownerSecurityReady || !twoFactorVerified) {
+    if (!authReady || !uid || !ownStoreReady || !activeStoreId || !ownerSecurityReady || !twoFactorVerified || !tenantTwoFactorReady || !tenantTwoFactorVerified) {
       setSessionCheckState('idle');
       setActiveSession(null);
       setBlockingSession(null);
@@ -852,7 +852,7 @@ function NexoraWorkspace() {
       active = false;
       tabChannel?.close();
     };
-  }, [authReady, uid, userEmail, ownStoreReady, activeStoreId, ownerSecurityReady, twoFactorVerified, sessionRetryTick]);
+  }, [authReady, uid, userEmail, ownStoreReady, activeStoreId, ownerSecurityReady, twoFactorVerified, tenantTwoFactorReady, tenantTwoFactorVerified, sessionRetryTick]);
 
   // Listen for remote takeover / lock reset on the active user's session lock doc
   useEffect(() => {
