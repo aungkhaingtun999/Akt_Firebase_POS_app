@@ -1,0 +1,163 @@
+import { useEffect, useState } from 'react';
+import {
+  beginTenantTotpEnrollment,
+  confirmTenantTotpEnrollment,
+  disableTenantTotp,
+  getTenantTwoFactorStatus,
+  regenerateTenantRecoveryCodes,
+  type TenantTotpEnrollment,
+} from '../services/tenantTwoFactorService';
+
+interface TenantTwoFactorSettingsProps {
+  storeId: string;
+  uid: string;
+  lang?: string;
+}
+
+export function TenantTwoFactorSettings({ storeId, uid, lang = 'en' }: TenantTwoFactorSettingsProps) {
+  const [enabled, setEnabled] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [enrollment, setEnrollment] = useState<TenantTotpEnrollment | null>(null);
+  const [code, setCode] = useState('');
+  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+
+  const refresh = async () => {
+    setLoading(true);
+    try {
+      const status = await getTenantTwoFactorStatus(storeId, uid);
+      setEnabled(status.enabled);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load Tenant 2FA status.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { void refresh(); }, [storeId, uid]);
+
+  const startEnrollment = async () => {
+    setBusy(true); setError(''); setMessage('');
+    try {
+      setEnrollment(await beginTenantTotpEnrollment(storeId));
+      setCode('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start enrollment.');
+    } finally { setBusy(false); }
+  };
+
+  const confirmEnrollment = async () => {
+    setBusy(true); setError('');
+    try {
+      const result = await confirmTenantTotpEnrollment(storeId, code);
+      setEnabled(true);
+      setEnrollment(null);
+      setCode('');
+      setRecoveryCodes(result.recoveryCodes);
+      setMessage('2FA enabled. Save these recovery codes now; they are shown only once.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Enrollment confirmation failed.');
+    } finally { setBusy(false); }
+  };
+
+  const runCodeAction = async (action: 'disable' | 'regenerate') => {
+    setBusy(true); setError(''); setMessage('');
+    try {
+      if (action === 'disable') {
+        await disableTenantTotp(storeId, code);
+        setEnabled(false);
+        setRecoveryCodes(null);
+        setMessage('Tenant 2FA has been disabled for this account.');
+      } else {
+        const result = await regenerateTenantRecoveryCodes(storeId, code);
+        setRecoveryCodes(result.recoveryCodes);
+        setMessage('New recovery codes created. Previous codes are no longer valid.');
+      }
+      setCode('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'The security action failed.');
+    } finally { setBusy(false); }
+  };
+
+  return (
+    <section className="rounded-xl border border-teal-200 bg-white p-5 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900">My Login Two-Factor Authentication (Tenant 2FA)</h3>
+          <p className="mt-1 text-xs text-slate-500">
+            Optional protection for this individual Store Owner or Staff login. Platform Owner MFA is separate.
+          </p>
+        </div>
+        <span className={`rounded-md border px-2.5 py-1 text-[11px] font-medium ${enabled ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50 text-slate-600'}`}>
+          {loading ? 'Checking...' : enabled ? '2FA Active' : 'Not Enabled'}
+        </span>
+      </div>
+
+      {message && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">{message}</p>}
+      {error && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">{error}</p>}
+
+      {enrollment && (
+        <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
+          <p className="text-xs font-medium text-slate-800">Add this account to an authenticator app, then enter the current 6-digit code.</p>
+          <div>
+            <div className="text-[11px] text-slate-500">Manual setup key</div>
+            <code className="mt-1 block break-all rounded bg-white p-2 text-sm">{enrollment.secret}</code>
+          </div>
+          <div>
+            <div className="text-[11px] text-slate-500">Authenticator setup URI</div>
+            <code className="mt-1 block break-all rounded bg-white p-2 text-[11px]">{enrollment.otpauthUrl}</code>
+          </div>
+          <p className="text-[11px] text-amber-700">Enrollment expires in 10 minutes. Do not share the setup key.</p>
+        </div>
+      )}
+
+      {(enrollment || enabled) && (
+        <div className="space-y-2">
+          <label htmlFor="tenant-settings-2fa-code" className="block text-xs font-medium text-slate-700">
+            {enrollment ? 'Authenticator code to confirm' : 'Authenticator or recovery code'}
+          </label>
+          <input
+            id="tenant-settings-2fa-code"
+            value={code}
+            onChange={(event) => setCode(event.target.value)}
+            maxLength={64}
+            autoComplete="one-time-code"
+            className="w-full max-w-sm rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+            placeholder="Enter code"
+          />
+        </div>
+      )}
+
+      {recoveryCodes && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 p-4">
+          <p className="mb-2 text-xs font-semibold text-amber-900">Save these one-time recovery codes securely. They will not be shown again.</p>
+          <div className="grid grid-cols-2 gap-2 font-mono text-xs">
+            {recoveryCodes.map((item) => <code key={item} className="rounded bg-white p-2 text-center">{item}</code>)}
+          </div>
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-2">
+        {!enabled && !enrollment && (
+          <button type="button" disabled={busy || loading} onClick={() => void startEnrollment()} className="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50">
+            {busy ? 'Please wait...' : 'Enable Tenant 2FA'}
+          </button>
+        )}
+        {enrollment && (
+          <>
+            <button type="button" disabled={busy || !code.trim()} onClick={() => void confirmEnrollment()} className="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50">Confirm and Enable</button>
+            <button type="button" disabled={busy} onClick={() => { setEnrollment(null); setCode(''); }} className="rounded-lg border border-slate-300 px-4 py-2 text-xs">Cancel</button>
+          </>
+        )}
+        {enabled && (
+          <>
+            <button type="button" disabled={busy || !code.trim()} onClick={() => void runCodeAction('regenerate')} className="rounded-lg border border-slate-300 px-4 py-2 text-xs disabled:opacity-50">Regenerate Recovery Codes</button>
+            <button type="button" disabled={busy || !code.trim()} onClick={() => void runCodeAction('disable')} className="rounded-lg border border-rose-300 px-4 py-2 text-xs text-rose-700 disabled:opacity-50">Disable 2FA</button>
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
