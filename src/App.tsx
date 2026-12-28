@@ -142,7 +142,8 @@ import {
   saveLocalTrialSample,
   seedSampleData,
 } from './services/erpService';
-import { fetchOwnerSecurity, fetchOwnerTwoFactorSessionStatus, sortOwnerLogsDesc } from './services/ownerGovernanceService';
+import { sortOwnerLogsDesc } from './services/ownerGovernanceService';
+import { BrowserOwnerTwoFactorGate } from './components/BrowserOwnerTwoFactorGate';
 import {
   ensureTenantTrialLicense,
   fetchSignupRequestsFromServer,
@@ -496,9 +497,10 @@ function NexoraWorkspace() {
     };
   }, [authReady, uid, userEmail]);
 
-  // Owner 2FA is a Platform Owner feature. Tenant accounts must not call
-  // the optional Cloud Functions backend merely to enter their workspace.
-  // Firestore Rules continue to enforce owner-specific checks independently.
+  // TEMPORARY STAGING-ONLY Browser 2FA:
+  // Do not call the unavailable Cloud Functions MFA backend during Owner sign-in.
+  // The local TOTP gate is a UI-only friction layer; Firestore Rules separately
+  // trust the provisioned Platform Owner UID during this temporary period.
   useEffect(() => {
     if (!authReady || !uid) {
       setOwnerSecurity(null);
@@ -508,7 +510,6 @@ function NexoraWorkspace() {
       setOwnerTwoFactorExpiresAtMs(0);
       return;
     }
-
     if (!isPlatformAdmin) {
       setOwnerSecurity(null);
       setOwnerSecurityError(null);
@@ -517,66 +518,12 @@ function NexoraWorkspace() {
       setOwnerTwoFactorExpiresAtMs(0);
       return;
     }
-
-    let active = true;
     setOwnerSecurity(null);
     setOwnerSecurityError(null);
-    setOwnerSecurityReady(false);
+    setOwnerSecurityReady(true);
     setTwoFactorVerified(false);
-
-    fetchOwnerSecurity(uid)
-      .then(async (cfg) => {
-        if (!active) return;
-        // Platform Owner access is never verified by a missing or disabled MFA config.
-        let verified = false;
-        let expiresAtMs = 0;
-        if (cfg?.totpEnabled && auth.currentUser?.uid === uid) {
-          // The server checks a private MFA proof bound to this Firebase auth_time.
-          const session = await fetchOwnerTwoFactorSessionStatus();
-          expiresAtMs = session.expiresAtMs;
-          verified = session.verified;
-        }
-        if (!active) return;
-        setOwnerSecurity(cfg);
-        setOwnerSecurityReady(true);
-        setOwnerTwoFactorExpiresAtMs(expiresAtMs);
-        setTwoFactorVerified(verified);
-      })
-      .catch((error: unknown) => {
-        if (!active) return;
-        console.error('Owner security verification could not be completed:', error);
-        setOwnerSecurity(null);
-        setOwnerSecurityError(
-          error instanceof Error ? error.message : 'Unable to verify owner security settings from Firebase.',
-        );
-        setOwnerSecurityReady(true);
-        setTwoFactorVerified(false);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [authReady, uid, isPlatformAdmin, ownerSecurityRetryTick]);
-
-  useEffect(() => {
-    if (!authReady || !uid || !isPlatformAdmin || !ownerSecurity?.totpEnabled) return;
-    return onIdTokenChanged(auth, async (user) => {
-      if (!user || user.uid !== uid) {
-        setTwoFactorVerified(false);
-        setOwnerTwoFactorExpiresAtMs(0);
-        return;
-      }
-      try {
-        const session = await fetchOwnerTwoFactorSessionStatus();
-        setOwnerTwoFactorExpiresAtMs(session.expiresAtMs);
-        setTwoFactorVerified(session.verified);
-      } catch (error) {
-        console.error('Could not verify Owner MFA token claims:', error);
-        setOwnerTwoFactorExpiresAtMs(0);
-        setTwoFactorVerified(false);
-      }
-    });
-  }, [authReady, uid, isPlatformAdmin, ownerSecurity?.totpEnabled]);
+    setOwnerTwoFactorExpiresAtMs(0);
+  }, [authReady, uid, isPlatformAdmin]);
 
   useEffect(() => {
     if (!ownerSecurity?.totpEnabled || !twoFactorVerified || ownerTwoFactorExpiresAtMs <= 0) return;
@@ -1605,29 +1552,19 @@ function NexoraWorkspace() {
     );
   }
 
-  // Platform Owner access remains locked until mandatory MFA is enrolled.
-  // Enrollment is intentionally unavailable until a trusted backend exists.
-  if (isPlatformAdmin && !ownerSecurity?.totpEnabled) {
+  // Temporary Staging Browser-only 2FA gate for the trusted Platform Owner.
+  if (isPlatformAdmin && !twoFactorVerified) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
-        <div className="w-full max-w-xl rounded-2xl border border-amber-200 bg-white p-8 shadow-sm">
-          <h1 className="text-xl font-semibold text-slate-900">
-            {lang === 'my' ? 'Platform Owner 2FA လိုအပ်ပါသည်' : 'Platform Owner MFA required'}
-          </h1>
-          <p className="mt-3 text-slate-600">
-            {lang === 'my'
-              ? 'Platform Admin လုပ်ဆောင်ချက်များကို အသုံးပြုရန် မဖြစ်မနေ 2FA ဖွင့်ထားရပါမည်။ လုံခြုံသော MFA backend မရရှိသေးသဖြင့် enrollment ကို ယာယီပိတ်ထားပြီး access ကို lock လုပ်ထားပါသည်။'
-              : 'Platform Admin actions require mandatory 2FA. Enrollment is paused until a trusted MFA backend is available, so privileged access remains locked.'}
-          </p>
-          <button
-            type="button"
-            className="mt-6 rounded-lg border border-slate-300 px-5 py-3 font-medium text-slate-700 hover:bg-slate-50"
-            onClick={() => void logOut()}
-          >
-            {lang === 'my' ? 'Sign out' : 'Sign out'}
-          </button>
-        </div>
-      </div>
+      <BrowserOwnerTwoFactorGate
+        ownerUid={uid}
+        ownerEmail={userEmail}
+        lang={lang}
+        onVerified={(expiresAtMs) => {
+          setOwnerTwoFactorExpiresAtMs(expiresAtMs);
+          setTwoFactorVerified(expiresAtMs > Date.now());
+        }}
+        onSignOut={() => void logOut()}
+      />
     );
   }
 
