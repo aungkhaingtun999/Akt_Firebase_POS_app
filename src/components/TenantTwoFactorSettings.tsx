@@ -17,6 +17,7 @@ interface TenantTwoFactorSettingsProps {
 export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSettingsProps) {
   const [enabled, setEnabled] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [statusLoadFailed, setStatusLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [enrollment, setEnrollment] = useState<TenantTotpEnrollment | null>(null);
   const [code, setCode] = useState('');
@@ -27,6 +28,8 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setStatusLoadFailed(false);
+    setEnabled(false);
     setError('');
     setMessage('');
     setEnrollment(null);
@@ -39,6 +42,7 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
       })
       .catch((err: unknown) => {
         if (active) {
+          setStatusLoadFailed(true);
           setError(err instanceof Error ? err.message : 'Could not load Tenant 2FA status.');
         }
       })
@@ -102,7 +106,7 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
           </p>
         </div>
         <span className={`rounded-md border px-2.5 py-1 text-[11px] font-medium ${enabled ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50 text-slate-600'}`}>
-          {loading ? 'Checking...' : enabled ? '2FA Active' : 'Not Enabled'}
+          {loading ? 'Checking...' : statusLoadFailed ? 'Status unavailable' : enabled ? '2FA Active' : 'Not Enabled'}
         </span>
       </div>
 
@@ -156,7 +160,7 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
 
       <div className="flex flex-wrap gap-2">
         {!enabled && !enrollment && (
-          <button type="button" disabled={busy || loading} onClick={() => void startEnrollment()} className="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50">
+          <button type="button" disabled={busy || loading || statusLoadFailed} onClick={() => void startEnrollment()} className="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50">
             {busy ? 'Please wait...' : 'Enable Tenant 2FA'}
           </button>
         )}
