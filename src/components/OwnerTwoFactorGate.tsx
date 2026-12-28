@@ -227,13 +227,12 @@ export function OwnerTwoFactorGate({
     } catch (err: unknown) {
       // Firebase callable errors are not always preserved as native Error
       // instances by every browser/runtime. Surface only the safe error code
-      // and message so backend failures can be diagnosed without exposing
-      // enrollment secrets, OTPs, or recovery codes.
+      // so backend failures can be diagnosed without exposing enrollment
+      // secrets, OTPs, recovery codes, or server-provided error messages.
       const details = typeof err === 'object' && err !== null
         ? err as { code?: unknown; message?: unknown }
         : {};
       const code = typeof details.code === 'string' ? details.code : '';
-      const message = typeof details.message === 'string' ? details.message : '';
       // Log only the callable error code. Never write server-provided messages,
       // OTPs, TOTP secrets, or recovery material to the browser console.
       console.error('Owner 2FA activation failed', { code });
