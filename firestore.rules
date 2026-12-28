@@ -59,14 +59,34 @@ service cloud.firestore {
       return /databases/$(database)/documents/platformAdminAuthorizations/$(uid);
     }
 
+    // Optional Tenant-user MFA is enforced by Firestore Rules, not only by
+    // the frontend gate. Missing/disabled status preserves first-time opt-in.
+    function isTenantUserTwoFactorSatisfied() {
+      let tenantSecurityPath = /databases/$(database)/documents/tenantUserSecurity/$(request.auth.uid);
+      return isSignedIn()
+        && (
+          !exists(tenantSecurityPath)
+          || get(tenantSecurityPath).data.totpEnabled != true
+          || (
+            request.auth.token.auth_time is int
+            && ('verifiedSessions' in get(tenantSecurityPath).data)
+            && get(tenantSecurityPath).data.verifiedSessions[string(request.auth.token.auth_time)] is number
+            && get(tenantSecurityPath).data.verifiedSessions[string(request.auth.token.auth_time)] > request.time.toMillis()
+          )
+        );
+    }
+
     function isOwnerTwoFactorSatisfied() {
-      return !exists(ownerSecurityPath(request.auth.uid))
-        || get(ownerSecurityPath(request.auth.uid)).data.totpEnabled != true
-        || (
-          request.auth.token.auth_time is int
-          && ('verifiedSessions' in get(ownerSecurityPath(request.auth.uid)).data)
-          && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] is number
-          && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] > request.time.toMillis()
+      return isTenantUserTwoFactorSatisfied()
+        && (
+          !exists(ownerSecurityPath(request.auth.uid))
+          || get(ownerSecurityPath(request.auth.uid)).data.totpEnabled != true
+          || (
+            request.auth.token.auth_time is int
+            && ('verifiedSessions' in get(ownerSecurityPath(request.auth.uid)).data)
+            && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] is number
+            && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] > request.time.toMillis()
+          )
         );
     }
 
@@ -168,6 +188,7 @@ service cloud.firestore {
 
     function isActiveMember(storeId) {
       return hasAuthEmail()
+        && isTenantUserTwoFactorSatisfied()
         && exists(memberPath(storeId))
         && get(memberPath(storeId)).data.status == 'active';
     }
