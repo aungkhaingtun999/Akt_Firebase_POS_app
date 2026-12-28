@@ -83,7 +83,7 @@ function base32Encode(bytes: Uint8Array): string {
 }
 function base32Decode(input: string): Uint8Array {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-  const clean = input.toUpperCase().replace(/=+$/g, '').replace(/\\s/g, '');
+  const clean = input.toUpperCase().replace(/=+$/g, '').replace(/\s/g, '');
   let bits = 0, value = 0;
   const out: number[] = [];
   for (const char of clean) {
@@ -105,7 +105,7 @@ async function totpAt(secret: string, step: number): Promise<string> {
   return String(binary % 1_000_000).padStart(6, '0');
 }
 async function matchingStep(secret: string, code: string): Promise<number | null> {
-  if (!/^\\d{6}$/.test(code)) return null;
+  if (!/^\d{6}$/.test(code)) return null;
   const current = Math.floor(Date.now() / 30_000);
   for (const step of [current - 1, current, current + 1]) {
     if (await totpAt(secret, step) === code) return step;
