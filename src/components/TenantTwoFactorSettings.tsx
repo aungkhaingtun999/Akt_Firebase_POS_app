@@ -11,10 +11,9 @@ import {
 interface TenantTwoFactorSettingsProps {
   storeId: string;
   uid: string;
-  lang?: string;
 }
 
-export function TenantTwoFactorSettings({ storeId, uid, lang = 'en' }: TenantTwoFactorSettingsProps) {
+export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSettingsProps) {
   const [enabled, setEnabled] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
