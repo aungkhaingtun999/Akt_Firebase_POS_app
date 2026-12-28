@@ -202,40 +202,49 @@ export const confirmTenantTotpEnrollment = onCall({ maxInstances: 10 }, async (r
   const code = validateCode((request.data as { code?: unknown })?.code);
   const pubRef = db.collection(PUBLIC).doc(ctx.uid);
   const privRef = db.collection(PRIVATE).doc(ctx.uid);
-  return db.runTransaction(async (tx) => {
+  const result = await db.runTransaction(async (tx) => {
     const [pubSnap, privSnap] = await Promise.all([tx.get(pubRef), tx.get(privRef)]);
     const state = (privSnap.data() ?? {}) as PrivateState;
-    if (!privSnap.exists || !state.pendingSecret || (state.pendingExpiresAtMs ?? 0) <= Date.now()) {
+    const now = Date.now();
+    if (!privSnap.exists || !state.pendingSecret || (state.pendingExpiresAtMs ?? 0) <= now) {
       fail("failed-precondition", "The enrollment request expired. Start enrollment again.");
     }
+    if ((state.lockUntilMs ?? 0) > now) {
+      fail("resource-exhausted", "Too many attempts. Try again after the temporary lock expires.");
+    }
     const step = verifyTotp(state.pendingSecret, code);
-    if (step === null) fail("permission-denied", "The authenticator code is incorrect.");
+    if (step === null) {
+      const attempts = (state.failedAttempts ?? 0) + 1;
+      tx.set(privRef, {
+        failedAttempts: attempts >= MAX_ATTEMPTS ? 0 : attempts,
+        lockUntilMs: attempts >= MAX_ATTEMPTS ? now + LOCK_MS : 0,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      return null;
+    }
     const recovery = makeRecoveryCodes();
-    tx.set(privRef, { uid: ctx.uid, totpSecret: state.pendingSecret, pendingSecret: FieldValue.delete(), pendingExpiresAtMs: FieldValue.delete(), recoveryCodeHashes: recovery.entries, lastTotpStep: step, failedAttempts: 0, lockUntilMs: 0, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    tx.set(pubRef, { uid: ctx.uid, totpEnabled: true, recoveryCodesRemaining: recovery.entries.length, verifiedSessions: buildSessions(pubSnap.data()?.verifiedSessions, ctx.authTime, Date.now()), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    return { enabled: true, recoveryCodes: recovery.plainCodes, sessionExpiresAtMs: Date.now() + SESSION_TTL_MS };
+    const expiresAtMs = now + SESSION_TTL_MS;
+    tx.set(privRef, {
+      uid: ctx.uid,
+      totpSecret: state.pendingSecret,
+      pendingSecret: FieldValue.delete(),
+      pendingExpiresAtMs: FieldValue.delete(),
+      recoveryCodeHashes: recovery.entries,
+      lastTotpStep: step,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+    tx.set(pubRef, {
+      uid: ctx.uid,
+      totpEnabled: true,
+      recoveryCodesRemaining: recovery.entries.length,
+      verifiedSessions: buildSessions(pubSnap.data()?.verifiedSessions, ctx.authTime, now),
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+    return { enabled: true, recoveryCodes: recovery.plainCodes, sessionExpiresAtMs: expiresAtMs };
   });
+  if (!result) fail("permission-denied", "The authenticator code is incorrect.");
+  return result;
 });
 
-export const verifyTenantTotp = onCall({ maxInstances: 20 }, async (request) => {
-  const ctx = await requireTenantContext(request);
-  const code = validateCode((request.data as { code?: unknown })?.code);
-  const result = await runProtectedAction(ctx, code, "verify");
-  if (!result.ok) fail("permission-denied", "The authenticator or recovery code is incorrect.");
-  return { verified: true, expiresAtMs: result.expiresAtMs };
-});
-export const disableTenantTotp = onCall({ maxInstances: 10 }, async (request) => {
-  const ctx = await requireTenantContext(request);
-  const code = validateCode((request.data as { code?: unknown })?.code);
-  const result = await runProtectedAction(ctx, code, "disable");
-  if (!result.ok) fail("permission-denied", "The authenticator or recovery code is incorrect.");
-  return { enabled: false };
-});
-export const regenerateTenantRecoveryCodes = onCall({ maxInstances: 10 }, async (request) => {
-  const ctx = await requireTenantContext(request);
-  const code = validateCode((request.data as { code?: unknown })?.code);
-  const recovery = makeRecoveryCodes();
-  const result = await runProtectedAction(ctx, code, "regenerate", recovery.entries);
-  if (!result.ok) fail("permission-denied", "The authenticator or recovery code is incorrect.");
-  return { recoveryCodes: recovery.plainCodes };
-});
