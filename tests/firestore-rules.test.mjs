@@ -1479,6 +1479,13 @@ test("tenant user can read only its own public 2FA status", async () => {
       totpEnabled: true,
       updatedAt: Timestamp.now()
     });
+    await setDoc(doc(context.firestore(), "tenantUserSecurity", "tenant-with-secret-fields"), {
+      uid: "tenant-with-secret-fields",
+      totpEnabled: true,
+      totpSecret: "must-never-be-public",
+      recoveryCodeHashes: ["must-never-be-public"],
+      updatedAt: Timestamp.now()
+    });
   });
 
   const ownDb = env.authenticatedContext(tenantUid, {
@@ -1495,6 +1502,10 @@ test("tenant user can read only its own public 2FA status", async () => {
   }).firestore();
 
   await assertSucceeds(getDoc(doc(ownDb, "tenantUserSecurity", tenantUid)));
+  // A missing status document must be readable so first-time opt-in can be checked.
+  await assertSucceeds(getDoc(doc(ownDb, "tenantUserSecurity", "brand-new-tenant-uid")));
+  // Even the same UID must not read a public document containing private fields.
+  await assertFails(getDoc(doc(ownDb, "tenantUserSecurity", "tenant-with-secret-fields")));
   await assertFails(getDoc(doc(otherDb, "tenantUserSecurity", tenantUid)));
   await assertFails(getDoc(doc(unverifiedDb, "tenantUserSecurity", tenantUid)));
   await assertFails(getDocs(collection(ownDb, "tenantUserSecurity")));
