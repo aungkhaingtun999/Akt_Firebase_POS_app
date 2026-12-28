@@ -1,3 +1,5 @@
+import { getIdTokenResult } from 'firebase/auth';
+import { auth } from '../lib/firebase';
 /**
  * Tenant 2FA browser-only implementation.
  *
@@ -146,17 +148,34 @@ function recordFailure(state: BrowserState, local: Storage, key: string) {
   state.lockUntilMs = attempts >= MAX_ATTEMPTS ? Date.now() + LOCK_MS : 0;
   save(local, key, state);
 }
-function startSession(session: Storage, key: string): number {
+async function startSession(session: Storage, key: string, uid: string): Promise<number> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== uid) throw new Error('The signed-in Tenant account changed. Sign in again.');
+  const token = await getIdTokenResult(user);
+  const authTime = Number(token.claims.auth_time);
+  if (!Number.isSafeInteger(authTime) || authTime <= 0) throw new Error('The Firebase sign-in session is invalid. Sign in again.');
   const expiresAtMs = Date.now() + SESSION_TTL_MS;
-  session.setItem(key, String(expiresAtMs));
+  session.setItem(key, JSON.stringify({ expiresAtMs, authTime }));
   return expiresAtMs;
 }
 
 export async function getTenantTwoFactorStatus(storeId: string, uid: string): Promise<TenantTwoFactorStatus> {
   const { id, state, session } = load(storeId, uid);
   const enabled = Boolean(state.secret);
-  const expiresAtMs = Number(session.getItem(id.sessionKey) ?? 0);
-  const verified = !enabled || expiresAtMs > Date.now();
+  let expiresAtMs = 0;
+  let sessionAuthTime = 0;
+  try {
+    const stored = JSON.parse(session.getItem(id.sessionKey) ?? '{}') as { expiresAtMs?: number; authTime?: number };
+    expiresAtMs = Number(stored.expiresAtMs ?? 0);
+    sessionAuthTime = Number(stored.authTime ?? 0);
+  } catch { session.removeItem(id.sessionKey); }
+  const user = auth.currentUser;
+  let currentAuthTime = 0;
+  if (user?.uid === uid) {
+    const token = await getIdTokenResult(user);
+    currentAuthTime = Number(token.claims.auth_time ?? 0);
+  }
+  const verified = !enabled || (expiresAtMs > Date.now() && sessionAuthTime > 0 && sessionAuthTime === currentAuthTime);
   if (!verified && expiresAtMs) session.removeItem(id.sessionKey);
   return { enabled, verified, expiresAtMs: verified && enabled ? expiresAtMs : 0 };
 }
@@ -191,7 +210,7 @@ export async function confirmTenantTotpEnrollment(storeId: string, uid: string, 
   state.failedAttempts = 0;
   state.lockUntilMs = 0;
   save(local, id.key, state);
-  const sessionExpiresAtMs = startSession(session, id.sessionKey);
+  const sessionExpiresAtMs = await startSession(session, id.sessionKey, uid);
   return { enabled: true, recoveryCodes, sessionExpiresAtMs };
 }
 export async function verifyTenantTotp(storeId: string, uid: string, code: string): Promise<TenantTwoFactorSession> {
@@ -205,7 +224,7 @@ export async function verifyTenantTotp(storeId: string, uid: string, code: strin
   state.failedAttempts = 0;
   state.lockUntilMs = 0;
   save(local, id.key, state);
-  return { verified: true, expiresAtMs: startSession(session, id.sessionKey) };
+  return { verified: true, expiresAtMs: await startSession(session, id.sessionKey, uid) };
 }
 export async function disableTenantTotp(storeId: string, uid: string, code: string): Promise<{ enabled: false }> {
   const { id, state, local, session } = load(storeId, uid);
