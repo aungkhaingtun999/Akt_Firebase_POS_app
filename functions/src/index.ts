@@ -28,3 +28,12 @@ export {
   getOwnerTwoFactorSessionStatus,
   regenerateOwnerRecoveryCodes,
 } from "./ownerTwoFactor.js";
+
+export {
+  getTenantTwoFactorSessionStatus,
+  beginTenantTotpEnrollment,
+  confirmTenantTotpEnrollment,
+  verifyTenantTotp,
+  disableTenantTotp,
+  regenerateTenantRecoveryCodes,
+} from "./tenantUserTwoFactor.js";

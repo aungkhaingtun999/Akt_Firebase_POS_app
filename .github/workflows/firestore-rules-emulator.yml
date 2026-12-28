@@ -13,6 +13,7 @@ on:
     branches:
       - fix/firestore-rules-deduplicate-email-lock-20261219
       - staging/firebase-isolation-20261225
+      - feat/staging-tenant-optional-2fa-isolation-20261228
       - fix/staging-google-redirect-callback-20261226
       - fix/staging-refund-idempotency-20261226
   workflow_dispatch:
@@ -43,12 +44,18 @@ jobs:
           java-version: "25"
       - name: Install project dependencies from committed lockfile
         run: bun install --frozen-lockfile
+      - name: Install Firebase Functions dependencies
+        run: npm install --prefix functions --no-package-lock --ignore-scripts
+      - name: Build Firebase Functions (including Tenant 2FA)
+        run: npm run build --prefix functions
       - name: Install test-only tools without changing manifests or lockfile
         run: bun install --no-save firebase-tools @firebase/rules-unit-testing firebase-admin
       - name: Run tenant email regression tests
         run: node --test tests/tenant-email.test.mjs
       - name: Run TypeScript tenant email guard tests
         run: npx tsx --test tests/tenant-email-typescript.test.ts
+      - name: Run Tenant TOTP and recovery-code core tests
+        run: npx tsx --test tests/tenant-two-factor-core.test.ts
       - name: Run FIFO and FEFO allocation tests
         run: npx tsx --test tests/fifo-allocation.test.ts
       - name: Run refund idempotency and over-refund safety tests

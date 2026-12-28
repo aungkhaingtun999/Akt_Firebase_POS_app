@@ -59,14 +59,34 @@ service cloud.firestore {
       return /databases/$(database)/documents/platformAdminAuthorizations/$(uid);
     }
 
+    // Optional Tenant-user MFA is enforced by Firestore Rules, not only by
+    // the frontend gate. Missing/disabled status preserves first-time opt-in.
+    function isTenantUserTwoFactorSatisfied() {
+      let tenantSecurityPath = /databases/$(database)/documents/tenantUserSecurity/$(request.auth.uid);
+      return isSignedIn()
+        && (
+          !exists(tenantSecurityPath)
+          || get(tenantSecurityPath).data.totpEnabled != true
+          || (
+            request.auth.token.auth_time is int
+            && ('verifiedSessions' in get(tenantSecurityPath).data)
+            && get(tenantSecurityPath).data.verifiedSessions[string(request.auth.token.auth_time)] is number
+            && get(tenantSecurityPath).data.verifiedSessions[string(request.auth.token.auth_time)] > request.time.toMillis()
+          )
+        );
+    }
+
     function isOwnerTwoFactorSatisfied() {
-      return !exists(ownerSecurityPath(request.auth.uid))
-        || get(ownerSecurityPath(request.auth.uid)).data.totpEnabled != true
-        || (
-          request.auth.token.auth_time is int
-          && ('verifiedSessions' in get(ownerSecurityPath(request.auth.uid)).data)
-          && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] is number
-          && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] > request.time.toMillis()
+      return isTenantUserTwoFactorSatisfied()
+        && (
+          !exists(ownerSecurityPath(request.auth.uid))
+          || get(ownerSecurityPath(request.auth.uid)).data.totpEnabled != true
+          || (
+            request.auth.token.auth_time is int
+            && ('verifiedSessions' in get(ownerSecurityPath(request.auth.uid)).data)
+            && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] is number
+            && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] > request.time.toMillis()
+          )
         );
     }
 
@@ -83,6 +103,8 @@ service cloud.firestore {
     // Platform Admin MFA is mandatory. Unlike tenant-owner MFA, a missing
     // status document or disabled TOTP must never be treated as verified.
     function isPlatformOwnerTwoFactorSatisfied() {
+      // Platform Owner MFA is a separate mandatory control. Tenant-user opt-in
+      // must not silently become a second enrollment requirement for Platform Admins.
       return exists(ownerSecurityPath(request.auth.uid))
         && get(ownerSecurityPath(request.auth.uid)).data.totpEnabled == true
         && request.auth.token.auth_time is int
@@ -168,6 +190,7 @@ service cloud.firestore {
 
     function isActiveMember(storeId) {
       return hasAuthEmail()
+        && isTenantUserTwoFactorSatisfied()
         && exists(memberPath(storeId))
         && get(memberPath(storeId)).data.status == 'active';
     }
@@ -255,6 +278,7 @@ service cloud.firestore {
             ? isOwnerTwoFactorSatisfied()
             : (
               !isPlatformAdminIdentity()
+              && isTenantUserTwoFactorSatisfied()
               && exists(memberPath(storeId))
               && get(memberPath(storeId)).data.status == 'active'
               && get(memberPath(storeId)).data.role in ['admin', 'manager', 'cashier']
@@ -502,6 +526,7 @@ service cloud.firestore {
         : (
           !isPlatformAdminIdentity()
           && hasAuthEmail()
+          && isTenantUserTwoFactorSatisfied()
           && exists(memberPath(storeId))
           && get(memberPath(storeId)).data.status == 'active'
           && get(memberPath(storeId)).data.role in ['admin', 'manager']
@@ -516,6 +541,7 @@ service cloud.firestore {
         : (
           !isPlatformAdminIdentity()
           && hasAuthEmail()
+          && isTenantUserTwoFactorSatisfied()
           && exists(memberPath(storeId))
           && get(memberPath(storeId)).data.status == 'active'
           && (
@@ -1051,6 +1077,27 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'assignedPlan', 'assignedStoreId', 'note', 'updatedAt']);
       allow delete: if isValidId(requestId) && isPlatformAdmin();
+    }
+
+    // Tenant-user optional 2FA is isolated from Platform Owner MFA.
+    // Public status is read-only to the same verified Firebase UID.
+    // All enrollment, verification, recovery and secret writes go through trusted backend code.
+    match /tenantUserSecurity/{uid} {
+      allow get: if isValidId(uid)
+        && isVerified()
+        && request.auth.uid == uid
+        && (resource == null
+          || (!('totpSecret' in resource.data)
+            && !('totpSecretEnc' in resource.data)
+            && !('pendingTotpSecret' in resource.data)
+            && !('pendingSecretEnc' in resource.data)
+            && !('recoveryCodeHashes' in resource.data)));
+      allow list, create, update, delete: if false;
+    }
+
+    match /tenantUserSecurityPrivate/{uid} {
+      // TOTP secrets, recovery hashes, replay state and enrollment state are server-only.
+      allow read, write: if false;
     }
 
     // Owner-only 2FA Security Configuration (strictly isolated to own verified UID)
