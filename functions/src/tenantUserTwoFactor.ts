@@ -206,6 +206,11 @@ export const confirmTenantTotpEnrollment = onCall({ maxInstances: 10 }, async (r
     const [pubSnap, privSnap] = await Promise.all([tx.get(pubRef), tx.get(privRef)]);
     const state = (privSnap.data() ?? {}) as PrivateState;
     const now = Date.now();
+    // Enrollment is one-way from disabled to enabled. Reject duplicate or
+    // concurrent confirmations instead of replacing an active user secret.
+    if (pubSnap.data()?.totpEnabled === true) {
+      fail("failed-precondition", "Tenant 2FA is already enabled for this account.");
+    }
     if (!privSnap.exists || !state.pendingSecret || (state.pendingExpiresAtMs ?? 0) <= now) {
       fail("failed-precondition", "The enrollment request expired. Start enrollment again.");
     }
