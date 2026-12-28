@@ -276,6 +276,7 @@ service cloud.firestore {
             ? isOwnerTwoFactorSatisfied()
             : (
               !isPlatformAdminIdentity()
+              && isTenantUserTwoFactorSatisfied()
               && exists(memberPath(storeId))
               && get(memberPath(storeId)).data.status == 'active'
               && get(memberPath(storeId)).data.role in ['admin', 'manager', 'cashier']
@@ -523,6 +524,7 @@ service cloud.firestore {
         : (
           !isPlatformAdminIdentity()
           && hasAuthEmail()
+          && isTenantUserTwoFactorSatisfied()
           && exists(memberPath(storeId))
           && get(memberPath(storeId)).data.status == 'active'
           && get(memberPath(storeId)).data.role in ['admin', 'manager']
@@ -537,6 +539,7 @@ service cloud.firestore {
         : (
           !isPlatformAdminIdentity()
           && hasAuthEmail()
+          && isTenantUserTwoFactorSatisfied()
           && exists(memberPath(storeId))
           && get(memberPath(storeId)).data.status == 'active'
           && (
