@@ -103,7 +103,8 @@ service cloud.firestore {
     // Platform Admin MFA is mandatory. Unlike tenant-owner MFA, a missing
     // status document or disabled TOTP must never be treated as verified.
     function isPlatformOwnerTwoFactorSatisfied() {
-      return exists(ownerSecurityPath(request.auth.uid))
+      return isTenantUserTwoFactorSatisfied()
+        && exists(ownerSecurityPath(request.auth.uid))
         && get(ownerSecurityPath(request.auth.uid)).data.totpEnabled == true
         && request.auth.token.auth_time is int
         && ('verifiedSessions' in get(ownerSecurityPath(request.auth.uid)).data)
