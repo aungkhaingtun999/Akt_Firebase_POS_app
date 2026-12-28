@@ -91,34 +91,86 @@ function buildSessions(current: Record<string, number> | undefined, authTime: nu
   result[String(authTime)] = now + SESSION_TTL_MS;
   return result;
 }
-async function consumeCode(ctx: TenantContext, code: string): Promise<boolean> {
+type ProtectedAction = "verify" | "disable" | "regenerate";
+async function runProtectedAction(
+  ctx: TenantContext,
+  code: string,
+  action: ProtectedAction,
+  replacementRecovery?: RecoveryEntry[],
+): Promise<{ ok: boolean; expiresAtMs?: number; recoveryCodesRemaining?: number }> {
   const pubRef = db.collection(PUBLIC).doc(ctx.uid);
   const privRef = db.collection(PRIVATE).doc(ctx.uid);
   return db.runTransaction(async (tx) => {
     const [pubSnap, privSnap] = await Promise.all([tx.get(pubRef), tx.get(privRef)]);
-    if (!pubSnap.exists || pubSnap.data()?.totpEnabled !== true || !privSnap.exists) return false;
+    if (!pubSnap.exists || pubSnap.data()?.totpEnabled !== true || !privSnap.exists) return { ok: false };
     const state = privSnap.data() as PrivateState;
     const now = Date.now();
-    if ((state.lockUntilMs ?? 0) > now) fail("resource-exhausted", "Too many attempts. Try again after the temporary lock expires.");
-    let matched = -1;
+    if ((state.lockUntilMs ?? 0) > now) {
+      fail("resource-exhausted", "Too many attempts. Try again after the temporary lock expires.");
+    }
+
+    let nextEntries = Array.isArray(state.recoveryCodeHashes) ? state.recoveryCodeHashes : [];
+    let usedTotpStep: number | null = null;
     if (state.totpSecret) {
       const step = verifyTotp(state.totpSecret, code);
-      if (step !== null && step > (state.lastTotpStep ?? -1)) {
-        tx.set(privRef, { lastTotpStep: step, failedAttempts: 0, lockUntilMs: 0, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-        return true;
+      if (step !== null && step > (state.lastTotpStep ?? -1)) usedTotpStep = step;
+    }
+    if (usedTotpStep === null) {
+      const matched = matchRecoveryCode(code, nextEntries);
+      if (matched >= 0) {
+        nextEntries = nextEntries.map((entry, index) => index === matched ? { ...entry, used: true } : entry);
+      } else {
+        const attempts = (state.failedAttempts ?? 0) + 1;
+        tx.set(privRef, {
+          failedAttempts: attempts >= MAX_ATTEMPTS ? 0 : attempts,
+          lockUntilMs: attempts >= MAX_ATTEMPTS ? now + LOCK_MS : 0,
+          updatedAt: FieldValue.serverTimestamp(),
+        }, { merge: true });
+        return { ok: false };
       }
     }
-    const entries = Array.isArray(state.recoveryCodeHashes) ? state.recoveryCodeHashes : [];
-    matched = matchRecoveryCode(code, entries);
-    if (matched >= 0) {
-      const next = entries.map((entry, index) => index === matched ? { ...entry, used: true } : entry);
-      tx.set(privRef, { recoveryCodeHashes: next, failedAttempts: 0, lockUntilMs: 0, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-      tx.set(pubRef, { recoveryCodesRemaining: next.filter((entry) => !entry.used).length, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-      return true;
+
+    if (action === "disable") {
+      tx.delete(privRef);
+      tx.set(pubRef, {
+        totpEnabled: false,
+        recoveryCodesRemaining: 0,
+        verifiedSessions: {},
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      return { ok: true, recoveryCodesRemaining: 0 };
     }
-    const attempts = (state.failedAttempts ?? 0) + 1;
-    tx.set(privRef, { failedAttempts: attempts >= MAX_ATTEMPTS ? 0 : attempts, lockUntilMs: attempts >= MAX_ATTEMPTS ? now + LOCK_MS : 0, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    return false;
+
+    if (action === "regenerate") {
+      if (!replacementRecovery) fail("failed-precondition", "Recovery code generation failed.");
+      tx.set(privRef, {
+        recoveryCodeHashes: replacementRecovery,
+        ...(usedTotpStep === null ? {} : { lastTotpStep: usedTotpStep }),
+        failedAttempts: 0,
+        lockUntilMs: 0,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      tx.set(pubRef, {
+        recoveryCodesRemaining: replacementRecovery.filter((entry) => !entry.used).length,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      return { ok: true, recoveryCodesRemaining: replacementRecovery.length };
+    }
+
+    const sessions = buildSessions(pubSnap.data()?.verifiedSessions, ctx.authTime, now);
+    tx.set(privRef, {
+      ...(usedTotpStep === null ? {} : { lastTotpStep: usedTotpStep }),
+      ...(usedTotpStep === null ? { recoveryCodeHashes: nextEntries } : {}),
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+    tx.set(pubRef, {
+      ...(usedTotpStep === null ? { recoveryCodesRemaining: nextEntries.filter((entry) => !entry.used).length } : {}),
+      verifiedSessions: sessions,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+    return { ok: true, expiresAtMs: sessions[String(ctx.authTime)] };
   });
 }
 
@@ -168,36 +220,22 @@ export const confirmTenantTotpEnrollment = onCall({ maxInstances: 10 }, async (r
 export const verifyTenantTotp = onCall({ maxInstances: 20 }, async (request) => {
   const ctx = await requireTenantContext(request);
   const code = validateCode((request.data as { code?: unknown })?.code);
-  const accepted = await consumeCode(ctx, code);
-  if (!accepted) fail("permission-denied", "The authenticator or recovery code is incorrect.");
-  const pubRef = db.collection(PUBLIC).doc(ctx.uid);
-  const snap = await pubRef.get();
-  const sessions = buildSessions(snap.data()?.verifiedSessions, ctx.authTime, Date.now());
-  await pubRef.set({ verifiedSessions: sessions, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-  return { verified: true, expiresAtMs: sessions[String(ctx.authTime)] };
+  const result = await runProtectedAction(ctx, code, "verify");
+  if (!result.ok) fail("permission-denied", "The authenticator or recovery code is incorrect.");
+  return { verified: true, expiresAtMs: result.expiresAtMs };
 });
-
 export const disableTenantTotp = onCall({ maxInstances: 10 }, async (request) => {
   const ctx = await requireTenantContext(request);
   const code = validateCode((request.data as { code?: unknown })?.code);
-  const ok = await consumeCode(ctx, code);
-  if (!ok) fail("permission-denied", "The authenticator or recovery code is incorrect.");
-  await db.runTransaction(async (tx) => {
-    const pubRef = db.collection(PUBLIC).doc(ctx.uid);
-    const privRef = db.collection(PRIVATE).doc(ctx.uid);
-    tx.set(pubRef, { totpEnabled: false, recoveryCodesRemaining: 0, verifiedSessions: {}, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    tx.delete(privRef);
-  });
+  const result = await runProtectedAction(ctx, code, "disable");
+  if (!result.ok) fail("permission-denied", "The authenticator or recovery code is incorrect.");
   return { enabled: false };
 });
-
 export const regenerateTenantRecoveryCodes = onCall({ maxInstances: 10 }, async (request) => {
   const ctx = await requireTenantContext(request);
   const code = validateCode((request.data as { code?: unknown })?.code);
-  const ok = await consumeCode(ctx, code);
-  if (!ok) fail("permission-denied", "The authenticator or recovery code is incorrect.");
   const recovery = makeRecoveryCodes();
-  await db.collection(PRIVATE).doc(ctx.uid).set({ recoveryCodeHashes: recovery.entries, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-  await db.collection(PUBLIC).doc(ctx.uid).set({ recoveryCodesRemaining: recovery.entries.length, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  const result = await runProtectedAction(ctx, code, "regenerate", recovery.entries);
+  if (!result.ok) fail("permission-denied", "The authenticator or recovery code is incorrect.");
   return { recoveryCodes: recovery.plainCodes };
 });
