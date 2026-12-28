@@ -1461,3 +1461,99 @@ test("Owner with enabled 2FA cannot complete POS checkout until this auth sessio
   }).firestore();
   assert.equal(await commitTestCheckout(ownerWithMfa, "pos_sale_owner_mfa_verified", "pos_idem_owner_mfa_verified"), "created");
 });
+
+
+// Tenant-user 2FA is deliberately separate from Platform Owner MFA.
+// Public status may be read only by the same verified Firebase UID;
+// enrollment secrets and all mutations remain server-only.
+test("tenant user can read only its own public 2FA status", async () => {
+  const tenantUid = "tenant-owner-2fa-uid";
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "tenantUserSecurity", tenantUid), {
+      uid: tenantUid,
+      totpEnabled: false,
+      updatedAt: Timestamp.now()
+    });
+    await setDoc(doc(context.firestore(), "tenantUserSecurity", "another-tenant-uid"), {
+      uid: "another-tenant-uid",
+      totpEnabled: true,
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  const ownDb = env.authenticatedContext(tenantUid, {
+    email: OWNER_EMAIL,
+    email_verified: true
+  }).firestore();
+  const otherDb = env.authenticatedContext("different-tenant-uid", {
+    email: "different@example.com",
+    email_verified: true
+  }).firestore();
+  const unverifiedDb = env.authenticatedContext(tenantUid, {
+    email: OWNER_EMAIL,
+    email_verified: false
+  }).firestore();
+
+  await assertSucceeds(getDoc(doc(ownDb, "tenantUserSecurity", tenantUid)));
+  await assertFails(getDoc(doc(otherDb, "tenantUserSecurity", tenantUid)));
+  await assertFails(getDoc(doc(unverifiedDb, "tenantUserSecurity", tenantUid)));
+  await assertFails(getDocs(collection(ownDb, "tenantUserSecurity")));
+});
+
+test("tenant user cannot read or write private 2FA secrets or mutate public status", async () => {
+  const tenantUid = "tenant-staff-2fa-uid";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "tenantUserSecurity", tenantUid), {
+      uid: tenantUid,
+      totpEnabled: true,
+      updatedAt: Timestamp.now()
+    });
+    await setDoc(doc(db, "tenantUserSecurityPrivate", tenantUid), {
+      uid: tenantUid,
+      totpSecret: "emulator-only-secret",
+      recoveryCodeHashes: ["emulator-only-hash"],
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  const db = env.authenticatedContext(tenantUid, {
+    email: "cashier@example.com",
+    email_verified: true
+  }).firestore();
+
+  await assertSucceeds(getDoc(doc(db, "tenantUserSecurity", tenantUid)));
+  await assertFails(getDoc(doc(db, "tenantUserSecurityPrivate", tenantUid)));
+  await assertFails(setDoc(doc(db, "tenantUserSecurity", tenantUid), {
+    uid: tenantUid,
+    totpEnabled: false,
+    updatedAt: serverTimestamp()
+  }));
+  await assertFails(setDoc(doc(db, "tenantUserSecurityPrivate", tenantUid), {
+    uid: tenantUid,
+    totpSecret: "attacker-controlled-secret"
+  }));
+  await assertFails(updateDoc(doc(db, "tenantUserSecurity", tenantUid), {
+    totpEnabled: false
+  }));
+  await assertFails(deleteDoc(doc(db, "tenantUserSecurity", tenantUid)));
+});
+
+test("tenant 2FA documents cannot be used to alter Platform Owner MFA state", async () => {
+  const tenantUid = "ordinary-tenant-uid";
+  const db = env.authenticatedContext(tenantUid, {
+    email: "cashier@example.com",
+    email_verified: true
+  }).firestore();
+
+  await assertFails(getDoc(doc(db, "ownerSecurity", tenantUid)));
+  await assertFails(getDoc(doc(db, "ownerSecurityPrivate", tenantUid)));
+  await assertFails(setDoc(doc(db, "ownerSecurity", tenantUid), {
+    ownerUid: tenantUid,
+    totpEnabled: true
+  }));
+  await assertFails(setDoc(doc(db, "tenantUserSecurity", tenantUid), {
+    uid: tenantUid,
+    totpEnabled: true
+  }));
+});
