@@ -1,4 +1,4 @@
-import { doc, getDoc } from 'firebase/firestore';
+import { doc, getDocFromServer } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { db, functions } from '../lib/firebase';
 
@@ -49,7 +49,7 @@ function codePayload(storeId: string, code: string): { storeId: string; code: st
 export async function getTenantTwoFactorStatus(storeId: string, uid: string): Promise<TenantTwoFactorStatus> {
   const normalizedStoreId = storePayload(storeId).storeId;
   if (!uid || uid.length > 128) throw new Error('A valid Firebase user ID is required.');
-  const status = await getDoc(doc(db, 'tenantUserSecurity', uid));
+  const status = await getDocFromServer(doc(db, 'tenantUserSecurity', uid));
   if (status.data()?.totpEnabled !== true) return { enabled: false, verified: true, expiresAtMs: 0 };
   return invoke<{ storeId: string }, TenantTwoFactorStatus>('getTenantTwoFactorSessionStatus', { storeId: normalizedStoreId });
 }
