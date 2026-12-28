@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
 import {
   beginTenantTotpEnrollment,
   confirmTenantTotpEnrollment,
@@ -100,6 +101,10 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
       {enrollment && (
         <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
           <p className="text-xs font-medium text-slate-800">Add this account to an authenticator app, then enter the current 6-digit code.</p>
+          <div className="flex flex-col items-center gap-2 rounded-lg border border-slate-200 bg-white p-4">
+            <QRCodeSVG value={enrollment.otpauthUrl} size={184} level="M" includeMargin />
+            <span className="text-[11px] text-slate-500">Scan with your authenticator app</span>
+          </div>
           <div>
             <div className="text-[11px] text-slate-500">Manual setup key</div>
             <code className="mt-1 block break-all rounded bg-white p-2 text-sm">{enrollment.secret}</code>
