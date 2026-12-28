@@ -18,7 +18,6 @@ import {
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { MultiDeviceSyncCard } from '../components/MultiDeviceSyncCard';
-import { TenantTwoFactorSettings } from '../components/TenantTwoFactorSettings';
 import { useSyncState } from '../components/SyncStatusControl';
 import { generateSaltHex, hashSecret, verifySecret } from '../lib/crypto';
 import { PAYMENT_METHOD_LABELS } from '../lib/format';
@@ -737,8 +736,6 @@ export function SettingsView({
           </div>
         </div>
       </div>
-
-      {ownerUid && <TenantTwoFactorSettings storeId={store.id} uid={ownerUid} />}
 
       {/* Owner Two-Factor Authentication (2FA) */}
       {isStoreOwner && ownerUid && (
