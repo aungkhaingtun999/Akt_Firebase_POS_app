@@ -44,8 +44,14 @@ export async function fetchOwnerSecurity(ownerUid: string): Promise<OwnerSecurit
     const snap = await withTimeout(getDocFromServer(ref), 10000);
     if (!snap.exists()) return null;
     return { id: snap.id, ...(snap.data() as Omit<OwnerSecurityConfig, 'id'>) };
-  } catch (err) {
-    console.error('Could not verify owner 2FA security config from server:', err);
+  } catch (err: unknown) {
+    // Firebase errors can contain request metadata. Log only a bounded error
+    // code; never dump full error objects into the browser console.
+    const code = typeof err === 'object' && err !== null && 'code' in err
+      && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code.slice(0, 100)
+      : 'unknown';
+    console.error('Could not verify owner 2FA security config from server:', { code });
     throw err;
   }
 }
