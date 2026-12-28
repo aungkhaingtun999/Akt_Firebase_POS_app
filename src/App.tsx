@@ -526,14 +526,14 @@ function NexoraWorkspace() {
   }, [authReady, uid, isPlatformAdmin]);
 
   useEffect(() => {
-    if (!ownerSecurity?.totpEnabled || !twoFactorVerified || ownerTwoFactorExpiresAtMs <= 0) return;
+    if (!isPlatformAdmin || !twoFactorVerified || ownerTwoFactorExpiresAtMs <= 0) return;
     const delay = Math.max(0, ownerTwoFactorExpiresAtMs - Date.now());
     const timer = window.setTimeout(() => {
       setTwoFactorVerified(false);
       setOwnerTwoFactorExpiresAtMs(0);
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [ownerSecurity?.totpEnabled, twoFactorVerified, ownerTwoFactorExpiresAtMs]);
+  }, [isPlatformAdmin, twoFactorVerified, ownerTwoFactorExpiresAtMs]);
 
   // Immutable Owner Change Governance Logs (client-sorted to avoid composite index)
   useEffect(() => {
