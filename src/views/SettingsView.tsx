@@ -738,7 +738,7 @@ export function SettingsView({
         </div>
       </div>
 
-      {ownerUid && <TenantTwoFactorSettings storeId={store.id} uid={ownerUid} lang={store.language} />}
+      {ownerUid && <TenantTwoFactorSettings storeId={store.id} uid={ownerUid} />}
 
       {/* Owner Two-Factor Authentication (2FA) */}
       {isStoreOwner && ownerUid && (
