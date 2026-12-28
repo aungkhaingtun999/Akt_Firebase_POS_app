@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { assertTenantScope } from './resilience';
 
 /**
  * Strictly local IndexedDB storage for product photos and generated barcode label PNGs.
@@ -152,6 +153,91 @@ export async function saveLocalProductImage(
   db.close();
   emitChange(storeId);
   return record;
+}
+
+export interface BatchImageUploadItem {
+  productId: string;
+  file: File;
+}
+
+export interface BatchImageUploadResult {
+  saved: number;
+  failed: { productId: string; fileName: string; error: string }[];
+  totalCompressedBytes: number;
+}
+
+/**
+ * Compresses and persists multiple product images strictly inside this tenant's local
+ * IndexedDB namespace, reporting progress and emitting a single UI refresh when complete.
+ */
+export async function saveLocalProductImagesBatch(
+  storeId: string,
+  items: BatchImageUploadItem[],
+  options?: {
+    maxDim?: number;
+    quality?: number;
+    onProgress?: (done: number, total: number, currentFileName: string) => void;
+  },
+): Promise<BatchImageUploadResult> {
+  const safeStoreId = assertTenantScope(storeId);
+  if (items.length === 0) {
+    return { saved: 0, failed: [], totalCompressedBytes: 0 };
+  }
+
+  const maxDim = options?.maxDim ?? MAX_OUTPUT_DIM;
+  const quality = options?.quality ?? 0.82;
+  const records: LocalImageRecord[] = [];
+  const failed: { productId: string; fileName: string; error: string }[] = [];
+  let totalCompressedBytes = 0;
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    options?.onProgress?.(i, items.length, item.file.name);
+    try {
+      if (!item.productId) {
+        throw new Error('No product assigned.');
+      }
+      const { dataUrl, mimeType, byteSize } = await compressImageToDataUrl(
+        item.file,
+        maxDim,
+        quality,
+      );
+      records.push({
+        key: makeKey(safeStoreId, item.productId),
+        storeId: safeStoreId,
+        productId: item.productId,
+        dataUrl,
+        mimeType,
+        byteSize,
+        updatedAtMs: Date.now(),
+      });
+      totalCompressedBytes += byteSize;
+    } catch (err) {
+      failed.push({
+        productId: item.productId,
+        fileName: item.file.name,
+        error: err instanceof Error ? err.message : 'Could not process image.',
+      });
+    }
+  }
+
+  if (records.length > 0) {
+    const db = await openMediaDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_IMAGES, 'readwrite');
+      const store = tx.objectStore(STORE_IMAGES);
+      for (const rec of records) {
+        store.put(rec);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Could not save image batch locally.'));
+    });
+    db.close();
+    emitChange(safeStoreId);
+  }
+
+  options?.onProgress?.(items.length, items.length, '');
+  return { saved: records.length, failed, totalCompressedBytes };
 }
 
 export async function deleteLocalProductImage(storeId: string, productId: string): Promise<void> {
