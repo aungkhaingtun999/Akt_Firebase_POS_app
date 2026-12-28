@@ -97,7 +97,7 @@ export function BulkRetailPricingStudio({
     () =>
       approvalRequests.filter(
         (r) =>
-          r.status === 'PENDING' &&
+          (r.status === 'PENDING' || r.status === 'MODIFIED') &&
           parseApprovalPayload(r.payloadJson)?.kind === 'BULK_RETAIL_PRICE',
       ),
     [approvalRequests],

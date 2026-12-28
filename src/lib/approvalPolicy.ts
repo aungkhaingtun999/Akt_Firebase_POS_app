@@ -1045,3 +1045,142 @@ export function buildApprovalDiffRows(
   });
   return rows;
 }
+
+// ---------------------------------------------------------------------------
+// Maker Re-Edit & Resubmit State Machine (PENDING <-> MODIFIED -> TERMINAL)
+// ---------------------------------------------------------------------------
+
+export const MAX_APPROVAL_REVISIONS = 10;
+export const MAX_REVISION_HISTORY_JSON_LEN = 16000;
+
+export type ApprovalTransitionAction =
+  | 'SAVE_DRAFT'
+  | 'RESUBMIT'
+  | 'APPROVE'
+  | 'REJECT'
+  | 'CANCEL'
+  | 'EXPIRE';
+
+export interface ApprovalRevisionEntry {
+  revision: number;
+  action: 'SAVE_DRAFT' | 'RESUBMIT';
+  fromStatus: 'PENDING' | 'MODIFIED';
+  toStatus: 'PENDING' | 'MODIFIED';
+  modifiedAtMs: number;
+  modifiedBy: string;
+  modificationNote: string;
+  previousSummary: string;
+  nextSummary: string;
+  previousReason: string;
+  nextReason: string;
+}
+
+export function isOpenApprovalStatus(
+  status: ApprovalRequest['status'],
+): status is 'PENDING' | 'MODIFIED' {
+  return status === 'PENDING' || status === 'MODIFIED';
+}
+
+export function isTerminalApprovalStatus(status: ApprovalRequest['status']): boolean {
+  return (
+    status === 'APPROVED' ||
+    status === 'REJECTED' ||
+    status === 'EXPIRED' ||
+    status === 'CANCELLED'
+  );
+}
+
+/**
+ * Pure finite state machine enforcing:
+ * - Only PENDING or MODIFIED requests can be edited/resubmitted by the maker.
+ * - Checker approval is strictly allowed ONLY from PENDING (never from a MODIFIED draft).
+ * - Terminal states (APPROVED, REJECTED, EXPIRED, CANCELLED) are permanently immutable.
+ */
+export function resolveApprovalStatusTransition(
+  current: ApprovalRequest['status'],
+  action: ApprovalTransitionAction,
+): { ok: true; nextStatus: ApprovalRequest['status'] } | { ok: false; error: string } {
+  if (isTerminalApprovalStatus(current)) {
+    return {
+      ok: false,
+      error: `Request is already ${current} and cannot be modified.`,
+    };
+  }
+
+  switch (action) {
+    case 'SAVE_DRAFT':
+      return { ok: true, nextStatus: 'MODIFIED' };
+    case 'RESUBMIT':
+      return { ok: true, nextStatus: 'PENDING' };
+    case 'APPROVE':
+      if (current === 'MODIFIED') {
+        return {
+          ok: false,
+          error:
+            'Request is currently being modified by the maker. Wait until the maker resubmits it for review.',
+        };
+      }
+      return { ok: true, nextStatus: 'APPROVED' };
+    case 'REJECT':
+      return { ok: true, nextStatus: 'REJECTED' };
+    case 'CANCEL':
+      return { ok: true, nextStatus: 'CANCELLED' };
+    case 'EXPIRE':
+      return { ok: true, nextStatus: 'EXPIRED' };
+  }
+}
+
+export function canMakerModifyRequest(
+  req: Pick<ApprovalRequest, 'status' | 'approvalMode' | 'makerUserId'>,
+  actorUserId: string,
+): boolean {
+  if (!isOpenApprovalStatus(req.status)) return false;
+  if (req.approvalMode !== 'queue') return false;
+  return isSelfApproval(req.makerUserId, actorUserId);
+}
+
+export function parseRevisionHistory(raw?: string): ApprovalRevisionEntry[] {
+  if (!raw || typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is ApprovalRevisionEntry =>
+        Boolean(entry) &&
+        typeof entry === 'object' &&
+        typeof entry.revision === 'number' &&
+        typeof entry.modifiedAtMs === 'number' &&
+        typeof entry.modifiedBy === 'string' &&
+        typeof entry.modificationNote === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function appendRevisionHistory(
+  existingJson: string | undefined,
+  entry: ApprovalRevisionEntry,
+): string {
+  const sanitized: ApprovalRevisionEntry = {
+    revision: Math.max(1, Math.floor(entry.revision)),
+    action: entry.action,
+    fromStatus: entry.fromStatus,
+    toStatus: entry.toStatus,
+    modifiedAtMs: entry.modifiedAtMs,
+    modifiedBy: entry.modifiedBy.trim().slice(0, 120),
+    modificationNote: entry.modificationNote.trim().slice(0, 300),
+    previousSummary: entry.previousSummary.trim().slice(0, 200),
+    nextSummary: entry.nextSummary.trim().slice(0, 200),
+    previousReason: entry.previousReason.trim().slice(0, 240),
+    nextReason: entry.nextReason.trim().slice(0, 240),
+  };
+  let list = [...parseRevisionHistory(existingJson), sanitized].slice(-MAX_APPROVAL_REVISIONS);
+  let encoded = JSON.stringify(list);
+  while (encoded.length > MAX_REVISION_HISTORY_JSON_LEN && list.length > 1) {
+    list = list.slice(1);
+    encoded = JSON.stringify(list);
+  }
+  return encoded;
+}
+

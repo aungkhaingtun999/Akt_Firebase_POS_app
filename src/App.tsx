@@ -1041,7 +1041,7 @@ function NexoraWorkspace() {
   );
   const totalExpiryAlertCount = expiryAlerts.expiredCount + expiryAlerts.expiringSoonCount;
   const pendingApprovalCount = useMemo(
-    () => approvalRequests.filter((r) => r.status === 'PENDING').length,
+    () => approvalRequests.filter((r) => r.status === 'PENDING' || r.status === 'MODIFIED').length,
     [approvalRequests],
   );
 

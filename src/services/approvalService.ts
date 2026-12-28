@@ -27,11 +27,13 @@ import {
 } from '../lib/securityRateLimit';
 import {
   MAX_APPROVAL_PAYLOAD_LEN,
+  appendRevisionHistory,
   canActAsCheckerRole,
   generateApprovalIdempotencyKey,
   isSelfApproval,
   parseApprovalPayload,
   resolveApprovalPolicy,
+  resolveApprovalStatusTransition,
   type BatchImportPayloadSnapshot,
   type BulkRetailPricePayloadSnapshot,
   type PurchaseReceivePayloadSnapshot,
@@ -449,8 +451,16 @@ export async function approveAndExecuteRequest(params: {
         throw new Error('Approval request no longer exists.');
       }
       const freshReq = freshReqSnap.data() as ApprovalRequest;
-      if (freshReq.status !== 'PENDING') {
-        throw new Error(`Request is already ${freshReq.status} (double-approval blocked).`);
+      const approvalTransition = resolveApprovalStatusTransition(freshReq.status, 'APPROVE');
+      if (!approvalTransition.ok) {
+        throw new Error(approvalTransition.error);
+      }
+      const expectedRev = request.revision ?? 0;
+      const liveRev = freshReq.revision ?? 0;
+      if (liveRev !== expectedRev) {
+        throw new Error(
+          `This request was modified and resubmitted by the maker (Rev #${liveRev}). Please review the updated details before approving.`,
+        );
       }
       if (freshReq.expiresAtMs && freshReq.expiresAtMs <= nowMs) {
         throw new Error('This approval request has expired. Please resubmit.');
@@ -1586,6 +1596,153 @@ export async function executeInlinePinVoid(params: {
   });
 
   return reqRef.id;
+}
+
+export interface ModifyApprovalRequestInput {
+  store: StoreSettings;
+  request: ApprovalRequest;
+  actor: ApprovalActor;
+  summary: string;
+  reason: string;
+  payloadJson: string;
+  modificationNote: string;
+  action: 'SAVE_DRAFT' | 'RESUBMIT';
+}
+
+export async function modifyAndResubmitApprovalRequest(
+  input: ModifyApprovalRequestInput,
+): Promise<{
+  status: 'PENDING' | 'MODIFIED';
+  revision: number;
+  lastModifiedAtMs: number;
+  expiresAtMs: number;
+  revisionHistoryJson: string;
+}> {
+  const { store, request, actor } = input;
+  if (request.approvalMode !== 'queue') {
+    throw new Error('PIN override approvals are immutable and cannot be modified.');
+  }
+  if (!isSelfApproval(request.makerUserId, actor.userId)) {
+    throw new Error('Only the original maker who submitted this request can modify and resubmit it.');
+  }
+
+  const cleanSummary = input.summary.trim().slice(0, 300);
+  const cleanReason = input.reason.trim().slice(0, 400);
+  const cleanModNote = input.modificationNote.trim().slice(0, 300);
+  if (cleanSummary.length < 1) {
+    throw new Error('Request summary cannot be empty.');
+  }
+  if (cleanReason.length < 5) {
+    throw new Error('Please enter a reason (at least 5 characters).');
+  }
+  if (cleanModNote.length < 5) {
+    throw new Error('Please briefly explain what you changed (at least 5 characters).');
+  }
+  if (input.payloadJson.length > MAX_APPROVAL_PAYLOAD_LEN) {
+    throw new Error(
+      `Approval request payload is too large (max ${Math.round(MAX_APPROVAL_PAYLOAD_LEN / 1000)} KB).`,
+    );
+  }
+  const parsedNext = parseApprovalPayload(input.payloadJson);
+  if (!parsedNext) {
+    throw new Error('Updated request payload is invalid.');
+  }
+
+  const reqRef = doc(subCol(store.id, 'approvalRequests'), request.id);
+  const auditRef = doc(subCol(store.id, 'auditLogs'));
+  const policy = resolveApprovalPolicy(store.approvalPolicy, request.branchId);
+  const nowMs = Date.now();
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const freshSnap = await tx.get(reqRef);
+      if (!freshSnap.exists()) {
+        throw new Error('Approval request no longer exists.');
+      }
+      const fresh = freshSnap.data() as ApprovalRequest;
+
+      // Prevent modification once approved, rejected, expired, or cancelled
+      const transition = resolveApprovalStatusTransition(fresh.status, input.action);
+      if (!transition.ok) {
+        throw new Error(transition.error);
+      }
+      if (fresh.approvalMode !== 'queue') {
+        throw new Error('PIN override approvals are immutable and cannot be modified.');
+      }
+      if (!isSelfApproval(fresh.makerUserId, actor.userId)) {
+        throw new Error('Only the original maker can modify this request.');
+      }
+
+      // Optimistic revision lock against concurrent edits in another tab/device
+      const expectedRev = request.revision ?? 0;
+      const liveRev = fresh.revision ?? 0;
+      if (liveRev !== expectedRev) {
+        throw new Error(
+          `This request was already updated to Rev #${liveRev} in another session. Please refresh before saving.`,
+        );
+      }
+
+      const nextStatus = transition.nextStatus as 'PENDING' | 'MODIFIED';
+      const nextRevision = liveRev + 1;
+      const nextExpiresAtMs =
+        input.action === 'RESUBMIT'
+          ? Math.max(fresh.expiresAtMs, nowMs + policy.requestTtlHours * 3600 * 1000)
+          : fresh.expiresAtMs;
+      const nextHistoryJson = appendRevisionHistory(fresh.revisionHistoryJson, {
+        revision: nextRevision,
+        action: input.action,
+        fromStatus: fresh.status as 'PENDING' | 'MODIFIED',
+        toStatus: nextStatus,
+        modifiedAtMs: nowMs,
+        modifiedBy: actor.name.slice(0, 120),
+        modificationNote: cleanModNote,
+        previousSummary: fresh.summary,
+        nextSummary: cleanSummary,
+        previousReason: fresh.reason,
+        nextReason: cleanReason,
+      });
+
+      tx.update(reqRef, {
+        status: nextStatus,
+        summary: cleanSummary,
+        reason: cleanReason,
+        payloadJson: input.payloadJson,
+        expiresAtMs: nextExpiresAtMs,
+        revision: nextRevision,
+        lastModifiedAtMs: nowMs,
+        lastModifiedBy: actor.name.slice(0, 120),
+        modificationNote: cleanModNote,
+        revisionHistoryJson: nextHistoryJson,
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.set(
+        auditRef,
+        makeAudit(
+          store.id,
+          input.action === 'RESUBMIT' ? 'APPROVAL_RESUBMIT' : 'APPROVAL_MODIFY',
+          'approval',
+          `[${fresh.actionType}] Rev #${nextRevision} (${fresh.status} -> ${nextStatus}) by ${actor.name}: ${cleanModNote.slice(0, 120)}`,
+          fresh.entityRef || request.id.slice(0, 12),
+          actor.email,
+        ),
+      );
+
+      return {
+        status: nextStatus,
+        revision: nextRevision,
+        lastModifiedAtMs: nowMs,
+        expiresAtMs: nextExpiresAtMs,
+        revisionHistoryJson: nextHistoryJson,
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `stores/${store.id}/approvalRequests/${request.id}`,
+    );
+  }
 }
 
 export async function rejectApprovalRequest(params: {
