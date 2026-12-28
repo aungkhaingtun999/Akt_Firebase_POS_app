@@ -53,6 +53,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { IdleWarningModal } from './components/IdleWarningModal';
 import { OperatorSwitchModal } from './components/OperatorSwitchModal';
 import { OwnerTwoFactorGate } from './components/OwnerTwoFactorGate';
+import { TenantTwoFactorGate } from './components/TenantTwoFactorGate';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ReceiptModal } from './components/ReceiptModal';
 import { SessionBlockedScreen } from './components/SessionBlockedScreen';
@@ -143,6 +144,7 @@ import {
   seedSampleData,
 } from './services/erpService';
 import { fetchOwnerSecurity, fetchOwnerTwoFactorSessionStatus, sortOwnerLogsDesc } from './services/ownerGovernanceService';
+import { getTenantTwoFactorStatus } from './services/tenantTwoFactorService';
 import {
   ensureTenantTrialLicense,
   fetchSignupRequestsFromServer,
@@ -273,6 +275,10 @@ function NexoraWorkspace() {
   const [platformAdminAuthorized, setPlatformAdminAuthorized] = useState(false);
   const [platformAdminAuthorizationIssue, setPlatformAdminAuthorizationIssue] = useState<string | null>(null);
   const [twoFactorVerified, setTwoFactorVerified] = useState(false);
+  const [tenantTwoFactorReady, setTenantTwoFactorReady] = useState(false);
+  const [tenantTwoFactorEnabled, setTenantTwoFactorEnabled] = useState(false);
+  const [tenantTwoFactorVerified, setTenantTwoFactorVerified] = useState(false);
+  const [tenantTwoFactorExpiresAtMs, setTenantTwoFactorExpiresAtMs] = useState(0);
   const [ownerTwoFactorExpiresAtMs, setOwnerTwoFactorExpiresAtMs] = useState(0);
   const [enroll2FAOpen, setEnroll2FAOpen] = useState(false);
   const [twoFaBannerDismissed, setTwoFaBannerDismissed] = useState(false);
@@ -588,6 +594,47 @@ function NexoraWorkspace() {
     return () => window.clearTimeout(timer);
   }, [ownerSecurity?.totpEnabled, twoFactorVerified, ownerTwoFactorExpiresAtMs]);
 
+  // Tenant 2FA is per Firebase UID and remains separate from Platform Owner MFA.
+  // Read the caller's own public status first; only enabled accounts call the server session verifier.
+  useEffect(() => {
+    if (!authReady || !uid || isPlatformAdmin || !activeStoreId || !ownerSecurityReady || !twoFactorVerified || !tenantTwoFactorReady || !tenantTwoFactorVerified) {
+      setTenantTwoFactorReady(false);
+      setTenantTwoFactorEnabled(false);
+      setTenantTwoFactorVerified(false);
+      setTenantTwoFactorExpiresAtMs(0);
+      return;
+    }
+    let active = true;
+    setTenantTwoFactorReady(false);
+    setTenantTwoFactorVerified(false);
+    getTenantTwoFactorStatus(activeStoreId, uid)
+      .then((status) => {
+        if (!active) return;
+        setTenantTwoFactorEnabled(status.enabled);
+        setTenantTwoFactorVerified(!status.enabled || status.verified);
+        setTenantTwoFactorExpiresAtMs(status.expiresAtMs);
+        setTenantTwoFactorReady(true);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        console.error('Tenant 2FA status verification failed:', error);
+        setTenantTwoFactorEnabled(true);
+        setTenantTwoFactorVerified(false);
+        setTenantTwoFactorExpiresAtMs(0);
+        setTenantTwoFactorReady(true);
+      });
+    return () => { active = false; };
+  }, [authReady, uid, isPlatformAdmin, activeStoreId, ownerSecurityReady, twoFactorVerified]);
+
+  useEffect(() => {
+    if (!tenantTwoFactorEnabled || !tenantTwoFactorVerified || tenantTwoFactorExpiresAtMs <= 0) return;
+    const timer = window.setTimeout(() => {
+      setTenantTwoFactorVerified(false);
+      setTenantTwoFactorExpiresAtMs(0);
+    }, Math.max(0, tenantTwoFactorExpiresAtMs - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [tenantTwoFactorEnabled, tenantTwoFactorVerified, tenantTwoFactorExpiresAtMs]);
+
   // Immutable Owner Change Governance Logs (client-sorted to avoid composite index)
   useEffect(() => {
     if (!authReady || !uid || !twoFactorVerified) {
@@ -836,6 +883,8 @@ function NexoraWorkspace() {
       !activeStoreId ||
       !ownerSecurityReady ||
       !twoFactorVerified ||
+      !tenantTwoFactorReady ||
+      !tenantTwoFactorVerified ||
       sessionCheckState !== 'allowed'
     ) {
       setStore(null);
@@ -1644,6 +1693,28 @@ function NexoraWorkspace() {
           if (updated) setOwnerSecurity(updated);
           setOwnerTwoFactorExpiresAtMs(expiresAtMs ?? 0);
           setTwoFactorVerified(Boolean(expiresAtMs && expiresAtMs > Date.now()));
+        }}
+        onSignOut={() => void logOut()}
+      />
+    );
+  }
+
+  if (!isPlatformAdmin && activeStoreId && !tenantTwoFactorReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
+        <div className="text-sm text-slate-500">Checking Tenant security settings...</div>
+      </div>
+    );
+  }
+
+  if (!isPlatformAdmin && tenantTwoFactorEnabled && !tenantTwoFactorVerified && activeStoreId) {
+    return (
+      <TenantTwoFactorGate
+        storeId={activeStoreId}
+        lang={lang}
+        onVerified={(expiresAtMs) => {
+          setTenantTwoFactorExpiresAtMs(expiresAtMs);
+          setTenantTwoFactorVerified(Boolean(expiresAtMs && expiresAtMs > Date.now()));
         }}
         onSignOut={() => void logOut()}
       />
