@@ -7,6 +7,7 @@ import {
   Clock,
   CloudOff,
   Copy,
+  CreditCard,
   Keyboard,
   Loader2,
   Minus,
@@ -30,11 +31,20 @@ import { ApprovalPinModal } from '../components/ApprovalPinModal';
 import { CameraBarcodeScannerModal } from '../components/CameraBarcodeScannerModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { CustomerDisplayPairModal } from '../components/CustomerDisplayPairModal';
+import { PaymentGatewayModal } from '../components/PaymentGatewayModal';
 import {
   PhoneScannerPairModal,
   type RecentRemoteScan,
 } from '../components/PhoneScannerPairModal';
 import { ProductImage } from '../components/ProductImage';
+import {
+  getPaymentProvider,
+  resolvePaymentConfig,
+  validatePaymentConfig,
+  type MockPaymentScenario,
+  type PaymentIntent,
+  type PaymentProvider,
+} from '../lib/payments';
 import {
   buildApprovalDiffRows,
   evaluateCartApproval,
@@ -227,6 +237,36 @@ export function PosView({
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [cashReceivedInput, setCashReceivedInput] = useState<string>('');
   const [paymentRef, setPaymentRef] = useState<string>('');
+  const [gatewayOpen, setGatewayOpen] = useState(false);
+  const [mockScenario, setMockScenario] = useState<MockPaymentScenario>('success');
+  const [gatewayInvoiceRef, setGatewayInvoiceRef] = useState<string>('');
+  const [gatewayIdempotencyKey, setGatewayIdempotencyKey] = useState<string>('');
+  const gatewayAttemptSigRef = useRef<string | null>(null);
+  const [pendingGatewayApprovalId, setPendingGatewayApprovalId] = useState<string | undefined>(undefined);
+  const paymentRuntime = useMemo<{
+    config: ReturnType<typeof resolvePaymentConfig>;
+    provider: PaymentProvider | null;
+    configError: string | null;
+  }>(() => {
+    const config = resolvePaymentConfig();
+    const validation = validatePaymentConfig(config);
+    if (!validation.valid) {
+      return {
+        config,
+        provider: null,
+        configError: validation.error || 'Payment gateway configuration is incomplete.',
+      };
+    }
+    try {
+      return { config, provider: getPaymentProvider(), configError: null };
+    } catch (err) {
+      return {
+        config,
+        provider: null,
+        configError: err instanceof Error ? err.message : 'Unable to initialize payment gateway.',
+      };
+    }
+  }, []);
   const [splitRows, setSplitRows] = useState<
     { id: string; method: SinglePaymentMethod; amount: string; ref: string }[]
   >([
@@ -847,12 +887,13 @@ export function PosView({
     setHeldOrders((prev) => prev.filter((h) => h.id !== held.id));
   };
 
-  const executeCheckout = async (approvalRequestId?: string) => {
+  const executeCheckout = async (approvalRequestId?: string, paymentRefOverride?: string) => {
     if (!activeWarehouse || checkoutInFlightRef.current) return;
     checkoutInFlightRef.current = true;
     setSubmitting(true);
     setCheckoutPhase('processing');
     setRetryLabel(null);
+    const effectivePaymentRef = (paymentRefOverride ?? paymentRef).trim();
     const queuedOfflineBox: {
       info: { idempotencyKey: string; invoiceNo: string; total: number; reason: 'offline' | 'transient' } | null;
     } = { info: null };
@@ -884,7 +925,7 @@ export function PosView({
         taxExemptReason: dtCalc.taxExemptReason,
         paymentMethod,
         splitPayments: paymentMethod === 'split' ? parsedSplitParts : null,
-        paymentRef: paymentMethod === 'split' ? null : paymentRef.trim(),
+        paymentRef: paymentMethod === 'split' ? null : effectivePaymentRef,
         cashReceived:
           paymentMethod === 'cash'
             ? parsedCash
@@ -946,7 +987,7 @@ export function PosView({
             taxRate: store.taxRate,
             paymentMethod,
             splitPayments: paymentMethod === 'split' ? parsedSplitParts : undefined,
-            paymentRef: paymentMethod === 'split' ? undefined : paymentRef.trim() || undefined,
+            paymentRef: paymentMethod === 'split' ? undefined : effectivePaymentRef || undefined,
             cashReceived: lanPaid,
             note: modeOverrideReason || undefined,
             total: grandTotal,
@@ -1002,7 +1043,7 @@ export function PosView({
           refundedAmount: 0,
           paymentMethod,
           splitPayments: paymentMethod === 'split' ? parsedSplitParts : undefined,
-          paymentRef: paymentMethod === 'split' ? undefined : paymentRef.trim() || undefined,
+          paymentRef: paymentMethod === 'split' ? undefined : effectivePaymentRef || undefined,
           cashReceived: lanPaid,
           changeGiven: lanChange,
           status: 'completed',
@@ -1038,7 +1079,7 @@ export function PosView({
           taxExemptReason: taxExempt ? taxExemptReason.trim() : undefined,
           paymentMethod,
           splitPayments: paymentMethod === 'split' ? parsedSplitParts : undefined,
-          paymentRef: paymentMethod === 'split' ? undefined : paymentRef.trim() || undefined,
+          paymentRef: paymentMethod === 'split' ? undefined : effectivePaymentRef || undefined,
           cashReceived:
             paymentMethod === 'cash'
               ? parsedCash
@@ -1152,6 +1193,11 @@ export function PosView({
       setTaxExemptReason('');
       setCashReceivedInput('');
       setPaymentRef('');
+      setGatewayOpen(false);
+      setGatewayIdempotencyKey('');
+      setGatewayInvoiceRef('');
+      gatewayAttemptSigRef.current = null;
+      setPendingGatewayApprovalId(undefined);
       setShowQrPreview(false);
       setSplitQrRowId(null);
       setSplitRows([
@@ -2650,17 +2696,115 @@ export function PosView({
             {paymentMethod !== 'cash' &&
               paymentMethod !== 'credit' &&
               paymentMethod !== 'split' && (
-                <div>
-                  <label className="block text-[11px] text-slate-500 mb-1">
-                    {t(lang, 'pos.paymentRef')}
-                  </label>
-                  <input
-                    type="text"
-                    value={paymentRef}
-                    onChange={(e) => setPaymentRef(e.target.value)}
-                    placeholder="Optional reference number"
-                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
-                  />
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">
+                      {t(lang, 'pos.paymentRef')}
+                    </label>
+                    <input
+                      type="text"
+                      value={paymentRef}
+                      onChange={(e) => setPaymentRef(e.target.value)}
+                      placeholder="Optional reference number"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                    />
+                  </div>
+
+                  <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                        <CreditCard className="w-3.5 h-3.5 text-teal-700" />
+                        <span>{paymentRuntime.config.providerName}</span>
+                      </span>
+                      <span
+                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
+                          paymentRuntime.config.environment === 'mock'
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : paymentRuntime.config.environment === 'sandbox'
+                              ? 'bg-sky-50 text-sky-800 border-sky-200'
+                              : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        }`}
+                      >
+                        {paymentRuntime.config.environment === 'mock'
+                          ? 'Mock'
+                          : paymentRuntime.config.environment === 'sandbox'
+                            ? 'Sandbox'
+                            : 'Production'}
+                      </span>
+                    </div>
+
+                    {paymentRuntime.configError && (
+                      <div className="text-[10px] text-red-700 bg-red-50 border border-red-200 rounded px-2 py-1">
+                        {paymentRuntime.configError}
+                      </div>
+                    )}
+
+                    {paymentRuntime.config.environment === 'mock' && (
+                      <div className="flex items-center gap-2">
+                        <label
+                          htmlFor="mock-payment-scenario"
+                          className="text-[10px] text-slate-500 shrink-0"
+                        >
+                          Scenario
+                        </label>
+                        <select
+                          id="mock-payment-scenario"
+                          value={mockScenario}
+                          onChange={(e) => setMockScenario(e.target.value as MockPaymentScenario)}
+                          className="flex-1 px-2 py-1 text-[11px] bg-white border border-slate-200 rounded-md text-slate-700"
+                        >
+                          <option value="success">Success</option>
+                          <option value="failure">Failure (Declined)</option>
+                          <option value="pending">Pending (Webhook)</option>
+                          <option value="timeout">Timeout</option>
+                          <option value="duplicate_webhook">Duplicate Webhook</option>
+                        </select>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={
+                        readOnly ||
+                        submitting ||
+                        evaluatedCart.length === 0 ||
+                        grandTotal <= 0 ||
+                        !paymentRuntime.provider
+                      }
+                      onClick={() => {
+                        setError(null);
+                        setNotice(null);
+                        if (!dtValidation.valid) {
+                          setError(dtValidation.errors[0]);
+                          return;
+                        }
+                        if (!activeWarehouse) {
+                          setError('Please configure at least one warehouse in Settings.');
+                          return;
+                        }
+                        if (!paymentRuntime.provider) {
+                          setError(paymentRuntime.configError || 'Payment gateway is not configured.');
+                          return;
+                        }
+                        setPendingGatewayApprovalId(undefined);
+                        const sig = `${store.id}|${activeWarehouse.id}|${paymentMethod}|${grandTotal}|${store.currency}|${cartSignature}`;
+                        if (gatewayAttemptSigRef.current !== sig || !gatewayIdempotencyKey) {
+                          gatewayAttemptSigRef.current = sig;
+                          setGatewayInvoiceRef(generateDocCode('INV'));
+                          setGatewayIdempotencyKey(generateIdempotencyKey('gw_pay'));
+                        }
+                        setGatewayOpen(true);
+                      }}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg cursor-pointer disabled:opacity-50"
+                    >
+                      <CreditCard className="w-3.5 h-3.5" />
+                      <span>
+                        {lang === 'my'
+                          ? `Gateway ဖြင့် ငွေဖြတ်မည် (${formatMoney(grandTotal, store.currency)})`
+                          : `Charge via Gateway (${formatMoney(grandTotal, store.currency)})`}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               )}
           </div>
@@ -3101,6 +3245,32 @@ export function PosView({
           <span>{phoneScanToast.message}</span>
         </div>
       )}
+      {gatewayOpen &&
+        paymentRuntime.provider &&
+        paymentMethod !== 'cash' &&
+        paymentMethod !== 'credit' &&
+        paymentMethod !== 'split' && (
+          <PaymentGatewayModal
+            lang={lang}
+            provider={paymentRuntime.provider}
+            storeId={store.id}
+            currency={store.currency}
+            method={paymentMethod}
+            amount={grandTotal}
+            invoiceRef={gatewayInvoiceRef || generateDocCode('INV')}
+            idempotencyKey={gatewayIdempotencyKey || generateIdempotencyKey('gw_pay')}
+            customerName={activeCustomer?.name}
+            mockScenario={mockScenario}
+            onRequestFreshKey={() => setGatewayIdempotencyKey(generateIdempotencyKey('gw_pay'))}
+            onSucceeded={async (intent: PaymentIntent) => {
+              const verifiedRef = intent.providerTxId ?? intent.id;
+              setPaymentRef(verifiedRef);
+              setGatewayOpen(false);
+              await executeCheckout(pendingGatewayApprovalId, verifiedRef);
+            }}
+            onClose={() => setGatewayOpen(false)}
+          />
+        )}
     </div>
   );
 }

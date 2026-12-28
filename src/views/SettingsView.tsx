@@ -5,6 +5,7 @@ import {
   Cloud,
   CloudOff,
   Copy,
+  CreditCard,
   ExternalLink,
   HardDrive,
   Laptop,
@@ -38,6 +39,7 @@ import type {
   LanHostStatus,
   SecondaryLanConfig,
 } from '../lib/lanSync';
+import { resolvePaymentConfig, validatePaymentConfig } from '../lib/payments';
 import { useReadOnly } from '../lib/readOnly';
 import {
   DEFAULT_SESSION_POLICY,
@@ -1012,6 +1014,80 @@ export function SettingsView({
           )}
         </div>
       </div>
+
+      {(() => {
+        const payConfig = resolvePaymentConfig();
+        const payValidation = validatePaymentConfig(payConfig);
+        const envBadge =
+          payConfig.environment === 'mock'
+            ? 'bg-amber-50 text-amber-800 border-amber-200'
+            : payConfig.environment === 'sandbox'
+              ? 'bg-sky-50 text-sky-800 border-sky-200'
+              : 'bg-emerald-50 text-emerald-800 border-emerald-200';
+        const envName =
+          payConfig.environment === 'mock'
+            ? 'Mock Mode'
+            : payConfig.environment === 'sandbox'
+              ? 'Sandbox'
+              : 'Production';
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-xs">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                  <CreditCard className="w-4 h-4 text-teal-700" />
+                  <span>Payment Gateway Integration</span>
+                </h2>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Config-driven adapter that switches between Mock, Sandbox, and Production without changing POS checkout code.
+                </p>
+              </div>
+              <span className={`px-2.5 py-1 text-[11px] font-semibold rounded-full border shrink-0 ${envBadge}`}>
+                {envName}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="text-[10px] text-slate-500">Provider Name</div>
+                <div className="font-semibold text-slate-900 mt-0.5 truncate">
+                  {payConfig.providerName}
+                </div>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="text-[10px] text-slate-500">Proxy Endpoint</div>
+                <div className="font-mono font-semibold text-slate-900 mt-0.5 truncate">
+                  {payConfig.environment === 'mock'
+                    ? 'In-Memory Simulator'
+                    : payConfig.apiBaseUrl
+                      ? 'Configured'
+                      : 'Not Set'}
+                </div>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="text-[10px] text-slate-500">Config Validation</div>
+                <div
+                  className={`font-semibold mt-0.5 ${
+                    payValidation.valid ? 'text-emerald-700' : 'text-red-700'
+                  }`}
+                >
+                  {payValidation.valid ? 'Valid & Ready' : 'Action Required'}
+                </div>
+              </div>
+            </div>
+
+            {!payValidation.valid && (
+              <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-lg text-[11px]">
+                {payValidation.error || 'Payment gateway configuration is incomplete.'}
+              </div>
+            )}
+
+            <div className="p-2.5 bg-slate-50 border border-slate-200 text-slate-600 rounded-lg text-[11px] leading-relaxed">
+              Switch environments using <span className="font-mono font-medium text-slate-800">VITE_PAYMENT_ENV</span> (<span className="font-mono">mock</span> / <span className="font-mono">sandbox</span> / <span className="font-mono">production</span>) and <span className="font-mono font-medium text-slate-800">VITE_PAYMENT_API_BASE_URL</span>. Secret API keys and webhook signing secrets are kept strictly on the server and are never stored or entered in the browser.
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
