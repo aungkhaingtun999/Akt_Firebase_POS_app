@@ -1500,56 +1500,39 @@ test("enabled Tenant staff 2FA blocks direct Firestore access until server sessi
   await assertSucceeds(getDoc(doc(verifiedStaffDb, "stores", SHOP_ID, "sales", "sale_history_001")));
 });
 
-test("Platform Owner access requires both mandatory Owner MFA and opted-in Tenant 2FA proofs", async () => {
+test("Platform Owner access requires mandatory Owner MFA independently of optional Tenant 2FA", async () => {
   await seedExistingShop();
-  const authTime = Math.floor(Date.now() / 1000);
   await env.withSecurityRulesDisabled(async (context) => {
     const db = context.firestore();
+    // Even if an optional Tenant 2FA record exists, Platform Owner authorization
+    // remains governed by the separate mandatory Owner MFA proof.
     await setDoc(doc(db, "tenantUserSecurity", ADMIN_TEST_UID), {
       uid: ADMIN_TEST_UID,
       totpEnabled: true,
       verifiedSessions: {},
       updatedAt: Timestamp.now()
     });
-    // beforeEach seeds a valid Owner MFA proof; Tenant proof is intentionally absent.
   });
 
-  const tenantUnverifiedDb = env.authenticatedContext(ADMIN_TEST_UID, {
+  const ownerMfaVerifiedDb = env.authenticatedContext(ADMIN_TEST_UID, {
     email: ADMIN_EMAIL,
     email_verified: true,
     auth_time: ADMIN_AUTH_TIME
   }).firestore();
-  await assertFails(getDoc(doc(tenantUnverifiedDb, "stores", SHOP_ID)));
+  await assertSucceeds(getDoc(doc(ownerMfaVerifiedDb, "stores", SHOP_ID)));
 
   await env.withSecurityRulesDisabled(async (context) => {
-    await updateDoc(doc(context.firestore(), "tenantUserSecurity", ADMIN_TEST_UID), {
-      verifiedSessions: { [String(ADMIN_AUTH_TIME)]: Date.now() + 60_000 }
-    });
-    // Remove the independent Platform Owner proof while keeping Tenant proof valid.
     await updateDoc(doc(context.firestore(), "ownerSecurity", ADMIN_TEST_UID), {
       verifiedSessions: {}
     });
   });
-  const ownerUnverifiedDb = env.authenticatedContext(ADMIN_TEST_UID, {
+  const ownerMfaUnverifiedDb = env.authenticatedContext(ADMIN_TEST_UID, {
     email: ADMIN_EMAIL,
     email_verified: true,
     auth_time: ADMIN_AUTH_TIME
   }).firestore();
-  await assertFails(getDoc(doc(ownerUnverifiedDb, "stores", SHOP_ID)));
-
-  await env.withSecurityRulesDisabled(async (context) => {
-    await updateDoc(doc(context.firestore(), "ownerSecurity", ADMIN_TEST_UID), {
-      verifiedSessions: { [String(ADMIN_AUTH_TIME)]: Date.now() + 60_000 }
-    });
-  });
-  const bothVerifiedDb = env.authenticatedContext(ADMIN_TEST_UID, {
-    email: ADMIN_EMAIL,
-    email_verified: true,
-    auth_time: ADMIN_AUTH_TIME
-  }).firestore();
-  await assertSucceeds(getDoc(doc(bothVerifiedDb, "stores", SHOP_ID)));
+  await assertFails(getDoc(doc(ownerMfaUnverifiedDb, "stores", SHOP_ID)));
 });
-
 test("tenant user can read only its own public 2FA status", async () => {
   const tenantUid = "tenant-owner-2fa-uid";
   await env.withSecurityRulesDisabled(async (context) => {
