@@ -1,0 +1,203 @@
+import { randomBytes } from "node:crypto";
+import { getApps, initializeApp } from "firebase-admin/app";
+import { FieldValue, getFirestore } from "firebase-admin/firestore";
+import { HttpsError, onCall, type CallableRequest } from "firebase-functions/v2/https";
+import {
+  base32Encode,
+  makeRecoveryCodes,
+  matchRecoveryCode,
+  verifyTotp,
+  type RecoveryEntry,
+} from "./ownerTwoFactorCore.js";
+
+const app = getApps()[0] ?? initializeApp();
+const db = getFirestore(app);
+const PUBLIC = "tenantUserSecurity";
+const PRIVATE = "tenantUserSecurityPrivate";
+const SESSION_TTL_MS = 15 * 60 * 1000;
+const PENDING_TTL_MS = 10 * 60 * 1000;
+const LOCK_MS = 60 * 1000;
+const MAX_ATTEMPTS = 5;
+
+type TenantContext = { uid: string; email: string; storeId: string; authTime: number };
+type PrivateState = {
+  uid?: string;
+  totpSecret?: string;
+  pendingSecret?: string;
+  pendingExpiresAtMs?: number;
+  recoveryCodeHashes?: RecoveryEntry[];
+  lastTotpStep?: number;
+  failedAttempts?: number;
+  lockUntilMs?: number;
+};
+
+function fail(code: "unauthenticated" | "permission-denied" | "invalid-argument" | "failed-precondition" | "resource-exhausted", message: string): never {
+  throw new HttpsError(code, message);
+}
+function getContext(request: CallableRequest<unknown>): Omit<TenantContext, "storeId"> {
+  const auth = request.auth;
+  if (!auth?.uid) fail("unauthenticated", "Sign in before using Tenant 2FA.");
+  if (auth.token.email_verified !== true || typeof auth.token.email !== "string") {
+    fail("permission-denied", "A verified email account is required.");
+  }
+  const authTime = Number(auth.token.auth_time ?? 0);
+  if (!Number.isSafeInteger(authTime) || authTime <= 0) fail("unauthenticated", "The login session is invalid. Sign in again.");
+  return { uid: auth.uid, email: auth.token.email.trim().toLowerCase(), authTime };
+}
+function getStoreId(data: unknown): string {
+  const storeId = (data as { storeId?: unknown } | undefined)?.storeId;
+  if (typeof storeId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(storeId)) {
+    fail("invalid-argument", "A valid storeId is required.");
+  }
+  return storeId;
+}
+async function requireTenantContext(request: CallableRequest<unknown>): Promise<TenantContext> {
+  const identity = getContext(request);
+  const storeId = getStoreId(request.data);
+  const licenseSnap = await db.collection("tenantLicenses").doc(storeId).get();
+  if (!licenseSnap.exists) fail("permission-denied", "This account is not authorized for the selected Store.");
+  const license = licenseSnap.data() ?? {};
+  if (!["trial", "active"].includes(String(license.status))
+      || typeof license.expiresAtMs !== "number" || license.expiresAtMs <= Date.now()) {
+    fail("failed-precondition", "The Store license is not currently active.");
+  }
+
+  const isOwner = typeof license.ownerEmail === "string"
+    && license.ownerEmail.trim().toLowerCase() === identity.email;
+  // Preserve the repository's legacy UID == storeId owner identity only when
+  // the authenticated, verified UID is the actual canonical license document ID.
+  const isLegacyOwnerUid = identity.uid === storeId;
+  if (!isOwner && !isLegacyOwnerUid) {
+    const memberKey = identity.email.replace(/[^a-z0-9]/g, "_").slice(0, 80);
+    const member = await db.collection("stores").doc(storeId).collection("members").doc(memberKey).get();
+    if (!member.exists || member.data()?.status !== "active") {
+      fail("permission-denied", "An active Store Owner or Staff membership is required.");
+    }
+  }
+  return { ...identity, storeId };
+}
+function validateCode(value: unknown): string {
+  if (typeof value !== "string" || value.trim().length < 6 || value.length > 64) {
+    fail("invalid-argument", "Enter a valid authenticator or recovery code.");
+  }
+  return value.trim();
+}
+function buildSessions(current: Record<string, number> | undefined, authTime: number, now: number): Record<string, number> {
+  const active = Object.entries(current ?? {})
+    .filter(([key, expiry]) => /^\d+$/.test(key) && Number.isFinite(expiry) && expiry > now)
+    .sort((a, b) => Number(a[0]) - Number(b[0])).slice(-9);
+  const result: Record<string, number> = {};
+  for (const [key, expiry] of active) result[key] = expiry;
+  result[String(authTime)] = now + SESSION_TTL_MS;
+  return result;
+}
+async function consumeCode(ctx: TenantContext, code: string): Promise<boolean> {
+  const pubRef = db.collection(PUBLIC).doc(ctx.uid);
+  const privRef = db.collection(PRIVATE).doc(ctx.uid);
+  return db.runTransaction(async (tx) => {
+    const [pubSnap, privSnap] = await Promise.all([tx.get(pubRef), tx.get(privRef)]);
+    if (!pubSnap.exists || pubSnap.data()?.totpEnabled !== true || !privSnap.exists) return false;
+    const state = privSnap.data() as PrivateState;
+    const now = Date.now();
+    if ((state.lockUntilMs ?? 0) > now) fail("resource-exhausted", "Too many attempts. Try again after the temporary lock expires.");
+    let matched = -1;
+    if (state.totpSecret) {
+      const step = verifyTotp(state.totpSecret, code);
+      if (step !== null && step > (state.lastTotpStep ?? -1)) {
+        tx.set(privRef, { lastTotpStep: step, failedAttempts: 0, lockUntilMs: 0, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+        return true;
+      }
+    }
+    const entries = Array.isArray(state.recoveryCodeHashes) ? state.recoveryCodeHashes : [];
+    matched = matchRecoveryCode(code, entries);
+    if (matched >= 0) {
+      const next = entries.map((entry, index) => index === matched ? { ...entry, used: true } : entry);
+      tx.set(privRef, { recoveryCodeHashes: next, failedAttempts: 0, lockUntilMs: 0, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      tx.set(pubRef, { recoveryCodesRemaining: next.filter((entry) => !entry.used).length, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      return true;
+    }
+    const attempts = (state.failedAttempts ?? 0) + 1;
+    tx.set(privRef, { failedAttempts: attempts >= MAX_ATTEMPTS ? 0 : attempts, lockUntilMs: attempts >= MAX_ATTEMPTS ? now + LOCK_MS : 0, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return false;
+  });
+}
+
+export const getTenantTwoFactorSessionStatus = onCall({ maxInstances: 20 }, async (request) => {
+  const ctx = await requireTenantContext(request);
+  const snap = await db.collection(PUBLIC).doc(ctx.uid).get();
+  const data = snap.data();
+  const expiresAtMs = Number(data?.verifiedSessions?.[String(ctx.authTime)] ?? 0);
+  return { enabled: data?.totpEnabled === true, verified: data?.totpEnabled === true && expiresAtMs > Date.now(), expiresAtMs };
+});
+
+export const beginTenantTotpEnrollment = onCall({ maxInstances: 10 }, async (request) => {
+  const ctx = await requireTenantContext(request);
+  const pubRef = db.collection(PUBLIC).doc(ctx.uid);
+  const privRef = db.collection(PRIVATE).doc(ctx.uid);
+  const [pubSnap, privSnap] = await Promise.all([pubRef.get(), privRef.get()]);
+  if (pubSnap.data()?.totpEnabled === true) fail("failed-precondition", "Tenant 2FA is already enabled. Use re-enrollment or disable it first.");
+  const secret = base32Encode(randomBytes(20));
+  const expiresAtMs = Date.now() + PENDING_TTL_MS;
+  await privRef.set({ uid: ctx.uid, pendingSecret: secret, pendingExpiresAtMs: expiresAtMs, failedAttempts: 0, lockUntilMs: 0, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  const issuer = "NEXORA";
+  const label = encodeURIComponent(`${issuer}:${ctx.email}`);
+  const otpauthUrl = `otpauth://totp/${label}?secret=${secret}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
+  return { secret, otpauthUrl, expiresAtMs };
+});
+
+export const confirmTenantTotpEnrollment = onCall({ maxInstances: 10 }, async (request) => {
+  const ctx = await requireTenantContext(request);
+  const code = validateCode((request.data as { code?: unknown })?.code);
+  const pubRef = db.collection(PUBLIC).doc(ctx.uid);
+  const privRef = db.collection(PRIVATE).doc(ctx.uid);
+  return db.runTransaction(async (tx) => {
+    const [pubSnap, privSnap] = await Promise.all([tx.get(pubRef), tx.get(privRef)]);
+    const state = (privSnap.data() ?? {}) as PrivateState;
+    if (!privSnap.exists || !state.pendingSecret || (state.pendingExpiresAtMs ?? 0) <= Date.now()) {
+      fail("failed-precondition", "The enrollment request expired. Start enrollment again.");
+    }
+    const step = verifyTotp(state.pendingSecret, code);
+    if (step === null) fail("permission-denied", "The authenticator code is incorrect.");
+    const recovery = makeRecoveryCodes();
+    tx.set(privRef, { uid: ctx.uid, totpSecret: state.pendingSecret, pendingSecret: FieldValue.delete(), pendingExpiresAtMs: FieldValue.delete(), recoveryCodeHashes: recovery.entries, lastTotpStep: step, failedAttempts: 0, lockUntilMs: 0, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    tx.set(pubRef, { uid: ctx.uid, totpEnabled: true, recoveryCodesRemaining: recovery.entries.length, verifiedSessions: buildSessions(pubSnap.data()?.verifiedSessions, ctx.authTime, Date.now()), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return { enabled: true, recoveryCodes: recovery.plainCodes, sessionExpiresAtMs: Date.now() + SESSION_TTL_MS };
+  });
+});
+
+export const verifyTenantTotp = onCall({ maxInstances: 20 }, async (request) => {
+  const ctx = await requireTenantContext(request);
+  const code = validateCode((request.data as { code?: unknown })?.code);
+  const accepted = await consumeCode(ctx, code);
+  if (!accepted) fail("permission-denied", "The authenticator or recovery code is incorrect.");
+  const pubRef = db.collection(PUBLIC).doc(ctx.uid);
+  const snap = await pubRef.get();
+  const sessions = buildSessions(snap.data()?.verifiedSessions, ctx.authTime, Date.now());
+  await pubRef.set({ verifiedSessions: sessions, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { verified: true, expiresAtMs: sessions[String(ctx.authTime)] };
+});
+
+export const disableTenantTotp = onCall({ maxInstances: 10 }, async (request) => {
+  const ctx = await requireTenantContext(request);
+  const code = validateCode((request.data as { code?: unknown })?.code);
+  const ok = await consumeCode(ctx, code);
+  if (!ok) fail("permission-denied", "The authenticator or recovery code is incorrect.");
+  await db.runTransaction(async (tx) => {
+    const pubRef = db.collection(PUBLIC).doc(ctx.uid);
+    const privRef = db.collection(PRIVATE).doc(ctx.uid);
+    tx.set(pubRef, { totpEnabled: false, recoveryCodesRemaining: 0, verifiedSessions: {}, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    tx.delete(privRef);
+  });
+  return { enabled: false };
+});
+
+export const regenerateTenantRecoveryCodes = onCall({ maxInstances: 10 }, async (request) => {
+  const ctx = await requireTenantContext(request);
+  const code = validateCode((request.data as { code?: unknown })?.code);
+  const ok = await consumeCode(ctx, code);
+  if (!ok) fail("permission-denied", "The authenticator or recovery code is incorrect.");
+  const recovery = makeRecoveryCodes();
+  await db.collection(PRIVATE).doc(ctx.uid).set({ recoveryCodeHashes: recovery.entries, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  await db.collection(PUBLIC).doc(ctx.uid).set({ recoveryCodesRemaining: recovery.entries.length, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { recoveryCodes: recovery.plainCodes };
+});
