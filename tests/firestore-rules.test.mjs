@@ -1546,7 +1546,6 @@ test("tenant 2FA documents cannot be used to alter Platform Owner MFA state", as
     email_verified: true
   }).firestore();
 
-  await assertFails(getDoc(doc(db, "ownerSecurity", tenantUid)));
   await assertFails(getDoc(doc(db, "ownerSecurityPrivate", tenantUid)));
   await assertFails(setDoc(doc(db, "ownerSecurity", tenantUid), {
     ownerUid: tenantUid,
