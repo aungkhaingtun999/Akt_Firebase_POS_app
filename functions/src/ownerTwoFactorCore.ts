@@ -52,6 +52,17 @@ export function hotp(secret: string, counter: number): string {
   return String(binary % 1_000_000).padStart(6, "0");
 }
 
+
+export function isRecentOwnerAuthentication(authTimeSeconds: number, nowMs: number, maxAgeMs = 10 * 60 * 1000): boolean {
+  if (!Number.isSafeInteger(authTimeSeconds) || authTimeSeconds <= 0 || !Number.isFinite(nowMs)) return false;
+  const authenticatedAtMs = authTimeSeconds * 1000;
+  return authenticatedAtMs <= nowMs + 60_000 && nowMs - authenticatedAtMs <= maxAgeMs;
+}
+
+export function hasActivePendingEnrollment(hasPendingSecret: boolean, pendingExpiresAtMs: number, nowMs: number): boolean {
+  return hasPendingSecret && Number.isFinite(pendingExpiresAtMs) && pendingExpiresAtMs > nowMs;
+}
+
 export function verifyTotp(secret: string, token: string, nowMs = Date.now()): number | null {
   const clean = token.replace(/\s+/g, "");
   if (!/^\d{6}$/.test(clean)) return null;
