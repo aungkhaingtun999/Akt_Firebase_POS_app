@@ -776,7 +776,7 @@ function NexoraWorkspace() {
 
   // Enforce Single Active Session Lock BEFORE attaching heavy store listeners
   useEffect(() => {
-    if (!authReady || !uid || !ownStoreReady || !activeStoreId || !ownerSecurityReady || !twoFactorVerified || !tenantTwoFactorReady || !tenantTwoFactorVerified) {
+    if (!authReady || !uid || !ownStoreReady || !activeStoreId || !ownerSecurityReady || !twoFactorVerified || (!isPlatformAdmin && (!tenantTwoFactorReady || !tenantTwoFactorVerified))) {
       setSessionCheckState('idle');
       setActiveSession(null);
       setBlockingSession(null);
@@ -883,8 +883,7 @@ function NexoraWorkspace() {
       !activeStoreId ||
       !ownerSecurityReady ||
       !twoFactorVerified ||
-      !tenantTwoFactorReady ||
-      !tenantTwoFactorVerified ||
+      (!isPlatformAdmin && (!tenantTwoFactorReady || !tenantTwoFactorVerified)) ||
       sessionCheckState !== 'allowed'
     ) {
       setStore(null);
