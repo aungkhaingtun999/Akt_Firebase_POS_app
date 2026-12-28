@@ -627,6 +627,38 @@ function NexoraWorkspace() {
     return () => { active = false; };
   }, [authReady, uid, isPlatformAdmin, activeStoreId, ownerSecurityReady, twoFactorVerified]);
 
+  // Re-check the server-issued Tenant 2FA proof whenever Firebase changes the ID token.
+  // This keeps the UI aligned with the auth_time-bound proof enforced by Firestore Rules.
+  useEffect(() => {
+    if (!authReady || !uid || isPlatformAdmin || !tenantTwoFactorEnabled || !activeStoreId) return;
+    let active = true;
+    let latestRequest = 0;
+    const unsubscribe = onIdTokenChanged(auth, async (currentUser) => {
+      const requestId = ++latestRequest;
+      if (!currentUser || currentUser.uid !== uid) {
+        setTenantTwoFactorVerified(false);
+        setTenantTwoFactorExpiresAtMs(0);
+        return;
+      }
+      try {
+        const status = await getTenantTwoFactorStatus(activeStoreId, uid);
+        if (!active || requestId !== latestRequest) return;
+        setTenantTwoFactorEnabled(status.enabled);
+        setTenantTwoFactorVerified(status.enabled ? status.verified : true);
+        setTenantTwoFactorExpiresAtMs(status.expiresAtMs);
+      } catch (error) {
+        if (!active || requestId !== latestRequest) return;
+        console.error('Could not re-verify Tenant 2FA after ID token change:', error);
+        setTenantTwoFactorVerified(false);
+        setTenantTwoFactorExpiresAtMs(0);
+      }
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [authReady, uid, isPlatformAdmin, tenantTwoFactorEnabled, activeStoreId]);
+
   useEffect(() => {
     if (!tenantTwoFactorEnabled || !tenantTwoFactorVerified || tenantTwoFactorExpiresAtMs <= 0) return;
     const timer = window.setTimeout(() => {
