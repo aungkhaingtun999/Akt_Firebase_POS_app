@@ -1063,6 +1063,7 @@ service cloud.firestore {
         && (resource == null
           || (!('totpSecret' in resource.data)
             && !('totpSecretEnc' in resource.data)
+            && !('pendingTotpSecret' in resource.data)
             && !('pendingSecretEnc' in resource.data)
             && !('recoveryCodeHashes' in resource.data)));
       allow list, create, update, delete: if false;
