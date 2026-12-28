@@ -3,12 +3,13 @@ import { verifyTenantTotp } from '../services/tenantTwoFactorService';
 
 interface TenantTwoFactorGateProps {
   storeId: string;
+  uid: string;
   lang?: string;
   onVerified: (expiresAtMs: number) => void;
   onSignOut: () => void;
 }
 
-export function TenantTwoFactorGate({ storeId, lang = 'en', onVerified, onSignOut }: TenantTwoFactorGateProps) {
+export function TenantTwoFactorGate({ storeId, uid, lang = 'en', onVerified, onSignOut }: TenantTwoFactorGateProps) {
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -19,7 +20,7 @@ export function TenantTwoFactorGate({ storeId, lang = 'en', onVerified, onSignOu
     setBusy(true);
     setError('');
     try {
-      const session = await verifyTenantTotp(storeId, code);
+      const session = await verifyTenantTotp(storeId, uid, code);
       onVerified(session.expiresAtMs);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Verification failed. Try again.');
