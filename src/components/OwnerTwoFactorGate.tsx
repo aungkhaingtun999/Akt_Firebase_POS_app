@@ -91,6 +91,28 @@ export function OwnerTwoFactorGate({
 
   const lockRemainingSec = Math.max(0, Math.ceil((lockUntilMs - nowMs) / 1000));
 
+  // Keep enrollment material in component memory only and clear it before
+  // leaving the enrollment screen. Never persist secrets in browser storage.
+  const clearEnrollmentSecrets = () => {
+    setSetupSecret('');
+    setPlainCodes([]);
+    setCodeInput('');
+    setRekeyCodeInput('');
+    setSavedConfirmed(false);
+    setCopiedSecret(false);
+    setCopiedCodes(false);
+  };
+
+  const handleSecureSignOut = () => {
+    clearEnrollmentSecrets();
+    onSignOut();
+  };
+
+  const handleCancelEnrollment = () => {
+    clearEnrollmentSecrets();
+    onCancelEnroll?.();
+  };
+
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!securityConfig) return;
@@ -193,6 +215,7 @@ export function OwnerTwoFactorGate({
         );
         return;
       }
+      clearEnrollmentSecrets();
       onVerified({
         id: ownerUid,
         ownerUid,
@@ -211,9 +234,10 @@ export function OwnerTwoFactorGate({
         : {};
       const code = typeof details.code === 'string' ? details.code : '';
       const message = typeof details.message === 'string' ? details.message : '';
-      console.error('Owner 2FA activation failed', { code, message });
-      const diagnostic = [code, message].filter(Boolean).join(': ');
-      setError(diagnostic || 'Could not activate 2FA. Please retry after checking the connection.');
+      // Log only the callable error code. Never write server-provided messages,
+      // OTPs, TOTP secrets, or recovery material to the browser console.
+      console.error('Owner 2FA activation failed', { code });
+      setError(code ? `Activation failed (${code}). Please retry after checking the connection.` : 'Could not activate 2FA. Please retry after checking the connection.');
     } finally {
       setBusy(false);
     }
@@ -255,7 +279,7 @@ export function OwnerTwoFactorGate({
             </div>
             <button
               type="button"
-              onClick={onSignOut}
+              onClick={handleSecureSignOut}
               className="text-xs text-slate-500 hover:text-red-700 cursor-pointer"
             >
               Sign Out
@@ -392,7 +416,7 @@ export function OwnerTwoFactorGate({
               {onCancelEnroll && (
                 <button
                   type="button"
-                  onClick={onCancelEnroll}
+                  onClick={handleCancelEnrollment}
                   className="px-4 py-2 text-xs font-medium text-slate-600 border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
                 >
                   {isMy ? 'နောက်မှလုပ်မည်' : 'Later'}
