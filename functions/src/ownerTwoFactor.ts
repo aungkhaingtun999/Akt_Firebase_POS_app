@@ -232,10 +232,16 @@ export const beginOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (requ
 
 export const beginOwnerTotpRekey = onCall({ maxInstances: 10 }, async (request) => {
   const uid = await requirePlatformOwner(request);
+  const authTime = requireAuthTime(request);
+  const now = Date.now();
+  // Re-key changes the enrolled authenticator, so require a fresh Firebase
+  // sign-in as well as the current TOTP proof.
+  if (!isRecentOwnerAuthentication(authTime, now)) {
+    throw new HttpsError("unauthenticated", "Re-authenticate before changing the Owner authenticator.");
+  }
   const code = validateCode(request.data?.currentCode);
   const publicRef = db.collection(PUBLIC_COLLECTION).doc(uid);
   const privateRef = db.collection(PRIVATE_COLLECTION).doc(uid);
-  const now = Date.now();
   let setup: { totpSecret: string; recoveryCodes: string[]; expiresAtMs: number } | null = null;
 
   const result = await db.runTransaction(async (transaction) => {
@@ -247,6 +253,12 @@ export const beginOwnerTotpRekey = onCall({ maxInstances: 10 }, async (request) 
     const privateData = privateSnap.data() ?? {};
     if (!publicSnap.exists || publicData?.totpEnabled !== true || !privateSnap.exists || typeof privateData.totpSecret !== 'string') {
       throw new HttpsError("failed-precondition", "Owner 2FA is not configured.");
+    }
+    const pendingExpiry = Number(privateData.pendingExpiresAtMs || 0);
+    const hasPendingSecret = typeof privateData.pendingTotpSecret === "string"
+      && privateData.pendingTotpSecret.length >= 16;
+    if (hasActivePendingEnrollment(hasPendingSecret, pendingExpiry, now)) {
+      throw new HttpsError("failed-precondition", "An Owner authenticator change is already active. Complete it or wait for it to expire.");
     }
     const failedAttempts = Number(publicData.failedAttempts || 0);
     const lockUntilMs = Number(publicData.lockUntilMs || 0);
