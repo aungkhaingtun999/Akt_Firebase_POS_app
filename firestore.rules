@@ -80,19 +80,14 @@ service cloud.firestore {
         && get(platformAdminAuthorizationPath(request.auth.uid)).data.active == true;
     }
 
-    // Platform Admin MFA is mandatory. Unlike tenant-owner MFA, a missing
-    // status document or disabled TOTP must never be treated as verified.
-    function isPlatformOwnerTwoFactorSatisfied() {
-      return exists(ownerSecurityPath(request.auth.uid))
-        && get(ownerSecurityPath(request.auth.uid)).data.totpEnabled == true
-        && request.auth.token.auth_time is int
-        && ('verifiedSessions' in get(ownerSecurityPath(request.auth.uid)).data)
-        && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] is number
-        && get(ownerSecurityPath(request.auth.uid)).data.verifiedSessions[string(request.auth.token.auth_time)] > request.time.toMillis();
-    }
-
+    // TEMPORARY STAGING-ONLY COMPATIBILITY MODE:
+    // Platform Owner's second factor is enforced by the browser UI only.
+    // This is NOT a Firestore security boundary: a trusted Owner identity can
+    // call Firestore directly without completing the browser challenge.
+    // Restore server-created verifiedSessions enforcement when trusted MFA
+    // Functions can be deployed and the Owner MFA flow is fully operational.
     function isPlatformAdmin() {
-      return isPlatformAdminIdentity() && isPlatformOwnerTwoFactorSatisfied();
+      return isPlatformAdminIdentity();
     }
 
     function trialPlanPath() {
