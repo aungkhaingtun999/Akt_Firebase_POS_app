@@ -248,3 +248,29 @@ export const confirmTenantTotpEnrollment = onCall({ maxInstances: 10 }, async (r
   return result;
 });
 
+
+
+export const verifyTenantTotp = onCall({ maxInstances: 20 }, async (request) => {
+  const ctx = await requireTenantContext(request);
+  const code = validateCode((request.data as { code?: unknown })?.code);
+  const result = await runProtectedAction(ctx, code, "verify");
+  if (!result.ok) fail("permission-denied", "The authenticator or recovery code is invalid.");
+  return { verified: true, expiresAtMs: result.expiresAtMs ?? 0 };
+});
+
+export const disableTenantTotp = onCall({ maxInstances: 10 }, async (request) => {
+  const ctx = await requireTenantContext(request);
+  const code = validateCode((request.data as { code?: unknown })?.code);
+  const result = await runProtectedAction(ctx, code, "disable");
+  if (!result.ok) fail("permission-denied", "The authenticator or recovery code is invalid.");
+  return { enabled: false as const };
+});
+
+export const regenerateTenantRecoveryCodes = onCall({ maxInstances: 10 }, async (request) => {
+  const ctx = await requireTenantContext(request);
+  const code = validateCode((request.data as { code?: unknown })?.code);
+  const recovery = makeRecoveryCodes();
+  const result = await runProtectedAction(ctx, code, "regenerate", recovery.entries);
+  if (!result.ok) fail("permission-denied", "The authenticator or recovery code is invalid.");
+  return { recoveryCodes: recovery.plainCodes };
+});
