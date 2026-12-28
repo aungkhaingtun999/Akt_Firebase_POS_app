@@ -1062,6 +1062,8 @@ service cloud.firestore {
         && request.auth.uid == uid
         && (resource == null
           || (!('totpSecret' in resource.data)
+            && !('totpSecretEnc' in resource.data)
+            && !('pendingSecretEnc' in resource.data)
             && !('recoveryCodeHashes' in resource.data)));
       allow list, create, update, delete: if false;
     }

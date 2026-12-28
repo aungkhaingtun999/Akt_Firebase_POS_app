@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - staging/firebase-isolation-20261225
+      - feat/staging-tenant-optional-2fa-isolation-20261228
       - hardening/staging-integrity-audit-20261227
       - main
       - fix/firestore-rules-deduplicate-email-lock-20261219
@@ -13,6 +14,7 @@ on:
     branches:
       - fix/firestore-rules-deduplicate-email-lock-20261219
       - staging/firebase-isolation-20261225
+      - feat/staging-tenant-optional-2fa-isolation-20261228
       - fix/staging-google-redirect-callback-20261226
       - fix/staging-refund-idempotency-20261226
   workflow_dispatch:

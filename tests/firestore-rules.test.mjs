@@ -1483,6 +1483,8 @@ test("tenant user can read only its own public 2FA status", async () => {
       uid: "tenant-with-secret-fields",
       totpEnabled: true,
       totpSecret: "must-never-be-public",
+      totpSecretEnc: { version: 1, ciphertext: "must-never-be-public" },
+      pendingSecretEnc: { version: 1, ciphertext: "must-never-be-public" },
       recoveryCodeHashes: ["must-never-be-public"],
       updatedAt: Timestamp.now()
     });
