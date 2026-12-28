@@ -6,6 +6,8 @@ import {
   base32Decode,
   base32Encode,
   makeRecoveryCodes,
+  hasActivePendingEnrollment,
+  isRecentOwnerAuthentication,
   matchRecoveryCode,
   verifyTotp,
   type RecoveryEntry,
@@ -193,7 +195,7 @@ export const beginOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (requ
   const now = Date.now();
   // Enrollment can only be initiated from a recently authenticated Owner session.
   // This prevents an old, unattended Firebase session from minting a new secret.
-  if (now - authTime * 1000 > 10 * 60 * 1000 || authTime * 1000 > now + 60_000) {
+  if (!isRecentOwnerAuthentication(authTime, now)) {
     throw new HttpsError("unauthenticated", "Re-authenticate before starting Owner 2FA enrollment.");
   }
 
@@ -211,7 +213,7 @@ export const beginOwnerTotpEnrollment = onCall({ maxInstances: 10 }, async (requ
     const pendingExpiry = Number(latestPrivate.get("pendingExpiresAtMs") || 0);
     const hasPendingSecret = typeof latestPrivate.get("pendingTotpSecret") === "string"
       && latestPrivate.get("pendingTotpSecret").length >= 16;
-    if (hasPendingSecret && pendingExpiry > now) {
+    if (hasActivePendingEnrollment(hasPendingSecret, pendingExpiry, now)) {
       throw new HttpsError("failed-precondition", "An Owner 2FA enrollment is already active. Complete it or wait for it to expire.");
     }
     transaction.set(privateRef, {
