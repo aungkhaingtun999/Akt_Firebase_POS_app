@@ -54,6 +54,7 @@ import { IdleWarningModal } from './components/IdleWarningModal';
 import { OperatorSwitchModal } from './components/OperatorSwitchModal';
 import { OwnerTwoFactorGate } from './components/OwnerTwoFactorGate';
 import { TenantTwoFactorGate } from './components/TenantTwoFactorGate';
+import { TenantTwoFactorSettings } from './components/TenantTwoFactorSettings';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ReceiptModal } from './components/ReceiptModal';
 import { SessionBlockedScreen } from './components/SessionBlockedScreen';
@@ -2329,7 +2330,13 @@ function NexoraWorkspace() {
             </div>
           )}
           {route === 'dashboard' && (
-            <DashboardView
+            <>
+              {!isPlatformAdmin && store && uid && (
+                <div className="mb-5">
+                  <TenantTwoFactorSettings storeId={store.id} uid={uid} />
+                </div>
+              )}
+              <DashboardView
               store={store}
               products={products}
               sales={sales}
@@ -2341,7 +2348,8 @@ function NexoraWorkspace() {
               onSelectSale={(sale) => setReceiptSale(sale)}
               onSeedSample={handleSeedSample}
               onClearLocalSample={handleClearLocalSample}
-            />
+              />
+            </>
           )}
           {route === 'pos' && effectivePermissions.pos && (
             <PosView
