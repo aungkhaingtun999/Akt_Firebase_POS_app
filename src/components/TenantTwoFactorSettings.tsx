@@ -24,19 +24,30 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
-  const refresh = async () => {
+  useEffect(() => {
+    let active = true;
     setLoading(true);
-    try {
-      const status = await getTenantTwoFactorStatus(storeId, uid);
-      setEnabled(status.enabled);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load Tenant 2FA status.');
-    } finally {
-      setLoading(false);
-    }
-  };
+    setError('');
+    setMessage('');
+    setEnrollment(null);
+    setCode('');
+    setRecoveryCodes(null);
 
-  useEffect(() => { void refresh(); }, [storeId, uid]);
+    getTenantTwoFactorStatus(storeId, uid)
+      .then((status) => {
+        if (active) setEnabled(status.enabled);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setError(err instanceof Error ? err.message : 'Could not load Tenant 2FA status.');
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => { active = false; };
+  }, [storeId, uid]);
 
   const startEnrollment = async () => {
     setBusy(true); setError(''); setMessage('');
