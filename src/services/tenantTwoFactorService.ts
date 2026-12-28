@@ -46,31 +46,31 @@ function codePayload(storeId: string, code: string): { storeId: string; code: st
 }
 
 export function getTenantTwoFactorStatus(storeId: string): Promise<TenantTwoFactorStatus> {
-  return invoke('getTenantTwoFactorSessionStatus', storePayload(storeId));
+  return invoke<{ storeId: string }, TenantTwoFactorStatus>('getTenantTwoFactorSessionStatus', storePayload(storeId));
 }
 
 export function beginTenantTotpEnrollment(storeId: string): Promise<TenantTotpEnrollment> {
-  return invoke('beginTenantTotpEnrollment', storePayload(storeId));
+  return invoke<{ storeId: string }, TenantTotpEnrollment>('beginTenantTotpEnrollment', storePayload(storeId));
 }
 
 export function confirmTenantTotpEnrollment(
   storeId: string,
   code: string,
 ): Promise<TenantTotpEnrollmentResult> {
-  return invoke('confirmTenantTotpEnrollment', codePayload(storeId, code));
+  return invoke<{ storeId: string; code: string }, TenantTotpEnrollmentResult>('confirmTenantTotpEnrollment', codePayload(storeId, code));
 }
 
 export function verifyTenantTotp(storeId: string, code: string): Promise<TenantTwoFactorSession> {
-  return invoke('verifyTenantTotp', codePayload(storeId, code));
+  return invoke<{ storeId: string; code: string }, TenantTwoFactorSession>('verifyTenantTotp', codePayload(storeId, code));
 }
 
 export function disableTenantTotp(storeId: string, code: string): Promise<{ enabled: false }> {
-  return invoke('disableTenantTotp', codePayload(storeId, code));
+  return invoke<{ storeId: string; code: string }, { enabled: false }>('disableTenantTotp', codePayload(storeId, code));
 }
 
 export function regenerateTenantRecoveryCodes(
   storeId: string,
   code: string,
 ): Promise<{ recoveryCodes: string[] }> {
-  return invoke('regenerateTenantRecoveryCodes', codePayload(storeId, code));
+  return invoke<{ storeId: string; code: string }, { recoveryCodes: string[] }>('regenerateTenantRecoveryCodes', codePayload(storeId, code));
 }
