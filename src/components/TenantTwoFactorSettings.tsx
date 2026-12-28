@@ -56,7 +56,7 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
   const startEnrollment = async () => {
     setBusy(true); setError(''); setMessage('');
     try {
-      setEnrollment(await beginTenantTotpEnrollment(storeId));
+      setEnrollment(await beginTenantTotpEnrollment(storeId, uid));
       setCode('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not start enrollment.');
@@ -66,7 +66,7 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
   const confirmEnrollment = async () => {
     setBusy(true); setError('');
     try {
-      const result = await confirmTenantTotpEnrollment(storeId, code);
+      const result = await confirmTenantTotpEnrollment(storeId, uid, code);
       setEnabled(true);
       setEnrollment(null);
       setCode('');
@@ -81,12 +81,12 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
     setBusy(true); setError(''); setMessage('');
     try {
       if (action === 'disable') {
-        await disableTenantTotp(storeId, code);
+        await disableTenantTotp(storeId, uid, code);
         setEnabled(false);
         setRecoveryCodes(null);
         setMessage('Tenant 2FA has been disabled for this account.');
       } else {
-        const result = await regenerateTenantRecoveryCodes(storeId, code);
+        const result = await regenerateTenantRecoveryCodes(storeId, uid, code);
         setRecoveryCodes(result.recoveryCodes);
         setMessage('New recovery codes created. Previous codes are no longer valid.');
       }
