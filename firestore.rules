@@ -1053,6 +1053,24 @@ service cloud.firestore {
       allow delete: if isValidId(requestId) && isPlatformAdmin();
     }
 
+    // Tenant-user optional 2FA is isolated from Platform Owner MFA.
+    // Public status is read-only to the same verified Firebase UID.
+    // All enrollment, verification, recovery and secret writes go through trusted backend code.
+    match /tenantUserSecurity/{uid} {
+      allow get: if isValidId(uid)
+        && isVerified()
+        && request.auth.uid == uid
+        && (resource == null
+          || (!('totpSecret' in resource.data)
+            && !('recoveryCodeHashes' in resource.data)));
+      allow list, create, update, delete: if false;
+    }
+
+    match /tenantUserSecurityPrivate/{uid} {
+      // TOTP secrets, recovery hashes, replay state and enrollment state are server-only.
+      allow read, write: if false;
+    }
+
     // Owner-only 2FA Security Configuration (strictly isolated to own verified UID)
     match /ownerSecurity/{ownerUid} {
       // The public status is readable only by its owner. Every write is performed
