@@ -1,7 +1,14 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Shield, UserCog, X } from 'lucide-react';
-import { verifySecret } from '../lib/crypto';
+import { buildTenantPinScope, verifyScopedSecret } from '../lib/crypto';
 import { ROLE_LABELS } from '../lib/rbac';
+import { assertTenantScope } from '../lib/resilience';
+import {
+  buildPinRateLimitScope,
+  clearScopedFailures,
+  getRateLimitStatus,
+  recordScopedFailure,
+} from '../lib/securityRateLimit';
 import type { StoreMember, StoreSettings } from '../types/erp';
 
 interface OperatorSwitchModalProps {
@@ -23,21 +30,68 @@ export function OperatorSwitchModal({
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
   const [checking, setChecking] = useState(false);
+  const [lockUntilMs, setLockUntilMs] = useState(0);
+  const [nowMs, setNowMs] = useState(Date.now());
 
-  const pinMembers = members.filter((m) => m.status === 'active' && m.pinHash && m.pinSalt);
+  // Strictly exclude any member whose ownerId does not match the active tenant store
+  const pinMembers = members.filter(
+    (m) => m.ownerId === store.id && m.status === 'active' && m.pinHash && m.pinSalt,
+  );
+  const rlScope = buildPinRateLimitScope(store.id, `switch_${selectedId}`);
+
+  useEffect(() => {
+    setLockUntilMs(getRateLimitStatus(rlScope).lockUntilMs);
+  }, [rlScope]);
+
+  useEffect(() => {
+    if (lockUntilMs <= Date.now()) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [lockUntilMs]);
+
+  const remainingSec = Math.max(0, Math.ceil((lockUntilMs - nowMs) / 1000));
 
   const handleSwitch = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    try {
+      assertTenantScope(store.id);
+    } catch {
+      setError('Cross-tenant operator switch blocked.');
+      return;
+    }
+
+    const status = getRateLimitStatus(rlScope);
+    if (status.locked) {
+      setLockUntilMs(status.lockUntilMs);
+      setNowMs(Date.now());
+      setError(`Too many incorrect PIN attempts. Retry in ${status.remainingSeconds}s.`);
+      return;
+    }
+
     setChecking(true);
     try {
       if (selectedId === 'owner') {
         if (store.adminPinHash && store.adminPinSalt) {
-          const ok = await verifySecret(pin, store.adminPinSalt, store.adminPinHash);
+          const ok = await verifyScopedSecret(
+            pin,
+            store.adminPinSalt,
+            store.adminPinHash,
+            buildTenantPinScope(store.id, 'owner'),
+          );
           if (!ok) {
-            setError('Incorrect Store Owner password / PIN.');
+            const next = recordScopedFailure(rlScope);
+            if (next.lockUntilMs > Date.now()) {
+              setLockUntilMs(next.lockUntilMs);
+              setNowMs(Date.now());
+              const wait = Math.max(1, Math.ceil((next.lockUntilMs - Date.now()) / 1000));
+              setError(`Incorrect PIN — locked for ${wait}s.`);
+            } else {
+              setError('Incorrect Store Owner password / PIN.');
+            }
             return;
           }
+          clearScopedFailures(rlScope);
         }
         onSelectOperator(null);
         onClose();
@@ -45,12 +99,29 @@ export function OperatorSwitchModal({
       }
 
       const target = pinMembers.find((m) => m.id === selectedId);
-      if (!target || !target.pinHash || !target.pinSalt) return;
-      const ok = await verifySecret(pin, target.pinSalt, target.pinHash);
-      if (!ok) {
-        setError('Incorrect operator PIN.');
+      if (!target || target.ownerId !== store.id || !target.pinHash || !target.pinSalt) {
+        setError('Selected operator does not belong to this store.');
         return;
       }
+      const ok = await verifyScopedSecret(
+        pin,
+        target.pinSalt,
+        target.pinHash,
+        buildTenantPinScope(store.id, target.id),
+      );
+      if (!ok) {
+        const next = recordScopedFailure(rlScope);
+        if (next.lockUntilMs > Date.now()) {
+          setLockUntilMs(next.lockUntilMs);
+          setNowMs(Date.now());
+          const wait = Math.max(1, Math.ceil((next.lockUntilMs - Date.now()) / 1000));
+          setError(`Incorrect PIN — locked for ${wait}s.`);
+        } else {
+          setError('Incorrect operator PIN.');
+        }
+        return;
+      }
+      clearScopedFailures(rlScope);
       onSelectOperator(target);
       onClose();
     } finally {
@@ -153,10 +224,11 @@ export function OperatorSwitchModal({
                 required
                 autoFocus
                 type="password"
+                disabled={remainingSec > 0 || checking}
                 value={pin}
                 onChange={(e) => setPin(e.target.value)}
                 placeholder="Enter PIN"
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono text-center tracking-widest"
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono text-center tracking-widest disabled:opacity-60"
               />
             </div>
           )}
@@ -177,10 +249,14 @@ export function OperatorSwitchModal({
             </button>
             <button
               type="submit"
-              disabled={checking}
-              className="px-4 py-2 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+              disabled={checking || remainingSec > 0}
+              className="px-4 py-2 font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
             >
-              {checking ? 'Verifying...' : 'Switch Operator'}
+              {remainingSec > 0
+                ? `Locked (${remainingSec}s)`
+                : checking
+                  ? 'Verifying...'
+                  : 'Switch Operator'}
             </button>
           </div>
         </form>

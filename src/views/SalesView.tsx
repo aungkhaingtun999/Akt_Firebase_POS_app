@@ -19,7 +19,7 @@ import { useReadOnly } from '../lib/readOnly';
 import { buildRefundPlanFromQuantities, computeSaleRefundState } from '../lib/refund';
 import { createDoubleTapGuard, generateIdempotencyKey } from '../lib/resilience';
 import { executeInlinePinVoid } from '../services/approvalService';
-import { processRefund } from '../services/erpService';
+import { fetchSaleRefundsFromServer, processRefund } from '../services/erpService';
 import type {
   ApprovalActor,
   ApprovalRequest,
@@ -91,10 +91,17 @@ export function SalesView({
   const [refundError, setRefundError] = useState<string | null>(null);
   const [copiedRefundError, setCopiedRefundError] = useState(false);
   const [hasCachedApproval, setHasCachedApproval] = useState(false);
+  const [serverRefundsForTarget, setServerRefundsForTarget] = useState<{
+    saleId: string;
+    items: Refund[];
+  } | null>(null);
+  const [loadingRefundHistory, setLoadingRefundHistory] = useState(false);
+  const [refundHistoryError, setRefundHistoryError] = useState<string | null>(null);
   const refundLockRef = useRef(false);
   const refundTapGuardRef = useRef(createDoubleTapGuard(400));
   const refundIdempotencyKeyRef = useRef<string | null>(null);
   const approvedRefundRef = useRef<{ fingerprint: string; comment: string } | null>(null);
+  const refundFetchSeqRef = useRef(0);
 
   const [voidDraft, setVoidDraft] = useState<{ sale: Sale; restock: boolean; reason: string } | null>(null);
   const [voidApprovalTarget, setVoidApprovalTarget] = useState<{
@@ -145,8 +152,33 @@ export function SalesView({
 
   const activeRefundState = useMemo(() => {
     if (!liveRefundTarget) return null;
-    return refundStateBySaleId.get(liveRefundTarget.id) ?? computeSaleRefundState(liveRefundTarget, refunds);
-  }, [liveRefundTarget, refundStateBySaleId, refunds]);
+    const mergedMap = new Map<string, Refund>();
+    for (const r of refunds) {
+      if (r.saleId === liveRefundTarget.id) mergedMap.set(r.id, r);
+    }
+    if (serverRefundsForTarget && serverRefundsForTarget.saleId === liveRefundTarget.id) {
+      for (const r of serverRefundsForTarget.items) {
+        if (r.saleId === liveRefundTarget.id) mergedMap.set(r.id, r);
+      }
+    }
+    return computeSaleRefundState(liveRefundTarget, Array.from(mergedMap.values()));
+  }, [liveRefundTarget, refunds, serverRefundsForTarget]);
+
+  // Keep modal quantities strictly clamped to live remainingQty even if server history loads or updates mid-session
+  useEffect(() => {
+    if (!activeRefundState) return;
+    setRefundQty((prev) => {
+      let changed = false;
+      const next: Record<string, number> = {};
+      for (const line of activeRefundState.lines) {
+        const cur = prev[line.productId];
+        const clamped = cur === undefined ? line.remainingQty : Math.min(line.remainingQty, Math.max(0, Math.floor(cur)));
+        next[line.productId] = clamped;
+        if (clamped !== cur) changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [activeRefundState]);
 
   const formatRefundErrorMessage = (err: unknown): string => {
     const raw = err instanceof Error ? err.message : String(err ?? 'Refund failed. Please try again.');
@@ -173,7 +205,11 @@ export function SalesView({
 
   const closeRefundModal = () => {
     if (refundLockRef.current) return;
+    refundFetchSeqRef.current += 1;
     setRefundTarget(null);
+    setServerRefundsForTarget(null);
+    setLoadingRefundHistory(false);
+    setRefundHistoryError(null);
     setRefundError(null);
     approvedRefundRef.current = null;
     setHasCachedApproval(false);
@@ -186,7 +222,7 @@ export function SalesView({
       return;
     }
     const state = refundStateBySaleId.get(sale.id) ?? computeSaleRefundState(sale, refunds);
-    if (!state.canRefund) {
+    if (!state.canRefund && !state.hasRefundHistoryMismatch) {
       setToast(`${sale.invoiceNo} has no remaining refundable balance or items.`);
       return;
     }
@@ -201,7 +237,27 @@ export function SalesView({
     setRestock(true);
     setReason('');
     setRefundError(null);
+    setRefundHistoryError(null);
+    setServerRefundsForTarget(null);
     setRefundTarget(sale);
+
+    // Fetch authoritative prior refunds directly from server (bypasses global limit(150) & stale cache)
+    const seq = refundFetchSeqRef.current + 1;
+    refundFetchSeqRef.current = seq;
+    setLoadingRefundHistory(true);
+    void fetchSaleRefundsFromServer(store.id, sale.id)
+      .then((serverRefunds) => {
+        if (refundFetchSeqRef.current !== seq) return;
+        setServerRefundsForTarget({ saleId: sale.id, items: serverRefunds });
+        setLoadingRefundHistory(false);
+      })
+      .catch((err) => {
+        if (refundFetchSeqRef.current !== seq) return;
+        setLoadingRefundHistory(false);
+        setRefundHistoryError(
+          `Could not verify prior refund records from server: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
   };
 
   const refundPlan = useMemo(() => {
@@ -218,6 +274,20 @@ export function SalesView({
 
     if (pendingVoidSaleIds.has(liveRefundTarget.id)) {
       setRefundError('Cannot refund this sale while a Void approval request is pending.');
+      return;
+    }
+    if (loadingRefundHistory) {
+      setRefundError('Please wait while prior refund history is verified from the server.');
+      return;
+    }
+    if (refundHistoryError) {
+      setRefundError(refundHistoryError);
+      return;
+    }
+    if (activeRefundState.hasRefundHistoryMismatch) {
+      setRefundError(
+        `Refund blocked: invoice shows ${formatMoney(activeRefundState.liveRefundedAmount, store.currency)} refunded, but loaded refund history only shows ${formatMoney(activeRefundState.priorRefundSum, store.currency)}.`,
+      );
       return;
     }
     if (!activeRefundState.canRefund) {
@@ -551,7 +621,9 @@ export function SalesView({
                         </button>
                         {!readOnly && s.status !== 'refunded' && s.status !== 'voided' && (
                           <>
-                            {(refundStateBySaleId.get(s.id)?.canRefund ?? true) && !pendingVoidSaleIds.has(s.id) && (
+                            {((refundStateBySaleId.get(s.id)?.canRefund ?? true) ||
+                              Boolean(refundStateBySaleId.get(s.id)?.hasRefundHistoryMismatch)) &&
+                              !pendingVoidSaleIds.has(s.id) && (
                               <button
                                 onClick={() => openRefund(s)}
                                 title={`Issue refund (remaining: ${formatMoney(refundStateBySaleId.get(s.id)?.remainingAmount ?? Math.max(0, s.total - s.refundedAmount), store.currency)})`}
@@ -650,7 +722,29 @@ export function SalesView({
                 </span>
               </div>
 
-              {!activeRefundState.canRefund && (
+              {loadingRefundHistory && (
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-slate-600 flex items-center gap-2">
+                  <Clock className="w-3.5 h-3.5 animate-pulse text-teal-700 shrink-0" />
+                  <span>Verifying prior refund history from server...</span>
+                </div>
+              )}
+
+              {refundHistoryError && !loadingRefundHistory && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-red-800">
+                  {refundHistoryError}
+                </div>
+              )}
+
+              {activeRefundState.hasRefundHistoryMismatch && !loadingRefundHistory && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-red-800">
+                  Refund blocked to prevent over-refunding: invoice shows{' '}
+                  <strong>{formatMoney(activeRefundState.liveRefundedAmount, store.currency)}</strong> already refunded,
+                  but loaded refund records only total{' '}
+                  <strong>{formatMoney(activeRefundState.priorRefundSum, store.currency)}</strong>. Check Refund History before proceeding.
+                </div>
+              )}
+
+              {!activeRefundState.canRefund && !activeRefundState.hasRefundHistoryMismatch && !loadingRefundHistory && (
                 <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-amber-900">
                   This invoice has already been fully refunded or voided and cannot be refunded again.
                 </div>
@@ -773,14 +867,23 @@ export function SalesView({
                 </button>
                 <button
                   type="submit"
-                  disabled={processing || !activeRefundState.canRefund || refundTotalPreview <= 0}
+                  disabled={
+                    processing ||
+                    loadingRefundHistory ||
+                    Boolean(refundHistoryError) ||
+                    activeRefundState.hasRefundHistoryMismatch ||
+                    !activeRefundState.canRefund ||
+                    refundTotalPreview <= 0
+                  }
                   className="px-4 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg cursor-pointer"
                 >
                   {processing
                     ? 'Processing...'
-                    : hasCachedApproval
-                      ? 'Retry Refund'
-                      : 'Confirm Refund'}
+                    : loadingRefundHistory
+                      ? 'Verifying...'
+                      : hasCachedApproval
+                        ? 'Retry Refund'
+                        : 'Confirm Refund'}
                 </button>
               </div>
             </div>

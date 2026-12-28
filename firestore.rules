@@ -367,12 +367,18 @@ service cloud.firestore {
 
     function isValidOwnerSecurity(data, ownerUid) {
       return data.keys().hasAll(['ownerUid', 'email', 'totpEnabled', 'failedAttempts', 'lockUntilMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerUid', 'email', 'totpEnabled', 'totpSecret', 'recoveryCodeHashes', 'failedAttempts', 'lockUntilMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'email', 'totpEnabled', 'totpSecret', 'recoveryCodeHashes', 'recoverySetId', 'usedRecoveryCount', 'lastUsedTotpStep', 'lastVerifiedAtMs', 'lastAttemptAtMs', 'failedAttempts', 'lockUntilMs', 'createdAt', 'updatedAt'])
         && data.ownerUid == ownerUid
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
         && data.totpEnabled is bool
         && optStr(data, 'totpSecret', 128)
+        && (!data.totpEnabled || (('totpSecret' in data) && data.totpSecret is string && data.totpSecret.size() >= 32))
         && (!( 'recoveryCodeHashes' in data) || (data.recoveryCodeHashes is list && data.recoveryCodeHashes.size() <= 16))
+        && optStr(data, 'recoverySetId', 64)
+        && (!( 'usedRecoveryCount' in data) || (data.usedRecoveryCount is number && data.usedRecoveryCount >= 0 && data.usedRecoveryCount <= 16))
+        && (!( 'lastUsedTotpStep' in data) || (data.lastUsedTotpStep is number && data.lastUsedTotpStep >= 0))
+        && (!( 'lastVerifiedAtMs' in data) || (data.lastVerifiedAtMs is number && data.lastVerifiedAtMs >= 0))
+        && (!( 'lastAttemptAtMs' in data) || (data.lastAttemptAtMs is number && data.lastAttemptAtMs >= 0))
         && data.failedAttempts is number && data.failedAttempts >= 0 && data.failedAttempts <= 100
         && data.lockUntilMs is number && data.lockUntilMs >= 0
         && data.createdAt is timestamp
@@ -961,24 +967,99 @@ service cloud.firestore {
       allow delete: if isValidId(requestId) && isPlatformAdmin();
     }
 
-    // Owner-only 2FA Security Configuration (strictly isolated to own verified UID)
+    // Owner-only 2FA Security Configuration (strictly isolated to own verified UID, zero admin bypass)
     match /ownerSecurity/{ownerUid} {
       allow get: if isValidId(ownerUid) && isVerified() && request.auth.uid == ownerUid;
       allow list: if false;
       allow create: if isValidId(ownerUid)
-        && isVerified()
+        && hasAuthEmail()
         && request.auth.uid == ownerUid
         && isValidOwnerSecurity(incoming(), ownerUid)
+        && incoming().email == authEmailLower()
+        && incoming().totpEnabled == true
+        && incoming().failedAttempts == 0
+        && incoming().lockUntilMs == 0
+        && (!('usedRecoveryCount' in incoming()) || incoming().usedRecoveryCount == 0)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(ownerUid)
-        && isVerified()
+        && hasAuthEmail()
         && request.auth.uid == ownerUid
         && isValidOwnerSecurity(incoming(), ownerUid)
         && incoming().ownerUid == existing().ownerUid
+        && incoming().email == existing().email
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['totpEnabled', 'totpSecret', 'recoveryCodeHashes', 'failedAttempts', 'lockUntilMs', 'updatedAt']);
+        && (
+          // 1. Atomic failed-attempt record (monotonic counter, never shortens lockout)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['failedAttempts', 'lockUntilMs', 'lastAttemptAtMs', 'updatedAt'])
+            && (incoming().failedAttempts == existing().failedAttempts + 1 || (existing().failedAttempts == 100 && incoming().failedAttempts == 100))
+            && incoming().lockUntilMs >= existing().lockUntilMs
+            && ('lastAttemptAtMs' in incoming())
+            && incoming().lastAttemptAtMs is number && incoming().lastAttemptAtMs > 0
+          )
+          // 2. Atomic TOTP step verification (server-clock lockout + strict monotonic replay guard)
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastUsedTotpStep', 'lastVerifiedAtMs', 'lastAttemptAtMs', 'failedAttempts', 'lockUntilMs', 'updatedAt'])
+            && existing().totpEnabled == true
+            && existing().lockUntilMs <= request.time.toMillis()
+            && ('lastUsedTotpStep' in incoming())
+            && incoming().lastUsedTotpStep is number
+            && incoming().lastUsedTotpStep > 0
+            && incoming().lastUsedTotpStep <= (request.time.toMillis() / 30000) + 5
+            && (!('lastUsedTotpStep' in existing()) || incoming().lastUsedTotpStep > existing().lastUsedTotpStep)
+            && incoming().failedAttempts == 0
+            && incoming().lockUntilMs == 0
+          )
+          // 3. Atomic single-use recovery code consumption (no list resize, monotonic usedRecoveryCount)
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['recoveryCodeHashes', 'usedRecoveryCount', 'lastVerifiedAtMs', 'lastAttemptAtMs', 'failedAttempts', 'lockUntilMs', 'updatedAt'])
+            && existing().totpEnabled == true
+            && existing().lockUntilMs <= request.time.toMillis()
+            && ('recoveryCodeHashes' in existing())
+            && ('recoveryCodeHashes' in incoming())
+            && incoming().recoveryCodeHashes.size() == existing().recoveryCodeHashes.size()
+            && ('usedRecoveryCount' in incoming())
+            && (
+              (!('usedRecoveryCount' in existing()) && incoming().usedRecoveryCount == 1)
+              || (('usedRecoveryCount' in existing()) && incoming().usedRecoveryCount == existing().usedRecoveryCount + 1)
+            )
+            && incoming().failedAttempts == 0
+            && incoming().lockUntilMs == 0
+          )
+          // 4. Enroll or Re-key TOTP (must not be locked out, must rotate secret)
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['totpEnabled', 'totpSecret', 'recoveryCodeHashes', 'recoverySetId', 'usedRecoveryCount', 'lastUsedTotpStep', 'lastVerifiedAtMs', 'lastAttemptAtMs', 'failedAttempts', 'lockUntilMs', 'updatedAt'])
+            && existing().lockUntilMs <= request.time.toMillis()
+            && incoming().totpEnabled == true
+            && ('totpSecret' in incoming()) && incoming().totpSecret.size() >= 32
+            && (!('totpSecret' in existing()) || incoming().totpSecret != existing().totpSecret)
+            && (!('usedRecoveryCount' in incoming()) || incoming().usedRecoveryCount == 0)
+            && incoming().failedAttempts == 0
+            && incoming().lockUntilMs == 0
+          )
+          // 5. Regenerate recovery codes (must rotate recoverySetId and not be locked out)
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['recoveryCodeHashes', 'recoverySetId', 'usedRecoveryCount', 'updatedAt'])
+            && existing().totpEnabled == true
+            && existing().lockUntilMs <= request.time.toMillis()
+            && ('recoverySetId' in incoming()) && incoming().recoverySetId.size() >= 16
+            && (!('recoverySetId' in existing()) || incoming().recoverySetId != existing().recoverySetId)
+            && (!('usedRecoveryCount' in incoming()) || incoming().usedRecoveryCount == 0)
+          )
+          // 6. Disable TOTP (must not be locked out, wipes secret and recovery hashes)
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['totpEnabled', 'totpSecret', 'recoveryCodeHashes', 'recoverySetId', 'usedRecoveryCount', 'lastUsedTotpStep', 'failedAttempts', 'lockUntilMs', 'updatedAt'])
+            && existing().lockUntilMs <= request.time.toMillis()
+            && incoming().totpEnabled == false
+            && incoming().totpSecret == ''
+            && incoming().recoveryCodeHashes.size() == 0
+            && (!('usedRecoveryCount' in incoming()) || incoming().usedRecoveryCount == 0)
+            && incoming().failedAttempts == 0
+            && incoming().lockUntilMs == 0
+          )
+        );
       allow delete: if false;
     }
 
@@ -1323,12 +1404,13 @@ service cloud.firestore {
           && incoming().refundedAmount <= existing().total
           && exists(licensePath(storeId))
           && (
-            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'updatedAt'])
+            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refundedAmount', 'refundedQtyByProduct', 'updatedAt'])
               && incoming().refundedAmount > existing().refundedAmount
               && (
                 (incoming().refundedAmount >= existing().total && incoming().status == 'refunded')
                 || (incoming().refundedAmount < existing().total && incoming().status == 'partial_refund')
               )
+              && (!('refundedQtyByProduct' in incoming()) || (incoming().refundedQtyByProduct is map && incoming().refundedQtyByProduct.size() <= 100))
               && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'cashier']))
             || (incoming().status == 'voided'
               && incoming().refundedAmount >= existing().refundedAmount

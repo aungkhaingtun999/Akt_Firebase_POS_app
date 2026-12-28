@@ -1,6 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Lock } from 'lucide-react';
-import { verifySecret } from '../lib/crypto';
+import { buildTenantPinScope, verifyScopedSecret } from '../lib/crypto';
+import { assertTenantScope } from '../lib/resilience';
+import {
+  buildPinRateLimitScope,
+  clearScopedFailures,
+  getRateLimitStatus,
+  recordScopedFailure,
+} from '../lib/securityRateLimit';
 import type { StoreSettings } from '../types/erp';
 
 interface AppLockModalProps {
@@ -13,22 +20,66 @@ export function AppLockModal({ store, onUnlock, onSignOut }: AppLockModalProps) 
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
   const [checking, setChecking] = useState(false);
+  const [lockUntilMs, setLockUntilMs] = useState(0);
+  const [nowMs, setNowMs] = useState(Date.now());
+
+  const rlScope = buildPinRateLimitScope(store.id, 'owner_lock');
+
+  useEffect(() => {
+    const status = getRateLimitStatus(rlScope);
+    setLockUntilMs(status.lockUntilMs);
+  }, [rlScope]);
+
+  useEffect(() => {
+    if (lockUntilMs <= Date.now()) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [lockUntilMs]);
+
+  const remainingSec = Math.max(0, Math.ceil((lockUntilMs - nowMs) / 1000));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    try {
+      assertTenantScope(store.id);
+    } catch {
+      setError('Tenant session mismatch. Please sign out and sign in again.');
+      return;
+    }
     if (!store.adminPinHash || !store.adminPinSalt) {
       onUnlock();
+      return;
+    }
+    const status = getRateLimitStatus(rlScope);
+    if (status.locked) {
+      setLockUntilMs(status.lockUntilMs);
+      setNowMs(Date.now());
+      setError(`Too many incorrect attempts. Please wait ${status.remainingSeconds}s.`);
       return;
     }
     setChecking(true);
     setError('');
     try {
-      const ok = await verifySecret(pin, store.adminPinSalt, store.adminPinHash);
+      const ok = await verifyScopedSecret(
+        pin,
+        store.adminPinSalt,
+        store.adminPinHash,
+        buildTenantPinScope(store.id, 'owner'),
+      );
       if (ok) {
+        clearScopedFailures(rlScope);
         setPin('');
         onUnlock();
       } else {
-        setError('Incorrect store password / PIN. Please try again.');
+        const next = recordScopedFailure(rlScope);
+        if (next.lockUntilMs > Date.now()) {
+          setLockUntilMs(next.lockUntilMs);
+          setNowMs(Date.now());
+          const wait = Math.max(1, Math.ceil((next.lockUntilMs - Date.now()) / 1000));
+          setError(`Too many incorrect attempts — locked for ${wait}s.`);
+        } else {
+          setError('Incorrect store password / PIN. Please try again.');
+        }
       }
     } finally {
       setChecking(false);
@@ -53,10 +104,11 @@ export function AppLockModal({ store, onUnlock, onSignOut }: AppLockModalProps) 
             type="password"
             autoFocus
             required
+            disabled={remainingSec > 0 || checking}
             value={pin}
             onChange={(e) => setPin(e.target.value)}
             placeholder="Store password / PIN"
-            className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-center font-mono tracking-widest"
+            className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-center font-mono tracking-widest disabled:opacity-60"
           />
           {error && (
             <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-lg text-center">
@@ -65,10 +117,14 @@ export function AppLockModal({ store, onUnlock, onSignOut }: AppLockModalProps) 
           )}
           <button
             type="submit"
-            disabled={checking}
-            className="w-full py-2.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+            disabled={checking || remainingSec > 0}
+            className="w-full py-2.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
           >
-            {checking ? 'Verifying...' : 'Unlock Workspace'}
+            {remainingSec > 0
+              ? `Locked (${remainingSec}s)`
+              : checking
+                ? 'Verifying...'
+                : 'Unlock Workspace'}
           </button>
         </form>
 

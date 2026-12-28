@@ -4573,6 +4573,15 @@ async function diagnoseRefundPermission(params: {
   return notes.join('; ');
 }
 
+export async function fetchSaleRefundsFromServer(storeId: string, saleId: string): Promise<Refund[]> {
+  assertTenantScope(storeId);
+  const q = query(subCol(storeId, 'refunds'), where('saleId', '==', saleId));
+  const snap = await withRefundTimeout(getDocsFromServer(q), 8000, 'Loading prior refunds');
+  return snap.docs
+    .map((d) => ({ id: d.id, ...(d.data() as Omit<Refund, 'id'>) }))
+    .filter((r) => r.ownerId === storeId && r.saleId === saleId);
+}
+
 // Refund Processing (strictly transactional, idempotent, double-refund safe)
 export async function processRefund(params: {
   storeId: string;
@@ -4627,20 +4636,7 @@ export async function processRefund(params: {
   const loadPriorRefundsFromServer = async (): Promise<Refund[]> => {
     failingPath = `stores/${storeId}/refunds [saleId: ${sale.id}]`;
     failingOp = OperationType.LIST;
-    const q = query(subCol(storeId, 'refunds'), where('saleId', '==', sale.id));
-    let snap;
-    try {
-      snap = await withRefundTimeout(getDocsFromServer(q), 8000, 'Loading prior refunds');
-    } catch (err) {
-      const code = extractErrorCode(err);
-      if (code === 'permission-denied' || code === 'unauthenticated') {
-        throw err;
-      }
-      snap = await withRefundTimeout(getDocs(q), 5000, 'Loading prior refunds');
-    }
-    return snap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<Refund, 'id'>) }))
-      .filter((r) => r.ownerId === storeId && r.saleId === sale.id);
+    return fetchSaleRefundsFromServer(storeId, sale.id);
   };
 
   const runRefundAttempt = (opts: { includeExtendedMovementMeta: boolean; legacyVersionCompat: boolean }) =>
@@ -4735,6 +4731,9 @@ export async function processRefund(params: {
 
             const salePatchPayload: Record<string, unknown> = {
               refundedAmount: plan.newRefundedAmount,
+              ...(Object.keys(plan.nextRefundedQtyByProduct).length > 0
+                ? { refundedQtyByProduct: plan.nextRefundedQtyByProduct }
+                : {}),
               status: plan.newStatus,
               updatedAt: serverTimestamp(),
             };

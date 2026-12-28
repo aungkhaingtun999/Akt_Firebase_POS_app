@@ -92,6 +92,11 @@ const SENSITIVE_FIELDS = new Set([
   'pinSalt',
   'totpSecret',
   'recoveryCodeHashes',
+  'recoverySetId',
+  'usedRecoveryCount',
+  'lastUsedTotpStep',
+  'lastVerifiedAtMs',
+  'lastAttemptAtMs',
 ]);
 
 /**

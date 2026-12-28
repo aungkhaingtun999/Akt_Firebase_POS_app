@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
-import { generateSaltHex, hashSecret } from '../lib/crypto';
+import { buildTenantPinScope, generateSaltHex, hashScopedSecret } from '../lib/crypto';
 import { formatTimestamp } from '../lib/format';
 import { useReadOnly } from '../lib/readOnly';
 import {
@@ -21,6 +21,7 @@ import {
   ROLE_DEFAULT_PERMISSIONS,
   ROLE_DESCRIPTIONS,
   ROLE_LABELS,
+  emailToMemberKey,
   roleDefaultDiscountCap,
 } from '../lib/rbac';
 import {
@@ -215,7 +216,12 @@ export function UsersView({
       let pinSalt: string | undefined;
       if (pinInput.trim()) {
         pinSalt = generateSaltHex();
-        pinHash = await hashSecret(pinInput.trim(), pinSalt);
+        const memberKey = emailToMemberKey(cleanEmail);
+        pinHash = await hashScopedSecret(
+          pinInput.trim(),
+          pinSalt,
+          buildTenantPinScope(store.id, memberKey),
+        );
       }
       await saveStoreMember(store.id, {
         isEdit: Boolean(editingMember),
@@ -319,7 +325,11 @@ export function UsersView({
     setPinSaving(true);
     try {
       const salt = generateSaltHex();
-      const hash = await hashSecret(newPin.trim(), salt);
+      const hash = await hashScopedSecret(
+        newPin.trim(),
+        salt,
+        buildTenantPinScope(store.id, pinTarget.id),
+      );
       await updateMemberPin(store.id, pinTarget, hash, salt);
       setFeedback(`Updated quick-switch PIN for ${pinTarget.displayName}.`);
       setPinTarget(null);

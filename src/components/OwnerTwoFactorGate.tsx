@@ -10,18 +10,16 @@ import {
 } from 'lucide-react';
 import {
   buildOtpAuthUri,
-  findMatchingRecoveryCodeIndex,
   formatTotpSecretForDisplay,
   generateRecoveryCodes,
   generateTotpSecret,
-  verifyTotpCode,
+  verifyTotpCodeWithStep,
   type RecoveryCodeEntry,
 } from '../lib/totp';
 import {
-  consumeRecoveryCode,
+  consumeRecoveryCodeAtomic,
   enableOwnerTotp,
-  recordTwoFactorFailure,
-  resetTwoFactorFailures,
+  verifyAndConsumeTotpStep,
 } from '../services/ownerGovernanceService';
 import type { LanguageCode, OwnerSecurityConfig } from '../types/erp';
 
@@ -53,12 +51,12 @@ export function OwnerTwoFactorGate({
   const [useRecovery, setUseRecovery] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [failedAttempts, setFailedAttempts] = useState(securityConfig?.failedAttempts ?? 0);
   const [lockUntilMs, setLockUntilMs] = useState(securityConfig?.lockUntilMs ?? 0);
   const [nowMs, setNowMs] = useState(Date.now());
 
   // Enrollment mode state
   const [setupSecret, setSetupSecret] = useState('');
+  const [recoverySetId, setRecoverySetId] = useState('');
   const [plainCodes, setPlainCodes] = useState<string[]>([]);
   const [hashedCodes, setHashedCodes] = useState<RecoveryCodeEntry[]>([]);
   const [savedConfirmed, setSavedConfirmed] = useState(false);
@@ -66,19 +64,24 @@ export function OwnerTwoFactorGate({
   const [copiedCodes, setCopiedCodes] = useState(false);
 
   useEffect(() => {
+    setLockUntilMs(securityConfig?.lockUntilMs ?? 0);
+  }, [securityConfig?.lockUntilMs]);
+
+  useEffect(() => {
     if (mode !== 'enroll') return;
     let active = true;
     const secret = generateTotpSecret();
     setSetupSecret(secret);
-    void generateRecoveryCodes(8).then(({ plainCodes: p, hashedEntries }) => {
+    void generateRecoveryCodes(8, ownerUid).then(({ plainCodes: p, hashedEntries, recoverySetId: setId }) => {
       if (!active) return;
       setPlainCodes(p);
       setHashedCodes(hashedEntries);
+      setRecoverySetId(setId);
     });
     return () => {
       active = false;
     };
-  }, [mode]);
+  }, [mode, ownerUid]);
 
   useEffect(() => {
     if (lockUntilMs <= Date.now()) return;
@@ -87,6 +90,16 @@ export function OwnerTwoFactorGate({
   }, [lockUntilMs]);
 
   const lockRemainingSec = Math.max(0, Math.ceil((lockUntilMs - nowMs) / 1000));
+
+  const formatLockError = (targetLockUntilMs: number, fallback: string) => {
+    if (targetLockUntilMs > Date.now()) {
+      const waitSec = Math.max(1, Math.ceil((targetLockUntilMs - Date.now()) / 1000));
+      return isMy
+        ? `အကြိမ်ကြိမ် မှားယွင်းသောကြောင့် ${waitSec} စက္ကန့် ယာယီပိတ်ထားပါသည်။`
+        : `Too many invalid attempts — verification locked for ${waitSec} seconds.`;
+    }
+    return fallback;
+  };
 
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -99,51 +112,54 @@ export function OwnerTwoFactorGate({
     setBusy(true);
     setError('');
     try {
-      if (useRecovery) {
-        const entries = securityConfig.recoveryCodeHashes ?? [];
-        const matchedIdx = await findMatchingRecoveryCodeIndex(codeInput, entries);
-        if (matchedIdx === -1) {
-          const next = await recordTwoFactorFailure(ownerUid, failedAttempts);
-          setFailedAttempts(next.failedAttempts);
-          if (next.lockUntilMs > 0) setLockUntilMs(next.lockUntilMs);
-          setError(
-            isMy
-              ? 'Recovery Code မှားယွင်းနေပါသည် (သို့မဟုတ် အသုံးပြုပြီးသား ဖြစ်နေပါသည်)။'
-              : 'Invalid or already used recovery code.',
-          );
-          return;
-        }
-        const nextEntries = await consumeRecoveryCode(ownerUid, entries, matchedIdx);
-        onVerified({
-          ...securityConfig,
-          recoveryCodeHashes: nextEntries,
-          failedAttempts: 0,
-          lockUntilMs: 0,
-        });
+      const outcome = useRecovery
+        ? await consumeRecoveryCodeAtomic(ownerUid, codeInput)
+        : await verifyAndConsumeTotpStep(ownerUid, codeInput);
+
+      if (outcome.status === 'ok') {
+        onVerified(outcome.config);
         return;
       }
 
-      const ok = await verifyTotpCode(securityConfig.totpSecret ?? '', codeInput);
-      if (!ok) {
-        const next = await recordTwoFactorFailure(ownerUid, failedAttempts);
-        setFailedAttempts(next.failedAttempts);
-        if (next.lockUntilMs > 0) setLockUntilMs(next.lockUntilMs);
+      if (outcome.lockUntilMs > 0) {
+        setLockUntilMs(outcome.lockUntilMs);
+        setNowMs(Date.now());
+      }
+
+      if (outcome.status === 'locked') {
         setError(
-          next.lockUntilMs > 0
-            ? isMy
-              ? 'အကြိမ်ကြိမ် မှားယွင်းသောကြောင့် ၆၀ စက္ကန့် ယာယီပိတ်ထားပါသည်။'
-              : '5 invalid attempts — verification temporarily locked for 60 seconds.'
-            : isMy
-              ? '6-digit Authenticator code မှားယွင်းနေပါသည်။ ထပ်မံကြိုးစားပါ။'
-              : 'Invalid 6-digit authenticator code. Check your phone clock and try again.',
+          formatLockError(
+            outcome.lockUntilMs,
+            'Verification is temporarily locked. Please wait before retrying.',
+          ),
         );
         return;
       }
 
-      if ((securityConfig.failedAttempts ?? 0) > 0 || (securityConfig.lockUntilMs ?? 0) > 0 || failedAttempts > 0 || lockUntilMs > 0) {
-        void resetTwoFactorFailures(ownerUid);
+      if (outcome.status === 'replay') {
+        setError(
+          formatLockError(
+            outcome.lockUntilMs,
+            isMy
+              ? 'ဤ 6-digit code ကို အသုံးပြုပြီးသား ဖြစ်နေပါသည်။ ကုဒ်အသစ်ပေါ်လာသည်အထိ စောင့်ပြီး ထပ်ရိုက်ပါ။'
+              : 'This 6-digit code was already used. Wait for the next code to rotate and try again.',
+          ),
+        );
+        return;
       }
-      onVerified({ ...securityConfig, failedAttempts: 0, lockUntilMs: 0 });
+
+      setError(
+        formatLockError(
+          outcome.lockUntilMs,
+          useRecovery
+            ? isMy
+              ? 'Recovery Code မှားယွင်းနေပါသည် (သို့မဟုတ် အသုံးပြုပြီးသား ဖြစ်နေပါသည်)။'
+              : 'Invalid or already used recovery code.'
+            : isMy
+              ? '6-digit Authenticator code မှားယွင်းနေပါသည်။ ထပ်မံကြိုးစားပါ။'
+              : 'Invalid 6-digit authenticator code. Check your phone clock and try again.',
+        ),
+      );
     } catch (err) {
       setError(
         err instanceof Error
@@ -165,11 +181,15 @@ export function OwnerTwoFactorGate({
       );
       return;
     }
+    if (!recoverySetId || hashedCodes.length === 0) {
+      setError('Preparing unique recovery codes — please try again in a moment.');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
-      const ok = await verifyTotpCode(setupSecret, codeInput);
-      if (!ok) {
+      const check = await verifyTotpCodeWithStep(setupSecret, codeInput);
+      if (!check.valid || check.matchedStep === null) {
         setError(
           isMy
             ? 'Authenticator app မှ ပြသသည့် 6-digit code မှားယွင်းနေပါသည်။'
@@ -182,11 +202,17 @@ export function OwnerTwoFactorGate({
         email: ownerEmail,
         totpSecret: setupSecret,
         recoveryCodeHashes: hashedCodes,
+        recoverySetId,
+        initialVerifiedStep: check.matchedStep,
         isExistingDoc: Boolean(securityConfig),
       });
       onVerified(updated);
-    } catch {
-      setError('Could not activate 2FA right now. Please retry.');
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not activate 2FA right now. Please retry.',
+      );
     } finally {
       setBusy(false);
     }
@@ -221,7 +247,7 @@ export function OwnerTwoFactorGate({
               </div>
               <div>
                 <h1 className="text-sm font-semibold text-slate-900">
-                  {isMy ? 'App Owner 2FA (TOTP) ဖွင့်ရန်' : 'Set Up Owner Two-Factor Authentication'}
+                  {isMy ? 'အကောင့် 2FA (TOTP) ဖွင့်ရန်' : 'Set Up Two-Factor Authentication'}
                 </h1>
                 <p className="text-[11px] text-slate-500">{ownerEmail}</p>
               </div>
@@ -256,7 +282,7 @@ export function OwnerTwoFactorGate({
                   <p className="text-slate-500 mt-0.5 leading-relaxed">
                     {isMy
                       ? 'ဖုန်းရှိ Google Authenticator သို့မဟုတ် Authy app ဖြင့် QR code ကို scan ဖတ်ပါ။'
-                      : 'Add Akt_A_SS ERP in your authenticator app. All keys remain encrypted/private to your owner UID.'}
+                      : 'Add Akt_A_SS ERP in your authenticator app. This secret and its recovery codes are unique and isolated strictly to your account UID.'}
                   </p>
                 </div>
 
@@ -368,7 +394,7 @@ export function OwnerTwoFactorGate({
             {useRecovery ? <KeyRound className="w-5 h-5" /> : <Smartphone className="w-5 h-5" />}
           </div>
           <h1 className="text-base font-semibold text-slate-900">
-            {isMy ? 'App Owner 2FA အတည်ပြုပါ' : 'Two-Factor Verification'}
+            {isMy ? 'အကောင့် 2FA အတည်ပြုပါ' : 'Two-Factor Verification'}
           </h1>
           <p className="text-slate-500">
             {useRecovery

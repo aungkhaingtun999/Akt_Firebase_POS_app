@@ -32,6 +32,7 @@ export interface SaleRefundState {
   totalSoldQty: number;
   totalAlreadyRefundedQty: number;
   totalRemainingQty: number;
+  hasRefundHistoryMismatch: boolean;
   /** Sum of all original item lineTotal values (used to detect bill-level discount/tax). */
   linesGrossSum: number;
   lines: RefundableLine[];
@@ -47,6 +48,7 @@ export interface ComputedRefundPlan {
   newRefundedAmount: number;
   newStatus: 'partial_refund' | 'refunded';
   qtyByProduct: Map<string, number>;
+  nextRefundedQtyByProduct: Record<string, number>;
 }
 
 function safeNonNegInt(value: unknown): number {
@@ -82,7 +84,10 @@ export function resolveRefundDocId(idempotencyKey?: string): {
  * aggregating duplicate SKU lines and accounting for all prior refunds on that sale.
  */
 export function computeSaleRefundState(
-  sale: Pick<Sale, 'id' | 'invoiceNo' | 'status' | 'total' | 'refundedAmount' | 'items'> & { taxAmount?: number },
+  sale: Pick<Sale, 'id' | 'invoiceNo' | 'status' | 'total' | 'refundedAmount' | 'items'> & {
+    taxAmount?: number;
+    refundedQtyByProduct?: Record<string, number>;
+  },
   priorRefunds: readonly Pick<Refund, 'saleId' | 'items' | 'refundAmount' | 'restock'>[] = [],
 ): SaleRefundState {
   const saleTotal = safeNonNegMoney(sale.total);
@@ -97,6 +102,7 @@ export function computeSaleRefundState(
 
   const refundedQtyByProduct = new Map<string, number>();
   const restockedQtyByProduct = new Map<string, number>();
+  let totalRefundDocQty = 0;
   for (const refund of matchingRefunds) {
     if (!Array.isArray(refund.items)) continue;
     for (const ri of refund.items) {
@@ -104,12 +110,26 @@ export function computeSaleRefundState(
       const q = safeNonNegInt(ri.qty);
       if (q <= 0) continue;
       refundedQtyByProduct.set(ri.productId, (refundedQtyByProduct.get(ri.productId) ?? 0) + q);
+      totalRefundDocQty += q;
       if (refund.restock) {
         restockedQtyByProduct.set(
           ri.productId,
           (restockedQtyByProduct.get(ri.productId) ?? 0) + q,
         );
       }
+    }
+  }
+
+  // Merge strongly consistent per-SKU counts persisted directly on the Sale doc
+  const saleDocRefundedQtyByProduct = new Map<string, number>();
+  let totalSaleDocRefundedQty = 0;
+  if (sale.refundedQtyByProduct && typeof sale.refundedQtyByProduct === 'object') {
+    for (const [pid, rawQty] of Object.entries(sale.refundedQtyByProduct)) {
+      if (!pid) continue;
+      const q = safeNonNegInt(rawQty);
+      if (q <= 0) continue;
+      saleDocRefundedQtyByProduct.set(pid, q);
+      totalSaleDocRefundedQty += q;
     }
   }
 
@@ -162,7 +182,9 @@ export function computeSaleRefundState(
   let totalRemainingQty = 0;
 
   for (const agg of lineAgg.values()) {
-    const alreadyRefundedQty = refundedQtyByProduct.get(agg.productId) ?? 0;
+    const docQty = refundedQtyByProduct.get(agg.productId) ?? 0;
+    const saleMapQty = saleDocRefundedQtyByProduct.get(agg.productId) ?? 0;
+    const alreadyRefundedQty = Math.max(docQty, saleMapQty);
     const alreadyRestockedQty = restockedQtyByProduct.get(agg.productId) ?? 0;
     const remainingQty = Math.max(0, agg.soldQty - alreadyRefundedQty);
     const unitPrice =
@@ -192,7 +214,14 @@ export function computeSaleRefundState(
   const effectiveRefundedAmount = Math.max(liveRefundedAmount, priorRefundSum);
   const remainingAmount = Math.max(0, saleTotal - effectiveRefundedAmount);
   const isTerminal = sale.status === 'refunded' || sale.status === 'voided';
-  const canRefund = !isTerminal && remainingAmount > 0 && totalRemainingQty > 0;
+  // Detect missing prior refund records when sale.refundedAmount shows money already refunded
+  // that neither loaded refund docs nor the authoritative sale.refundedQtyByProduct map explain.
+  const hasRefundHistoryMismatch =
+    !isTerminal &&
+    liveRefundedAmount > priorRefundSum &&
+    totalSaleDocRefundedQty <= totalRefundDocQty;
+  const canRefund =
+    !isTerminal && !hasRefundHistoryMismatch && remainingAmount > 0 && totalRemainingQty > 0;
 
   return {
     saleId: sale.id,
@@ -209,6 +238,7 @@ export function computeSaleRefundState(
     totalSoldQty,
     totalAlreadyRefundedQty,
     totalRemainingQty,
+    hasRefundHistoryMismatch,
     linesGrossSum,
     lines,
     lineMap,
@@ -324,6 +354,15 @@ export function buildRefundPlanFromQuantities(
       : 0;
   const netRevenuePortion = Math.max(0, totalRefund - taxPortion);
 
+  const nextRefundedQtyByProduct: Record<string, number> = {};
+  for (const line of state.lines) {
+    const nextQty = Math.min(
+      line.soldQty,
+      line.alreadyRefundedQty + (qtyByProduct.get(line.productId) ?? 0),
+    );
+    if (nextQty > 0) nextRefundedQtyByProduct[line.productId] = nextQty;
+  }
+
   return {
     items,
     totalRefund,
@@ -333,6 +372,7 @@ export function buildRefundPlanFromQuantities(
     newRefundedAmount,
     newStatus,
     qtyByProduct,
+    nextRefundedQtyByProduct,
   };
 }
 
@@ -346,6 +386,11 @@ export function validateRefundSubmission(
 ): ComputedRefundPlan {
   if (state.isTerminal) {
     throw new Error(`Sale ${state.invoiceNo} has already been ${state.status}.`);
+  }
+  if (state.hasRefundHistoryMismatch) {
+    throw new Error(
+      `Cannot verify previously refunded item quantities for ${state.invoiceNo} (invoice shows ${state.liveRefundedAmount} refunded vs ${state.priorRefundSum} in loaded refund history). Refresh online and try again.`,
+    );
   }
   if (state.remainingAmount <= 0) {
     throw new Error(`Sale ${state.invoiceNo} has already been fully refunded.`);
@@ -450,6 +495,15 @@ export function validateRefundSubmission(
       : 0;
   const netRevenuePortion = Math.max(0, totalRefund - taxPortion);
 
+  const nextRefundedQtyByProduct: Record<string, number> = {};
+  for (const line of state.lines) {
+    const nextQty = Math.min(
+      line.soldQty,
+      line.alreadyRefundedQty + (qtyByProduct.get(line.productId) ?? 0),
+    );
+    if (nextQty > 0) nextRefundedQtyByProduct[line.productId] = nextQty;
+  }
+
   return {
     items: normalizedItems,
     totalRefund,
@@ -459,6 +513,7 @@ export function validateRefundSubmission(
     newRefundedAmount,
     newStatus,
     qtyByProduct,
+    nextRefundedQtyByProduct,
   };
 }
 

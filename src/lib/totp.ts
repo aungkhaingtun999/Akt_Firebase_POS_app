@@ -1,4 +1,9 @@
-import { generateSaltHex, hashSecret, verifySecret } from './crypto';
+import {
+  buildRecoveryCodeScope,
+  generateSaltHex,
+  hashScopedSecret,
+  verifyScopedSecret,
+} from './crypto';
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
@@ -38,10 +43,21 @@ export function base32Decode(input: string): Uint8Array {
   return new Uint8Array(output);
 }
 
+/**
+ * Generates a unique 160-bit CSPRNG Base32 TOTP secret (32 chars).
+ */
 export function generateTotpSecret(byteLength = 20): string {
-  const bytes = new Uint8Array(byteLength);
+  const bytes = new Uint8Array(Math.max(20, byteLength));
   crypto.getRandomValues(bytes);
   return base32Encode(bytes);
+}
+
+export function generateRecoverySetId(): string {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 export function formatTotpSecretForDisplay(secret: string): string {
@@ -57,6 +73,15 @@ export function buildOtpAuthUri(params: {
   const label = encodeURIComponent(`${issuer}:${params.accountEmail}`);
   const encIssuer = encodeURIComponent(issuer);
   return `otpauth://totp/${label}?secret=${params.secret}&issuer=${encIssuer}&algorithm=SHA1&digits=6&period=30`;
+}
+
+export function currentTotpStep(nowMs = Date.now(), periodSec = 30): number {
+  return Math.floor(nowMs / 1000 / periodSec);
+}
+
+export function isTotpStepReplay(matchedStep: number, lastUsedTotpStep?: number): boolean {
+  if (typeof lastUsedTotpStep !== 'number' || lastUsedTotpStep <= 0) return false;
+  return matchedStep <= lastUsedTotpStep;
 }
 
 async function computeHotp(secretBase32: string, counter: number, digits = 6): Promise<string> {
@@ -90,6 +115,14 @@ async function computeHotp(secretBase32: string, counter: number, digits = 6): P
   return (binary % 10 ** digits).toString().padStart(digits, '0');
 }
 
+export async function generateTotpCodeForStep(
+  secretBase32: string,
+  step: number,
+  digits = 6,
+): Promise<string> {
+  return computeHotp(secretBase32, step, digits);
+}
+
 function constantTimeEquals(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -99,69 +132,128 @@ function constantTimeEquals(a: string, b: string): boolean {
   return diff === 0;
 }
 
+export interface TotpVerifyResult {
+  valid: boolean;
+  matchedStep: number | null;
+}
+
 /**
- * Verifies a 6-digit RFC 6238 TOTP code with ±1 window (±30s) clock-skew tolerance.
+ * Verifies a 6-digit RFC 6238 TOTP code with tight ±1 window (±30s) clock-skew tolerance
+ * and returns the matched time step so callers can enforce monotonic replay protection.
+ */
+export async function verifyTotpCodeWithStep(
+  secretBase32: string,
+  token: string,
+  options?: {
+    periodSec?: number;
+    windowSteps?: number;
+    nowMs?: number;
+  },
+): Promise<TotpVerifyResult> {
+  const clean = token.replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(clean) || !secretBase32) {
+    return { valid: false, matchedStep: null };
+  }
+
+  const periodSec = options?.periodSec ?? 30;
+  const windowSteps = options?.windowSteps ?? 1;
+  const currentCounter = currentTotpStep(options?.nowMs ?? Date.now(), periodSec);
+  let matchedStep: number | null = null;
+
+  for (let offset = -windowSteps; offset <= windowSteps; offset += 1) {
+    const candidateStep = currentCounter + offset;
+    if (candidateStep < 0) continue;
+    const expected = await computeHotp(secretBase32, candidateStep);
+    if (constantTimeEquals(clean, expected) && matchedStep === null) {
+      matchedStep = candidateStep;
+    }
+  }
+  return { valid: matchedStep !== null, matchedStep };
+}
+
+/**
+ * Boolean wrapper around verifyTotpCodeWithStep for enrollment checks and tests.
  */
 export async function verifyTotpCode(
   secretBase32: string,
   token: string,
   periodSec = 30,
-  windowSteps = 2,
+  windowSteps = 1,
+  nowMs?: number,
 ): Promise<boolean> {
-  const clean = token.replace(/\s+/g, '');
-  if (!/^\d{6}$/.test(clean) || !secretBase32) return false;
-
-  const currentCounter = Math.floor(Date.now() / 1000 / periodSec);
-  for (let offset = -windowSteps; offset <= windowSteps; offset += 1) {
-    const expected = await computeHotp(secretBase32, currentCounter + offset);
-    if (constantTimeEquals(clean, expected)) {
-      return true;
-    }
-  }
-  return false;
+  const result = await verifyTotpCodeWithStep(secretBase32, token, {
+    periodSec,
+    windowSteps,
+    nowMs,
+  });
+  return result.valid;
 }
 
 export interface RecoveryCodeEntry {
   salt: string;
   hash: string;
   used: boolean;
+  usedAtMs?: number;
 }
 
-export async function generateRecoveryCodes(count = 8): Promise<{
+/**
+ * Generates unique CSPRNG recovery codes hashed with PBKDF2-SHA256 bound to `ownerUid`
+ * so codes are strictly isolated per tenant/owner account.
+ */
+export async function generateRecoveryCodes(
+  count = 8,
+  ownerUid = '',
+): Promise<{
   plainCodes: string[];
   hashedEntries: RecoveryCodeEntry[];
+  recoverySetId: string;
 }> {
+  if (!ownerUid.trim()) {
+    throw new Error('ownerUid is required to generate UID-bound recovery codes.');
+  }
+  const scope = buildRecoveryCodeScope(ownerUid);
   const plainCodes: string[] = [];
+  const seen = new Set<string>();
   const hashedEntries: RecoveryCodeEntry[] = [];
 
-  for (let i = 0; i < count; i += 1) {
-    const raw = new Uint8Array(5);
+  let guard = 0;
+  while (plainCodes.length < count && guard < count * 10) {
+    guard += 1;
+    const raw = new Uint8Array(6);
     crypto.getRandomValues(raw);
     const codeStr = base32Encode(raw).slice(0, 8);
+    if (seen.has(codeStr)) continue;
+    seen.add(codeStr);
     const formatted = `${codeStr.slice(0, 4)}-${codeStr.slice(4, 8)}`;
-    const salt = generateSaltHex(12);
-    const hash = await hashSecret(normalizeRecoveryCode(formatted), salt);
+    const salt = generateSaltHex(16);
+    const hash = await hashScopedSecret(normalizeRecoveryCode(formatted), salt, scope);
     plainCodes.push(formatted);
     hashedEntries.push({ salt, hash, used: false });
   }
-  return { plainCodes, hashedEntries };
+  return { plainCodes, hashedEntries, recoverySetId: generateRecoverySetId() };
 }
 
 export function normalizeRecoveryCode(code: string): string {
   return code.toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
+/**
+ * Matches a recovery code against unused entries bound strictly to `ownerUid`.
+ */
 export async function findMatchingRecoveryCodeIndex(
   inputCode: string,
   entries: RecoveryCodeEntry[],
+  ownerUid = '',
 ): Promise<number> {
   const normalized = normalizeRecoveryCode(inputCode);
-  if (normalized.length < 6) return -1;
+  if (normalized.length < 6 || !ownerUid.trim()) return -1;
+  const scope = buildRecoveryCodeScope(ownerUid);
+  let matchedIdx = -1;
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
-    if (entry.used) continue;
-    const ok = await verifySecret(normalized, entry.salt, entry.hash);
-    if (ok) return i;
+    if (!entry || entry.used || !entry.salt || !entry.hash) continue;
+    const ok = await verifyScopedSecret(normalized, entry.salt, entry.hash, scope);
+    if (ok && matchedIdx === -1) matchedIdx = i;
   }
-  return -1;
+  return matchedIdx;
 }

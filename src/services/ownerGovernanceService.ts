@@ -1,11 +1,11 @@
 import {
   collection,
   doc,
-  getDoc,
   getDocFromCache,
+  getDocFromServer,
+  runTransaction,
   serverTimestamp,
   setDoc,
-  updateDoc,
 } from 'firebase/firestore';
 import {
   OperationType,
@@ -14,12 +14,49 @@ import {
   db,
   handleFirestoreError,
 } from '../lib/firebase';
+import { computeProgressiveLockMs } from '../lib/securityRateLimit';
 import { syncManager } from '../lib/syncManager';
-import type { RecoveryCodeEntry } from '../lib/totp';
+import {
+  findMatchingRecoveryCodeIndex,
+  isTotpStepReplay,
+  verifyTotpCodeWithStep,
+  type RecoveryCodeEntry,
+} from '../lib/totp';
 import type { OwnerChangeLog, OwnerSecurityConfig } from '../types/erp';
+
+const TWO_FA_HINT_PREFIX = 'akt_ass_2fa_enrolled_';
 
 function securityDocRef(ownerUid: string) {
   return doc(db, 'ownerSecurity', ownerUid);
+}
+
+function assertCurrentUidMatches(ownerUid: string): void {
+  const currentUid = auth.currentUser?.uid;
+  if (!ownerUid || !currentUid || currentUid !== ownerUid) {
+    throw new Error('Unauthorized: 2FA security actions are strictly bound to your signed-in UID.');
+  }
+}
+
+export function setTwoFactorEnrollmentHint(ownerUid: string, enabled: boolean): void {
+  if (!ownerUid || typeof localStorage === 'undefined') return;
+  try {
+    if (enabled) {
+      localStorage.setItem(`${TWO_FA_HINT_PREFIX}${ownerUid}`, '1');
+    } else {
+      localStorage.removeItem(`${TWO_FA_HINT_PREFIX}${ownerUid}`);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function hasTwoFactorEnrollmentHint(ownerUid: string): boolean {
+  if (!ownerUid || typeof localStorage === 'undefined') return false;
+  try {
+    return localStorage.getItem(`${TWO_FA_HINT_PREFIX}${ownerUid}`) === '1';
+  } catch {
+    return false;
+  }
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -41,28 +78,28 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 export async function fetchOwnerSecurity(ownerUid: string): Promise<OwnerSecurityConfig | null> {
   if (!ownerUid) return null;
   const ref = securityDocRef(ownerUid);
-  try {
-    let snap;
-    if (!syncManager.isEffectivelyOnline()) {
-      snap = await withTimeout(getDocFromCache(ref), 3000);
-    } else {
+  let snap;
+  if (!syncManager.isEffectivelyOnline()) {
+    snap = await withTimeout(getDocFromCache(ref), 3000);
+  } else {
+    try {
+      // Always prefer fresh server state so replay counters and lockout timestamps cannot be bypassed via stale cache
+      snap = await withTimeout(getDocFromServer(ref), 5000);
+    } catch (err) {
       try {
-        snap = await withTimeout(getDoc(ref), 5000);
-      } catch (err) {
-        try {
-          snap = await withTimeout(getDocFromCache(ref), 2500);
-        } catch {
-          throw err;
-        }
+        snap = await withTimeout(getDocFromCache(ref), 2500);
+      } catch {
+        throw err;
       }
     }
-    if (!snap.exists()) return null;
-    return { id: snap.id, ...(snap.data() as Omit<OwnerSecurityConfig, 'id'>) };
-  } catch (err) {
-    // Missing document in cache when offline, timeout, or permission-denied returns null cleanly
-    console.warn('Could not fetch owner 2FA security config:', err);
+  }
+  if (!snap.exists()) {
+    setTwoFactorEnrollmentHint(ownerUid, false);
     return null;
   }
+  const cfg = { id: snap.id, ...(snap.data() as Omit<OwnerSecurityConfig, 'id'>) };
+  setTwoFactorEnrollmentHint(ownerUid, Boolean(cfg.totpEnabled));
+  return cfg;
 }
 
 export async function enableOwnerTotp(params: {
@@ -70,46 +107,103 @@ export async function enableOwnerTotp(params: {
   email: string;
   totpSecret: string;
   recoveryCodeHashes: RecoveryCodeEntry[];
+  recoverySetId: string;
+  initialVerifiedStep: number;
   isExistingDoc: boolean;
 }): Promise<OwnerSecurityConfig> {
-  const { ownerUid, email, totpSecret, recoveryCodeHashes, isExistingDoc } = params;
+  const {
+    ownerUid,
+    email,
+    totpSecret,
+    recoveryCodeHashes,
+    recoverySetId,
+    initialVerifiedStep,
+    isExistingDoc,
+  } = params;
+  assertCurrentUidMatches(ownerUid);
+  if (!totpSecret || totpSecret.length < 32) {
+    throw new Error('Generated TOTP secret did not meet the 160-bit minimum length.');
+  }
+  const cleanEmail = email.trim().toLowerCase().slice(0, 120);
+  const nowMs = Date.now();
   const ref = securityDocRef(ownerUid);
+
   try {
     if (isExistingDoc) {
-      await commitOfflineSafe(
-        updateDoc(ref, {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) {
+          tx.set(ref, {
+            ownerUid,
+            email: cleanEmail,
+            totpEnabled: true,
+            totpSecret,
+            recoveryCodeHashes,
+            recoverySetId,
+            usedRecoveryCount: 0,
+            lastUsedTotpStep: initialVerifiedStep,
+            lastVerifiedAtMs: nowMs,
+            lastAttemptAtMs: nowMs,
+            failedAttempts: 0,
+            lockUntilMs: 0,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          return;
+        }
+        const cur = snap.data() as Partial<OwnerSecurityConfig>;
+        if ((cur.lockUntilMs ?? 0) > nowMs) {
+          const waitSec = Math.ceil(((cur.lockUntilMs ?? 0) - nowMs) / 1000);
+          throw new Error(`Security verification is temporarily locked. Retry in ${waitSec}s.`);
+        }
+        if (cur.totpSecret && cur.totpSecret === totpSecret) {
+          throw new Error('Re-keying requires a newly generated unique TOTP secret.');
+        }
+        tx.update(ref, {
           totpEnabled: true,
           totpSecret,
           recoveryCodeHashes,
+          recoverySetId,
+          usedRecoveryCount: 0,
+          lastUsedTotpStep: initialVerifiedStep,
+          lastVerifiedAtMs: nowMs,
+          lastAttemptAtMs: nowMs,
           failedAttempts: 0,
           lockUntilMs: 0,
           updatedAt: serverTimestamp(),
-        }),
-        'Enable Owner 2FA (TOTP)',
-      );
+        });
+      });
     } else {
-      await commitOfflineSafe(
-        setDoc(ref, {
-          ownerUid,
-          email: email.trim().toLowerCase().slice(0, 120),
-          totpEnabled: true,
-          totpSecret,
-          recoveryCodeHashes,
-          failedAttempts: 0,
-          lockUntilMs: 0,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-        'Enable Owner 2FA (TOTP)',
-      );
+      await setDoc(ref, {
+        ownerUid,
+        email: cleanEmail,
+        totpEnabled: true,
+        totpSecret,
+        recoveryCodeHashes,
+        recoverySetId,
+        usedRecoveryCount: 0,
+        lastUsedTotpStep: initialVerifiedStep,
+        lastVerifiedAtMs: nowMs,
+        lastAttemptAtMs: nowMs,
+        failedAttempts: 0,
+        lockUntilMs: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
     }
+    setTwoFactorEnrollmentHint(ownerUid, true);
     return {
       id: ownerUid,
       ownerUid,
-      email: email.trim().toLowerCase(),
+      email: cleanEmail,
       totpEnabled: true,
       totpSecret,
       recoveryCodeHashes,
+      recoverySetId,
+      usedRecoveryCount: 0,
+      lastUsedTotpStep: initialVerifiedStep,
+      lastVerifiedAtMs: nowMs,
+      lastAttemptAtMs: nowMs,
       failedAttempts: 0,
       lockUntilMs: 0,
     };
@@ -121,16 +215,33 @@ export async function enableOwnerTotp(params: {
 export async function updateRecoveryCodes(params: {
   ownerUid: string;
   recoveryCodeHashes: RecoveryCodeEntry[];
+  recoverySetId: string;
 }): Promise<void> {
-  const { ownerUid, recoveryCodeHashes } = params;
+  const { ownerUid, recoveryCodeHashes, recoverySetId } = params;
+  assertCurrentUidMatches(ownerUid);
+  const nowMs = Date.now();
   try {
-    await commitOfflineSafe(
-      updateDoc(securityDocRef(ownerUid), {
+    await runTransaction(db, async (tx) => {
+      const ref = securityDocRef(ownerUid);
+      const snap = await tx.get(ref);
+      if (!snap.exists()) {
+        throw new Error('2FA configuration not found.');
+      }
+      const cur = snap.data() as Partial<OwnerSecurityConfig>;
+      if ((cur.lockUntilMs ?? 0) > nowMs) {
+        const waitSec = Math.ceil(((cur.lockUntilMs ?? 0) - nowMs) / 1000);
+        throw new Error(`Security verification is temporarily locked. Retry in ${waitSec}s.`);
+      }
+      if (!cur.totpEnabled) {
+        throw new Error('Enable 2FA before regenerating recovery codes.');
+      }
+      tx.update(ref, {
         recoveryCodeHashes,
+        recoverySetId,
+        usedRecoveryCount: 0,
         updatedAt: serverTimestamp(),
-      }),
-      'Regenerate 2FA recovery codes',
-    );
+      });
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `ownerSecurity/${ownerUid}`);
   }
@@ -138,78 +249,218 @@ export async function updateRecoveryCodes(params: {
 
 export async function recordTwoFactorFailure(
   ownerUid: string,
-  currentAttempts: number,
 ): Promise<{ failedAttempts: number; lockUntilMs: number }> {
-  const nextAttempts = Math.min(100, currentAttempts + 1);
-  // Lock verification for 60 seconds after every 5 consecutive invalid codes
-  const lockUntilMs = nextAttempts >= 5 && nextAttempts % 5 === 0 ? Date.now() + 60000 : 0;
+  assertCurrentUidMatches(ownerUid);
+  const nowMs = Date.now();
   try {
-    await commitOfflineSafe(
-      updateDoc(securityDocRef(ownerUid), {
+    return await runTransaction(db, async (tx) => {
+      const ref = securityDocRef(ownerUid);
+      const snap = await tx.get(ref);
+      if (!snap.exists()) {
+        return { failedAttempts: 1, lockUntilMs: 0 };
+      }
+      const cur = snap.data() as Partial<OwnerSecurityConfig>;
+      const nextAttempts = Math.min(100, (cur.failedAttempts ?? 0) + 1);
+      const computedLock = computeProgressiveLockMs(nextAttempts, nowMs);
+      const nextLockUntil = Math.max(cur.lockUntilMs ?? 0, computedLock);
+      tx.update(ref, {
         failedAttempts: nextAttempts,
-        lockUntilMs,
+        lockUntilMs: nextLockUntil,
+        lastAttemptAtMs: nowMs,
         updatedAt: serverTimestamp(),
-      }),
-      '2FA failed attempt lock check',
-    );
-  } catch {
-    // non-fatal if offline cache missing
-  }
-  return { failedAttempts: nextAttempts, lockUntilMs };
-}
-
-export async function resetTwoFactorFailures(ownerUid: string): Promise<void> {
-  try {
-    await commitOfflineSafe(
-      updateDoc(securityDocRef(ownerUid), {
-        failedAttempts: 0,
-        lockUntilMs: 0,
-        updatedAt: serverTimestamp(),
-      }),
-      '2FA verification success',
-    );
-  } catch {
-    // ignore
+      });
+      return { failedAttempts: nextAttempts, lockUntilMs: nextLockUntil };
+    });
+  } catch (err) {
+    console.warn('Could not persist 2FA failure counter:', err);
+    return { failedAttempts: 1, lockUntilMs: 0 };
   }
 }
 
-export async function consumeRecoveryCode(
+export type TwoFactorVerifyOutcome =
+  | { status: 'ok'; config: OwnerSecurityConfig }
+  | { status: 'locked'; failedAttempts: number; lockUntilMs: number }
+  | { status: 'replay'; failedAttempts: number; lockUntilMs: number }
+  | { status: 'invalid'; failedAttempts: number; lockUntilMs: number };
+
+/**
+ * Atomically verifies a TOTP code against the latest server document for `ownerUid`,
+ * enforces lockout window and strict monotonic step replay protection, and commits the
+ * accepted step so the same 6-digit code cannot be reused.
+ */
+export async function verifyAndConsumeTotpStep(
   ownerUid: string,
-  entries: RecoveryCodeEntry[],
-  matchedIndex: number,
-): Promise<RecoveryCodeEntry[]> {
-  const next = entries.map((entry, idx) =>
-    idx === matchedIndex ? { ...entry, used: true } : entry,
-  );
-  try {
-    await commitOfflineSafe(
-      updateDoc(securityDocRef(ownerUid), {
-        recoveryCodeHashes: next,
+  codeInput: string,
+): Promise<TwoFactorVerifyOutcome> {
+  assertCurrentUidMatches(ownerUid);
+  const ref = securityDocRef(ownerUid);
+  const nowMs = Date.now();
+
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) {
+      throw new Error('2FA security record not found for your account.');
+    }
+    const cur = { id: snap.id, ...(snap.data() as Omit<OwnerSecurityConfig, 'id'>) };
+    if (!cur.totpEnabled || !cur.totpSecret) {
+      throw new Error('2FA is not currently enabled on this account.');
+    }
+    if ((cur.lockUntilMs ?? 0) > nowMs) {
+      return {
+        status: 'locked' as const,
+        failedAttempts: cur.failedAttempts ?? 0,
+        lockUntilMs: cur.lockUntilMs ?? 0,
+      };
+    }
+
+    const { valid, matchedStep } = await verifyTotpCodeWithStep(cur.totpSecret, codeInput, {
+      nowMs,
+    });
+    if (!valid || matchedStep === null) {
+      const nextAttempts = Math.min(100, (cur.failedAttempts ?? 0) + 1);
+      const nextLockUntil = Math.max(cur.lockUntilMs ?? 0, computeProgressiveLockMs(nextAttempts, nowMs));
+      tx.update(ref, {
+        failedAttempts: nextAttempts,
+        lockUntilMs: nextLockUntil,
+        lastAttemptAtMs: nowMs,
+        updatedAt: serverTimestamp(),
+      });
+      return { status: 'invalid' as const, failedAttempts: nextAttempts, lockUntilMs: nextLockUntil };
+    }
+
+    if (isTotpStepReplay(matchedStep, cur.lastUsedTotpStep)) {
+      const nextAttempts = Math.min(100, (cur.failedAttempts ?? 0) + 1);
+      const nextLockUntil = Math.max(cur.lockUntilMs ?? 0, computeProgressiveLockMs(nextAttempts, nowMs));
+      tx.update(ref, {
+        failedAttempts: nextAttempts,
+        lockUntilMs: nextLockUntil,
+        lastAttemptAtMs: nowMs,
+        updatedAt: serverTimestamp(),
+      });
+      return { status: 'replay' as const, failedAttempts: nextAttempts, lockUntilMs: nextLockUntil };
+    }
+
+    tx.update(ref, {
+      lastUsedTotpStep: matchedStep,
+      lastVerifiedAtMs: nowMs,
+      lastAttemptAtMs: nowMs,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      updatedAt: serverTimestamp(),
+    });
+
+    return {
+      status: 'ok' as const,
+      config: {
+        ...cur,
+        lastUsedTotpStep: matchedStep,
+        lastVerifiedAtMs: nowMs,
+        lastAttemptAtMs: nowMs,
         failedAttempts: 0,
         lockUntilMs: 0,
+      },
+    };
+  });
+}
+
+/**
+ * Atomically verifies and consumes a single-use UID-bound recovery code inside a Firestore
+ * transaction so concurrent submissions can never reuse the same recovery code.
+ */
+export async function consumeRecoveryCodeAtomic(
+  ownerUid: string,
+  inputCode: string,
+): Promise<TwoFactorVerifyOutcome> {
+  assertCurrentUidMatches(ownerUid);
+  const ref = securityDocRef(ownerUid);
+  const nowMs = Date.now();
+
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) {
+      throw new Error('2FA security record not found for your account.');
+    }
+    const cur = { id: snap.id, ...(snap.data() as Omit<OwnerSecurityConfig, 'id'>) };
+    if (!cur.totpEnabled) {
+      throw new Error('2FA is not currently enabled on this account.');
+    }
+    if ((cur.lockUntilMs ?? 0) > nowMs) {
+      return {
+        status: 'locked' as const,
+        failedAttempts: cur.failedAttempts ?? 0,
+        lockUntilMs: cur.lockUntilMs ?? 0,
+      };
+    }
+
+    const entries = cur.recoveryCodeHashes ?? [];
+    const matchedIdx = await findMatchingRecoveryCodeIndex(inputCode, entries, ownerUid);
+    if (matchedIdx === -1) {
+      const nextAttempts = Math.min(100, (cur.failedAttempts ?? 0) + 1);
+      const nextLockUntil = Math.max(cur.lockUntilMs ?? 0, computeProgressiveLockMs(nextAttempts, nowMs));
+      tx.update(ref, {
+        failedAttempts: nextAttempts,
+        lockUntilMs: nextLockUntil,
+        lastAttemptAtMs: nowMs,
         updatedAt: serverTimestamp(),
-      }),
-      'Use 2FA recovery code',
+      });
+      return { status: 'invalid' as const, failedAttempts: nextAttempts, lockUntilMs: nextLockUntil };
+    }
+
+    const nextEntries = entries.map((entry, idx) =>
+      idx === matchedIdx ? { ...entry, used: true, usedAtMs: nowMs } : entry,
     );
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `ownerSecurity/${ownerUid}`);
-  }
-  return next;
+    const nextUsedCount = (cur.usedRecoveryCount ?? 0) + 1;
+    tx.update(ref, {
+      recoveryCodeHashes: nextEntries,
+      usedRecoveryCount: nextUsedCount,
+      lastVerifiedAtMs: nowMs,
+      lastAttemptAtMs: nowMs,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+      updatedAt: serverTimestamp(),
+    });
+
+    return {
+      status: 'ok' as const,
+      config: {
+        ...cur,
+        recoveryCodeHashes: nextEntries,
+        usedRecoveryCount: nextUsedCount,
+        lastVerifiedAtMs: nowMs,
+        lastAttemptAtMs: nowMs,
+        failedAttempts: 0,
+        lockUntilMs: 0,
+      },
+    };
+  });
 }
 
 export async function disableOwnerTotp(ownerUid: string): Promise<void> {
+  assertCurrentUidMatches(ownerUid);
+  const nowMs = Date.now();
   try {
-    await commitOfflineSafe(
-      updateDoc(securityDocRef(ownerUid), {
+    await runTransaction(db, async (tx) => {
+      const ref = securityDocRef(ownerUid);
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const cur = snap.data() as Partial<OwnerSecurityConfig>;
+      if ((cur.lockUntilMs ?? 0) > nowMs) {
+        const waitSec = Math.ceil(((cur.lockUntilMs ?? 0) - nowMs) / 1000);
+        throw new Error(`Security verification is temporarily locked. Retry in ${waitSec}s.`);
+      }
+      tx.update(ref, {
         totpEnabled: false,
         totpSecret: '',
         recoveryCodeHashes: [],
+        recoverySetId: '',
+        usedRecoveryCount: 0,
+        lastUsedTotpStep: 0,
         failedAttempts: 0,
         lockUntilMs: 0,
         updatedAt: serverTimestamp(),
-      }),
-      'Disable Owner 2FA',
-    );
+      });
+    });
+    setTwoFactorEnrollmentHint(ownerUid, false);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `ownerSecurity/${ownerUid}`);
   }

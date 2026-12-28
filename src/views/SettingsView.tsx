@@ -19,7 +19,18 @@ import {
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { MultiDeviceSyncCard } from '../components/MultiDeviceSyncCard';
 import { useSyncState } from '../components/SyncStatusControl';
-import { generateSaltHex, hashSecret, verifySecret } from '../lib/crypto';
+import {
+  buildTenantPinScope,
+  generateSaltHex,
+  hashScopedSecret,
+  verifyScopedSecret,
+} from '../lib/crypto';
+import {
+  buildPinRateLimitScope,
+  clearScopedFailures,
+  getRateLimitStatus,
+  recordScopedFailure,
+} from '../lib/securityRateLimit';
 import { PAYMENT_METHOD_LABELS } from '../lib/format';
 import type {
   DeviceSyncMode,
@@ -253,15 +264,33 @@ export function SettingsView({
 
     setSecSaving(true);
     try {
+      const pinScope = buildTenantPinScope(store.id, 'owner');
+      const rlScope = buildPinRateLimitScope(store.id, 'owner_settings');
+      const rl = getRateLimitStatus(rlScope);
+      if (rl.locked) {
+        setSecErr(`Too many incorrect PIN attempts. Retry in ${rl.remainingSeconds}s.`);
+        return;
+      }
       if (store.adminPinHash && store.adminPinSalt) {
-        const valid = await verifySecret(currentPin, store.adminPinSalt, store.adminPinHash);
+        const valid = await verifyScopedSecret(
+          currentPin,
+          store.adminPinSalt,
+          store.adminPinHash,
+          pinScope,
+        );
         if (!valid) {
-          setSecErr('Current store password / PIN is incorrect.');
+          const nextRl = recordScopedFailure(rlScope);
+          setSecErr(
+            nextRl.lockUntilMs > Date.now()
+              ? `Current store password / PIN is incorrect. Locked for ${Math.ceil((nextRl.lockUntilMs - Date.now()) / 1000)}s.`
+              : 'Current store password / PIN is incorrect.',
+          );
           return;
         }
+        clearScopedFailures(rlScope);
       }
       const salt = generateSaltHex();
-      const hash = await hashSecret(newPin, salt);
+      const hash = await hashScopedSecret(newPin, salt, pinScope);
       await updateStoreAdminPin(store.id, hash, salt, lockEnabled);
       onSaved({ adminPinHash: hash, adminPinSalt: salt, lockEnabled });
       setCurrentPin('');
@@ -287,11 +316,16 @@ export function SettingsView({
       confirmLabel: 'Regenerate Codes',
     });
     if (!check.confirmed) return;
-    const { plainCodes, hashedEntries } = await generateRecoveryCodes(8);
-    await updateRecoveryCodes({ ownerUid, recoveryCodeHashes: hashedEntries });
+    const { plainCodes, hashedEntries, recoverySetId } = await generateRecoveryCodes(8, ownerUid);
+    await updateRecoveryCodes({ ownerUid, recoveryCodeHashes: hashedEntries, recoverySetId });
     setNewRecoveryCodes(plainCodes);
-    setTwoFaMsg('New recovery codes generated. Copy and store them safely.');
-    onOwnerSecurityChanged?.({ ...ownerSecurity, recoveryCodeHashes: hashedEntries });
+    setTwoFaMsg('New unique recovery codes generated. Copy and store them safely.');
+    onOwnerSecurityChanged?.({
+      ...ownerSecurity,
+      recoveryCodeHashes: hashedEntries,
+      recoverySetId,
+      usedRecoveryCount: 0,
+    });
   };
 
   const handleDisable2FA = async () => {
@@ -317,6 +351,9 @@ export function SettingsView({
       totpEnabled: false,
       totpSecret: '',
       recoveryCodeHashes: [],
+      recoverySetId: '',
+      usedRecoveryCount: 0,
+      lastUsedTotpStep: 0,
     });
   };
 

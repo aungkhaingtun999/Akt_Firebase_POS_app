@@ -18,7 +18,13 @@ import {
   db,
   handleFirestoreError,
 } from '../lib/firebase';
-import { verifySecret } from '../lib/crypto';
+import { buildTenantPinScope, verifyScopedSecret } from '../lib/crypto';
+import {
+  buildPinRateLimitScope,
+  clearScopedFailures,
+  getRateLimitStatus,
+  recordScopedFailure,
+} from '../lib/securityRateLimit';
 import {
   MAX_APPROVAL_PAYLOAD_LEN,
   canActAsCheckerRole,
@@ -121,6 +127,7 @@ export function getCheckerCandidates(
   }
   for (const m of members) {
     if (
+      m.ownerId === store.id &&
       m.status === 'active' &&
       canActAsCheckerRole(m.role) &&
       m.pinHash &&
@@ -147,6 +154,7 @@ export async function verifyCheckerPin(params: {
   makerUserId: string;
 }): Promise<ApprovalActor> {
   const { store, candidate, pin, makerUserId } = params;
+  const safeStoreId = assertTenantScope(store.id);
   if (!pin.trim()) {
     throw new Error('Please enter the Checker PIN.');
   }
@@ -155,21 +163,47 @@ export async function verifyCheckerPin(params: {
       'Separation of Duties: Maker cannot approve their own request. Select a different authorized Manager/Owner.',
     );
   }
+  if (!candidate.isOwner && candidate.member?.ownerId !== safeStoreId) {
+    throw new Error('Cross-tenant Checker PIN verification blocked.');
+  }
+
+  const subjectId = candidate.isOwner ? 'owner' : candidate.id;
+  const rlScope = buildPinRateLimitScope(safeStoreId, `approval_${subjectId}`);
+  const rl = getRateLimitStatus(rlScope);
+  if (rl.locked) {
+    throw new Error(`Too many incorrect Checker PIN attempts. Please wait ${rl.remainingSeconds}s.`);
+  }
 
   let ok = false;
   if (candidate.isOwner) {
     if (!store.adminPinHash || !store.adminPinSalt) {
       throw new Error('Store Owner PIN is not configured yet (Settings → Security).');
     }
-    ok = await verifySecret(pin, store.adminPinSalt, store.adminPinHash);
+    ok = await verifyScopedSecret(
+      pin,
+      store.adminPinSalt,
+      store.adminPinHash,
+      buildTenantPinScope(safeStoreId, 'owner'),
+    );
   } else if (candidate.member?.pinHash && candidate.member?.pinSalt) {
-    ok = await verifySecret(pin, candidate.member.pinSalt, candidate.member.pinHash);
+    ok = await verifyScopedSecret(
+      pin,
+      candidate.member.pinSalt,
+      candidate.member.pinHash,
+      buildTenantPinScope(safeStoreId, candidate.member.id),
+    );
   }
 
   if (!ok) {
+    const next = recordScopedFailure(rlScope);
+    if (next.lockUntilMs > Date.now()) {
+      const wait = Math.max(1, Math.ceil((next.lockUntilMs - Date.now()) / 1000));
+      throw new Error(`Incorrect Checker PIN — locked for ${wait}s.`);
+    }
     throw new Error('Incorrect Checker PIN.');
   }
 
+  clearScopedFailures(rlScope);
   return {
     userId: candidate.userId,
     email: candidate.email,

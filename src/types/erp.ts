@@ -281,6 +281,7 @@ export interface Sale {
   totalCogs: number;
   grossProfit: number;
   refundedAmount: number;
+  refundedQtyByProduct?: Record<string, number>;
   paymentMethod: PaymentMethod;
   splitPayments?: SplitPaymentPart[];
   paymentRef?: string;
@@ -657,7 +658,12 @@ export interface OwnerSecurityConfig {
   email: string;
   totpEnabled: boolean;
   totpSecret?: string;
-  recoveryCodeHashes?: { salt: string; hash: string; used: boolean }[];
+  recoveryCodeHashes?: { salt: string; hash: string; used: boolean; usedAtMs?: number }[];
+  recoverySetId?: string;
+  usedRecoveryCount?: number;
+  lastUsedTotpStep?: number;
+  lastVerifiedAtMs?: number;
+  lastAttemptAtMs?: number;
   failedAttempts: number;
   lockUntilMs: number;
   createdAt?: unknown;

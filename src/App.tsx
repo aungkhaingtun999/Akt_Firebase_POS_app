@@ -141,7 +141,11 @@ import {
   saveLocalTrialSample,
   seedSampleData,
 } from './services/erpService';
-import { fetchOwnerSecurity, sortOwnerLogsDesc } from './services/ownerGovernanceService';
+import {
+  fetchOwnerSecurity,
+  hasTwoFactorEnrollmentHint,
+  sortOwnerLogsDesc,
+} from './services/ownerGovernanceService';
 import {
   ensureTenantTrialLicense,
   fetchSignupRequestsFromServer,
@@ -268,6 +272,8 @@ function NexoraWorkspace() {
   const [signupRequests, setSignupRequests] = useState<SignupRequest[]>([]);
   const [ownerSecurity, setOwnerSecurity] = useState<OwnerSecurityConfig | null>(null);
   const [ownerSecurityReady, setOwnerSecurityReady] = useState(false);
+  const [ownerSecurityError, setOwnerSecurityError] = useState<string | null>(null);
+  const [ownerSecurityRetryTick, setOwnerSecurityRetryTick] = useState(0);
   const [twoFactorVerified, setTwoFactorVerified] = useState(false);
   const [enroll2FAOpen, setEnroll2FAOpen] = useState(false);
   const [twoFaBannerDismissed, setTwoFaBannerDismissed] = useState(false);
@@ -417,22 +423,20 @@ function NexoraWorkspace() {
     };
   }, [authReady, uid, userEmail]);
 
-  // Load Owner-only 2FA security configuration (in-memory verification per session)
+  // Load Owner-only 2FA security configuration (fail-closed, bound to UID + sign-in timestamp)
   useEffect(() => {
     if (!authReady || !uid) {
       setOwnerSecurity(null);
       setOwnerSecurityReady(false);
+      setOwnerSecurityError(null);
       setTwoFactorVerified(false);
       return;
     }
     let active = true;
     setOwnerSecurityReady(false);
-    const guardTimer = setTimeout(() => {
-      if (!active) return;
-      setOwnerSecurityReady(true);
-      setTwoFactorVerified(true);
-    }, 5500);
-    const sessionKey = `akt_ass_2fa_ok_${uid}`;
+    setOwnerSecurityError(null);
+    const signInStamp = user?.metadata?.lastSignInTime ?? '';
+    const sessionKey = `akt_ass_2fa_ok_${uid}_${signInStamp}`;
     const hasSessionVerified = () => {
       try {
         return sessionStorage.getItem(sessionKey) === '1';
@@ -440,11 +444,24 @@ function NexoraWorkspace() {
         return false;
       }
     };
+    const guardTimer = setTimeout(() => {
+      if (!active) return;
+      if (hasTwoFactorEnrollmentHint(uid) && !hasSessionVerified()) {
+        setOwnerSecurityError('Timed out while verifying your Two-Factor Authentication status. Please retry.');
+        setOwnerSecurityReady(true);
+        setTwoFactorVerified(false);
+      } else {
+        setOwnerSecurityError('Could not confirm security status with the server. Please retry.');
+        setOwnerSecurityReady(true);
+        setTwoFactorVerified(false);
+      }
+    }, 6500);
     fetchOwnerSecurity(uid)
       .then((cfg) => {
         if (!active) return;
         clearTimeout(guardTimer);
         setOwnerSecurity(cfg);
+        setOwnerSecurityError(null);
         setOwnerSecurityReady(true);
         if (!cfg?.totpEnabled || hasSessionVerified()) {
           setTwoFactorVerified(true);
@@ -455,15 +472,21 @@ function NexoraWorkspace() {
       .catch(() => {
         if (!active) return;
         clearTimeout(guardTimer);
+        // Never fail open on verification errors when checking 2FA enrollment
         setOwnerSecurity(null);
+        setOwnerSecurityError(
+          hasTwoFactorEnrollmentHint(uid)
+            ? 'Two-Factor Authentication is enabled for this account, but verification servers could not be reached. Please reconnect and retry.'
+            : 'Could not verify your account security status right now. Please reconnect and retry.',
+        );
         setOwnerSecurityReady(true);
-        setTwoFactorVerified(true);
+        setTwoFactorVerified(false);
       });
     return () => {
       active = false;
       clearTimeout(guardTimer);
     };
-  }, [authReady, uid]);
+  }, [authReady, uid, user?.metadata?.lastSignInTime, ownerSecurityRetryTick]);
 
   // Immutable Owner Change Governance Logs (client-sorted to avoid composite index)
   useEffect(() => {
@@ -1402,7 +1425,40 @@ function NexoraWorkspace() {
     );
   }
 
+  if (ownerSecurityError && !twoFactorVerified) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] p-4">
+        <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-center text-xs">
+          <div className="w-11 h-11 rounded-full bg-amber-50 text-amber-700 flex items-center justify-center mx-auto">
+            <ShieldCheck className="w-5 h-5" />
+          </div>
+          <h1 className="text-base font-semibold text-slate-900">
+            Security Verification Unavailable
+          </h1>
+          <p className="text-slate-600 leading-relaxed">{ownerSecurityError}</p>
+          <div className="flex items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setOwnerSecurityRetryTick((n) => n + 1)}
+              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+            >
+              Retry Check
+            </button>
+            <button
+              type="button"
+              onClick={() => void logOut()}
+              className="px-4 py-2 text-xs font-medium text-slate-600 border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // Strict Owner 2FA Challenge Gate before rendering workspace
+  const twoFaSessionKey = `akt_ass_2fa_ok_${uid}_${user?.metadata?.lastSignInTime ?? ''}`;
   if (ownerSecurity?.totpEnabled && !twoFactorVerified) {
     return (
       <OwnerTwoFactorGate
@@ -1414,7 +1470,7 @@ function NexoraWorkspace() {
         onVerified={(updated) => {
           if (updated) setOwnerSecurity(updated);
           try {
-            sessionStorage.setItem(`akt_ass_2fa_ok_${uid}`, '1');
+            sessionStorage.setItem(twoFaSessionKey, '1');
           } catch {
             // ignore
           }
@@ -1436,7 +1492,7 @@ function NexoraWorkspace() {
         onVerified={(updated) => {
           if (updated) setOwnerSecurity(updated);
           try {
-            sessionStorage.setItem(`akt_ass_2fa_ok_${uid}`, '1');
+            sessionStorage.setItem(twoFaSessionKey, '1');
           } catch {
             // ignore
           }
@@ -1965,15 +2021,15 @@ function NexoraWorkspace() {
               </button>
             </div>
           )}
-          {isPlatformAdmin && !ownerSecurity?.totpEnabled && !twoFaBannerDismissed && (
+          {(isPlatformAdmin || accountRole === 'owner') && !ownerSecurity?.totpEnabled && !twoFaBannerDismissed && (
             <div className="mb-4 px-4 py-3 bg-amber-50 border border-amber-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="text-amber-900">
                 <span className="font-semibold">
                   {lang === 'my' ? 'လုံခြုံရေး အကြံပြုချက်:' : 'Security Recommendation:'}
                 </span>{' '}
                 {lang === 'my'
-                  ? 'App Owner အကောင့်အတွက် 2FA (Authenticator App) ကို မဖွင့်ရသေးပါ။ ဝင်ရောက်မှုတိုင်းကို ကာကွယ်ရန် ယခုဖွင့်ပါ။'
-                  : 'Protect your Platform Owner account by enabling Two-Factor Authentication (TOTP).'}
+                  ? 'ဆိုင်ပိုင်ရှင် အကောင့်အတွက် 2FA (Authenticator App) ကို မဖွင့်ရသေးပါ။ ဝင်ရောက်မှုတိုင်းကို ကာကွယ်ရန် ယခုဖွင့်ပါ။'
+                  : 'Protect your owner account with a unique Two-Factor Authentication (TOTP) secret and single-use recovery codes.'}
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button

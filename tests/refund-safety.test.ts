@@ -1142,4 +1142,95 @@ test('P0-11: INV-261224-9662 partial refund (qty 2, refund 1 then 1) reconciles 
   assert.equal(state3.canRefund, false);
 });
 
+test('P0-12: INV-261227-8418 (sold 4, refund 2, then attempt 4) blocks over-refund even when priorRefunds is missing', () => {
+  const baseSale = makeSale({
+    id: 'sale_inv_8418',
+    invoiceNo: 'INV-261227-8418',
+    subtotal: 74000,
+    discountAmount: 0,
+    taxAmount: 3700,
+    total: 77700,
+    totalCogs: 44800,
+    grossProfit: 29200,
+    refundedAmount: 0,
+    status: 'completed',
+    items: [
+      {
+        productId: 'prod_coffee_blend',
+        sku: 'NX-COF-02',
+        name: 'Eclipse Coffee Beans 250g',
+        qty: 4,
+        unitPrice: 18500,
+        discount: 0,
+        lineTotal: 74000,
+        unitCogs: 11200,
+        lineCogs: 44800,
+      },
+    ],
+  });
+
+  // Start stock 134 -> sell 4 -> stock is 130
+  let stock = 134 - 4;
+  assert.equal(stock, 130);
+
+  // First partial refund: 2 units (37,000 Ks) -> stock becomes 132
+  const state1 = computeSaleRefundState(baseSale, []);
+  const plan1 = buildRefundPlanFromQuantities(state1, { prod_coffee_blend: 2 });
+  assert.ok(plan1);
+  assert.equal(plan1.totalRefund, 37000);
+  assert.equal(plan1.newStatus, 'partial_refund');
+  assert.deepEqual(plan1.nextRefundedQtyByProduct, { prod_coffee_blend: 2 });
+  stock += 2;
+  assert.equal(stock, 132);
+
+  // Case A: Legacy sale doc without refundedQtyByProduct AND missing priorRefunds ([]) MUST be hard-blocked!
+  const legacyPartialSale: Sale = {
+    ...baseSale,
+    status: 'partial_refund',
+    refundedAmount: 37000,
+  };
+  const mismatchState = computeSaleRefundState(legacyPartialSale, []);
+  assert.equal(mismatchState.hasRefundHistoryMismatch, true);
+  assert.equal(mismatchState.canRefund, false);
+  assert.throws(
+    () =>
+      validateRefundSubmission(mismatchState, [
+        { productId: 'prod_coffee_blend', name: 'Eclipse Coffee Beans 250g', qty: 4, unitPrice: 18500, amount: 40700 },
+      ]),
+    /Cannot verify previously refunded item quantities/i,
+  );
+
+  // Case B: Modern sale doc WITH refundedQtyByProduct={prod_coffee_blend: 2}, even if priorRefunds is empty ([]),
+  // STILL strictly caps remainingQty at 2 and blocks qty=4!
+  const modernPartialSale: Sale = {
+    ...baseSale,
+    status: 'partial_refund',
+    refundedAmount: 37000,
+    refundedQtyByProduct: { prod_coffee_blend: 2 },
+  };
+  const cappedState = computeSaleRefundState(modernPartialSale, []);
+  assert.equal(cappedState.lineMap.get('prod_coffee_blend')?.alreadyRefundedQty, 2);
+  assert.equal(cappedState.lineMap.get('prod_coffee_blend')?.remainingQty, 2);
+  assert.equal(cappedState.remainingAmount, 40700);
+  assert.throws(
+    () =>
+      validateRefundSubmission(cappedState, [
+        { productId: 'prod_coffee_blend', name: 'Eclipse Coffee Beans 250g', qty: 4, unitPrice: 10175, amount: 40700 },
+      ]),
+    /Only 2 remaining refundable/i,
+  );
+
+  // Refunding the exact remaining 2 units completes the invoice and restores stock to 134 (NEVER 136!)
+  const finalPlan = buildRefundPlanFromQuantities(cappedState, { prod_coffee_blend: 4 });
+  assert.ok(finalPlan);
+  assert.deepEqual(finalPlan.items.map((i) => i.qty), [2]);
+  assert.equal(finalPlan.totalRefund, 40700);
+  assert.equal(finalPlan.newRefundedAmount, 77700);
+  assert.equal(finalPlan.newStatus, 'refunded');
+  assert.deepEqual(finalPlan.nextRefundedQtyByProduct, { prod_coffee_blend: 4 });
+  stock += finalPlan.items[0].qty;
+  assert.equal(stock, 134);
+});
+
+
 
