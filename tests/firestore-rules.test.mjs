@@ -64,9 +64,8 @@ before(async () => {
 
 beforeEach(async () => {
   await env.clearFirestore();
-  // Existing Platform Admin tests represent an enrolled Owner with a
-  // server-created MFA session. Negative tests use separate UIDs so they
-  // continue to prove missing/disabled MFA is denied.
+  // Platform Admin tests use trusted UID authorization. Temporary Staging
+  // compatibility mode no longer requires server-created MFA proof.
   await env.withSecurityRulesDisabled(async (context) => {
     const now = Timestamp.now();
     await setDoc(doc(context.firestore(), "ownerSecurity", ADMIN_TEST_UID), {
@@ -1229,124 +1228,91 @@ test("legacy Owner 2FA documents containing secrets are not client-readable befo
 });
 
 
-test("Platform Admin privileges fail closed when Owner MFA status is missing or disabled", async () => {
+test("TEMPORARY STAGING: trusted Platform Admin identity works without server-side TOTP proof", async () => {
+  await seedExistingShop();
+  const authTime = Math.floor(Date.now() / 1000);
+
+  for (const [uid, securityStatus] of [
+    ["platform-admin-no-mfa-status", null],
+    ["platform-admin-disabled-mfa", { totpEnabled: false, verifiedSessions: {} }],
+    ["platform-admin-enabled-no-session-proof", { totpEnabled: true, verifiedSessions: {} }]
+  ]) {
+    await env.withSecurityRulesDisabled(async (context) => {
+      const db = context.firestore();
+      await setDoc(doc(db, "platformAdminAuthorizations", uid), {
+        ownerUid: uid,
+        role: "platform_owner",
+        active: true,
+        createdAt: Timestamp.now(),
+        updatedAt: Timestamp.now()
+      });
+      if (securityStatus) {
+        await setDoc(doc(db, "ownerSecurity", uid), {
+          ownerUid: uid,
+          email: ADMIN_EMAIL,
+          ...securityStatus,
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now()
+        });
+      }
+    });
+
+    const ownerDbWithoutServerProof = env.authenticatedContext(uid, {
+      email: ADMIN_EMAIL,
+      email_verified: true,
+      auth_time: authTime
+    }).firestore();
+
+    await assertSucceeds(getDoc(doc(ownerDbWithoutServerProof, "stores", SHOP_ID)));
+    await assertSucceeds(setDoc(doc(ownerDbWithoutServerProof, "tenantEmails", `${uid}_tenant_lock`), {
+      ownerEmail: `${uid}@example.com`,
+      storeId: `${uid}_store`,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    }));
+  }
+});
+
+test("Platform Admin privilege still requires verified email and trusted active UID authorization", async () => {
   await seedExistingShop();
   const authTime = Math.floor(Date.now() / 1000);
   await env.withSecurityRulesDisabled(async (context) => {
-    await setDoc(doc(context.firestore(), "platformAdminAuthorizations", "platform-admin-no-mfa-status"), {
-      ownerUid: "platform-admin-no-mfa-status",
+    await setDoc(doc(context.firestore(), "platformAdminAuthorizations", "inactive-platform-admin"), {
+      ownerUid: "inactive-platform-admin",
+      role: "platform_owner",
+      active: false,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+    await setDoc(doc(context.firestore(), "platformAdminAuthorizations", "mismatched-platform-admin"), {
+      ownerUid: "someone-else",
       role: "platform_owner",
       active: true,
       createdAt: Timestamp.now(),
       updatedAt: Timestamp.now()
     });
   });
-  const adminWithoutStatus = env.authenticatedContext("platform-admin-no-mfa-status", {
+
+  const unverifiedEmail = env.authenticatedContext("platform-admin-unverified-email", {
+    email: ADMIN_EMAIL,
+    email_verified: false,
+    auth_time: authTime
+  }).firestore();
+  const inactive = env.authenticatedContext("inactive-platform-admin", {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  const mismatched = env.authenticatedContext("mismatched-platform-admin", {
     email: ADMIN_EMAIL,
     email_verified: true,
     auth_time: authTime
   }).firestore();
 
-  await assertFails(getDoc(doc(adminWithoutStatus, "stores", SHOP_ID)));
-  await assertFails(setDoc(doc(adminWithoutStatus, "tenantEmails", "admin_no_status_example_com"), {
-    ownerEmail: "admin-no-status@example.com",
-    storeId: "admin_no_status_store",
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  }));
-
-  await env.withSecurityRulesDisabled(async (context) => {
-    await setDoc(doc(context.firestore(), "ownerSecurity", "platform-admin-disabled-mfa"), {
-      ownerUid: "platform-admin-disabled-mfa",
-      email: ADMIN_EMAIL,
-      totpEnabled: false,
-      verifiedSessions: {},
-      createdAt: Timestamp.now(),
-      updatedAt: Timestamp.now()
-    });
-    await setDoc(doc(context.firestore(), "platformAdminAuthorizations", "platform-admin-disabled-mfa"), {
-      ownerUid: "platform-admin-disabled-mfa",
-      role: "platform_owner",
-      active: true,
-      createdAt: Timestamp.now(),
-      updatedAt: Timestamp.now()
-    });
-  });
-  const adminWithDisabledMfa = env.authenticatedContext("platform-admin-disabled-mfa", {
-    email: ADMIN_EMAIL,
-    email_verified: true,
-    auth_time: authTime
-  }).firestore();
-  await assertFails(getDoc(doc(adminWithDisabledMfa, "stores", SHOP_ID)));
-  await assertFails(setDoc(doc(adminWithDisabledMfa, "tenantEmails", "admin_disabled_example_com"), {
-    ownerEmail: "admin-disabled@example.com",
-    storeId: "admin_disabled_store",
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  }));
+  await assertFails(getDoc(doc(unverifiedEmail, "stores", SHOP_ID)));
+  await assertFails(getDoc(doc(inactive, "stores", SHOP_ID)));
+  await assertFails(getDoc(doc(mismatched, "stores", SHOP_ID)));
 });
-
-test("Platform Admin privileges require a valid server-created MFA session when 2FA is enabled", async () => {
-  await seedExistingShop();
-  const authTime = Math.floor(Date.now() / 1000);
-  await env.withSecurityRulesDisabled(async (context) => {
-    const db = context.firestore();
-    await setDoc(doc(db, "stores", SHOP_ID, "members", "aungkhaingtun_999_gmail_com"), {
-      ownerId: SHOP_ID,
-      email: ADMIN_EMAIL,
-      displayName: "Platform Admin",
-      role: "admin",
-      status: "active",
-      permissions: {},
-      maxDiscountPct: 0,
-      createdAt: Timestamp.now(),
-      updatedAt: Timestamp.now()
-    });
-    await setDoc(doc(db, "ownerSecurity", "platform-admin-test-uid"), {
-      ownerUid: "platform-admin-test-uid",
-      email: ADMIN_EMAIL,
-      totpEnabled: true,
-      verifiedSessions: {},
-      recoveryCodesRemaining: 8,
-      failedAttempts: 0,
-      lockUntilMs: 0,
-      createdAt: Timestamp.now(),
-      updatedAt: Timestamp.now()
-    });
-  });
-
-  const unverifiedAdmin = env.authenticatedContext("platform-admin-test-uid", {
-    email: ADMIN_EMAIL,
-    email_verified: true,
-    auth_time: authTime
-  }).firestore();
-  await assertFails(getDoc(doc(unverifiedAdmin, "stores", SHOP_ID)));
-  await assertFails(setDoc(doc(unverifiedAdmin, "tenantEmails", "mfa_admin_example_com"), {
-    ownerEmail: "mfa-admin@example.com",
-    storeId: "mfa_admin_store",
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  }));
-
-  await env.withSecurityRulesDisabled(async (context) => {
-    await updateDoc(doc(context.firestore(), "ownerSecurity", "platform-admin-test-uid"), {
-      verifiedSessions: { [String(authTime)]: Date.now() + 60_000 }
-    });
-  });
-  const verifiedAdmin = env.authenticatedContext("platform-admin-test-uid", {
-    email: ADMIN_EMAIL,
-    email_verified: true,
-    auth_time: authTime
-  }).firestore();
-  await assertSucceeds(getDoc(doc(verifiedAdmin, "stores", SHOP_ID)));
-  await assertSucceeds(setDoc(doc(verifiedAdmin, "tenantEmails", "mfa_admin_example_com"), {
-    ownerEmail: "mfa-admin@example.com",
-    storeId: "mfa_admin_store",
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  }));
-});
-
 
 test("enabled Owner 2FA gates direct and queried tenant financial and audit records", async () => {
   await seedExistingShop();
