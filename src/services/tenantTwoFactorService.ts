@@ -222,6 +222,7 @@ export async function regenerateTenantRecoveryCodes(storeId: string, uid: string
   const result = await verifyCode(state, code);
   if (!result.valid) { recordFailure(state, local, id.key); throw new Error('The authenticator or recovery code is invalid.'); }
   if (result.step !== undefined) state.lastTotpStep = result.step;
+  if (result.recovery) state.recoveryCodes = result.recovery;
   const recoveryCodes = newRecoveryCodes();
   state.recoveryCodes = await Promise.all(recoveryCodes.map(async (value) => ({ hash: await digest(value), used: false })));
   state.failedAttempts = 0;
