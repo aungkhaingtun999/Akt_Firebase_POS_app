@@ -190,7 +190,7 @@ export const beginTenantTotpEnrollment = onCall({ maxInstances: 10 }, async (req
   if (pubSnap.data()?.totpEnabled === true) fail("failed-precondition", "Tenant 2FA is already enabled. Use re-enrollment or disable it first.");
   const secret = base32Encode(randomBytes(20));
   const expiresAtMs = Date.now() + PENDING_TTL_MS;
-  await privRef.set({ uid: ctx.uid, pendingSecret: secret, pendingExpiresAtMs: expiresAtMs, failedAttempts: 0, lockUntilMs: 0, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  await privRef.set({ uid: ctx.uid, pendingSecret: secret, pendingExpiresAtMs: expiresAtMs, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
   const issuer = "NEXORA";
   const label = encodeURIComponent(`${issuer}:${ctx.email}`);
   const otpauthUrl = `otpauth://totp/${label}?secret=${secret}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
