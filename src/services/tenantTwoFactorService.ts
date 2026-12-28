@@ -97,7 +97,9 @@ function base32Decode(input: string): Uint8Array {
   return new Uint8Array(out);
 }
 async function totpAt(secret: string, step: number): Promise<string> {
-  const key = await crypto.subtle.importKey('raw', base32Decode(secret), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+  const secretBytes = base32Decode(secret);
+  const rawKey = new Uint8Array(secretBytes).buffer as ArrayBuffer;
+  const key = await crypto.subtle.importKey('raw', rawKey, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
   const counter = new ArrayBuffer(8);
   const view = new DataView(counter);
   view.setUint32(4, step, false);
