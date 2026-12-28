@@ -1466,6 +1466,40 @@ test("Owner with enabled 2FA cannot complete POS checkout until this auth sessio
 // Tenant-user 2FA is deliberately separate from Platform Owner MFA.
 // Public status may be read only by the same verified Firebase UID;
 // enrollment secrets and all mutations remain server-only.
+test("enabled Tenant staff 2FA blocks direct Firestore access until server session proof exists", async () => {
+  await seedExistingShop();
+  const authTime = Math.floor(Date.now() / 1000);
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "tenantUserSecurity", STAFF_UID), {
+      uid: STAFF_UID,
+      totpEnabled: true,
+      verifiedSessions: {},
+      updatedAt: Timestamp.now()
+    });
+  });
+
+  const unverifiedStaffDb = env.authenticatedContext(STAFF_UID, {
+    email: "cashier@example.com",
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assertFails(getDoc(doc(unverifiedStaffDb, "stores", SHOP_ID)));
+  await assertFails(getDoc(doc(unverifiedStaffDb, "stores", SHOP_ID, "sales", "sale_history_001")));
+
+  await env.withSecurityRulesDisabled(async (context) => {
+    await updateDoc(doc(context.firestore(), "tenantUserSecurity", STAFF_UID), {
+      verifiedSessions: { [String(authTime)]: Date.now() + 60_000 }
+    });
+  });
+  const verifiedStaffDb = env.authenticatedContext(STAFF_UID, {
+    email: "cashier@example.com",
+    email_verified: true,
+    auth_time: authTime
+  }).firestore();
+  await assertSucceeds(getDoc(doc(verifiedStaffDb, "stores", SHOP_ID)));
+  await assertSucceeds(getDoc(doc(verifiedStaffDb, "stores", SHOP_ID, "sales", "sale_history_001")));
+});
+
 test("tenant user can read only its own public 2FA status", async () => {
   const tenantUid = "tenant-owner-2fa-uid";
   await env.withSecurityRulesDisabled(async (context) => {
