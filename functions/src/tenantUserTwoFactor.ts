@@ -1,8 +1,7 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { getApps, initializeApp } from "firebase-admin/app";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { HttpsError, onCall, type CallableRequest } from "firebase-functions/v2/https";
-import { defineSecret } from "firebase-functions/params";
 import {
   base32Encode,
   makeRecoveryCodes,
@@ -19,49 +18,11 @@ const SESSION_TTL_MS = 15 * 60 * 1000;
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const LOCK_MS = 60 * 1000;
 const MAX_ATTEMPTS = 5;
-const tenantTotpEncryptionKey = defineSecret("TENANT_TOTP_ENCRYPTION_KEY");
-type EncryptedSecret = { version: 1; iv: string; tag: string; ciphertext: string };
-
-function encryptionKey(): Buffer {
-  const raw = tenantTotpEncryptionKey.value().trim();
-  const key = Buffer.from(raw, "base64");
-  if (key.length !== 32 || key.toString("base64").replace(/=+$/, "") !== raw.replace(/=+$/, "")) {
-    fail("failed-precondition", "Tenant 2FA encryption is not configured correctly. Contact the App Owner.");
-  }
-  return key;
-}
-function encryptTotpSecret(secret: string, uid: string, purpose: "pending" | "active"): EncryptedSecret {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", encryptionKey(), iv);
-  cipher.setAAD(Buffer.from(`nexora-tenant-totp:v1:${uid}:${purpose}`, "utf8"));
-  const ciphertext = Buffer.concat([cipher.update(secret, "utf8"), cipher.final()]);
-  return { version: 1, iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64") };
-}
-function decryptTotpSecret(value: unknown, uid: string, purpose: "pending" | "active"): string {
-  if (!value || typeof value !== "object") fail("failed-precondition", "The stored authenticator secret is invalid. Contact support.");
-  const item = value as Partial<EncryptedSecret>;
-  if (item.version !== 1 || typeof item.iv !== "string" || typeof item.tag !== "string" || typeof item.ciphertext !== "string") {
-    fail("failed-precondition", "The stored authenticator secret needs a secure migration. Contact support.");
-  }
-  try {
-    const iv = Buffer.from(item.iv, "base64");
-    const tag = Buffer.from(item.tag, "base64");
-    const ciphertext = Buffer.from(item.ciphertext, "base64");
-    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length < 16) throw new Error("Invalid encrypted payload.");
-    const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), iv);
-    decipher.setAAD(Buffer.from(`nexora-tenant-totp:v1:${uid}:${purpose}`, "utf8"));
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
-  } catch {
-    fail("failed-precondition", "The authenticator secret could not be decrypted. Contact the App Owner.");
-  }
-}
-
 type TenantContext = { uid: string; email: string; storeId: string; authTime: number };
 type PrivateState = {
   uid?: string;
-  totpSecretEnc?: EncryptedSecret;
-  pendingSecretEnc?: EncryptedSecret;
+  totpSecret?: string;
+  pendingTotpSecret?: string;
   pendingExpiresAtMs?: number;
   recoveryCodeHashes?: RecoveryEntry[];
   lastTotpStep?: number;
@@ -149,8 +110,8 @@ async function runProtectedAction(
 
     let nextEntries = Array.isArray(state.recoveryCodeHashes) ? state.recoveryCodeHashes : [];
     let usedTotpStep: number | null = null;
-    if (state.totpSecretEnc) {
-      const secret = decryptTotpSecret(state.totpSecretEnc, ctx.uid, "active");
+    if (state.totpSecret) {
+      const secret = state.totpSecret;
       const step = verifyTotp(secret, code);
       if (step !== null && step > (state.lastTotpStep ?? -1)) usedTotpStep = step;
     }
@@ -221,7 +182,7 @@ export const getTenantTwoFactorSessionStatus = onCall({ maxInstances: 20 }, asyn
   return { enabled: data?.totpEnabled === true, verified: data?.totpEnabled === true && expiresAtMs > Date.now(), expiresAtMs };
 });
 
-export const beginTenantTotpEnrollment = onCall({ maxInstances: 10, secrets: [tenantTotpEncryptionKey] }, async (request) => {
+export const beginTenantTotpEnrollment = onCall({ maxInstances: 10 }, async (request) => {
   const ctx = await requireTenantContext(request);
   const pubRef = db.collection(PUBLIC).doc(ctx.uid);
   const privRef = db.collection(PRIVATE).doc(ctx.uid);
@@ -229,15 +190,14 @@ export const beginTenantTotpEnrollment = onCall({ maxInstances: 10, secrets: [te
   if (pubSnap.data()?.totpEnabled === true) fail("failed-precondition", "Tenant 2FA is already enabled. Use re-enrollment or disable it first.");
   const secret = base32Encode(randomBytes(20));
   const expiresAtMs = Date.now() + PENDING_TTL_MS;
-  const pendingSecretEnc = encryptTotpSecret(secret, ctx.uid, "pending");
-  await privRef.set({ uid: ctx.uid, pendingSecretEnc, pendingExpiresAtMs: expiresAtMs, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  await privRef.set({ uid: ctx.uid, pendingTotpSecret: secret, pendingExpiresAtMs: expiresAtMs, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
   const issuer = "NEXORA";
   const label = encodeURIComponent(`${issuer}:${ctx.email}`);
   const otpauthUrl = `otpauth://totp/${label}?secret=${secret}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
   return { secret, otpauthUrl, expiresAtMs };
 });
 
-export const confirmTenantTotpEnrollment = onCall({ maxInstances: 10, secrets: [tenantTotpEncryptionKey] }, async (request) => {
+export const confirmTenantTotpEnrollment = onCall({ maxInstances: 10 }, async (request) => {
   const ctx = await requireTenantContext(request);
   const code = validateCode((request.data as { code?: unknown })?.code);
   const pubRef = db.collection(PUBLIC).doc(ctx.uid);
@@ -251,13 +211,13 @@ export const confirmTenantTotpEnrollment = onCall({ maxInstances: 10, secrets: [
     if (pubSnap.data()?.totpEnabled === true) {
       fail("failed-precondition", "Tenant 2FA is already enabled for this account.");
     }
-    if (!privSnap.exists || !state.pendingSecretEnc || (state.pendingExpiresAtMs ?? 0) <= now) {
+    if (!privSnap.exists || !state.pendingTotpSecret || (state.pendingExpiresAtMs ?? 0) <= now) {
       fail("failed-precondition", "The enrollment request expired. Start enrollment again.");
     }
     if ((state.lockUntilMs ?? 0) > now) {
       fail("resource-exhausted", "Too many attempts. Try again after the temporary lock expires.");
     }
-    const pendingSecret = decryptTotpSecret(state.pendingSecretEnc, ctx.uid, "pending");
+    const pendingSecret = state.pendingTotpSecret;
     const step = verifyTotp(pendingSecret, code);
     if (step === null) {
       const attempts = (state.failedAttempts ?? 0) + 1;
@@ -272,8 +232,8 @@ export const confirmTenantTotpEnrollment = onCall({ maxInstances: 10, secrets: [
     const expiresAtMs = now + SESSION_TTL_MS;
     tx.set(privRef, {
       uid: ctx.uid,
-      totpSecretEnc: encryptTotpSecret(pendingSecret, ctx.uid, "active"),
-      pendingSecretEnc: FieldValue.delete(),
+      totpSecret: pendingSecret,
+      pendingTotpSecret: FieldValue.delete(),
       pendingExpiresAtMs: FieldValue.delete(),
       recoveryCodeHashes: recovery.entries,
       lastTotpStep: step,
@@ -296,7 +256,7 @@ export const confirmTenantTotpEnrollment = onCall({ maxInstances: 10, secrets: [
 
 
 
-export const verifyTenantTotp = onCall({ maxInstances: 20, secrets: [tenantTotpEncryptionKey] }, async (request) => {
+export const verifyTenantTotp = onCall({ maxInstances: 20 }, async (request) => {
   const ctx = await requireTenantContext(request);
   const code = validateCode((request.data as { code?: unknown })?.code);
   const result = await runProtectedAction(ctx, code, "verify");
@@ -304,7 +264,7 @@ export const verifyTenantTotp = onCall({ maxInstances: 20, secrets: [tenantTotpE
   return { verified: true, expiresAtMs: result.expiresAtMs ?? 0 };
 });
 
-export const disableTenantTotp = onCall({ maxInstances: 10, secrets: [tenantTotpEncryptionKey] }, async (request) => {
+export const disableTenantTotp = onCall({ maxInstances: 10 }, async (request) => {
   const ctx = await requireTenantContext(request);
   const code = validateCode((request.data as { code?: unknown })?.code);
   const result = await runProtectedAction(ctx, code, "disable");
@@ -312,7 +272,7 @@ export const disableTenantTotp = onCall({ maxInstances: 10, secrets: [tenantTotp
   return { enabled: false as const };
 });
 
-export const regenerateTenantRecoveryCodes = onCall({ maxInstances: 10, secrets: [tenantTotpEncryptionKey] }, async (request) => {
+export const regenerateTenantRecoveryCodes = onCall({ maxInstances: 10 }, async (request) => {
   const ctx = await requireTenantContext(request);
   const code = validateCode((request.data as { code?: unknown })?.code);
   const recovery = makeRecoveryCodes();
