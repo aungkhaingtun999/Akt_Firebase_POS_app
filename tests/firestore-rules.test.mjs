@@ -127,6 +127,33 @@ test("authorized Platform Admin can read only its own authorization status", asy
   await assertFails(getDoc(doc(db, "platformAdminAuthorizations", "another-admin-uid")));
 });
 
+test("remote tenant cannot read or mint Platform Owner authorization or security records", async () => {
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "ownerSecurityPrivate", ADMIN_TEST_UID), {
+      ownerUid: ADMIN_TEST_UID,
+      totpSecret: "SERVER_ONLY_TEST_SECRET",
+      recoveryCodeHashes: []
+    });
+  });
+
+  const tenantDb = env.authenticatedContext("remote-tenant-user-uid", {
+    email: "remote-tenant@example.com",
+    email_verified: true
+  }).firestore();
+
+  // A tenant cannot inspect another UID's trusted Platform Owner authorization.
+  await assertFails(getDoc(doc(tenantDb, "platformAdminAuthorizations", ADMIN_TEST_UID)));
+  // A tenant cannot inspect public Owner security status or private MFA material.
+  await assertFails(getDoc(doc(tenantDb, "ownerSecurity", ADMIN_TEST_UID)));
+  await assertFails(getDoc(doc(tenantDb, "ownerSecurityPrivate", ADMIN_TEST_UID)));
+  // A tenant cannot self-provision a privileged authorization for its own UID.
+  await assertFails(setDoc(doc(tenantDb, "platformAdminAuthorizations", "remote-tenant-user-uid"), {
+    ownerUid: "remote-tenant-user-uid",
+    role: "platform_owner",
+    active: true
+  }));
+});
+
 test("Platform Admin can create a valid tenant email lock using the canonical collection", async () => {
   const db = adminDb();
   await assertSucceeds(setDoc(doc(db, "tenantEmails", "owner_example_com"), {
