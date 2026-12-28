@@ -186,15 +186,35 @@ export const beginTenantTotpEnrollment = onCall({ maxInstances: 10 }, async (req
   const ctx = await requireTenantContext(request);
   const pubRef = db.collection(PUBLIC).doc(ctx.uid);
   const privRef = db.collection(PRIVATE).doc(ctx.uid);
-  const [pubSnap, privSnap] = await Promise.all([pubRef.get(), privRef.get()]);
-  if (pubSnap.data()?.totpEnabled === true) fail("failed-precondition", "Tenant 2FA is already enabled. Use re-enrollment or disable it first.");
-  const secret = base32Encode(randomBytes(20));
-  const expiresAtMs = Date.now() + PENDING_TTL_MS;
-  await privRef.set({ uid: ctx.uid, pendingTotpSecret: secret, pendingExpiresAtMs: expiresAtMs, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  const enrollment = await db.runTransaction(async (tx) => {
+    const [pubSnap, privSnap] = await Promise.all([tx.get(pubRef), tx.get(privRef)]);
+    if (pubSnap.data()?.totpEnabled === true) {
+      fail("failed-precondition", "Tenant 2FA is already enabled. Use re-enrollment or disable it first.");
+    }
+    const state = (privSnap.data() ?? {}) as PrivateState;
+    const now = Date.now();
+    if ((state.lockUntilMs ?? 0) > now) {
+      fail("resource-exhausted", "Too many attempts. Try again after the temporary lock expires.");
+    }
+    // Reuse a still-valid pending enrollment instead of replacing its secret
+    // on every repeated request. This also makes concurrent starts idempotent.
+    if (state.pendingTotpSecret && (state.pendingExpiresAtMs ?? 0) > now) {
+      return { secret: state.pendingTotpSecret, expiresAtMs: state.pendingExpiresAtMs! };
+    }
+    const secret = base32Encode(randomBytes(20));
+    const expiresAtMs = now + PENDING_TTL_MS;
+    tx.set(privRef, {
+      uid: ctx.uid,
+      pendingTotpSecret: secret,
+      pendingExpiresAtMs: expiresAtMs,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+    return { secret, expiresAtMs };
+  });
   const issuer = "NEXORA";
   const label = encodeURIComponent(`${issuer}:${ctx.email}`);
-  const otpauthUrl = `otpauth://totp/${label}?secret=${secret}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
-  return { secret, otpauthUrl, expiresAtMs };
+  const otpauthUrl = `otpauth://totp/${label}?secret=${enrollment.secret}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
+  return { ...enrollment, otpauthUrl };
 });
 
 export const confirmTenantTotpEnrollment = onCall({ maxInstances: 10 }, async (request) => {
