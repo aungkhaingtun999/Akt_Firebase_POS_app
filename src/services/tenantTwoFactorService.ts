@@ -120,6 +120,9 @@ async function digest(value: string): Promise<string> {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
 }
+function normalizeRecoveryCode(value: string): string {
+  return value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
 function newRecoveryCodes(): string[] {
   return Array.from({ length: 8 }, () => {
     const bytes = crypto.getRandomValues(new Uint8Array(8));
@@ -134,7 +137,7 @@ async function verifyCode(state: BrowserState, code: string): Promise<{ valid: b
     if (step !== null && step > (state.lastTotpStep ?? -1)) return { valid: true, step };
   }
   const entries = state.recoveryCodes ?? [];
-  const hash = await digest(normalized);
+  const hash = await digest(normalizeRecoveryCode(normalized));
   const index = entries.findIndex((entry) => !entry.used && entry.hash === hash);
   if (index >= 0) return { valid: true, recovery: entries.map((entry, i) => i === index ? { ...entry, used: true } : entry) };
   return { valid: false };
@@ -207,7 +210,7 @@ export async function confirmTenantTotpEnrollment(storeId: string, uid: string, 
   state.secret = state.pendingSecret;
   state.pendingSecret = undefined;
   state.pendingExpiresAtMs = undefined;
-  state.recoveryCodes = await Promise.all(recoveryCodes.map(async (value) => ({ hash: await digest(value), used: false })));
+  state.recoveryCodes = await Promise.all(recoveryCodes.map(async (value) => ({ hash: await digest(normalizeRecoveryCode(value)), used: false })));
   state.lastTotpStep = step;
   state.failedAttempts = 0;
   state.lockUntilMs = 0;
