@@ -4,6 +4,7 @@ import { b32Encode, b32Decode, hotp, verifyTotp, makeRecoveryCodes, matchRecover
 import { cert, getApps, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
+import { handleTenantRequest } from "./tenant.mjs";
 
 const PROJECT_ID = process.env.FIREBASE_PROJECT_ID;
 if (!PROJECT_ID) throw new Error("FIREBASE_PROJECT_ID is required.");
@@ -125,6 +126,7 @@ async function authenticate(req){
 async function route(req,res){
   const requestUrl = new URL(req.url || "/", "http://localhost");
   if(req.method==="GET" && requestUrl.pathname==="/healthz") return json(res,200,{ok:true,service:"owner-2fa"});
+  if (requestUrl.pathname.startsWith("/v1/tenant/")) return handleTenantRequest({ req, res, auth, db, readBody, json });
   const user=await authenticate(req);
   enforceOwnerRateLimit(user.uid);
   const ownerAuditId=createHash("sha256").update(user.uid).digest("hex").slice(0,16);
