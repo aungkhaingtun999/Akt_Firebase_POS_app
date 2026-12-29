@@ -1,6 +1,6 @@
-# NEXORA Render Owner 2FA API (Staging only)
+# NEXORA Render 2FA API (Staging only)
 
-This service is an isolated backend for Platform Owner MFA. It is not the Tenant Optional 2FA service.
+This isolated Render backend provides separate server-side 2FA flows for Platform Owner MFA and optional Tenant-user 2FA. Tenant enrollment is opt-in and does not enable or enroll Platform Owner MFA.
 
 ## Runtime
 - Node.js 24
@@ -18,11 +18,14 @@ This service is an isolated backend for Platform Owner MFA. It is not the Tenant
 - Every protected request requires a Firebase ID token in the Bearer header.
 - The API verifies token signature/revocation and requires verified email.
 - Platform Owner identity is checked against the trusted `platformAdminAuthorizations/{uid}` record.
-- TOTP secrets and recovery hashes remain in server-only `ownerSecurityPrivate/{uid}`.
-- Public state is limited to enabled status, recovery count, lockout counters, and verified session timestamps.
+- Platform Owner TOTP secrets and recovery hashes remain in server-only `ownerSecurityPrivate/{uid}`.
+- Tenant TOTP secrets and recovery hashes remain in server-only `tenantUserSecurityPrivate/{uid}`.
+- Tenant public state and verified sessions are written by this API to `tenantUserSecurity/{uid}`; the browser never writes trusted verification state.
+- Tenant routes validate the Firebase identity, selected Store license, and Owner/active-member authorization before changing Tenant 2FA.
+- Tenant 2FA remains optional: absent or disabled Tenant 2FA does not require enrollment.
 - No client-side secret migration or Firestore rule bypass is performed.
 
-Run `npm test` in this directory before deployment. Do not deploy until the service is reviewed, tests pass, Staging Firebase Admin credentials are configured securely, and the frontend is built with `VITE_OWNER_2FA_API_URL` set to the Render service URL. This branch is not approved for Production or Main.
+Run `npm test` in this directory before deployment. Do not deploy until the service is reviewed, tests pass, Staging Firebase Admin credentials are configured securely, and the frontend is built with `VITE_OWNER_2FA_API_URL` set to the Render service URL. Both Owner and Tenant clients use this Staging-only API URL. This branch is not approved for Production or Main.
 
 ## Frontend build setting
 Set `VITE_OWNER_2FA_API_URL` only in the Staging build environment. Do not set it in Production. If the variable is missing, the frontend intentionally fails closed.
