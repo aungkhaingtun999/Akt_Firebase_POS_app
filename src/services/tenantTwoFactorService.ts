@@ -38,7 +38,8 @@ async function tenantTwoFactorRequest<T>(
   }
   if (user.uid.length > 128) throw new Error('A valid Firebase user ID is required.');
   const token = await user.getIdToken();
-  const response = await fetch(`${TENANT_2FA_API_URL}${path}`, {
+  const requestUrl = method === 'GET' ? TENANT_2FA_API_URL + path + '?storeId=' + encodeURIComponent(storeId) : TENANT_2FA_API_URL + path;
+  const response = await fetch(requestUrl, {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
