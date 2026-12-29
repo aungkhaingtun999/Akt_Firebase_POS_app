@@ -30,8 +30,8 @@ export function hotp(secret,counter) {
   return String(n%1000000).padStart(6,"0");
 }
 export function verifyTotp(secret,token,now=Date.now()) {
-  const clean=String(token).replace(/\\s+/g,"");
-  if(!/^\\d{6}$/.test(clean)) return null;
+  const clean=String(token).replace(/\s+/g,"");
+  if(!/^\d{6}$/.test(clean)) return null;
   const supplied=Buffer.from(clean), current=Math.floor(now/30000);
   for(let offset=-2;offset<=2;offset++){
     const step=current+offset; if(step<0) continue;
