@@ -618,6 +618,13 @@ export interface TenantLicense {
   syncEnabled?: boolean;
   contactPhone?: string;
   note?: string;
+  monthlySalesVolumeMmk?: number;
+  monthlyTxCount?: number;
+  commissionAccruedMmk?: number;
+  commissionPaidMmk?: number;
+  commissionOutstandingMmk?: number;
+  lastCommissionPeriod?: string;
+  unpaidBalanceDueAtMs?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

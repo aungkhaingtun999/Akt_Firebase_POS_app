@@ -445,6 +445,13 @@
         "expiresAtMs": { "type": "number" },
         "contactPhone": { "type": "string", "maxLength": 40 },
         "note": { "type": "string", "maxLength": 240 },
+        "monthlySalesVolumeMmk": { "type": ["number", "null"] },
+        "monthlyTxCount": { "type": ["number", "null"] },
+        "commissionAccruedMmk": { "type": ["number", "null"] },
+        "commissionPaidMmk": { "type": ["number", "null"] },
+        "commissionOutstandingMmk": { "type": ["number", "null"] },
+        "lastCommissionPeriod": { "type": ["string", "null"], "maxLength": 16 },
+        "unpaidBalanceDueAtMs": { "type": ["number", "null"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -772,6 +779,41 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "action", "actor", "summary", "occurredAtMs", "createdAt"]
+    },
+    "CommissionSettlement": {
+      "title": "CommissionSettlement",
+      "description": "Daily or monthly Platform -> Merchant commission settlement invoice rolled from aggregated sales volume; immutable once marked paid.",
+      "type": "object",
+      "properties": {
+        "settlementId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "tier": { "type": "string", "enum": ["free", "basic", "pro", "enterprise"] },
+        "periodKey": { "type": "string", "minLength": 7, "maxLength": 16 },
+        "cycle": { "type": "string", "enum": ["daily", "monthly"] },
+        "grossVolumeMmk": { "type": "number" },
+        "refundsMmk": { "type": "number" },
+        "netVolumeMmk": { "type": "number" },
+        "txCount": { "type": "number" },
+        "commissionBps": { "type": "number" },
+        "flatFeeMmk": { "type": "number" },
+        "commissionAccruedMmk": { "type": "number" },
+        "flatFeeTotalMmk": { "type": "number" },
+        "totalCommissionMmk": { "type": "number" },
+        "paidAmountMmk": { "type": "number" },
+        "outstandingAmountMmk": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "invoiced", "paid", "past_due", "grace", "suspended"] },
+        "invoiceNo": { "type": ["string", "null"], "maxLength": 64 },
+        "paymentRef": { "type": ["string", "null"], "maxLength": 80 },
+        "dueAtMs": { "type": "number" },
+        "settledAtMs": { "type": ["number", "null"] },
+        "idempotencyKey": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "ledgerEntryId": { "type": ["string", "null"], "maxLength": 128 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["settlementId", "tenantId", "businessName", "tier", "periodKey", "cycle", "grossVolumeMmk", "refundsMmk", "netVolumeMmk", "txCount", "commissionBps", "flatFeeMmk", "commissionAccruedMmk", "flatFeeTotalMmk", "totalCommissionMmk", "paidAmountMmk", "outstandingAmountMmk", "status", "dueAtMs", "idempotencyKey", "createdAtMs", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -809,6 +851,7 @@
     "/platformSettings/{settingsId}": { "schema": { "$ref": "#/entities/PlatformSessionPolicy" }, "description": "Global platform security policy managed exclusively by the POS App Owner." },
     "/pricingVersions/{versionId}": { "schema": { "$ref": "#/entities/PricingVersion" }, "description": "Immutable dynamic SaaS pricing plan versions (Draft -> Impact Reviewed -> Approved -> Scheduled/Published -> Archived)." },
     "/subscriptionPriceSnapshots/{snapshotId}": { "schema": { "$ref": "#/entities/SubscriptionPriceSnapshot" }, "description": "Immutable per-tenant locked contract price snapshots." },
-    "/pricingAuditLogs/{logId}": { "schema": { "$ref": "#/entities/PricingAuditLog" }, "description": "Append-only audit trail for dynamic pricing governance." }
+    "/pricingAuditLogs/{logId}": { "schema": { "$ref": "#/entities/PricingAuditLog" }, "description": "Append-only audit trail for dynamic pricing governance." },
+    "/commissionSettlements/{settlementId}": { "schema": { "$ref": "#/entities/CommissionSettlement" }, "description": "Platform -> Merchant commission settlement invoices (immutable once paid)." }
   }
 }

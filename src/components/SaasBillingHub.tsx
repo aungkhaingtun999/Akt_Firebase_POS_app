@@ -64,6 +64,12 @@ import {
   type SubscriptionPriceSnapshot,
   type TenantNegotiatedPrice,
 } from '../lib/dynamicPricing';
+import {
+  buildTenantBillingSummary,
+  computePlatformRevenueDashboard,
+  type CommissionSettlementRecord,
+  type TenantSalesVolumeSnapshot,
+} from '../lib/platformRevenue';
 import type { TenantLicense, TenantPayment } from '../types/erp';
 
 export interface SharedPricingBridge {
@@ -109,6 +115,8 @@ interface SaasBillingHubProps {
   payments: TenantPayment[];
   adminEmail?: string | null;
   sharedPricing?: SharedPricingBridge;
+  volumeByStoreId?: Record<string, TenantSalesVolumeSnapshot>;
+  commissionSettlements?: CommissionSettlementRecord[];
   onApplyLicenseStatus?: (storeId: string, status: 'active' | 'suspended' | 'expired' | 'trial') => Promise<void>;
 }
 
@@ -149,6 +157,8 @@ export function SaasBillingHub({
   payments,
   adminEmail,
   sharedPricing,
+  volumeByStoreId,
+  commissionSettlements = [],
   onApplyLicenseStatus,
 }: SaasBillingHubProps) {
   const [subTab, setSubTab] = useState<'dashboard' | 'tenants' | 'pricing' | 'calculators' | 'architecture'>('dashboard');
@@ -242,6 +252,37 @@ export function SaasBillingHub({
   );
 
   const stats = useMemo(() => computeSaasBillingStats(allRecords), [allRecords]);
+
+  const revenueDashboard = useMemo(
+    () =>
+      computePlatformRevenueDashboard({
+        records: allRecords,
+        versions: pricingVersions,
+        volumeByStoreId,
+        settlements: commissionSettlements,
+      }),
+    [allRecords, pricingVersions, volumeByStoreId, commissionSettlements],
+  );
+
+  const volumeByTenantId = useMemo(() => {
+    const map: Record<string, { volumeMmk: number; txCount: number }> = {};
+    if (volumeByStoreId) {
+      for (const [sid, snap] of Object.entries(volumeByStoreId)) {
+        map[sid] = { volumeMmk: snap.monthlySalesVolumeMmk, txCount: snap.monthlyTxCount };
+      }
+    }
+    return map;
+  }, [volumeByStoreId]);
+
+  const inspectBillingSummary = useMemo(() => {
+    if (!inspectTenant) return null;
+    return buildTenantBillingSummary({
+      record: inspectTenant,
+      versions: pricingVersions,
+      volumeSnapshot: volumeByStoreId?.[inspectTenant.tenant_id] ?? null,
+      settlements: commissionSettlements,
+    });
+  }, [inspectTenant, pricingVersions, volumeByStoreId, commissionSettlements]);
 
   const queryParams: TenantQueryParams = useMemo(
     () => ({
@@ -446,33 +487,48 @@ export function SaasBillingHub({
         <div className="space-y-4">
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-[11px] text-slate-500">Total Tenants</div>
-              <div className="text-2xl font-semibold text-slate-900 font-mono tabular-nums mt-1">
-                {stats.totalTenants}
-              </div>
-            </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-[11px] text-slate-500">Platform MRR</div>
+              <div className="text-[11px] text-slate-500">Subscription MRR</div>
               <div className="text-xl font-semibold text-teal-700 font-mono tabular-nums mt-1">
-                {formatMoney(stats.totalMrr, 'MMK')}
+                {formatMoney(revenueDashboard.subscription_mrr_mmk, 'MMK')}
+              </div>
+              <div className="text-[10px] text-slate-400 mt-0.5 font-mono">
+                {stats.totalTenants} tenants · ARR {formatMoney(stats.arr, 'MMK')}
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-[11px] text-slate-500">Projected ARR</div>
+              <div className="text-[11px] text-slate-500">Commission Earned ({revenueDashboard.period_key})</div>
+              <div className="text-xl font-semibold text-sky-700 font-mono tabular-nums mt-1">
+                {formatMoney(revenueDashboard.commission_earned_month_mmk, 'MMK')}
+              </div>
+              <div className="text-[10px] text-slate-400 mt-0.5 font-mono">
+                Vol: {formatMoney(revenueDashboard.total_sales_volume_mmk, 'MMK')}
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="text-[11px] text-slate-500">Unsettled / Pending Comm.</div>
+              <div className="text-xl font-semibold text-amber-700 font-mono tabular-nums mt-1">
+                {formatMoney(revenueDashboard.commission_unsettled_mmk, 'MMK')}
+              </div>
+              <div className="text-[10px] text-slate-400 mt-0.5 font-mono">
+                Paid: {formatMoney(revenueDashboard.commission_paid_mmk, 'MMK')}
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="text-[11px] text-slate-500">Total Revenue (MRR + Comm)</div>
               <div className="text-xl font-semibold text-slate-900 font-mono tabular-nums mt-1">
-                {formatMoney(stats.arr, 'MMK')}
+                {formatMoney(revenueDashboard.total_revenue_mmk, 'MMK')}
               </div>
-            </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-[11px] text-slate-500">Collected LTV</div>
-              <div className="text-xl font-semibold text-emerald-700 font-mono tabular-nums mt-1">
-                {formatMoney(stats.totalLtv, 'MMK')}
+              <div className="text-[10px] text-emerald-700 mt-0.5 font-mono">
+                Collected LTV: {formatMoney(stats.totalLtv, 'MMK')}
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4 col-span-2 lg:col-span-1">
-              <div className="text-[11px] text-slate-500">Churn / Cancelled</div>
+              <div className="text-[11px] text-slate-500">Churn / Arrears</div>
               <div className="text-2xl font-semibold text-rose-700 font-mono tabular-nums mt-1">
                 {stats.churnRatePct.toFixed(1)}%
+              </div>
+              <div className="text-[10px] text-slate-400 mt-0.5 font-mono">
+                {revenueDashboard.past_due_count} past due · {revenueDashboard.suspended_count} locked
               </div>
             </div>
           </div>
@@ -614,6 +670,71 @@ export function SaasBillingHub({
             </div>
           </div>
 
+          {/* Top Tenants by Commission */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-slate-900">
+                Top Tenants by Commission ({revenueDashboard.period_key})
+              </h3>
+              <span className="text-[11px] text-slate-500 font-mono">
+                Flow A: Accrued into double-entry GL · Never deducted at POS checkout
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 text-[11px]">
+                  <tr>
+                    <th className="text-left px-3 py-2 font-medium">#</th>
+                    <th className="text-left px-3 py-2 font-medium">Business</th>
+                    <th className="text-left px-3 py-2 font-medium">Rate (bps + Flat)</th>
+                    <th className="text-right px-3 py-2 font-medium">Sales Vol.</th>
+                    <th className="text-right px-3 py-2 font-medium">Accrued Comm.</th>
+                    <th className="text-right px-3 py-2 font-medium">Paid</th>
+                    <th className="text-right px-3 py-2 font-medium">Unsettled</th>
+                    <th className="text-right px-3 py-2 font-medium">Total Rev.</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {revenueDashboard.top_tenants_by_commission.map((row, idx) => (
+                    <tr key={row.tenant_id} className="hover:bg-slate-50">
+                      <td className="px-3 py-2 font-mono text-slate-400">{idx + 1}</td>
+                      <td className="px-3 py-2 font-medium text-slate-900 truncate max-w-[180px]">
+                        {row.business_name}
+                        <span className="ml-1.5 text-[10px] capitalize text-slate-400">{row.tier}</span>
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-600">
+                        {row.commission_bps} bps + {row.flat_fee_mmk} Ks
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-700">
+                        {formatMoney(row.monthly_sales_volume_mmk, 'MMK')}
+                        <span className="ml-1 text-[10px] text-slate-400">({row.monthly_tx_count})</span>
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-sky-800">
+                        {formatMoney(row.commission_accrued_mmk, 'MMK')}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-emerald-700">
+                        {formatMoney(row.commission_paid_mmk, 'MMK')}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-amber-700">
+                        {formatMoney(row.commission_outstanding_mmk, 'MMK')}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-slate-900">
+                        {formatMoney(row.total_revenue_mmk, 'MMK')}
+                      </td>
+                    </tr>
+                  ))}
+                  {revenueDashboard.top_tenants_by_commission.length === 0 && (
+                    <tr>
+                      <td colSpan={8} className="px-3 py-6 text-center text-slate-400">
+                        No commission data recorded yet. Sync live tenant sales volume to populate.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           {/* Scheduled Pricing Changes Overview Widget */}
           <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div>
@@ -671,6 +792,7 @@ export function SaasBillingHub({
           onPersistTransition={sharedPricing?.onPersistTransition}
           onPersistPublish={sharedPricing?.onPersistPublish}
           onPersistDeleteDraft={sharedPricing?.onPersistDeleteDraft}
+          volumeByTenantId={volumeByTenantId}
         />
       )}
 
@@ -1105,10 +1227,10 @@ export function SaasBillingHub({
                 <span>REST API Endpoints</span>
               </div>
               <ul className="space-y-1.5 text-[11px] text-slate-600 font-mono">
-                <li>• GET /api/v1/tenants (multi-filter, group_by, sort, cursor)</li>
-                <li>• GET /api/v1/tenants/:id (profile, invoices, status history)</li>
-                <li>• GET /api/v1/tenants/export (formula-safe CSV stream)</li>
-                <li>• PATCH /api/v1/tenants/:id/status (validated transition + audit)</li>
+                <li>• GET /api/v1/pricing/preview (projected_commission_revenue + MRR)</li>
+                <li>• GET /api/v1/dashboard/revenue (MRR, commission, unsettled, top)</li>
+                <li>• GET /api/v1/tenants/:id/billing-summary (rate, volume, ledger)</li>
+                <li>• GET /api/v1/commissions/settlements (filter by tenant/cycle/status)</li>
                 <li>• POST /api/v2/billing/pricing/versions/:id/publish &amp; rollback</li>
                 <li>• GET /api/v2/portal/* (Tenant Billing Portal scoped by JWT)</li>
                 <li>• POST /api/v2/webhooks/:gateway (Stripe/KBZPay/WavePay)</li>
@@ -1153,6 +1275,42 @@ export function SaasBillingHub({
                 </span>
                 <span className="font-mono text-slate-600">MRR: {formatMoney(inspectTenant.MRR, inspectTenant.currency)}</span>
               </div>
+
+              {inspectBillingSummary && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2 text-[11px]">
+                  <div className="flex items-center justify-between font-semibold text-slate-800">
+                    <span>Commission Summary ({inspectBillingSummary.period_key})</span>
+                    <span className="font-mono text-sky-800">
+                      {inspectBillingSummary.active_commission_bps} bps + {inspectBillingSummary.active_flat_fee_mmk} Ks/tx
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono">
+                    <div>
+                      <div className="text-[10px] font-sans text-slate-500">Sales Vol.</div>
+                      <div className="font-semibold text-slate-900">{formatMoney(inspectBillingSummary.monthly_sales_volume_mmk, 'MMK')}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-sans text-slate-500">Accrued</div>
+                      <div className="font-semibold text-sky-800">{formatMoney(inspectBillingSummary.commission_accrued_mmk, 'MMK')}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-sans text-slate-500">Paid</div>
+                      <div className="font-semibold text-emerald-700">{formatMoney(inspectBillingSummary.commission_paid_mmk, 'MMK')}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-sans text-slate-500">Outstanding</div>
+                      <div className="font-semibold text-amber-700">{formatMoney(inspectBillingSummary.commission_outstanding_mmk, 'MMK')}</div>
+                    </div>
+                  </div>
+                  {inspectBillingSummary.settlements.length > 0 && (
+                    <div className="pt-1 border-t border-slate-200 text-[10px] text-slate-600 font-mono">
+                      Latest settlement: {inspectBillingSummary.settlements[0].periodKey} ·{' '}
+                      {inspectBillingSummary.settlements[0].status.toUpperCase()} ·{' '}
+                      {formatMoney(inspectBillingSummary.settlements[0].totalCommissionMmk, 'MMK')}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {transitionFeedback && (
                 <div className={`p-2.5 rounded-lg border text-[11px] ${transitionFeedback.type === 'ok' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-red-50 border-red-200 text-red-700'}`}>

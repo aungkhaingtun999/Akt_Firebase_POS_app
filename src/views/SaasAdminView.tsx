@@ -13,6 +13,7 @@ import {
   FileSearch,
   Pencil,
   Plus,
+  Receipt,
   RefreshCw,
   Search,
   Trash2,
@@ -34,6 +35,19 @@ import {
   type TenantNegotiatedPrice,
 } from '../lib/dynamicPricing';
 import { buildTenantBillingRecords } from '../lib/saasBilling';
+import {
+  buildMonthlyCommissionSettlement,
+  buildTenantBillingSummary,
+  computePlatformRevenueDashboard,
+  getUtcMonthKey,
+  type CommissionSettlementRecord,
+  type TenantSalesVolumeSnapshot,
+} from '../lib/platformRevenue';
+import {
+  fetchAllTenantsMonthlyVolume,
+  persistCommissionSettlement,
+  subscribeCommissionSettlements,
+} from '../services/saasCommissionService';
 import {
   persistDeleteDraftVersion,
   persistNewPricingDraft,
@@ -206,6 +220,15 @@ export function SaasAdminView({
   const [renewNote, setRenewNote] = useState('');
   const [renewing, setRenewing] = useState(false);
 
+  // Live Platform Commission Revenue & Settlement State
+  const [volumeByStoreId, setVolumeByStoreId] = useState<Record<string, TenantSalesVolumeSnapshot>>({});
+  const [commissionSettlements, setCommissionSettlements] = useState<CommissionSettlementRecord[]>([]);
+  const [syncingVolume, setSyncingVolume] = useState(false);
+  const [lastVolumeSyncAt, setLastVolumeSyncAt] = useState<string | null>(null);
+  const [billingSummaryTenantId, setBillingSummaryTenantId] = useState<string | null>(null);
+  const [settlementPayRef, setSettlementPayRef] = useState('');
+  const [settlingTenant, setSettlingTenant] = useState(false);
+
   // Dynamic Pricing Governance State (immutable versions, snapshots, coupons, negotiated contracts, notices, audit)
   const [pricingVersions, setPricingVersions] = useState<PricingPlanVersion[]>(() => seedDefaultPricingVersions());
   const [pricingSnapshots, setPricingSnapshots] = useState<SubscriptionPriceSnapshot[]>([]);
@@ -264,17 +287,85 @@ export function SaasAdminView({
     const unsubSnaps = subscribePriceSnapshots((remote) => {
       setPricingSnapshots(remote);
     });
+    const unsubSettlements = subscribeCommissionSettlements(
+      (remote) => setCommissionSettlements(remote),
+      () => {
+        // Keep UI usable while rules propagate
+      },
+    );
     return () => {
       unsubVersions();
       unsubAudit();
       unsubSnaps();
+      unsubSettlements();
     };
   }, [adminEmail]);
+
+  const tenantIdsKey = useMemo(
+    () => licenses.map((l) => l.storeId).sort().join(','),
+    [licenses],
+  );
+
+  const handleSyncLiveVolume = async (quiet = false) => {
+    const ids = licenses.map((l) => l.storeId);
+    if (ids.length === 0) return;
+    setSyncingVolume(true);
+    try {
+      const snaps = await fetchAllTenantsMonthlyVolume(ids, getUtcMonthKey());
+      setVolumeByStoreId(snaps);
+      setLastVolumeSyncAt(new Date().toLocaleTimeString());
+      if (!quiet) {
+        const count = Object.keys(snaps).length;
+        setFeedback(`Synced live ${getUtcMonthKey()} sales volume for ${count} tenant store(s).`);
+      }
+    } catch {
+      if (!quiet) setErrorMsg('Could not sync live tenant sales volume.');
+    } finally {
+      setSyncingVolume(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!adminEmail || !tenantIdsKey) return;
+    void handleSyncLiveVolume(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adminEmail, tenantIdsKey]);
 
   const tenantBillingRecords = useMemo(
     () => buildTenantBillingRecords(licenses, payments),
     [licenses, payments],
   );
+
+  const revenueDashboard = useMemo(
+    () =>
+      computePlatformRevenueDashboard({
+        records: tenantBillingRecords,
+        versions: pricingVersions,
+        volumeByStoreId,
+        settlements: commissionSettlements,
+      }),
+    [tenantBillingRecords, pricingVersions, volumeByStoreId, commissionSettlements],
+  );
+
+  const volumeByTenantId = useMemo(() => {
+    const map: Record<string, { volumeMmk: number; txCount: number }> = {};
+    for (const [sid, snap] of Object.entries(volumeByStoreId)) {
+      map[sid] = { volumeMmk: snap.monthlySalesVolumeMmk, txCount: snap.monthlyTxCount };
+    }
+    return map;
+  }, [volumeByStoreId]);
+
+  const billingSummaryDetail = useMemo(() => {
+    if (!billingSummaryTenantId) return null;
+    const rec = tenantBillingRecords.find((r) => r.tenant_id === billingSummaryTenantId);
+    if (!rec) return null;
+    return buildTenantBillingSummary({
+      record: rec,
+      versions: pricingVersions,
+      volumeSnapshot: volumeByStoreId[billingSummaryTenantId] ?? null,
+      settlements: commissionSettlements,
+    });
+  }, [billingSummaryTenantId, tenantBillingRecords, pricingVersions, volumeByStoreId, commissionSettlements]);
 
   const metrics = useMemo(() => {
     let activePaid = 0;
@@ -870,42 +961,133 @@ export function SaasAdminView({
     }
   };
 
+  const handleIssueOrSettleCommission = async (markPaid: boolean) => {
+    if (!billingSummaryDetail) return;
+    const summary = billingSummaryDetail;
+    const { settlement, journalEntry } = buildMonthlyCommissionSettlement({
+      summary,
+      markPaid,
+      paymentRef: markPaid ? settlementPayRef.trim() || `STL-${summary.period_key}` : undefined,
+    });
+    const existing = commissionSettlements.find((s) => s.settlementId === settlement.settlementId);
+    if (existing && existing.status === 'paid') {
+      setErrorMsg(`Settlement ${settlement.settlementId} is already paid and locked immutable.`);
+      return;
+    }
+
+    const check = await confirmAction({
+      severity: markPaid ? 'critical' : 'warning',
+      title: markPaid
+        ? `Mark Commission Settled (Paid): ${summary.business_name}`
+        : `Issue Monthly Commission Invoice: ${summary.business_name}`,
+      description: markPaid
+        ? `Records ${formatMoney(settlement.totalCommissionMmk, 'MMK')} as PAID and locks settlement ${settlement.invoiceNo ?? settlement.settlementId} permanently.`
+        : `Creates/updates monthly commission invoice ${settlement.invoiceNo ?? settlement.settlementId} for ${formatMoney(settlement.totalCommissionMmk, 'MMK')}.`,
+      target: `${summary.business_name} (${summary.period_key})`,
+      action: markPaid ? 'SAAS_SETTLE_COMMISSION' : 'SAAS_INVOICE_COMMISSION',
+      entity: 'commissionSettlement',
+      beforeAfter: `outstanding=${summary.commission_outstanding_mmk} → ${settlement.outstandingAmountMmk}`,
+      confirmLabel: markPaid ? 'Confirm Settlement Paid' : 'Issue Invoice',
+      commentPlaceholder: markPaid ? settlementPayRef || 'e.g. Verified KBZPay settlement transfer' : 'e.g. Monthly commission billing run',
+    });
+    if (!check.confirmed) return;
+
+    setSettlingTenant(true);
+    setErrorMsg('');
+    try {
+      await persistCommissionSettlement({
+        settlement,
+        isNew: !existing,
+        journalEntry,
+        actor: adminEmail || 'Platform Owner',
+        licensePatch: {
+          monthlySalesVolumeMmk: summary.monthly_sales_volume_mmk,
+          monthlyTxCount: summary.monthly_tx_count,
+          commissionAccruedMmk: summary.commission_accrued_mmk,
+          commissionPaidMmk: settlement.paidAmountMmk,
+          commissionOutstandingMmk: settlement.outstandingAmountMmk,
+          lastCommissionPeriod: summary.period_key,
+          unpaidBalanceDueAtMs: settlement.outstandingAmountMmk > 0 ? settlement.dueAtMs : null,
+        },
+      });
+      setFeedback(
+        markPaid
+          ? `Settled ${summary.period_key} commission for ${summary.business_name} (${formatMoney(settlement.totalCommissionMmk, 'MMK')}).`
+          : `Issued commission invoice ${settlement.invoiceNo} for ${summary.business_name}.`,
+      );
+      setSettlementPayRef('');
+    } catch {
+      setErrorMsg('Could not save commission settlement. Ensure Firestore rules are deployed.');
+    } finally {
+      setSettlingTenant(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
-      {/* KPI Row */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+      {/* KPI Row: Platform Revenue Visibility (Subscription MRR + Transaction Commission) */}
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="text-xs text-slate-500">Total Rented Stores</div>
           <div className="text-2xl font-semibold text-slate-900 font-mono tabular-nums mt-1">
             {metrics.total}
           </div>
           <div className="text-[11px] text-slate-400 mt-0.5 font-mono">
-            {metrics.syncAllowed} sync allowed
+            {metrics.activePaid} paid · {metrics.trial} trial · {metrics.syncAllowed} sync
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs text-slate-500">Active Paid</div>
-          <div className="text-2xl font-semibold text-teal-700 font-mono tabular-nums mt-1">
-            {metrics.activePaid}
-          </div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs text-slate-500">On Free Trial</div>
-          <div className="text-2xl font-semibold text-slate-800 font-mono tabular-nums mt-1">
-            {metrics.trial}
-          </div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs text-slate-500">Expiring / Blocked</div>
-          <div className="text-2xl font-semibold text-amber-700 font-mono tabular-nums mt-1">
-            {metrics.expiringSoon + metrics.blocked}
-          </div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-4 col-span-2 lg:col-span-1">
-          <div className="text-xs text-slate-500">Monthly Revenue (MRR)</div>
+          <div className="text-xs text-slate-500">Subscription MRR</div>
           <div className="text-xl font-semibold text-teal-700 font-mono tabular-nums mt-1">
-            {formatMoney(metrics.mrr, 'MMK')}
+            {formatMoney(revenueDashboard.subscription_mrr_mmk, 'MMK')}
           </div>
+          <div className="text-[11px] text-slate-400 mt-0.5 font-mono">
+            {metrics.expiringSoon + metrics.blocked} expiring / blocked
+          </div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="text-xs text-slate-500">Commission Earned ({revenueDashboard.period_key})</div>
+          <div className="text-xl font-semibold text-sky-700 font-mono tabular-nums mt-1">
+            {formatMoney(revenueDashboard.commission_earned_month_mmk, 'MMK')}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5 font-mono">
+            Vol: {formatMoney(revenueDashboard.total_sales_volume_mmk, 'MMK')}
+          </div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="text-xs text-slate-500">Unsettled / Pending Comm.</div>
+          <div className="text-xl font-semibold text-amber-700 font-mono tabular-nums mt-1">
+            {formatMoney(revenueDashboard.commission_unsettled_mmk, 'MMK')}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5 font-mono">
+            Paid: {formatMoney(revenueDashboard.commission_paid_mmk, 'MMK')}
+          </div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="text-xs text-slate-500">Total Revenue (MRR + Comm)</div>
+          <div className="text-xl font-semibold text-slate-900 font-mono tabular-nums mt-1">
+            {formatMoney(revenueDashboard.total_revenue_mmk, 'MMK')}
+          </div>
+          <div className="text-[11px] text-emerald-700 mt-0.5 font-mono">
+            Arrears: {formatMoney(revenueDashboard.combined_outstanding_mmk, 'MMK')}
+          </div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
+          <div>
+            <div className="text-xs text-slate-500">Live Sales Volume</div>
+            <div className="text-[11px] text-slate-400 font-mono mt-1">
+              {lastVolumeSyncAt ? `Synced ${lastVolumeSyncAt}` : 'Ready to sync'}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={syncingVolume}
+            onClick={() => void handleSyncLiveVolume(false)}
+            className="mt-2 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 disabled:opacity-50 rounded-lg cursor-pointer"
+          >
+            <RefreshCw className={`w-3 h-3 ${syncingVolume ? 'animate-spin' : ''}`} />
+            <span>{syncingVolume ? 'Syncing...' : 'Sync Live Volume'}</span>
+          </button>
         </div>
       </div>
 
@@ -1130,7 +1312,82 @@ export function SaasAdminView({
       )}
 
       {tab === 'tenants' && (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="space-y-4">
+          {/* Top Tenants by Commission */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-4 py-2.5 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="font-semibold text-slate-900">
+                Top Tenants by Commission ({revenueDashboard.period_key})
+              </div>
+              <div className="text-[11px] text-slate-500 font-mono">
+                Total Comm: {formatMoney(revenueDashboard.commission_earned_month_mmk, 'MMK')} · Unsettled:{' '}
+                <span className="text-amber-700 font-semibold">
+                  {formatMoney(revenueDashboard.commission_unsettled_mmk, 'MMK')}
+                </span>
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-[11px]">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="text-left px-3 py-2 font-medium">#</th>
+                    <th className="text-left px-3 py-2 font-medium">Business</th>
+                    <th className="text-left px-3 py-2 font-medium">Rate</th>
+                    <th className="text-right px-3 py-2 font-medium">Sales Volume</th>
+                    <th className="text-right px-3 py-2 font-medium">Accrued</th>
+                    <th className="text-right px-3 py-2 font-medium">Paid</th>
+                    <th className="text-right px-3 py-2 font-medium">Outstanding</th>
+                    <th className="text-right px-3 py-2 font-medium">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {revenueDashboard.top_tenants_by_commission.slice(0, 5).map((row, idx) => (
+                    <tr key={row.tenant_id} className="hover:bg-slate-50">
+                      <td className="px-3 py-2 font-mono text-slate-400">{idx + 1}</td>
+                      <td className="px-3 py-2 font-medium text-slate-900">
+                        {row.business_name}{' '}
+                        <span className="text-[10px] capitalize text-slate-400">{row.tier}</span>
+                      </td>
+                      <td className="px-3 py-2 font-mono text-slate-600">
+                        {row.commission_bps} bps + {row.flat_fee_mmk} Ks
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-700">
+                        {formatMoney(row.monthly_sales_volume_mmk, 'MMK')} ({row.monthly_tx_count} tx)
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-sky-800">
+                        {formatMoney(row.commission_accrued_mmk, 'MMK')}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-emerald-700">
+                        {formatMoney(row.commission_paid_mmk, 'MMK')}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-amber-700">
+                        {formatMoney(row.commission_outstanding_mmk, 'MMK')}
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setBillingSummaryTenantId(row.tenant_id)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-sky-800 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded cursor-pointer"
+                        >
+                          <Receipt className="w-3 h-3" />
+                          <span>Billing</span>
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {revenueDashboard.top_tenants_by_commission.length === 0 && (
+                    <tr>
+                      <td colSpan={8} className="px-3 py-5 text-center text-slate-400">
+                        No tenants registered yet.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-5 py-3 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center gap-2.5 text-xs">
             <div className="relative flex-1 min-w-[200px] max-w-xs">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -1280,6 +1537,15 @@ export function SaasAdminView({
                               </button>
                             )}
                             <button
+                              type="button"
+                              onClick={() => setBillingSummaryTenantId(lic.storeId)}
+                              title="View tenant billing & commission summary"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-sky-800 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded cursor-pointer whitespace-nowrap"
+                            >
+                              <Receipt className="w-3 h-3 shrink-0" />
+                              <span>Billing</span>
+                            </button>
+                            <button
                               onClick={() => openRenewModal(lic)}
                               title="Renew / Extend Subscription"
                               className="p-1.5 text-teal-700 hover:bg-teal-50 rounded cursor-pointer"
@@ -1320,6 +1586,7 @@ export function SaasAdminView({
               </tbody>
             </table>
           </div>
+        </div>
         </div>
       )}
 
@@ -1578,6 +1845,7 @@ export function SaasAdminView({
           onPersistTransition={persistPricingWorkflowTransition}
           onPersistPublish={persistPublishWithSnapshots}
           onPersistDeleteDraft={persistDeleteDraftVersion}
+          volumeByTenantId={volumeByTenantId}
         />
       )}
 
@@ -1625,6 +1893,8 @@ export function SaasAdminView({
           onApplyLicenseStatus={async (storeId, status) => {
             await setTenantStatus(storeId, status);
           }}
+          volumeByStoreId={volumeByStoreId}
+          commissionSettlements={commissionSettlements}
         />
       )}
       {tab === 'resilience' && <ResilienceMonitorPanel />}
@@ -1989,6 +2259,236 @@ export function SaasAdminView({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Tenant Detail Billing & Commission Summary Modal */}
+      {billingSummaryDetail && (
+        <div
+          className="fixed inset-0 z-[85] bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden text-xs">
+            <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Billing &amp; Commission Summary: {billingSummaryDetail.business_name}
+                </h3>
+                <div className="text-[11px] font-mono text-slate-500">
+                  {billingSummaryDetail.tenant_id} · {billingSummaryDetail.owner} · Period {billingSummaryDetail.period_key}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setBillingSummaryTenantId(null);
+                  setSettlementPayRef('');
+                }}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto">
+              {billingSummaryDetail.dunning_stage !== 'current' && (
+                <div
+                  className={`p-3 rounded-lg border text-[11px] ${
+                    billingSummaryDetail.lock_enforced
+                      ? 'bg-rose-50 border-rose-200 text-rose-900'
+                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  <span className="font-semibold uppercase mr-1.5">
+                    Stage: {billingSummaryDetail.dunning_stage}
+                  </span>
+                  {billingSummaryDetail.lock_reason}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-[10px] text-slate-500">Active Plan Rate</div>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                    {billingSummaryDetail.active_commission_bps} bps + {billingSummaryDetail.active_flat_fee_mmk} Ks
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-400">
+                    {billingSummaryDetail.active_commission_pct}% · {billingSummaryDetail.active_plan_version_id}
+                  </div>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-[10px] text-slate-500">Monthly Sales Volume</div>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                    {formatMoney(billingSummaryDetail.monthly_sales_volume_mmk, 'MMK')}
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-400">
+                    {billingSummaryDetail.monthly_tx_count} tx · Refunds -{formatMoney(billingSummaryDetail.monthly_refunds_mmk, 'MMK')}
+                  </div>
+                </div>
+                <div className="p-3 bg-sky-50 border border-sky-200 rounded-lg">
+                  <div className="text-[10px] text-sky-800">Commission Accrued</div>
+                  <div className="font-mono font-semibold text-sky-900 mt-0.5">
+                    {formatMoney(billingSummaryDetail.commission_accrued_mmk, 'MMK')}
+                  </div>
+                  <div className="text-[10px] font-mono text-sky-700">
+                    % {formatMoney(billingSummaryDetail.commission_percentage_mmk, 'MMK')} + Flat {formatMoney(billingSummaryDetail.commission_flat_total_mmk, 'MMK')}
+                  </div>
+                </div>
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg">
+                  <div className="text-[10px] text-amber-800">Outstanding Balance</div>
+                  <div className="font-mono font-semibold text-amber-900 mt-0.5">
+                    {formatMoney(billingSummaryDetail.commission_outstanding_mmk, 'MMK')}
+                  </div>
+                  <div className="text-[10px] font-mono text-emerald-700">
+                    Paid: {formatMoney(billingSummaryDetail.commission_paid_mmk, 'MMK')}
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                <span className="font-sans text-slate-600">
+                  Subscription MRR: <strong className="font-mono text-slate-900">{formatMoney(billingSummaryDetail.subscription_mrr_mmk, 'MMK')}</strong>
+                </span>
+                <span className="font-sans text-slate-600">
+                  Combined Due (Sub + Comm):{' '}
+                  <strong className="font-mono text-rose-700">
+                    {formatMoney(billingSummaryDetail.combined_outstanding_mmk, 'MMK')}
+                  </strong>
+                </span>
+              </div>
+
+              {billingSummaryDetail.double_entry_accrual && (
+                <div className="border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-slate-800">
+                      Double-Entry Ledger Preview ({billingSummaryDetail.double_entry_accrual.eventType})
+                    </span>
+                    <span className="font-mono text-emerald-700">
+                      DR === CR ({formatMoney(billingSummaryDetail.double_entry_accrual.totalDebit, 'MMK')})
+                    </span>
+                  </div>
+                  <table className="w-full text-[11px] font-mono">
+                    <tbody className="divide-y divide-slate-100">
+                      {billingSummaryDetail.double_entry_accrual.lines.map((line, i) => (
+                        <tr key={i}>
+                          <td className="px-3 py-1.5 text-slate-700">{line.accountCode} · {line.accountName}</td>
+                          <td className="px-3 py-1.5 text-right text-slate-900">
+                            {line.debit > 0 ? `DR ${formatMoney(line.debit, 'MMK')}` : ''}
+                          </td>
+                          <td className="px-3 py-1.5 text-right text-slate-900">
+                            {line.credit > 0 ? `CR ${formatMoney(line.credit, 'MMK')}` : ''}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              <div className="border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-800">
+                  Daily Usage Rolled into Monthly Settlement ({billingSummaryDetail.daily_usage_preview.length} day(s))
+                </div>
+                {billingSummaryDetail.daily_usage_preview.length === 0 ? (
+                  <div className="p-3 text-[11px] text-slate-400 text-center">
+                    No live sales recorded for {billingSummaryDetail.period_key} yet. Click Sync Live Volume to refresh.
+                  </div>
+                ) : (
+                  <div className="max-h-36 overflow-y-auto">
+                    <table className="w-full text-[11px] font-mono">
+                      <thead className="bg-slate-50 text-slate-500 border-b border-slate-100">
+                        <tr>
+                          <th className="text-left px-3 py-1.5 font-sans font-medium">Date</th>
+                          <th className="text-right px-3 py-1.5 font-sans font-medium">Volume</th>
+                          <th className="text-right px-3 py-1.5 font-sans font-medium">Tx</th>
+                          <th className="text-right px-3 py-1.5 font-sans font-medium">Commission</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {billingSummaryDetail.daily_usage_preview.map((d) => (
+                          <tr key={d.date}>
+                            <td className="px-3 py-1 text-slate-700">{d.date}</td>
+                            <td className="px-3 py-1 text-right text-slate-700">{formatMoney(d.volume_mmk, 'MMK')}</td>
+                            <td className="px-3 py-1 text-right text-slate-500">{d.tx_count}</td>
+                            <td className="px-3 py-1 text-right font-semibold text-sky-800">{formatMoney(d.total_mmk, 'MMK')}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-800">
+                  Settlement History ({billingSummaryDetail.settlements.length})
+                </div>
+                {billingSummaryDetail.settlements.length === 0 ? (
+                  <div className="p-3 text-[11px] text-slate-400 text-center">
+                    No monthly settlements issued yet for this tenant.
+                  </div>
+                ) : (
+                  <table className="w-full text-[11px] font-mono">
+                    <thead className="bg-slate-50 text-slate-500 border-b border-slate-100">
+                      <tr>
+                        <th className="text-left px-3 py-1.5 font-sans font-medium">Period / Invoice</th>
+                        <th className="text-left px-3 py-1.5 font-sans font-medium">Status</th>
+                        <th className="text-right px-3 py-1.5 font-sans font-medium">Total</th>
+                        <th className="text-right px-3 py-1.5 font-sans font-medium">Paid</th>
+                        <th className="text-right px-3 py-1.5 font-sans font-medium">Outstanding</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {billingSummaryDetail.settlements.map((s) => (
+                        <tr key={s.settlementId}>
+                          <td className="px-3 py-1.5">
+                            <div className="text-slate-900 font-semibold">{s.periodKey} ({s.cycle})</div>
+                            <div className="text-[10px] text-slate-400">{s.invoiceNo || s.settlementId}</div>
+                          </td>
+                          <td className="px-3 py-1.5 uppercase text-[10px] font-semibold">
+                            <span className={s.status === 'paid' ? 'text-emerald-700' : 'text-amber-700'}>
+                              {s.status}
+                            </span>
+                          </td>
+                          <td className="px-3 py-1.5 text-right">{formatMoney(s.totalCommissionMmk, 'MMK')}</td>
+                          <td className="px-3 py-1.5 text-right text-emerald-700">{formatMoney(s.paidAmountMmk, 'MMK')}</td>
+                          <td className="px-3 py-1.5 text-right text-amber-700">{formatMoney(s.outstandingAmountMmk, 'MMK')}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={settlementPayRef}
+                  onChange={(e) => setSettlementPayRef(e.target.value)}
+                  placeholder="Optional payment reference (e.g. KBZPay TXN ID)"
+                  className="flex-1 min-w-[200px] px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                />
+                <button
+                  type="button"
+                  disabled={settlingTenant || billingSummaryDetail.commission_accrued_mmk <= 0}
+                  onClick={() => void handleIssueOrSettleCommission(false)}
+                  className="px-3 py-1.5 font-semibold text-sky-800 bg-sky-50 border border-sky-200 hover:bg-sky-100 disabled:opacity-40 rounded-lg cursor-pointer"
+                >
+                  Issue Monthly Invoice
+                </button>
+                <button
+                  type="button"
+                  disabled={settlingTenant || billingSummaryDetail.commission_accrued_mmk <= 0}
+                  onClick={() => void handleIssueOrSettleCommission(true)}
+                  className="px-3.5 py-1.5 font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-40 rounded-lg cursor-pointer"
+                >
+                  {settlingTenant ? 'Saving...' : 'Mark Settled (Paid)'}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -115,6 +115,31 @@ export function getEffectiveLicenseStatus(license: TenantLicense | null): Subscr
   return license.status;
 }
 
+export function getCombinedUnpaidBalanceMmk(license: TenantLicense | null): {
+  subscriptionUnpaidMmk: number;
+  commissionOutstandingMmk: number;
+  totalDueMmk: number;
+  daysOverdue: number;
+} {
+  if (!license) {
+    return { subscriptionUnpaidMmk: 0, commissionOutstandingMmk: 0, totalDueMmk: 0, daysOverdue: 0 };
+  }
+  const nowMs = Date.now();
+  const expiredDays = license.expiresAtMs <= nowMs ? Math.floor((nowMs - license.expiresAtMs) / 86400000) : 0;
+  const commDueDays =
+    license.unpaidBalanceDueAtMs && license.unpaidBalanceDueAtMs <= nowMs
+      ? Math.floor((nowMs - license.unpaidBalanceDueAtMs) / 86400000)
+      : 0;
+  const subscriptionUnpaidMmk = expiredDays > 0 ? Math.max(0, Math.round(license.monthlyFee || 0)) : 0;
+  const commissionOutstandingMmk = Math.max(0, Math.round(license.commissionOutstandingMmk || 0));
+  return {
+    subscriptionUnpaidMmk,
+    commissionOutstandingMmk,
+    totalDueMmk: subscriptionUnpaidMmk + commissionOutstandingMmk,
+    daysOverdue: Math.max(expiredDays, commDueDays),
+  };
+}
+
 export function isLicenseBlocked(
   license: TenantLicense | null,
   userEmail?: string | null,
@@ -122,7 +147,10 @@ export function isLicenseBlocked(
   if (isPlatformAdminEmail(userEmail)) return false;
   if (!license) return false;
   const eff = getEffectiveLicenseStatus(license);
-  return eff === 'suspended' || eff === 'expired';
+  if (eff === 'suspended' || eff === 'expired') return true;
+  // Enforce Past Due -> Grace -> Suspended lock when commission invoice stays unpaid past 14-day grace window
+  const arrears = getCombinedUnpaidBalanceMmk(license);
+  return arrears.commissionOutstandingMmk > 0 && arrears.daysOverdue >= 14;
 }
 
 export function isTenantSyncAuthorized(

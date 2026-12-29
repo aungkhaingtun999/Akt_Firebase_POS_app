@@ -6,6 +6,7 @@ import {
   SAAS_PLANS,
   SAAS_PLAN_ORDER,
   formatDateShort,
+  getCombinedUnpaidBalanceMmk,
   getEffectiveLicenseStatus,
   type SaasPlanConfig,
 } from '../lib/saas';
@@ -26,6 +27,8 @@ export function SubscriptionLockScreen({
 }: SubscriptionLockScreenProps) {
   const [copied, setCopied] = useState(false);
   const eff = getEffectiveLicenseStatus(license);
+  const unpaid = getCombinedUnpaidBalanceMmk(license);
+  const hasCommissionArrears = unpaid.commissionOutstandingMmk > 0;
   const activePlans = planConfigs ?? SAAS_PLANS;
   const activePlanList = SAAS_PLAN_ORDER.map((id) => activePlans[id]);
 
@@ -47,9 +50,11 @@ export function SubscriptionLockScreen({
             <CalendarClock className="w-5 h-5" />
           </div>
           <h1 className="text-lg font-semibold text-slate-900">
-            {eff === 'suspended'
-              ? 'Store Subscription Suspended'
-              : 'Rental Subscription Expired'}
+            {hasCommissionArrears && eff === 'suspended'
+              ? 'Account Suspended — Unpaid Billing Balance'
+              : eff === 'suspended'
+                ? 'Store Subscription Suspended'
+                : 'Rental Subscription Expired'}
           </h1>
           <p className="text-xs text-slate-500 max-w-md">
             {license.storeName} ({activePlans[license.plan]?.label}) ended on{' '}
@@ -59,6 +64,34 @@ export function SubscriptionLockScreen({
             . Contact the administrator to renew your rental plan. Your store data remains safely preserved.
           </p>
         </div>
+
+        {hasCommissionArrears && (
+          <div className="p-4 bg-rose-50 border border-rose-200 rounded-lg text-xs space-y-2">
+            <div className="font-semibold text-rose-900">
+              Past Due → Grace → Suspended: Outstanding Billing Balance
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-[11px]">
+              <div className="bg-white border border-rose-100 rounded p-2">
+                <div className="text-slate-500 font-sans">Subscription Due</div>
+                <div className="font-semibold text-slate-900">
+                  {formatMoney(unpaid.subscriptionUnpaidMmk, 'MMK')}
+                </div>
+              </div>
+              <div className="bg-white border border-rose-100 rounded p-2">
+                <div className="text-slate-500 font-sans">Unsettled Commission</div>
+                <div className="font-semibold text-rose-700">
+                  {formatMoney(unpaid.commissionOutstandingMmk, 'MMK')}
+                </div>
+              </div>
+              <div className="bg-white border border-rose-200 rounded p-2">
+                <div className="text-slate-500 font-sans">Combined Total Due</div>
+                <div className="font-bold text-rose-800">
+                  {formatMoney(unpaid.totalDueMmk, 'MMK')}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
           <div>

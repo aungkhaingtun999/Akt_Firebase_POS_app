@@ -716,6 +716,11 @@ export interface TenantBillingRecord {
   tx_count_30d: number;
   LTV: number;
   daysPastDue: number;
+  monthly_sales_volume_mmk?: number;
+  monthly_tx_count?: number;
+  commission_accrued_mmk?: number;
+  commission_paid_mmk?: number;
+  commission_outstanding_mmk?: number;
   /** Original live license reference when derived from Firestore TenantLicense */
   sourceLicense?: TenantLicense;
 }
@@ -870,9 +875,14 @@ export function buildTenantBillingRecords(
       expiresAtMs: lic.expiresAtMs,
       MRR: mrr,
       // Payment/invoice count serves as observed 30d platform activity when merchant tx telemetry isn't aggregated yet
-      tx_count_30d: stat.count,
+      tx_count_30d: Math.max(stat.count, Math.round(lic.monthlyTxCount ?? 0)),
       LTV: stat.ltv,
       daysPastDue,
+      monthly_sales_volume_mmk: Math.max(0, Math.round(lic.monthlySalesVolumeMmk ?? 0)),
+      monthly_tx_count: Math.max(0, Math.round(lic.monthlyTxCount ?? 0)),
+      commission_accrued_mmk: Math.max(0, Math.round(lic.commissionAccruedMmk ?? 0)),
+      commission_paid_mmk: Math.max(0, Math.round(lic.commissionPaidMmk ?? 0)),
+      commission_outstanding_mmk: Math.max(0, Math.round(lic.commissionOutstandingMmk ?? 0)),
       sourceLicense: lic,
     };
   });

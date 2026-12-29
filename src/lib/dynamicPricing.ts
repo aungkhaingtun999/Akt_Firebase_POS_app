@@ -101,6 +101,11 @@ export interface PricingImpactSummary {
   projectedMonthlyRevenueMmk: number;
   monthlyDeltaMmk: number;
   monthlyDeltaPct: number;
+  currentCommissionRevenueMmk?: number;
+  projectedCommissionRevenueMmk?: number;
+  commissionDeltaMmk?: number;
+  currentTotalRevenueMmk?: number;
+  projectedTotalRevenueMmk?: number;
 }
 
 export interface PricingPlanVersion {
@@ -215,7 +220,9 @@ export interface PricingAuditEntry {
     | 'COUPON_TOGGLED'
     | 'NEGOTIATED_PRICE_SAVED'
     | 'NOTICE_ACCEPTED'
-    | 'CREDIT_NOTE_ISSUED';
+    | 'CREDIT_NOTE_ISSUED'
+    | 'COMMISSION_INVOICED'
+    | 'COMMISSION_SETTLED';
   actor: string;
   versionId: string | null;
   summary: string;
@@ -569,6 +576,11 @@ export function recordPricingImpactReview(
     projectedMonthlyRevenueMmk: params.impact.projectedMonthlyRevenueMmk,
     monthlyDeltaMmk: params.impact.monthlyDeltaMmk,
     monthlyDeltaPct: params.impact.monthlyDeltaPct,
+    currentCommissionRevenueMmk: params.impact.currentCommissionRevenueMmk,
+    projectedCommissionRevenueMmk: params.impact.projectedCommissionRevenueMmk,
+    commissionDeltaMmk: params.impact.commissionDeltaMmk,
+    currentTotalRevenueMmk: params.impact.currentTotalRevenueMmk,
+    projectedTotalRevenueMmk: params.impact.projectedTotalRevenueMmk,
   };
 
   let reviewed!: PricingPlanVersion;
@@ -1088,6 +1100,18 @@ export interface PricingImpactPreview {
   projectedMonthlyRevenueMmk: number;
   monthlyDeltaMmk: number;
   monthlyDeltaPct: number;
+  totalTierVolumeMmk: number;
+  totalTierTxCount: number;
+  currentCommissionBps: number;
+  projectedCommissionBps: number;
+  currentFlatFeeMmk: number;
+  projectedFlatFeeMmk: number;
+  currentCommissionRevenueMmk: number;
+  projectedCommissionRevenueMmk: number;
+  commissionDeltaMmk: number;
+  currentTotalRevenueMmk: number;
+  projectedTotalRevenueMmk: number;
+  totalDeltaMmk: number;
   noticesToSend: PriceChangeNotice[];
 }
 
@@ -1095,14 +1119,23 @@ export function previewPricingChangeImpact(params: {
   candidate: PricingPlanVersion;
   tenants: TenantBillingRecord[];
   negotiatedPrices?: TenantNegotiatedPrice[];
+  currentPublishedVersion?: PricingPlanVersion | null;
+  volumeByTenantId?: Record<string, { volumeMmk: number; txCount: number }>;
   nowMs?: number;
 }): PricingImpactPreview {
   const nowMs = params.nowMs ?? Date.now();
   const tierTenants = params.tenants.filter((t) => t.tier === params.candidate.tier);
   const negotiatedMap = new Map((params.negotiatedPrices ?? []).map((n) => [n.tenantId, n]));
+  const baselineSpec = BILLING_TIERS[params.candidate.tier];
+  const currentBps = params.currentPublishedVersion?.commissionBps ?? baselineSpec.commissionBps;
+  const currentFlatFee = params.currentPublishedVersion?.flatTxFeeMmk ?? baselineSpec.flatTxFeeMmk;
 
   let currentMonthlyRevenueMmk = 0;
   let projectedMonthlyRevenueMmk = 0;
+  let totalTierVolumeMmk = 0;
+  let totalTierTxCount = 0;
+  let currentCommissionRevenueMmk = 0;
+  let projectedCommissionRevenueMmk = 0;
   let affectedTenantsCount = 0;
   let grandfatheredTenantsCount = 0;
   const noticesToSend: PriceChangeNotice[] = [];
@@ -1112,17 +1145,37 @@ export function previewPricingChangeImpact(params: {
     const currentFee = isBillable ? t.MRR : 0;
     currentMonthlyRevenueMmk += currentFee;
 
+    const liveVol = params.volumeByTenantId?.[t.tenant_id];
+    const volumeMmk = Math.max(
+      0,
+      Math.round(liveVol?.volumeMmk ?? t.monthly_sales_volume_mmk ?? t.sourceLicense?.monthlySalesVolumeMmk ?? 0),
+    );
+    const txCount = Math.max(
+      0,
+      Math.round(liveVol?.txCount ?? t.monthly_tx_count ?? t.sourceLicense?.monthlyTxCount ?? 0),
+    );
+
+    if (!isBillable) continue;
+
+    totalTierVolumeMmk += volumeMmk;
+    totalTierTxCount += txCount;
+
     const negotiated = negotiatedMap.get(t.tenant_id);
+    const hasNegotiated = Boolean(negotiated && nowMs >= negotiated.validFromMs && nowMs <= negotiated.validUntilMs);
     const preserveContract =
-      Boolean(negotiated && nowMs >= negotiated.validFromMs && nowMs <= negotiated.validUntilMs) ||
+      hasNegotiated ||
       params.candidate.policy === 'NEW_CUSTOMERS_ONLY' ||
       params.candidate.policy === 'GRANDFATHER';
 
-    if (!isBillable) continue;
+    const tenantCurrentBps = hasNegotiated ? negotiated!.commissionBps : currentBps;
+    const tenantCurrentFlat = hasNegotiated ? negotiated!.flatTxFee : currentFlatFee;
+    const currentComm = Math.round((volumeMmk * tenantCurrentBps) / 10_000) + txCount * tenantCurrentFlat;
+    currentCommissionRevenueMmk += currentComm;
 
     if (preserveContract) {
       grandfatheredTenantsCount += 1;
       projectedMonthlyRevenueMmk += currentFee;
+      projectedCommissionRevenueMmk += currentComm;
       noticesToSend.push({
         noticeId: `pcn_${params.candidate.versionId}_${t.tenant_id}`,
         versionId: params.candidate.versionId,
@@ -1141,9 +1194,14 @@ export function previewPricingChangeImpact(params: {
       });
     } else {
       const candidateFee = params.candidate.monthlyFees.MMK;
+      const projectedComm =
+        Math.round((volumeMmk * params.candidate.commissionBps) / 10_000) +
+        txCount * params.candidate.flatTxFeeMmk;
       const delta = candidateFee - currentFee;
+      const commDelta = projectedComm - currentComm;
       projectedMonthlyRevenueMmk += candidateFee;
-      if (delta !== 0) {
+      projectedCommissionRevenueMmk += projectedComm;
+      if (delta !== 0 || commDelta !== 0) {
         affectedTenantsCount += 1;
         noticesToSend.push({
           noticeId: `pcn_${params.candidate.versionId}_${t.tenant_id}`,
@@ -1170,6 +1228,9 @@ export function previewPricingChangeImpact(params: {
     currentMonthlyRevenueMmk > 0
       ? Math.round((monthlyDeltaMmk / currentMonthlyRevenueMmk) * 1000) / 10
       : 0;
+  const commissionDeltaMmk = projectedCommissionRevenueMmk - currentCommissionRevenueMmk;
+  const currentTotalRevenueMmk = currentMonthlyRevenueMmk + currentCommissionRevenueMmk;
+  const projectedTotalRevenueMmk = projectedMonthlyRevenueMmk + projectedCommissionRevenueMmk;
 
   return {
     tier: params.candidate.tier,
@@ -1182,6 +1243,18 @@ export function previewPricingChangeImpact(params: {
     projectedMonthlyRevenueMmk,
     monthlyDeltaMmk,
     monthlyDeltaPct,
+    totalTierVolumeMmk,
+    totalTierTxCount,
+    currentCommissionBps: currentBps,
+    projectedCommissionBps: params.candidate.commissionBps,
+    currentFlatFeeMmk: currentFlatFee,
+    projectedFlatFeeMmk: params.candidate.flatTxFeeMmk,
+    currentCommissionRevenueMmk,
+    projectedCommissionRevenueMmk,
+    commissionDeltaMmk,
+    currentTotalRevenueMmk,
+    projectedTotalRevenueMmk,
+    totalDeltaMmk: projectedTotalRevenueMmk - currentTotalRevenueMmk,
     noticesToSend,
   };
 }

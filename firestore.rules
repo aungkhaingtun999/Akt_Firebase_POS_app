@@ -291,7 +291,7 @@ service cloud.firestore {
 
     function isValidTenantLicense(data, storeId) {
       return data.keys().hasAll(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'monthlySalesVolumeMmk', 'monthlyTxCount', 'commissionAccruedMmk', 'commissionPaidMmk', 'commissionOutstandingMmk', 'lastCommissionPeriod', 'unpaidBalanceDueAtMs', 'createdAt', 'updatedAt'])
         && data.storeId == storeId
         && isValidId(data.storeId)
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120
@@ -305,6 +305,13 @@ service cloud.firestore {
         && (!( 'syncEnabled' in data) || data.syncEnabled is bool)
         && optStr(data, 'contactPhone', 40)
         && optStr(data, 'note', 240)
+        && optNum(data, 'monthlySalesVolumeMmk')
+        && optNum(data, 'monthlyTxCount')
+        && optNum(data, 'commissionAccruedMmk')
+        && optNum(data, 'commissionPaidMmk')
+        && optNum(data, 'commissionOutstandingMmk')
+        && (!('lastCommissionPeriod' in data) || data.lastCommissionPeriod == null || (data.lastCommissionPeriod is string && data.lastCommissionPeriod.size() <= 16))
+        && optNum(data, 'unpaidBalanceDueAtMs')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -397,6 +404,40 @@ service cloud.firestore {
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400
         && data.occurredAtMs is number && data.occurredAtMs >= 0
         && data.createdAt is timestamp;
+    }
+
+    function isValidCommissionSettlement(data, settlementId) {
+      return data.keys().hasAll(['settlementId', 'tenantId', 'businessName', 'tier', 'periodKey', 'cycle', 'grossVolumeMmk', 'refundsMmk', 'netVolumeMmk', 'txCount', 'commissionBps', 'flatFeeMmk', 'commissionAccruedMmk', 'flatFeeTotalMmk', 'totalCommissionMmk', 'paidAmountMmk', 'outstandingAmountMmk', 'status', 'dueAtMs', 'idempotencyKey', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['settlementId', 'tenantId', 'businessName', 'tier', 'periodKey', 'cycle', 'grossVolumeMmk', 'refundsMmk', 'netVolumeMmk', 'txCount', 'commissionBps', 'flatFeeMmk', 'commissionAccruedMmk', 'flatFeeTotalMmk', 'totalCommissionMmk', 'paidAmountMmk', 'outstandingAmountMmk', 'status', 'invoiceNo', 'paymentRef', 'dueAtMs', 'settledAtMs', 'idempotencyKey', 'ledgerEntryId', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && data.settlementId == settlementId
+        && isValidId(data.tenantId)
+        && data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 120
+        && data.tier in ['free', 'basic', 'pro', 'enterprise']
+        && data.periodKey is string && data.periodKey.size() >= 7 && data.periodKey.size() <= 16
+        && data.cycle in ['daily', 'monthly']
+        && isNonNegNum(data.grossVolumeMmk, 100000000000)
+        && isNonNegNum(data.refundsMmk, 100000000000)
+        && isNonNegNum(data.netVolumeMmk, 100000000000)
+        && isNonNegNum(data.txCount, 10000000)
+        && isNonNegNum(data.commissionBps, 2500)
+        && isNonNegNum(data.flatFeeMmk, 1000000)
+        && isNonNegNum(data.commissionAccruedMmk, 10000000000)
+        && isNonNegNum(data.flatFeeTotalMmk, 10000000000)
+        && isNonNegNum(data.totalCommissionMmk, 20000000000)
+        && data.totalCommissionMmk == data.commissionAccruedMmk + data.flatFeeTotalMmk
+        && isNonNegNum(data.paidAmountMmk, data.totalCommissionMmk)
+        && isNonNegNum(data.outstandingAmountMmk, data.totalCommissionMmk)
+        && data.outstandingAmountMmk == data.totalCommissionMmk - data.paidAmountMmk
+        && data.status in ['pending', 'invoiced', 'paid', 'past_due', 'grace', 'suspended']
+        && (!('invoiceNo' in data) || data.invoiceNo == null || (data.invoiceNo is string && data.invoiceNo.size() <= 64))
+        && (!('paymentRef' in data) || data.paymentRef == null || (data.paymentRef is string && data.paymentRef.size() <= 80))
+        && data.dueAtMs is number && data.dueAtMs >= 0
+        && (!('settledAtMs' in data) || data.settledAtMs == null || (data.settledAtMs is number && data.settledAtMs >= 0))
+        && data.idempotencyKey is string && data.idempotencyKey.size() >= 4 && data.idempotencyKey.size() <= 128
+        && (!('ledgerEntryId' in data) || data.ledgerEntryId == null || (data.ledgerEntryId is string && data.ledgerEntryId.size() <= 128))
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidTenantPayment(data) {
@@ -1013,6 +1054,30 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
+    // Monthly / Daily Commission Settlement Ledger (immutable once paid)
+    match /commissionSettlements/{settlementId} {
+      allow get: if isValidId(settlementId) && (isPlatformAdmin() || isStoreMember(existing().tenantId));
+      allow list: if isPlatformAdmin();
+      allow create: if isValidId(settlementId)
+        && isPlatformAdmin()
+        && isValidCommissionSettlement(incoming(), settlementId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(settlementId)
+        && isPlatformAdmin()
+        && existing().status != 'paid'
+        && isValidCommissionSettlement(incoming(), settlementId)
+        && incoming().settlementId == existing().settlementId
+        && incoming().tenantId == existing().tenantId
+        && incoming().periodKey == existing().periodKey
+        && incoming().cycle == existing().cycle
+        && incoming().idempotencyKey == existing().idempotencyKey
+        && incoming().createdAtMs == existing().createdAtMs
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
     // SaaS Rental Tenant Licenses (Landlord super-admin controls all upgrades/renewals/suspensions)
     match /tenantLicenses/{storeId} {
       allow get: if isValidId(storeId) && (isPlatformAdmin() || isStoreMember(storeId));
@@ -1038,7 +1103,7 @@ service cloud.firestore {
         && incoming().storeId == existing().storeId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'monthlySalesVolumeMmk', 'monthlyTxCount', 'commissionAccruedMmk', 'commissionPaidMmk', 'commissionOutstandingMmk', 'lastCommissionPeriod', 'unpaidBalanceDueAtMs', 'updatedAt']);
       allow delete: if isValidId(storeId) && isPlatformAdmin();
     }
 

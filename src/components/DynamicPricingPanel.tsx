@@ -81,6 +81,7 @@ interface DynamicPricingPanelProps {
     snapshots: SubscriptionPriceSnapshot[];
   }) => Promise<void>;
   onPersistDeleteDraft?: (versionId: string, audit: PricingAuditEntry) => Promise<void>;
+  volumeByTenantId?: Record<string, { volumeMmk: number; txCount: number }>;
 }
 
 const VERSION_BADGE: Record<PricingPlanVersion['status'], string> = {
@@ -120,6 +121,7 @@ export function DynamicPricingPanel({
   onPersistTransition,
   onPersistPublish,
   onPersistDeleteDraft,
+  volumeByTenantId,
 }: DynamicPricingPanelProps) {
   const actor = adminEmail || 'Platform Owner';
   const [section, setSection] = useState<'versions' | 'snapshots' | 'coupons' | 'enterprise' | 'notices' | 'audit'>('versions');
@@ -300,8 +302,10 @@ export function DynamicPricingPanel({
         candidate: candidateForPreview,
         tenants,
         negotiatedPrices,
+        currentPublishedVersion: publishedForTier,
+        volumeByTenantId,
       }),
-    [candidateForPreview, tenants, negotiatedPrices],
+    [candidateForPreview, tenants, negotiatedPrices, publishedForTier, volumeByTenantId],
   );
 
   const handleCreateDraft = async () => {
@@ -375,7 +379,13 @@ export function DynamicPricingPanel({
   const handleRecordImpactPreview = async (v: PricingPlanVersion) => {
     setFeedback(null);
     setPreviewVersionId(v.versionId);
-    const computed = previewPricingChangeImpact({ candidate: v, tenants, negotiatedPrices });
+    const computed = previewPricingChangeImpact({
+      candidate: v,
+      tenants,
+      negotiatedPrices,
+      currentPublishedVersion: getPublishedVersion(versions, v.tier),
+      volumeByTenantId,
+    });
     const res = recordPricingImpactReview(versions, {
       versionId: v.versionId,
       impact: computed,
@@ -948,8 +958,52 @@ export function DynamicPricingPanel({
                     {formatBillingCurrency(impact.projectedMonthlyRevenueMmk, 'MMK')}
                   </span>
                 </div>
+                <div className="pt-2 border-t border-slate-200 space-y-1.5">
+                  <div className="flex justify-between text-[11px] text-slate-500 font-sans">
+                    <span>
+                      Commission Rate ({impact.currentCommissionBps} → {impact.projectedCommissionBps} bps ·{' '}
+                      {impact.currentFlatFeeMmk} → {impact.projectedFlatFeeMmk} Ks/tx)
+                    </span>
+                    <span className="font-mono">
+                      Vol: {formatBillingCurrency(impact.totalTierVolumeMmk, 'MMK')} ({impact.totalTierTxCount} tx)
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-600 font-sans">Current Commission Revenue</span>
+                    <span className="font-medium text-slate-900">
+                      {formatBillingCurrency(impact.currentCommissionRevenueMmk, 'MMK')}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-600 font-sans">Projected Commission Revenue</span>
+                    <span className="font-semibold text-sky-800">
+                      {formatBillingCurrency(impact.projectedCommissionRevenueMmk, 'MMK')}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-slate-500 font-sans">Commission Delta</span>
+                    <span
+                      className={
+                        impact.commissionDeltaMmk > 0
+                          ? 'text-emerald-700 font-semibold'
+                          : impact.commissionDeltaMmk < 0
+                            ? 'text-rose-700 font-semibold'
+                            : 'text-slate-600'
+                      }
+                    >
+                      {impact.commissionDeltaMmk >= 0 ? '+' : ''}
+                      {formatBillingCurrency(impact.commissionDeltaMmk, 'MMK')}
+                    </span>
+                  </div>
+                </div>
                 <div className="pt-2 border-t border-slate-200 flex justify-between">
-                  <span className="text-slate-700 font-sans font-medium">Net Monthly Delta</span>
+                  <span className="text-slate-700 font-sans font-medium">Total Revenue (MRR + Comm)</span>
+                  <span className="font-semibold text-slate-900">
+                    {formatBillingCurrency(impact.projectedTotalRevenueMmk, 'MMK')}
+                  </span>
+                </div>
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-slate-600 font-sans">Net Monthly MRR Delta</span>
                   <span
                     className={`font-semibold ${
                       impact.monthlyDeltaMmk > 0
