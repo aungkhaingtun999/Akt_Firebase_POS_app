@@ -104,7 +104,8 @@ async function authenticate(req){
   return {uid,authTime:decoded.auth_time,email:decoded.email||"",publicRef:db.collection(PUBLIC).doc(uid),privateRef:db.collection(PRIVATE).doc(uid),publicSnap};
 }
 async function route(req,res){
-  if(req.method==="GET" && req.url==="/healthz") return json(res,200,{ok:true,service:"owner-2fa"});
+  const requestUrl = new URL(req.url || "/", "http://localhost");
+  if(req.method==="GET" && requestUrl.pathname==="/healthz") return json(res,200,{ok:true,service:"owner-2fa"});
   const user=await authenticate(req);
   const body=req.method==="POST"?await readBody(req):{};
   const now=Date.now();
