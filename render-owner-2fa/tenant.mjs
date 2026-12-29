@@ -49,7 +49,12 @@ async function tenantContext(req, auth, db, body) {
   if (!header.startsWith("Bearer ")) fail(401, "Firebase ID token required.");
   let token;
   try { token = await auth.verifyIdToken(header.slice(7), true); }
-  catch { fail(401, "Firebase ID token is invalid or revoked."); }
+  catch (error) {
+    const code = error && typeof error.code === "string" ? error.code : "unknown";
+    const name = error && typeof error.name === "string" ? error.name : "Error";
+    console.error(JSON.stringify({ event: "firebase_id_token_verification_failed", scope: "tenant", code, name }));
+    fail(401, "Firebase ID token is invalid or revoked.");
+  }
   if (token.email_verified !== true || typeof token.email !== "string") {
     fail(403, "A verified email account is required.");
   }
