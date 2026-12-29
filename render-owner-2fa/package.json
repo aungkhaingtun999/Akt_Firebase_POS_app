@@ -1,0 +1,16 @@
+{
+  "name": "nexora-render-owner-2fa",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test",
+    "prestart": "npm test && node --check server.mjs && node --check tenant.mjs"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.6.0"
+  }
+}
