@@ -211,6 +211,7 @@ import { PricingView } from './views/PricingView';
 import { ProductsView } from './views/ProductsView';
 import { PurchasesView } from './views/PurchasesView';
 import { ReportsView } from './views/ReportsView';
+import type { ReadOnlyJournalEntry } from './lib/accounting-readonly';
 import { SaasAdminView } from './views/SaasAdminView';
 import { SalesView } from './views/SalesView';
 import { SettingsView } from './views/SettingsView';
@@ -249,6 +250,7 @@ function NexoraWorkspace() {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [sales, setSales] = useState<Sale[]>([]);
+  const [journalEntries, setJournalEntries] = useState<ReadOnlyJournalEntry[]>([]);
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [refunds, setRefunds] = useState<Refund[]>([]);
   const [movements, setMovements] = useState<InventoryMovement[]>([]);
@@ -931,6 +933,7 @@ function NexoraWorkspace() {
     setSupplierPayments([]);
     setCashDrawerTransactions([]);
     setExpenses([]);
+    setJournalEntries([]);
     setAuditLogs([]);
 
     const attachListeners = (storeId: string, role: EffectiveRole) => {
@@ -977,6 +980,9 @@ function NexoraWorkspace() {
       listen<Customer>('customers', setCustomers, 200);
       listen<Supplier>('suppliers', setSuppliers, 200);
       listen<Sale>('sales', setSales, 200, 'createdAt');
+      if (isManagerUpRole(role) && !isPlatformAdmin) {
+        listen<ReadOnlyJournalEntry>('journalEntries', setJournalEntries, 500, 'entryDate');
+      }
       listen<Purchase>('purchases', setPurchases, 150, 'createdAt');
       listen<Refund>('refunds', setRefunds, 150, 'createdAt');
       listen<InventoryMovement>('inventoryMovements', setMovements, 200, 'createdAt');
@@ -2558,6 +2564,7 @@ function NexoraWorkspace() {
               supplierPayments={supplierPayments}
               shifts={shifts}
               refunds={refunds}
+              journalEntries={journalEntries}
             />
           )}
           {route === 'import_backup' && effectivePermissions.importBackup && (
