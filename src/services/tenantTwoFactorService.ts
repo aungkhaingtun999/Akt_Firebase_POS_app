@@ -58,7 +58,7 @@ async function tenantTwoFactorRequest<T>(
 export async function getTenantTwoFactorStatus(storeId: string, uid: string): Promise<TenantTwoFactorStatus> {
   if (auth.currentUser?.uid !== uid) throw new Error('The signed-in Tenant account changed. Sign in again.');
   const result = await tenantTwoFactorRequest<TenantTwoFactorStatus>('/v1/tenant/status', storeId, undefined, 'GET');
-  return result.enabled ? result : { ...result, verified: true, expiresAtMs: 0 };
+  return result;
 }
 
 export async function beginTenantTotpEnrollment(storeId: string, uid: string, _email = ''): Promise<TenantTotpEnrollment> {
