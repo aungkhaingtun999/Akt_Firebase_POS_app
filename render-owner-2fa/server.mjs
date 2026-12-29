@@ -33,6 +33,43 @@ const SESSION_TTL_MS = 15 * 60 * 1000;
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const LOCK_MS = 60 * 1000;
 const MAX_ATTEMPTS = 5;
+
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+function json(res, status, payload) {
+  if (res.writableEnded) return;
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "content-length": Buffer.byteLength(body),
+    "x-content-type-options": "nosniff",
+  });
+  res.end(body);
+}
+async function readBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 16 * 1024) throw new ApiError(413, "Request body is too large.");
+    chunks.push(chunk);
+  }
+  if (size === 0) return {};
+  let parsed;
+  try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { throw new ApiError(400, "Request body must be valid JSON."); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ApiError(400, "Request body must be a JSON object.");
+  }
+  return parsed;
+}
+
 function validateCode(value){
   if(typeof value!=="string" || value.length>64 || value.trim().length<6) throw new ApiError(400,"Enter a valid authenticator or recovery code.");
   return value.trim();
