@@ -32,6 +32,10 @@ function sessionsWith(current, authTime, expires, now) {
 }
 function rateLimit(uid, now = Date.now()) {
   for (const [key, value] of windows) if (now - value.startedAt > 60000) windows.delete(key);
+  if (windows.size > 1000 && !windows.has(uid)) {
+    const oldest = windows.keys().next().value;
+    if (oldest) windows.delete(oldest);
+  }
   const item = windows.get(uid);
   if (!item || now - item.startedAt >= 60000) {
     windows.set(uid, { startedAt: now, count: 1 });
