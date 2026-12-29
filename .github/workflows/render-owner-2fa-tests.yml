@@ -10,6 +10,7 @@ on:
   push:
     branches:
       - feat/staging-render-owner-2fa-api-20261229
+      - fix/staging-render-tenant-2fa-20261229
     paths:
       - "render-owner-2fa/**"
       - ".github/workflows/render-owner-2fa-tests.yml"
@@ -39,4 +40,4 @@ jobs:
       - name: Run isolated cryptographic tests
         run: npm test
       - name: Check server JavaScript syntax
-        run: node --check server.mjs
+        run: node --check server.mjs && node --check tenant.mjs
