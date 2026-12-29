@@ -67,7 +67,7 @@ async function tenantContext(req, auth, db, body) {
   const isOwner = typeof license.ownerEmail === "string" && license.ownerEmail.trim().toLowerCase() === email;
   const isLegacyOwner = token.uid === storeId;
   if (!isOwner && !isLegacyOwner) {
-    const memberKey = email.replace(/[^a-z0-9]/g, "_").slice(0, 80);
+    const memberKey = email.replace(/[^a-z0-9]/g, "_");
     const member = await db.collection("stores").doc(storeId).collection("members").doc(memberKey).get();
     if (!member.exists || member.data()?.status !== "active") {
       fail(403, "An active Store Owner or Staff membership is required.");
