@@ -79,7 +79,7 @@ test('rejects invalid lines explicitly and does not count them in totals', () =>
   assert.equal(result.unbalancedEntries.length, 1);
 });
 
-test('preserves two-decimal precision for THB and USD and whole-unit precision for MMK', () => {
+test('uses two-decimal half-up rounding consistently for MMK, THB and USD', () => {
   const journal = [
     {
       id: 'je-currency',
@@ -90,12 +90,26 @@ test('preserves two-decimal precision for THB and USD and whole-unit precision f
     },
   ] as const;
 
-  const thb = buildReadOnlyTrialBalance(journal, 'THB');
-  const usd = buildReadOnlyTrialBalance(journal, 'USD');
-  const mmk = buildReadOnlyTrialBalance(journal, 'MMK');
+  for (const currency of ['MMK', 'THB', 'USD'] as const) {
+    const result = buildReadOnlyTrialBalance(journal, currency);
+    assert.equal(result.totalDebit, 10.26);
+    assert.equal(result.totalCredit, 10.26);
+    assert.equal(result.imbalance, 0);
+  }
+});
 
-  assert.equal(thb.totalDebit, 10.26);
-  assert.equal(usd.totalCredit, 10.26);
-  assert.equal(mmk.totalDebit, 10);
-  assert.equal(mmk.totalCredit, 10);
+test('handles binary floating-point half-cent values with half-up rounding', () => {
+  const result = buildReadOnlyTrialBalance([
+    {
+      id: 'je-half-cent',
+      lines: [
+        { accountCode: '1010', debit: 1.005, credit: 0 },
+        { accountCode: '4010', debit: 0, credit: 1.005 },
+      ],
+    },
+  ], 'MMK');
+
+  assert.equal(result.totalDebit, 1.01);
+  assert.equal(result.totalCredit, 1.01);
+  assert.equal(result.imbalance, 0);
 });
