@@ -23,6 +23,7 @@ import {
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { SessionSecuritySettingsCard } from '../components/SessionSecuritySettingsCard';
 import { ResilienceMonitorPanel } from '../components/ResilienceMonitorPanel';
+import { SaasBillingHub } from '../components/SaasBillingHub';
 import {
   buildAllTenantsBackupFilename,
   buildTenantBackupFilename,
@@ -138,7 +139,7 @@ export function SaasAdminView({
   const confirmAction = useCriticalAction();
   const activePlans = planConfigs ?? SAAS_PLANS;
   const activePlanList = SAAS_PLAN_ORDER.map((id) => activePlans[id]);
-  const [tab, setTab] = useState<'tenants' | 'requests' | 'payments' | 'plans' | 'session_policy' | 'resilience'>('tenants');
+  const [tab, setTab] = useState<'tenants' | 'billing' | 'requests' | 'payments' | 'plans' | 'session_policy' | 'resilience'>('tenants');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | SubscriptionStatus | 'sync_allowed' | 'sync_locked'>('all');
   const [requestFilter, setRequestFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
@@ -934,12 +935,13 @@ export function SaasAdminView({
         <div className="flex gap-1 overflow-x-auto">
           {([
             { id: 'tenants', label: 'Tenant Stores' },
+            { id: 'billing', label: 'Billing & Lifecycle' },
             { id: 'requests', label: 'Sign-Up Requests', badge: metrics.pendingRequests },
             { id: 'payments', label: 'Rental Payments' },
             { id: 'plans', label: 'Pricing Plans' },
             { id: 'session_policy', label: 'Session Policy', badge: activeUserSessions.length },
             { id: 'resilience', label: 'Resilience & Load Test' },
-          ] as { id: 'tenants' | 'requests' | 'payments' | 'plans' | 'session_policy' | 'resilience'; label: string; badge?: number }[]).map((tItem) => (
+          ] as { id: 'tenants' | 'billing' | 'requests' | 'payments' | 'plans' | 'session_policy' | 'resilience'; label: string; badge?: number }[]).map((tItem) => (
             <button
               key={tItem.id}
               onClick={() => setTab(tItem.id)}
@@ -1631,6 +1633,16 @@ export function SaasAdminView({
         />
       )}
 
+      {tab === 'billing' && (
+        <SaasBillingHub
+          licenses={licenses}
+          payments={payments}
+          adminEmail={adminEmail}
+          onApplyLicenseStatus={async (storeId, status) => {
+            await setTenantStatus(storeId, status);
+          }}
+        />
+      )}
       {tab === 'resilience' && <ResilienceMonitorPanel />}
 
       {/* Add / Edit Tenant Modal */}
