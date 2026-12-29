@@ -1,0 +1,42 @@
+name: Render Owner 2FA API Tests
+
+on:
+  pull_request:
+    branches:
+      - staging/firebase-isolation-20261225
+    paths:
+      - "render-owner-2fa/**"
+      - ".github/workflows/render-owner-2fa-tests.yml"
+  push:
+    branches:
+      - feat/staging-render-owner-2fa-api-20261229
+    paths:
+      - "render-owner-2fa/**"
+      - ".github/workflows/render-owner-2fa-tests.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-owner-2fa-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: render-owner-2fa
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install API dependencies
+        run: npm install --no-audit --no-fund
+      - name: Run isolated cryptographic tests
+        run: npm test
+      - name: Check server JavaScript syntax
+        run: node --check server.mjs
