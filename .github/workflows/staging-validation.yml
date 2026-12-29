@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - staging/firebase-isolation-20261225
+      - integration/staging-accounting-rounding-20261230
   pull_request:
     branches:
       - staging/firebase-isolation-20261225
@@ -34,31 +35,31 @@ jobs:
       - name: Typecheck frontend
         run: npm run lint
       - name: Run refund safety regression tests
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-accounting-rounding-20261230'
         run: npm run test:refund
       - name: Run Owner security fail-closed regression tests
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-accounting-rounding-20261230'
         run: npm run test:security
       - name: Run Owner 2FA cryptographic regression tests
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-accounting-rounding-20261230'
         run: npx tsx --test functions/tests/owner-two-factor-core.test.ts
       - name: Run POS discount, tax and sales analytics tests
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-accounting-rounding-20261230'
         run: npx tsx --test tests/discount-tax.test.ts tests/sales-analytics.test.ts
       - name: Run read-only accounting trial balance tests
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-accounting-rounding-20261230'
         run: npx tsx --test tests/accounting-readonly.test.ts
       - name: Run offline stock reservation and sync conflict tests
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-accounting-rounding-20261230'
         run: npx tsx --test tests/offline-stock-and-conflicts.test.ts
       - name: Run tenant-scope isolation tests
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-accounting-rounding-20261230'
         run: npx tsx --test tests/tenant-scope-isolation.test.ts
       - name: Run tenant cleanup safety tests
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-accounting-rounding-20261230'
         run: npx tsx --test tests/tenant-cleanup.test.ts
       - name: Run Pricing Engine and Barcode tests
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-accounting-rounding-20261230'
         run: npm run test:pricing
       - name: Build frontend with non-production Staging target
         env:

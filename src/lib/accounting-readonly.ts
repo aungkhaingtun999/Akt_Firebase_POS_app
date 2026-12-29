@@ -85,10 +85,18 @@ export const READ_ONLY_CHART_OF_ACCOUNTS: Readonly<Record<string, LedgerAccountD
   '5040': { code: '5040', name: 'Operating Expense', category: 'expense', normalBalance: 'debit' },
 };
 
-function roundForCurrency(value: number, currency: CurrencyCode): number {
-  const decimals = currency === 'MMK' ? 0 : 2;
-  const factor = 10 ** decimals;
-  return Math.round((value + Number.EPSILON) * factor) / factor;
+/**
+ * Monetary rounding policy: two decimal places, half-up for every currency.
+ * The epsilon term compensates for common binary floating-point representations
+ * such as 1.005 being stored just below its decimal value.
+ */
+function roundForCurrency(value: number, _currency: CurrencyCode): number {
+  if (!Number.isFinite(value)) return value;
+  const scaled = Math.abs(value) * 100;
+  const rounded = Math.floor(
+    scaled + 0.5 + Number.EPSILON * Math.max(1, scaled),
+  );
+  return Math.sign(value) * (rounded / 100);
 }
 
 /**
