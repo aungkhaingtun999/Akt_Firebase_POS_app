@@ -1,18 +1,30 @@
 import { createServer } from "node:http";
 import { randomBytes, createHash, createHmac, timingSafeEqual, scryptSync } from "node:crypto";
-import { getApps, initializeApp, applicationDefault } from "firebase-admin/app";
+import { cert, getApps, initializeApp, applicationDefault } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
 
 const PROJECT_ID = process.env.FIREBASE_PROJECT_ID;
 if (!PROJECT_ID) throw new Error("FIREBASE_PROJECT_ID is required.");
+function firebaseCredential() {
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (!raw) return applicationDefault();
+  let serviceAccount;
+  try { serviceAccount = JSON.parse(raw); }
+  catch { throw new Error("FIREBASE_SERVICE_ACCOUNT_JSON must contain valid JSON."); }
+  if (serviceAccount.project_id !== PROJECT_ID || !serviceAccount.client_email || !serviceAccount.private_key) {
+    throw new Error("Firebase Admin credential project or required fields do not match.");
+  }
+  return cert(serviceAccount);
+}
 const app = getApps()[0] ?? initializeApp({
-  credential: applicationDefault(),
+  credential: firebaseCredential(),
   projectId: PROJECT_ID,
 });
 const auth = getAuth(app);
 const db = getFirestore(app);
 const PORT = Number(process.env.PORT || 10000);
+const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || "https://akt-firebase-pos-staging.web.app";
 const PUBLIC = "ownerSecurity";
 const PRIVATE = "ownerSecurityPrivate";
 const AUTHZ = "platformAdminAuthorizations";
@@ -288,6 +300,17 @@ async function route(req,res){
   throw new ApiError(404,"Route not found.");
 }
 const server=createServer(async(req,res)=>{
+  const origin=req.headers.origin;
+  if (origin && origin === ALLOWED_ORIGIN) {
+    res.setHeader("access-control-allow-origin", ALLOWED_ORIGIN);
+    res.setHeader("vary", "Origin");
+    res.setHeader("access-control-allow-headers", "authorization, content-type");
+    res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
+  }
+  if (req.method === "OPTIONS") {
+    if (origin !== ALLOWED_ORIGIN) return json(res,403,{error:"Origin not allowed."});
+    res.writeHead(204); return res.end();
+  }
   try { await route(req,res); }
   catch(err){
     const status=err instanceof ApiError?err.status:500;
