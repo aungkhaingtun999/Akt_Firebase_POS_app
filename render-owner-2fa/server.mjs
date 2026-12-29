@@ -109,7 +109,12 @@ async function authenticate(req){
   if(!header.startsWith("Bearer ")) throw new ApiError(401,"Firebase ID token required.");
   let decoded;
   try { decoded=await auth.verifyIdToken(header.slice(7),true); }
-  catch { throw new ApiError(401,"Firebase ID token is invalid or revoked."); }
+  catch (error) {
+    const code = error && typeof error.code === "string" ? error.code : "unknown";
+    const name = error && typeof error.name === "string" ? error.name : "Error";
+    console.error(JSON.stringify({event:"firebase_id_token_verification_failed",scope:"platform_owner",code,name}));
+    throw new ApiError(401,"Firebase ID token is invalid or revoked.");
+  }
   if(decoded.email_verified!==true) throw new ApiError(403,"A verified Google account is required.");
   if(!Number.isSafeInteger(decoded.auth_time) || decoded.auth_time<=0) throw new ApiError(401,"Authenticated session is missing auth_time.");
   const uid=decoded.uid;
