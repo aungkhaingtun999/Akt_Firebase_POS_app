@@ -79,7 +79,7 @@ async function tenantContext(req, auth, db, body) {
 export async function handleTenantRequest({ req, res, auth, db, readBody, json }) {
   const path = new URL(req.url || "/", "http://localhost").pathname;
   if (!path.startsWith("/v1/tenant/")) return false;
-  const body = req.method === "POST" ? await readBody(req) : {};
+  const body = req.method === "POST" ? await readBody(req) : { storeId: new URL(req.url || "/", "http://localhost").searchParams.get("storeId") };
   const ctx = await tenantContext(req, auth, db, body);
   rateLimit(ctx.uid);
   const pub = db.collection(PUBLIC).doc(ctx.uid);
