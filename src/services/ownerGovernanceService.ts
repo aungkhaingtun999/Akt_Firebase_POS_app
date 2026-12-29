@@ -1,14 +1,32 @@
 import { collection, doc, getDocFromServer, serverTimestamp, setDoc } from 'firebase/firestore';
-import { httpsCallable } from 'firebase/functions';
 import {
   OperationType,
   auth,
   commitOfflineSafe,
   db,
-  functions,
   handleFirestoreError,
 } from '../lib/firebase';
 import type { OwnerChangeLog, OwnerSecurityConfig } from '../types/erp';
+
+const OWNER_2FA_API_URL = String(import.meta.env.VITE_OWNER_2FA_API_URL || '').replace(/\\/$/, '');
+
+async function ownerTwoFactorRequest<T>(path: string, method: 'GET' | 'POST' = 'POST', payload?: unknown): Promise<T> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) throw new Error('Sign in before using Platform Owner 2FA.');
+  if (!OWNER_2FA_API_URL || !/^https:\\/\\//i.test(OWNER_2FA_API_URL)) {
+    throw new Error('Platform Owner 2FA service is not configured. Access remains locked.');
+  }
+  const token = await currentUser.getIdToken();
+  const response = await fetch(`${OWNER_2FA_API_URL}${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
+    ...(method === 'POST' ? { body: JSON.stringify(payload ?? {}) } : {}),
+    cache: 'no-store',
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof result.error === 'string' ? result.error : `Owner 2FA request failed (${response.status}).`);
+  return result as T;
+}
 
 function securityDocRef(ownerUid: string) {
   return doc(db, 'ownerSecurity', ownerUid);
@@ -36,11 +54,9 @@ export async function fetchOwnerSecurity(ownerUid: string): Promise<OwnerSecurit
   }
   const ref = securityDocRef(ownerUid);
   try {
-    // Do not invoke Cloud Functions during ordinary sign-in. The public status
-    // document can be read directly when it contains no legacy secret material.
-    // If legacy secrets remain in this document, Firestore Rules deny the read
-    // and the Platform Owner stays fail-closed until a trusted migration backend
-    // is available. No client-side secret migration or security bypass is used.
+    // Migrate legacy public secret material through the trusted Render API before
+    // reading the public status document. No secret is read or moved client-side.
+    await withTimeout(migrateOwnerTwoFactorState(), 15000);
     const snap = await withTimeout(getDocFromServer(ref), 10000);
     if (!snap.exists()) return null;
     return { id: snap.id, ...(snap.data() as Omit<OwnerSecurityConfig, 'id'>) };
@@ -57,8 +73,7 @@ export interface OwnerTotpEnrollment {
 }
 
 export async function migrateOwnerTwoFactorState(): Promise<void> {
-  const callable = httpsCallable<void, { migrated: boolean }>(functions, 'migrateOwnerTwoFactorState');
-  await callable();
+  await ownerTwoFactorRequest<{ migrated: boolean }>('/v1/owner/migrate');
 }
 
 export interface OwnerTotpResult {
@@ -69,8 +84,7 @@ export interface OwnerTotpResult {
 }
 
 export async function beginOwnerTotpEnrollment(): Promise<OwnerTotpEnrollment> {
-  const callable = httpsCallable<void, OwnerTotpEnrollment>(functions, 'beginOwnerTotpEnrollment');
-  return (await callable()).data;
+  return ownerTwoFactorRequest<OwnerTotpEnrollment>('/v1/owner/enrollment/start');
 }
 
 export interface OwnerTotpRekeyResult {
@@ -83,28 +97,23 @@ export interface OwnerTotpRekeyResult {
 }
 
 export async function beginOwnerTotpRekey(currentCode: string): Promise<OwnerTotpRekeyResult> {
-  const callable = httpsCallable<{ currentCode: string }, OwnerTotpRekeyResult>(functions, 'beginOwnerTotpRekey');
-  return (await callable({ currentCode })).data;
+  return ownerTwoFactorRequest<OwnerTotpRekeyResult>('/v1/owner/rekey/start', 'POST', { currentCode });
 }
 
 export async function confirmOwnerTotpEnrollment(code: string): Promise<OwnerTotpResult> {
-  const callable = httpsCallable<{ code: string }, OwnerTotpResult>(functions, 'confirmOwnerTotpEnrollment');
-  return (await callable({ code })).data;
+  return ownerTwoFactorRequest<OwnerTotpResult>('/v1/owner/enrollment/confirm', 'POST', { code });
 }
 
 export async function verifyOwnerTotp(code: string, method: 'totp' | 'recovery'): Promise<OwnerTotpResult> {
-  const callable = httpsCallable<{ code: string; method: 'totp' | 'recovery' }, OwnerTotpResult>(functions, 'verifyOwnerTotp');
-  return (await callable({ code, method })).data;
+  return ownerTwoFactorRequest<OwnerTotpResult>('/v1/owner/verify', 'POST', { code, method });
 }
 
 export async function fetchOwnerTwoFactorSessionStatus(): Promise<{ verified: boolean; expiresAtMs: number }> {
-  const callable = httpsCallable<void, { verified: boolean; expiresAtMs: number }>(functions, 'getOwnerTwoFactorSessionStatus');
-  return (await callable()).data;
+  return ownerTwoFactorRequest<{ verified: boolean; expiresAtMs: number }>('/v1/owner/status', 'GET');
 }
 
 export async function disableOwnerTotp(code: string, method: 'totp' | 'recovery' = 'totp'): Promise<boolean> {
-  const callable = httpsCallable<{ code: string; method: 'totp' | 'recovery' }, { disabled: boolean }>(functions, 'disableOwnerTotp');
-  return (await callable({ code, method })).data.disabled;
+  return (await ownerTwoFactorRequest<{ disabled: boolean }>('/v1/owner/disable', 'POST', { code, method })).disabled;
 }
 
 export interface OwnerRecoveryRotationResult {
@@ -115,8 +124,7 @@ export interface OwnerRecoveryRotationResult {
 }
 
 export async function regenerateOwnerRecoveryCodes(code: string): Promise<OwnerRecoveryRotationResult> {
-  const callable = httpsCallable<{ code: string }, OwnerRecoveryRotationResult>(functions, 'regenerateOwnerRecoveryCodes');
-  return (await callable({ code })).data;
+  return ownerTwoFactorRequest<OwnerRecoveryRotationResult>('/v1/owner/recovery/regenerate', 'POST', { code });
 }
 
 export interface LogOwnerChangeInput {
