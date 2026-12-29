@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   CreditCard,
   FileText,
@@ -35,6 +36,7 @@ import {
   type SettlementCycle,
 } from '../lib/saasBilling';
 import type { SaasPlanConfig } from '../lib/saas';
+import type { CommissionSettlementRecord } from '../lib/platformRevenue';
 import type {
   Product,
   Sale,
@@ -49,6 +51,7 @@ interface BillingPortalViewProps {
   store: StoreSettings;
   license: TenantLicense;
   payments: TenantPayment[];
+  commissionSettlements?: CommissionSettlementRecord[];
   products: Product[];
   members: StoreMember[];
   sales: Sale[];
@@ -77,6 +80,7 @@ export function BillingPortalView({
   store,
   license,
   payments,
+  commissionSettlements = [],
   products,
   members,
   sales,
@@ -93,6 +97,7 @@ export function BillingPortalView({
   const [acceptedPolicyAt, setAcceptedPolicyAt] = useState<number | null>(null);
   const [creditNotes, setCreditNotes] = useState<BillingCreditNote[]>([]);
   const [printInvoice, setPrintInvoice] = useState<TenantPayment | null>(null);
+  const [printSettlement, setPrintSettlement] = useState<CommissionSettlementRecord | null>(null);
 
   const versions = useMemo(() => seedDefaultPricingVersions(), []);
   const activeTier = mapLegacyPlanToTier(license.plan);
@@ -111,6 +116,33 @@ export function BillingPortalView({
         .sort((a, b) => toMs(b.createdAt, 0) - toMs(a.createdAt, 0)),
     [payments, store.id],
   );
+
+  // Scope commission settlement invoices strictly to this store
+  const tenantSettlements = useMemo(
+    () =>
+      commissionSettlements
+        .filter((s) => s.tenantId === store.id)
+        .sort((a, b) => {
+          const pCmp = (b.periodKey || '').localeCompare(a.periodKey || '');
+          if (pCmp !== 0) return pCmp;
+          return (b.createdAtMs || 0) - (a.createdAtMs || 0);
+        }),
+    [commissionSettlements, store.id],
+  );
+
+  const unpaidSettlements = useMemo(
+    () => tenantSettlements.filter((s) => s.outstandingAmountMmk > 0 && s.status !== 'paid'),
+    [tenantSettlements],
+  );
+
+  const totalCommissionOutstandingMmk = useMemo(() => {
+    if (tenantSettlements.length > 0) {
+      return unpaidSettlements.reduce((sum, s) => sum + Math.max(0, Math.round(s.outstandingAmountMmk)), 0);
+    }
+    return Math.max(0, Math.round(license.commissionOutstandingMmk || 0));
+  }, [tenantSettlements.length, unpaidSettlements, license.commissionOutstandingMmk]);
+
+  const totalInvoiceCount = tenantPayments.length + tenantSettlements.length;
 
   // Real store sales volume for current month (Flow B metrics powering Flow A fee calc)
   const monthSalesStats = useMemo(() => {
@@ -262,6 +294,16 @@ export function BillingPortalView({
           <span className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg font-mono text-slate-700">
             {daysLeft > 0 ? `${daysLeft}d remaining` : `${Math.abs(daysLeft)}d past due`}
           </span>
+          {totalCommissionOutstandingMmk > 0 && (
+            <button
+              type="button"
+              onClick={() => setTab('invoices')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-lg font-mono font-semibold cursor-pointer"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-700" />
+              <span>Due: {formatBillingCurrency(totalCommissionOutstandingMmk, 'MMK')}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -269,7 +311,7 @@ export function BillingPortalView({
       <div className="flex flex-wrap gap-1 bg-white border border-slate-200 rounded-xl p-2">
         {([
           { id: 'overview', label: 'Subscription Overview', icon: ShieldCheck },
-          { id: 'invoices', label: `Invoices (${tenantPayments.length})`, icon: FileText },
+          { id: 'invoices', label: `Invoices (${totalInvoiceCount})`, icon: FileText },
           { id: 'payments', label: 'Payments', icon: Receipt },
           { id: 'fees', label: 'Transaction Fees', icon: Percent },
           { id: 'usage', label: 'Usage & Limits', icon: Activity },
@@ -296,6 +338,31 @@ export function BillingPortalView({
       {/* 1. SUBSCRIPTION OVERVIEW */}
       {tab === 'overview' && (
         <div className="space-y-4 text-xs">
+          {totalCommissionOutstandingMmk > 0 && (
+            <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl text-amber-950 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+                <div>
+                  <div className="font-semibold">
+                    Outstanding Commission Invoice: {formatBillingCurrency(totalCommissionOutstandingMmk, 'MMK')}
+                  </div>
+                  <div className="text-[11px] text-amber-800 mt-0.5">
+                    {unpaidSettlements[0]
+                      ? `${unpaidSettlements[0].invoiceNo || unpaidSettlements[0].settlementId} · Period ${unpaidSettlements[0].periodKey} · Due ${new Date(unpaidSettlements[0].dueAtMs).toISOString().slice(0, 10)}`
+                      : `Period ${license.lastCommissionPeriod || monthSalesStats.periodKey} commission settlement pending payment.`}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('invoices')}
+                className="px-3 py-1.5 font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg cursor-pointer"
+              >
+                View Invoice
+              </button>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
             <div className="bg-white border border-slate-200 rounded-xl p-4">
               <div className="text-[11px] text-slate-500">Current Tier</div>
@@ -385,9 +452,107 @@ export function BillingPortalView({
       {/* 2. INVOICES */}
       {tab === 'invoices' && (
         <div className="space-y-4 text-xs">
+          {/* Commission Settlement Invoices (Platform -> Merchant) */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-semibold text-slate-900">
+                  Transaction Commission Invoices ({tenantSettlements.length})
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Monthly settlement invoices issued by the platform from net POS sales volume (never deducted at checkout)
+                </p>
+              </div>
+              {totalCommissionOutstandingMmk > 0 && (
+                <span className="px-2.5 py-1 text-[11px] font-mono font-semibold bg-amber-50 text-amber-900 border border-amber-200 rounded-lg">
+                  Outstanding: {formatBillingCurrency(totalCommissionOutstandingMmk, 'MMK')}
+                </span>
+              )}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 text-[11px]">
+                  <tr>
+                    <th className="text-left px-3 py-2 font-medium">Period / Invoice</th>
+                    <th className="text-right px-3 py-2 font-medium">Net Vol / Tx</th>
+                    <th className="text-left px-3 py-2 font-medium">Status</th>
+                    <th className="text-right px-3 py-2 font-medium">Total</th>
+                    <th className="text-right px-3 py-2 font-medium">Paid</th>
+                    <th className="text-right px-3 py-2 font-medium">Outstanding</th>
+                    <th className="text-left px-3 py-2 font-medium">Due Date</th>
+                    <th className="text-right px-3 py-2 font-medium">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {tenantSettlements.map((s) => {
+                    const statusClass =
+                      s.status === 'paid'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : s.status === 'suspended' || s.status === 'past_due'
+                          ? 'bg-rose-50 text-rose-800 border-rose-200'
+                          : s.status === 'grace'
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : 'bg-indigo-50 text-indigo-800 border-indigo-200';
+                    return (
+                      <tr key={s.settlementId} className="hover:bg-slate-50">
+                        <td className="px-3 py-2">
+                          <div className="font-semibold text-slate-900">
+                            {s.periodKey} ({s.cycle})
+                          </div>
+                          <div className="font-mono text-[10px] text-slate-500">
+                            {s.invoiceNo || s.settlementId}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-slate-600">
+                          <div>{formatBillingCurrency(s.netVolumeMmk, 'MMK')}</div>
+                          <div className="text-[10px] text-slate-400">{s.txCount} tx · {(s.commissionBps / 100).toFixed(2)}% + {s.flatFeeMmk} Ks</div>
+                        </td>
+                        <td className="px-3 py-2">
+                          <span className={`px-2 py-0.5 text-[10px] font-semibold uppercase rounded border ${statusClass}`}>
+                            {s.status.replace('_', ' ')}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono font-semibold text-slate-900">
+                          {formatBillingCurrency(s.totalCommissionMmk, 'MMK')}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-emerald-700">
+                          {formatBillingCurrency(s.paidAmountMmk, 'MMK')}
+                        </td>
+                        <td className={`px-3 py-2 text-right font-mono font-semibold ${s.outstandingAmountMmk > 0 ? 'text-amber-800' : 'text-slate-400'}`}>
+                          {formatBillingCurrency(s.outstandingAmountMmk, 'MMK')}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[11px] text-slate-600">
+                          {new Date(s.dueAtMs).toISOString().slice(0, 10)}
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          <button
+                            type="button"
+                            onClick={() => setPrintSettlement(s)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
+                          >
+                            <Printer className="w-3 h-3" /> PDF
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {tenantSettlements.length === 0 && (
+                    <tr>
+                      <td colSpan={8} className="px-3 py-6 text-center text-slate-400">
+                        {totalCommissionOutstandingMmk > 0
+                          ? `Pending commission balance of ${formatBillingCurrency(totalCommissionOutstandingMmk, 'MMK')} is recorded on your license (${license.lastCommissionPeriod || 'current period'}). Please refresh after rules sync.`
+                          : 'No commission settlement invoices issued for this store yet.'}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
-              <h3 className="font-semibold text-slate-900">Issued Subscription Invoices</h3>
+              <h3 className="font-semibold text-slate-900">Issued Subscription Invoices ({tenantPayments.length})</h3>
               <span className="text-[11px] text-slate-500">Historical invoices are immutable</span>
             </div>
             <table className="w-full">
@@ -570,6 +735,48 @@ export function BillingPortalView({
               </div>
             </div>
           </div>
+
+          {tenantSettlements.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between">
+                <h3 className="font-semibold text-slate-900">Issued Settlement History ({tenantSettlements.length})</h3>
+                <button
+                  type="button"
+                  onClick={() => setTab('invoices')}
+                  className="text-[11px] font-medium text-teal-700 hover:underline cursor-pointer"
+                >
+                  Open in Invoices
+                </button>
+              </div>
+              <table className="w-full">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 text-[11px]">
+                  <tr>
+                    <th className="text-left px-3 py-2 font-medium">Period / Invoice</th>
+                    <th className="text-left px-3 py-2 font-medium">Status</th>
+                    <th className="text-right px-3 py-2 font-medium">Total</th>
+                    <th className="text-right px-3 py-2 font-medium">Paid</th>
+                    <th className="text-right px-3 py-2 font-medium">Outstanding</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
+                  {tenantSettlements.map((s) => (
+                    <tr key={s.settlementId} className="hover:bg-slate-50">
+                      <td className="px-3 py-2 font-sans">
+                        <div className="font-semibold text-slate-900">{s.periodKey} ({s.cycle})</div>
+                        <div className="font-mono text-[10px] text-slate-500">{s.invoiceNo || s.settlementId}</div>
+                      </td>
+                      <td className="px-3 py-2 uppercase font-sans font-semibold text-[10px] text-slate-700">
+                        {s.status.replace('_', ' ')}
+                      </td>
+                      <td className="px-3 py-2 text-right font-semibold">{formatBillingCurrency(s.totalCommissionMmk, 'MMK')}</td>
+                      <td className="px-3 py-2 text-right text-emerald-700">{formatBillingCurrency(s.paidAmountMmk, 'MMK')}</td>
+                      <td className="px-3 py-2 text-right font-semibold text-amber-800">{formatBillingCurrency(s.outstandingAmountMmk, 'MMK')}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
@@ -727,6 +934,71 @@ export function BillingPortalView({
             </div>
             <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
               <button type="button" onClick={() => setPrintInvoice(null)} className="px-3 py-1.5 text-slate-600 cursor-pointer">Close</button>
+              <button type="button" onClick={() => window.print()} className="inline-flex items-center gap-1.5 px-3.5 py-1.5 font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer">
+                <Printer className="w-3.5 h-3.5" /> Print / Save PDF
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Printable Commission Settlement Invoice Modal */}
+      {printSettlement && (
+        <div className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-900/50 p-4" role="dialog" aria-modal="true">
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden text-xs">
+            <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+              <span className="font-semibold text-slate-900">Commission Settlement Invoice</span>
+              <button type="button" onClick={() => setPrintSettlement(null)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3">
+              <div className="flex justify-between gap-3">
+                <div>
+                  <div className="font-semibold text-slate-900">{store.name}</div>
+                  <div className="font-mono text-[11px] text-slate-500">{store.id}</div>
+                  {(printSettlement.ownerEmail || license.ownerEmail) && (
+                    <div className="text-[11px] text-slate-500">{printSettlement.ownerEmail || license.ownerEmail}</div>
+                  )}
+                </div>
+                <div className="text-right font-mono">
+                  <div className="font-semibold text-teal-800">{printSettlement.invoiceNo || printSettlement.settlementId}</div>
+                  <div className="text-[11px] text-slate-500">Period {printSettlement.periodKey} ({printSettlement.cycle})</div>
+                  <div className="text-[10px] text-slate-400">Due {new Date(printSettlement.dueAtMs).toISOString().slice(0, 10)}</div>
+                </div>
+              </div>
+              <div className="border-t border-b border-slate-200 py-3 space-y-1.5 font-mono text-[11px]">
+                <div className="flex justify-between"><span className="font-sans text-slate-500">Gross POS Sales</span><span>{formatBillingCurrency(printSettlement.grossVolumeMmk, 'MMK')}</span></div>
+                <div className="flex justify-between"><span className="font-sans text-slate-500">Refunds Netted</span><span className="text-rose-700">-{formatBillingCurrency(printSettlement.refundsMmk, 'MMK')}</span></div>
+                <div className="flex justify-between"><span className="font-sans text-slate-500">Net Sales Volume ({printSettlement.txCount} tx)</span><span>{formatBillingCurrency(printSettlement.netVolumeMmk, 'MMK')}</span></div>
+                <div className="flex justify-between"><span className="font-sans text-slate-500">Commission ({(printSettlement.commissionBps / 100).toFixed(2)}%)</span><span>{formatBillingCurrency(printSettlement.commissionAccruedMmk, 'MMK')}</span></div>
+                <div className="flex justify-between"><span className="font-sans text-slate-500">Flat Fee ({formatBillingCurrency(printSettlement.flatFeeMmk, 'MMK')} × {printSettlement.txCount})</span><span>{formatBillingCurrency(printSettlement.flatFeeTotalMmk, 'MMK')}</span></div>
+                <div className="flex justify-between pt-2 border-t border-slate-200 font-semibold text-slate-900">
+                  <span className="font-sans">Total Commission Due</span>
+                  <span>{formatBillingCurrency(printSettlement.totalCommissionMmk, 'MMK')}</span>
+                </div>
+                <div className="flex justify-between text-emerald-700">
+                  <span className="font-sans">Paid</span>
+                  <span>{formatBillingCurrency(printSettlement.paidAmountMmk, 'MMK')}</span>
+                </div>
+                <div className="flex justify-between font-semibold text-amber-800">
+                  <span className="font-sans">Outstanding Balance</span>
+                  <span>{formatBillingCurrency(printSettlement.outstandingAmountMmk, 'MMK')}</span>
+                </div>
+              </div>
+              <div className="space-y-1 text-[11px]">
+                <div className="font-medium capitalize text-slate-800">
+                  Status: <span className="uppercase">{printSettlement.status.replace('_', ' ')}</span>
+                </div>
+                {printSettlement.paymentRef && (
+                  <div className="font-mono text-slate-500">Payment Ref: {printSettlement.paymentRef}</div>
+                )}
+                {printSettlement.ledgerEntryId && (
+                  <div className="font-mono text-[10px] text-slate-400">GL Entry: {printSettlement.ledgerEntryId}</div>
+                )}
+              </div>
+            </div>
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+              <button type="button" onClick={() => setPrintSettlement(null)} className="px-3 py-1.5 text-slate-600 cursor-pointer">Close</button>
               <button type="button" onClick={() => window.print()} className="inline-flex items-center gap-1.5 px-3.5 py-1.5 font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer">
                 <Printer className="w-3.5 h-3.5" /> Print / Save PDF
               </button>

@@ -162,6 +162,11 @@ import {
   subscribePlatformSessionPolicy,
   subscribeUserSession,
 } from './services/sessionService';
+import {
+  subscribeTenantCommissionSettlements,
+  subscribeTenantPayments,
+} from './services/saasCommissionService';
+import type { CommissionSettlementRecord } from './lib/platformRevenue';
 import { fetchMyMemberRecord, fetchMyStoreInvites } from './services/userControlService';
 import type {
   AppRoute,
@@ -271,6 +276,8 @@ function NexoraWorkspace() {
   const [licenseCheckTick, setLicenseCheckTick] = useState(0);
   const [allLicenses, setAllLicenses] = useState<TenantLicense[]>([]);
   const [allPayments, setAllPayments] = useState<TenantPayment[]>([]);
+  const [tenantOwnPayments, setTenantOwnPayments] = useState<TenantPayment[]>([]);
+  const [tenantCommissionSettlements, setTenantCommissionSettlements] = useState<CommissionSettlementRecord[]>([]);
   const [signupRequests, setSignupRequests] = useState<SignupRequest[]>([]);
   const [ownerSecurity, setOwnerSecurity] = useState<OwnerSecurityConfig | null>(null);
   const [ownerSecurityReady, setOwnerSecurityReady] = useState(false);
@@ -960,6 +967,78 @@ function NexoraWorkspace() {
   const effectiveRole: EffectiveRole = activeOperator
     ? activeOperator.role
     : accountRole;
+
+  // Tenant-scoped Billing Portal feeds (commission settlement invoices + subscription payments)
+  const canViewBillingPortal = isOwnerOrAdminRole(effectiveRole);
+  const storeLicenseOwnerEmail = storeLicense?.ownerEmail || '';
+  const storeLicenseLastCommPeriod = storeLicense?.lastCommissionPeriod || '';
+  useEffect(() => {
+    if (
+      !authReady ||
+      !uid ||
+      !activeStoreId ||
+      !storeLicense ||
+      !canViewBillingPortal ||
+      !ownerSecurityReady ||
+      !twoFactorVerified
+    ) {
+      setTenantOwnPayments([]);
+      setTenantCommissionSettlements([]);
+      return;
+    }
+
+    const uComm = trackFirestoreListener(
+      subscribeTenantCommissionSettlements(
+        {
+          storeId: activeStoreId,
+          authUid: uid,
+          ownerEmail: storeLicenseOwnerEmail,
+          authEmail: user?.email ?? null,
+          lastCommissionPeriod: storeLicenseLastCommPeriod,
+        },
+        (rows) => setTenantCommissionSettlements(rows),
+        (err) => {
+          if (isSigningOut() || !auth.currentUser) return;
+          console.warn('Could not load tenant commission settlements:', err);
+        },
+      ),
+    );
+
+    const uPay = isPlatformAdmin
+      ? () => {}
+      : trackFirestoreListener(
+          subscribeTenantPayments(
+            {
+              storeId: activeStoreId,
+              authUid: uid,
+              ownerEmail: storeLicenseOwnerEmail,
+              authEmail: user?.email ?? null,
+            },
+            (rows) => setTenantOwnPayments(rows),
+            (err) => {
+              if (isSigningOut() || !auth.currentUser) return;
+              console.warn('Could not load tenant payments:', err);
+            },
+          ),
+        );
+
+    return () => {
+      uComm();
+      uPay();
+    };
+  }, [
+    authReady,
+    uid,
+    activeStoreId,
+    storeLicense?.storeId,
+    storeLicenseOwnerEmail,
+    storeLicenseLastCommPeriod,
+    canViewBillingPortal,
+    isPlatformAdmin,
+    ownerSecurityReady,
+    twoFactorVerified,
+    user?.email,
+  ]);
 
   const effectivePermissions: RolePermissions = useMemo(() => {
     if (activeOperator) {
@@ -2373,7 +2452,8 @@ function NexoraWorkspace() {
             <BillingPortalView
               store={store}
               license={storeLicense}
-              payments={allPayments}
+              payments={isPlatformAdmin ? allPayments : tenantOwnPayments}
+              commissionSettlements={tenantCommissionSettlements}
               products={products}
               members={members}
               sales={sales}

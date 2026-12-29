@@ -35,6 +35,7 @@ export interface TenantSalesVolumeSnapshot {
 export interface CommissionSettlementRecord {
   settlementId: string;
   tenantId: string;
+  ownerEmail?: string | null;
   businessName: string;
   tier: BillingTier;
   periodKey: string; // '2026-12' (monthly) or '2026-12-28' (daily)
@@ -510,6 +511,7 @@ export function buildMonthlyCommissionSettlement(params: {
   const settlement: CommissionSettlementRecord = {
     settlementId,
     tenantId: params.summary.tenant_id,
+    ownerEmail: params.summary.owner ? params.summary.owner.trim().toLowerCase() : null,
     businessName: params.summary.business_name,
     tier: params.summary.tier,
     periodKey: params.summary.period_key,

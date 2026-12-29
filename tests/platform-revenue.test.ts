@@ -176,6 +176,7 @@ test('buildTenantBillingSummary and buildMonthlyCommissionSettlement produce bal
   const invoiced = buildMonthlyCommissionSettlement({ summary, nowMs: now, markPaid: false });
   assert.equal(invoiced.settlement.settlementId, 'stl_store_beta_01_monthly_2026-12');
   assert.equal(invoiced.settlement.idempotencyKey, 'stl_store_beta_01_monthly_2026-12');
+  assert.equal(invoiced.settlement.ownerEmail, 'alpha@example.com');
   assert.equal(invoiced.settlement.status, 'invoiced');
   assert.equal(invoiced.settlement.outstandingAmountMmk, summary.commission_accrued_mmk);
 
@@ -267,6 +268,10 @@ test('firestore.rules protects commissionSettlements and allows optional commiss
   assert.ok(rules.includes('match /commissionSettlements/{settlementId}'));
   assert.ok(rules.includes("existing().status != 'paid'"));
   assert.ok(rules.includes('allow delete: if false;'));
+  assert.ok(rules.includes("'ownerEmail'"));
+  assert.ok(rules.includes('resource != null && isStoreMember(existing().tenantId)'));
+  assert.ok(rules.includes("('ownerEmail' in existing()) && existing().ownerEmail == authEmailLower()"));
+  assert.ok(rules.includes('existing().tenantId == request.auth.uid'));
   assert.ok(rules.includes("'commissionOutstandingMmk'"));
   assert.ok(rules.includes("'unpaidBalanceDueAtMs'"));
 });

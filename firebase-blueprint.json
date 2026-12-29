@@ -787,6 +787,7 @@
       "properties": {
         "settlementId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerEmail": { "type": ["string", "null"], "maxLength": 120 },
         "businessName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "tier": { "type": "string", "enum": ["free", "basic", "pro", "enterprise"] },
         "periodKey": { "type": "string", "minLength": 7, "maxLength": 16 },

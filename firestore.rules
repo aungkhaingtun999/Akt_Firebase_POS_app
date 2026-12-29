@@ -408,9 +408,10 @@ service cloud.firestore {
 
     function isValidCommissionSettlement(data, settlementId) {
       return data.keys().hasAll(['settlementId', 'tenantId', 'businessName', 'tier', 'periodKey', 'cycle', 'grossVolumeMmk', 'refundsMmk', 'netVolumeMmk', 'txCount', 'commissionBps', 'flatFeeMmk', 'commissionAccruedMmk', 'flatFeeTotalMmk', 'totalCommissionMmk', 'paidAmountMmk', 'outstandingAmountMmk', 'status', 'dueAtMs', 'idempotencyKey', 'createdAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['settlementId', 'tenantId', 'businessName', 'tier', 'periodKey', 'cycle', 'grossVolumeMmk', 'refundsMmk', 'netVolumeMmk', 'txCount', 'commissionBps', 'flatFeeMmk', 'commissionAccruedMmk', 'flatFeeTotalMmk', 'totalCommissionMmk', 'paidAmountMmk', 'outstandingAmountMmk', 'status', 'invoiceNo', 'paymentRef', 'dueAtMs', 'settledAtMs', 'idempotencyKey', 'ledgerEntryId', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['settlementId', 'tenantId', 'ownerEmail', 'businessName', 'tier', 'periodKey', 'cycle', 'grossVolumeMmk', 'refundsMmk', 'netVolumeMmk', 'txCount', 'commissionBps', 'flatFeeMmk', 'commissionAccruedMmk', 'flatFeeTotalMmk', 'totalCommissionMmk', 'paidAmountMmk', 'outstandingAmountMmk', 'status', 'invoiceNo', 'paymentRef', 'dueAtMs', 'settledAtMs', 'idempotencyKey', 'ledgerEntryId', 'createdAtMs', 'createdAt', 'updatedAt'])
         && data.settlementId == settlementId
         && isValidId(data.tenantId)
+        && (!('ownerEmail' in data) || data.ownerEmail == null || (data.ownerEmail is string && data.ownerEmail.size() <= 120))
         && data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 120
         && data.tier in ['free', 'basic', 'pro', 'enterprise']
         && data.periodKey is string && data.periodKey.size() >= 7 && data.periodKey.size() <= 16
@@ -1056,8 +1057,12 @@ service cloud.firestore {
 
     // Monthly / Daily Commission Settlement Ledger (immutable once paid)
     match /commissionSettlements/{settlementId} {
-      allow get: if isValidId(settlementId) && (isPlatformAdmin() || isStoreMember(existing().tenantId));
-      allow list: if isPlatformAdmin();
+      allow get: if isValidId(settlementId) && (isPlatformAdmin() || (resource != null && isStoreMember(existing().tenantId)));
+      allow list: if isVerified() && (
+        isPlatformAdmin()
+        || existing().tenantId == request.auth.uid
+        || (hasAuthEmail() && ('ownerEmail' in existing()) && existing().ownerEmail == authEmailLower())
+      );
       allow create: if isValidId(settlementId)
         && isPlatformAdmin()
         && isValidCommissionSettlement(incoming(), settlementId)

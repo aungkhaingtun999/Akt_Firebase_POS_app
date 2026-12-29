@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  getDoc,
   getDocs,
   limit,
   onSnapshot,
@@ -20,10 +21,11 @@ import {
 } from '../lib/platformRevenue';
 import type { PricingAuditEntry, SaaSJournalEntry } from '../lib/dynamicPricing';
 import type { BillingTier, SettlementCycle } from '../lib/saasBilling';
-import type { Sale } from '../types/erp';
+import type { Sale, TenantPayment } from '../types/erp';
 
 const SETTLEMENTS_COL = 'commissionSettlements';
 const LICENSES_COL = 'tenantLicenses';
+const PAYMENTS_COL = 'tenantPayments';
 const AUDIT_COL = 'pricingAuditLogs';
 
 /**
@@ -64,6 +66,7 @@ function serializeSettlement(s: CommissionSettlementRecord, isCreate: boolean): 
   const data: Record<string, unknown> = {
     settlementId: s.settlementId,
     tenantId: s.tenantId,
+    ownerEmail: s.ownerEmail ? s.ownerEmail.trim().toLowerCase().slice(0, 120) : null,
     businessName: s.businessName.slice(0, 120),
     tier: s.tier,
     periodKey: s.periodKey.slice(0, 16),
@@ -97,6 +100,7 @@ function deserializeSettlement(d: Record<string, unknown>, id: string): Commissi
   return {
     settlementId: String(d.settlementId || id),
     tenantId: String(d.tenantId || ''),
+    ownerEmail: typeof d.ownerEmail === 'string' && d.ownerEmail.trim() ? d.ownerEmail.trim().toLowerCase() : null,
     businessName: String(d.businessName || ''),
     tier: (d.tier as BillingTier) || 'basic',
     periodKey: String(d.periodKey || ''),
@@ -138,6 +142,205 @@ export function subscribeCommissionSettlements(
       else handleFirestoreError(err, OperationType.LIST, SETTLEMENTS_COL);
     },
   );
+}
+
+function toTimestampMs(val: unknown): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (val && typeof val === 'object' && 'seconds' in val && typeof (val as { seconds: number }).seconds === 'number') {
+    return (val as { seconds: number }).seconds * 1000;
+  }
+  return 0;
+}
+
+/**
+ * Tenant-scoped subscription to commission settlement invoices.
+ * Combines:
+ *   1) Real-time list query by verified ownerEmail (for all new/updated invoices across months)
+ *   2) Real-time list query by tenantId when storeId === authUid
+ *   3) Targeted single-doc getDoc for license.lastCommissionPeriod (so already-issued legacy
+ *      invoices written before ownerEmail was added still appear immediately via allow get -> isStoreMember)
+ */
+export function subscribeTenantCommissionSettlements(
+  params: {
+    storeId: string;
+    authUid: string;
+    ownerEmail?: string | null;
+    authEmail?: string | null;
+    lastCommissionPeriod?: string | null;
+  },
+  onData: (records: CommissionSettlementRecord[]) => void,
+  onError?: (err: unknown) => void,
+): () => void {
+  const { storeId, authUid, lastCommissionPeriod } = params;
+  const ownerEmailLower = (params.ownerEmail || '').trim().toLowerCase();
+  const authEmailLower = (params.authEmail || '').trim().toLowerCase();
+  const byId = new Map<string, CommissionSettlementRecord>();
+  const unsubs: Array<() => void> = [];
+  let cancelled = false;
+
+  const emit = () => {
+    if (cancelled) return;
+    const rows = Array.from(byId.values())
+      .filter((r) => r.tenantId === storeId)
+      .sort((a, b) => {
+        const pCmp = (b.periodKey || '').localeCompare(a.periodKey || '');
+        if (pCmp !== 0) return pCmp;
+        return (b.createdAtMs || 0) - (a.createdAtMs || 0);
+      });
+    onData(rows);
+  };
+
+  const mergeDocs = (records: CommissionSettlementRecord[]) => {
+    for (const r of records) {
+      if (r.tenantId === storeId) {
+        byId.set(r.settlementId, r);
+      }
+    }
+    emit();
+  };
+
+  // 1) Targeted legacy getDoc using lastCommissionPeriod from tenantLicenses
+  if (lastCommissionPeriod && /^\d{4}-\d{2}$/.test(lastCommissionPeriod.trim())) {
+    const period = lastCommissionPeriod.trim();
+    const legacyId = `stl_${storeId}_monthly_${period}`;
+    getDoc(doc(db, SETTLEMENTS_COL, legacyId))
+      .then((snap) => {
+        if (cancelled || !snap.exists()) return;
+        const rec = deserializeSettlement(snap.data() as Record<string, unknown>, snap.id);
+        mergeDocs([rec]);
+      })
+      .catch((err) => {
+        if (onError) onError(err);
+      });
+  }
+
+  // 2) Owner-email scoped real-time listener (matches Firestore allow list rule safely)
+  if (authEmailLower && ownerEmailLower && authEmailLower === ownerEmailLower) {
+    const q = query(
+      collection(db, SETTLEMENTS_COL),
+      where('ownerEmail', '==', authEmailLower),
+      limit(100),
+    );
+    unsubs.push(
+      onSnapshot(
+        q,
+        (snap) => {
+          mergeDocs(
+            snap.docs.map((d) => deserializeSettlement(d.data() as Record<string, unknown>, d.id)),
+          );
+        },
+        (err) => {
+          if (onError) onError(err);
+        },
+      ),
+    );
+  }
+
+  // 3) UID-owned store real-time listener (matches tenantId == request.auth.uid)
+  if (storeId && authUid && storeId === authUid) {
+    const q = query(
+      collection(db, SETTLEMENTS_COL),
+      where('tenantId', '==', storeId),
+      limit(100),
+    );
+    unsubs.push(
+      onSnapshot(
+        q,
+        (snap) => {
+          mergeDocs(
+            snap.docs.map((d) => deserializeSettlement(d.data() as Record<string, unknown>, d.id)),
+          );
+        },
+        (err) => {
+          if (onError) onError(err);
+        },
+      ),
+    );
+  }
+
+  return () => {
+    cancelled = true;
+    for (const u of unsubs) u();
+  };
+}
+
+/**
+ * Tenant-scoped subscription to immutable SaaS subscription payments (tenantPayments).
+ * Strictly filters queries to auth.uid or verified ownerEmail so Firestore rules pass safely.
+ */
+export function subscribeTenantPayments(
+  params: {
+    storeId: string;
+    authUid: string;
+    ownerEmail?: string | null;
+    authEmail?: string | null;
+  },
+  onData: (records: TenantPayment[]) => void,
+  onError?: (err: unknown) => void,
+): () => void {
+  const { storeId, authUid } = params;
+  const ownerEmailLower = (params.ownerEmail || '').trim().toLowerCase();
+  const authEmailLower = (params.authEmail || '').trim().toLowerCase();
+  const byId = new Map<string, TenantPayment>();
+  const unsubs: Array<() => void> = [];
+  let cancelled = false;
+
+  const emit = () => {
+    if (cancelled) return;
+    const rows = Array.from(byId.values())
+      .filter((p) => p.storeId === storeId)
+      .sort((a, b) => toTimestampMs(b.createdAt) - toTimestampMs(a.createdAt));
+    onData(rows);
+  };
+
+  if (authEmailLower && ownerEmailLower && authEmailLower === ownerEmailLower) {
+    const q = query(
+      collection(db, PAYMENTS_COL),
+      where('ownerEmail', '==', authEmailLower),
+      limit(100),
+    );
+    unsubs.push(
+      onSnapshot(
+        q,
+        (snap) => {
+          for (const d of snap.docs) {
+            const p = { id: d.id, ...(d.data() as Omit<TenantPayment, 'id'>) };
+            if (p.storeId === storeId) byId.set(p.id, p);
+          }
+          emit();
+        },
+        (err) => {
+          if (onError) onError(err);
+        },
+      ),
+    );
+  } else if (storeId && authUid && storeId === authUid) {
+    const q = query(
+      collection(db, PAYMENTS_COL),
+      where('storeId', '==', storeId),
+      limit(100),
+    );
+    unsubs.push(
+      onSnapshot(
+        q,
+        (snap) => {
+          for (const d of snap.docs) {
+            const p = { id: d.id, ...(d.data() as Omit<TenantPayment, 'id'>) };
+            if (p.storeId === storeId) byId.set(p.id, p);
+          }
+          emit();
+        },
+        (err) => {
+          if (onError) onError(err);
+        },
+      ),
+    );
+  }
+
+  return () => {
+    cancelled = true;
+    for (const u of unsubs) u();
+  };
 }
 
 export interface PersistCommissionSettlementParams {
