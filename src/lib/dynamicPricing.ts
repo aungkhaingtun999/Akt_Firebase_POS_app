@@ -130,6 +130,7 @@ export interface PricingPlanVersion {
   createdBy: string;
   createdAtMs: number;
   publishedAtMs: number | null;
+  publishedBy?: string | null;
 }
 
 export interface PricingCoupon {
@@ -209,6 +210,7 @@ export interface PricingAuditEntry {
     | 'VERSION_PUBLISHED'
     | 'VERSION_ARCHIVED'
     | 'VERSION_ROLLBACK_CREATED'
+    | 'DRAFT_DISCARDED'
     | 'COUPON_CREATED'
     | 'COUPON_TOGGLED'
     | 'NEGOTIATED_PRICE_SAVED'
@@ -346,6 +348,7 @@ export function seedDefaultPricingVersions(baseTimeMs: number = Date.UTC(2026, 0
       createdBy: 'system',
       createdAtMs: baseTimeMs,
       publishedAtMs: baseTimeMs,
+      publishedBy: 'system',
     };
   });
 }
@@ -491,6 +494,7 @@ export function createDraftPricingVersion(
     createdBy: input.createdBy.trim() || 'platform_admin',
     createdAtMs: nowMs,
     publishedAtMs: null,
+    publishedBy: null,
   };
 
   const audit: PricingAuditEntry = {
@@ -728,6 +732,7 @@ export function publishPricingVersion(
         status: 'published',
         approvalRef: ref,
         publishedAtMs: nowMs,
+        publishedBy: params.actor.trim() || 'platform_admin',
       };
       return publishedRecord;
     }
@@ -795,6 +800,7 @@ export function rollbackPricingVersion(
     createdBy: params.actor.trim() || 'platform_admin',
     createdAtMs: nowMs,
     publishedAtMs: null,
+    publishedBy: null,
     effectiveAtMs: nowMs + 7 * 86_400_000,
   };
 
@@ -808,6 +814,48 @@ export function rollbackPricingVersion(
       actor: created.createdBy,
       versionId: newVersionId,
       summary: `Created rollback draft ${created.label} from ${source.versionId} (requires Impact Preview → Approve → Publish).`,
+      occurredAtMs: nowMs,
+    },
+  };
+}
+
+/**
+ * Deletes/discards an UNPUBLISHED draft ONLY (stages: 'draft', 'impact_reviewed').
+ * Strictly refuses to delete approved, scheduled, published, or archived versions
+ * so historical pricing, active subscriptions, and issued invoices stay immutable.
+ */
+export function discardDraftPricingVersion(
+  existing: PricingPlanVersion[],
+  params: { versionId: string; actor: string; reason?: string; nowMs?: number },
+):
+  | {
+      ok: true;
+      versions: PricingPlanVersion[];
+      discarded: PricingPlanVersion;
+      audit: PricingAuditEntry;
+    }
+  | { ok: false; error: string } {
+  const nowMs = params.nowMs ?? Date.now();
+  const target = existing.find((v) => v.versionId === params.versionId);
+  if (!target) return { ok: false, error: 'Pricing version not found.' };
+  if (target.status !== 'draft' && target.status !== 'impact_reviewed') {
+    return {
+      ok: false,
+      error: `Cannot delete version in "${target.status}" stage. Only unpublished drafts (Draft, Impact Reviewed) can be discarded; Published and Archived versions are immutable.`,
+    };
+  }
+  const actor = params.actor.trim() || 'platform_admin';
+  const note = params.reason?.trim() ? ` Reason: ${params.reason.trim()}` : '';
+  return {
+    ok: true,
+    versions: existing.filter((v) => v.versionId !== params.versionId),
+    discarded: target,
+    audit: {
+      id: `pa_del_${nowMs.toString(36)}`,
+      action: 'DRAFT_DISCARDED',
+      actor,
+      versionId: target.versionId,
+      summary: `Discarded unpublished ${target.status} version "${target.label}" (${target.versionId}).${note}`.slice(0, 400),
       occurredAtMs: nowMs,
     },
   };

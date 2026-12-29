@@ -11,6 +11,7 @@ import {
   buildSaaSJournalEntry,
   buildTenantPriceSnapshotsForPublish,
   createDraftPricingVersion,
+  discardDraftPricingVersion,
   previewPricingChangeImpact,
   publishPricingVersion,
   recordPricingImpactReview,
@@ -506,5 +507,103 @@ test('firestore.rules enforces dynamic pricing workflow transitions and immutabl
   assert.match(rules, /match \/subscriptionPriceSnapshots\/\{snapshotId\}/);
   assert.match(rules, /match \/pricingAuditLogs\/\{logId\}/);
   assert.match(rules, /function isValidPricingTransition/);
+  assert.match(rules, /existing\(\)\.status in \['draft', 'impact_reviewed'\]/);
   assert.match(rules, /allow update, delete: if false;/);
+});
+
+test('discardDraftPricingVersion only allows deleting draft and impact_reviewed versions, and tracks publishedBy', () => {
+  const tenants = makeSampleTenants();
+  const seed = seedDefaultPricingVersions(BASE_MS);
+  const v1Pro = seed.find((v) => v.tier === 'pro')!;
+
+  // Cannot discard published baseline
+  assert.equal(
+    discardDraftPricingVersion(seed, { versionId: v1Pro.versionId, actor: 'admin@test.io', nowMs: BASE_MS }).ok,
+    false,
+  );
+
+  // Create draft -> discard succeeds
+  const d1 = createDraftPricingVersion(seed, {
+    tier: 'pro',
+    label: 'Disposable Draft',
+    monthlyFees: { MMK: 70_000, USD: 32, THB: 1090, SGD: 42 },
+    annualFees: { MMK: 700_000, USD: 320, THB: 10900, SGD: 420 },
+    commissionBps: 50,
+    flatTxFeeMmk: 25,
+    policy: 'NEW_CUSTOMERS_ONLY',
+    effectiveAtMs: BASE_MS + 86_400_000,
+    changeSummary: 'Testing draft discard',
+    createdBy: 'admin@test.io',
+    nowMs: BASE_MS + 1000,
+  });
+  assert.equal(d1.created.publishedBy, null);
+  const delDraft = discardDraftPricingVersion(d1.versions, {
+    versionId: d1.created.versionId,
+    actor: 'admin@test.io',
+    reason: 'Wrong tier amount',
+    nowMs: BASE_MS + 2000,
+  });
+  assert.equal(delDraft.ok, true);
+  assert.equal(delDraft.audit.action, 'DRAFT_DISCARDED');
+  assert.equal(delDraft.versions.some((v) => v.versionId === d1.created.versionId), false);
+  // Active baseline remains untouched
+  assert.equal(delDraft.versions.find((v) => v.versionId === v1Pro.versionId)?.status, 'published');
+
+  // Create draft -> impact_reviewed -> discard succeeds
+  const d2 = createDraftPricingVersion(seed, {
+    tier: 'pro',
+    label: 'Reviewed Draft',
+    monthlyFees: { MMK: 72_000, USD: 33, THB: 1120, SGD: 43 },
+    annualFees: { MMK: 720_000, USD: 330, THB: 11200, SGD: 430 },
+    commissionBps: 45,
+    flatTxFeeMmk: 25,
+    policy: 'EXISTING_AT_RENEWAL',
+    effectiveAtMs: BASE_MS + 86_400_000,
+    changeSummary: 'Will discard after review',
+    createdBy: 'admin@test.io',
+    nowMs: BASE_MS + 3000,
+  });
+  const imp = previewPricingChangeImpact({ candidate: d2.created, tenants, nowMs: BASE_MS + 3100 });
+  const rev = recordPricingImpactReview(d2.versions, {
+    versionId: d2.created.versionId,
+    actor: 'admin@test.io',
+    impact: imp,
+    nowMs: BASE_MS + 3200,
+  });
+  assert.equal(rev.ok, true);
+  const delReviewed = discardDraftPricingVersion(rev.versions, {
+    versionId: d2.created.versionId,
+    actor: 'admin@test.io',
+    nowMs: BASE_MS + 3300,
+  });
+  assert.equal(delReviewed.ok, true);
+
+  // Approved, Scheduled, Published, Archived CANNOT be discarded
+  const apr = approvePricingVersion(rev.versions, {
+    versionId: d2.created.versionId,
+    actor: 'admin@test.io',
+    approvalRef: 'FIN-DEL-TEST',
+    nowMs: BASE_MS + 4000,
+  });
+  assert.equal(apr.ok, true);
+  assert.equal(
+    discardDraftPricingVersion(apr.versions, { versionId: d2.created.versionId, actor: 'admin@test.io' }).ok,
+    false,
+  );
+  const pub = publishPricingVersion(apr.versions, {
+    versionId: d2.created.versionId,
+    actor: 'owner@test.io',
+    approvalRef: 'FIN-DEL-TEST',
+    nowMs: BASE_MS + 5000,
+  });
+  assert.equal(pub.ok, true);
+  assert.equal(pub.published.publishedBy, 'owner@test.io');
+  assert.equal(
+    discardDraftPricingVersion(pub.versions, { versionId: d2.created.versionId, actor: 'admin@test.io' }).ok,
+    false,
+  );
+  assert.equal(
+    discardDraftPricingVersion(pub.versions, { versionId: v1Pro.versionId, actor: 'admin@test.io' }).ok,
+    false,
+  );
 });

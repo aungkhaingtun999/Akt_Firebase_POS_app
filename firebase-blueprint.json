@@ -729,6 +729,8 @@
         "changeSummary": { "type": "string", "maxLength": 400 },
         "createdBy": { "type": "string", "maxLength": 120 },
         "createdAtMs": { "type": "number" },
+        "publishedAtMs": { "type": ["number", "null"] },
+        "publishedBy": { "type": ["string", "null"], "maxLength": 120 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

@@ -53,6 +53,7 @@ function serializeVersionDoc(v: PricingPlanVersion, isCreate: boolean): Record<s
     createdBy: v.createdBy.slice(0, 120),
     createdAtMs: v.createdAtMs,
     publishedAtMs: v.publishedAtMs ?? null,
+    publishedBy: v.publishedBy ?? null,
     updatedAt: serverTimestamp(),
   };
   if (isCreate) docData.createdAt = serverTimestamp();
@@ -97,6 +98,7 @@ function deserializeVersionDoc(data: Record<string, unknown>): PricingPlanVersio
       createdBy: String(data.createdBy || 'platform_admin'),
       createdAtMs: Number(data.createdAtMs) || Date.now(),
       publishedAtMs: typeof data.publishedAtMs === 'number' ? data.publishedAtMs : null,
+      publishedBy: typeof data.publishedBy === 'string' ? data.publishedBy : null,
     };
   } catch {
     return null;
@@ -252,6 +254,7 @@ export async function persistPublishWithSnapshots(params: {
       status: 'published',
       approvalRef: params.published.approvalRef,
       publishedAtMs: params.published.publishedAtMs,
+      publishedBy: params.published.publishedBy ?? null,
       updatedAt: serverTimestamp(),
     });
     if (params.archivedVersionId && shouldArchiveRemote) {
@@ -296,5 +299,34 @@ export async function persistPublishWithSnapshots(params: {
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${VERSIONS_COL}/${params.published.versionId}`);
+  }
+}
+
+/**
+ * Deletes an unpublished pricing draft ONLY ('draft' | 'impact_reviewed') and writes
+ * an immutable DRAFT_DISCARDED audit log entry atomically.
+ * Published, scheduled, approved, and archived versions can never be deleted.
+ */
+export async function persistDeleteDraftVersion(
+  versionId: string,
+  audit: PricingAuditEntry,
+): Promise<void> {
+  try {
+    const versionRef = doc(db, VERSIONS_COL, versionId);
+    const snap = await getDoc(versionRef);
+    const batch = writeBatch(db);
+    if (snap.exists()) {
+      const remoteStatus = String((snap.data() as Record<string, unknown>).status ?? '');
+      if (remoteStatus !== 'draft' && remoteStatus !== 'impact_reviewed') {
+        throw new Error(
+          `Refusing to delete "${versionId}" because remote stage is "${remoteStatus}". Only draft or impact_reviewed versions can be discarded.`,
+        );
+      }
+      batch.delete(versionRef);
+    }
+    batch.set(doc(db, AUDIT_COL, audit.id), serializeAudit(audit));
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `${VERSIONS_COL}/${versionId}`);
   }
 }

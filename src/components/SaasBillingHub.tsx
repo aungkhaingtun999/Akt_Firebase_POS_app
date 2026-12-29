@@ -101,6 +101,7 @@ export interface SharedPricingBridge {
     audit: PricingAuditEntry;
     snapshots: SubscriptionPriceSnapshot[];
   }) => Promise<void>;
+  onPersistDeleteDraft?: (versionId: string, audit: PricingAuditEntry) => Promise<void>;
 }
 
 interface SaasBillingHubProps {
@@ -669,6 +670,7 @@ export function SaasBillingHub({
           onPersistDraft={sharedPricing?.onPersistDraft}
           onPersistTransition={sharedPricing?.onPersistTransition}
           onPersistPublish={sharedPricing?.onPersistPublish}
+          onPersistDeleteDraft={sharedPricing?.onPersistDeleteDraft}
         />
       )}
 

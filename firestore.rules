@@ -326,7 +326,7 @@ service cloud.firestore {
 
     function isValidPricingVersion(data, versionId) {
       return data.keys().hasAll(['versionId', 'versionNumber', 'tier', 'status', 'label', 'monthlyFeesJson', 'annualFeesJson', 'regionOverridesJson', 'featureFlagsJson', 'commissionBps', 'flatTxFeeMmk', 'durationDays', 'policy', 'effectiveAtMs', 'changeSummary', 'createdBy', 'createdAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['versionId', 'versionNumber', 'tier', 'status', 'label', 'monthlyFeesJson', 'annualFeesJson', 'regionOverridesJson', 'featureFlagsJson', 'commissionBps', 'flatTxFeeMmk', 'durationDays', 'policy', 'effectiveAtMs', 'scheduledPublishAtMs', 'impactReviewedAtMs', 'impactReviewedBy', 'impactSummaryJson', 'approvalRef', 'approvedAtMs', 'approvedBy', 'changeSummary', 'rollbackFromVersionId', 'createdBy', 'createdAtMs', 'publishedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['versionId', 'versionNumber', 'tier', 'status', 'label', 'monthlyFeesJson', 'annualFeesJson', 'regionOverridesJson', 'featureFlagsJson', 'commissionBps', 'flatTxFeeMmk', 'durationDays', 'policy', 'effectiveAtMs', 'scheduledPublishAtMs', 'impactReviewedAtMs', 'impactReviewedBy', 'impactSummaryJson', 'approvalRef', 'approvedAtMs', 'approvedBy', 'changeSummary', 'rollbackFromVersionId', 'createdBy', 'createdAtMs', 'publishedAtMs', 'publishedBy', 'createdAt', 'updatedAt'])
         && data.versionId == versionId
         && data.versionNumber is number && data.versionNumber >= 1 && data.versionNumber <= 100000
         && data.tier in ['free', 'basic', 'pro', 'enterprise']
@@ -353,6 +353,7 @@ service cloud.firestore {
         && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 120
         && data.createdAtMs is number && data.createdAtMs >= 0
         && (!('publishedAtMs' in data) || data.publishedAtMs == null || data.publishedAtMs is number)
+        && (!('publishedBy' in data) || data.publishedBy == null || (data.publishedBy is string && data.publishedBy.size() <= 120))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -985,8 +986,10 @@ service cloud.firestore {
         && incoming().createdAtMs == existing().createdAtMs
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'impactReviewedAtMs', 'impactReviewedBy', 'impactSummaryJson', 'approvalRef', 'approvedAtMs', 'approvedBy', 'scheduledPublishAtMs', 'effectiveAtMs', 'publishedAtMs', 'updatedAt']);
-      allow delete: if false;
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'impactReviewedAtMs', 'impactReviewedBy', 'impactSummaryJson', 'approvalRef', 'approvedAtMs', 'approvedBy', 'scheduledPublishAtMs', 'effectiveAtMs', 'publishedAtMs', 'publishedBy', 'updatedAt']);
+      allow delete: if isValidId(versionId)
+        && isPlatformAdmin()
+        && existing().status in ['draft', 'impact_reviewed'];
     }
 
     // Immutable Per-Tenant Locked Subscription Price Snapshots

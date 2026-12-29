@@ -4,6 +4,7 @@ import {
   ArrowRight,
   CalendarClock,
   CheckCircle2,
+  Eye,
   FileCheck2,
   History,
   Lock,
@@ -11,8 +12,10 @@ import {
   RotateCcw,
   ShieldCheck,
   Tag,
+  Trash2,
   TrendingUp,
   Users,
+  X,
 } from 'lucide-react';
 import {
   BILLING_GATEWAY_ADAPTERS,
@@ -20,6 +23,7 @@ import {
   approvePricingVersion,
   buildTenantPriceSnapshotsForPublish,
   createDraftPricingVersion,
+  discardDraftPricingVersion,
   formatBillingCurrency,
   getPublishedVersion,
   previewPricingChangeImpact,
@@ -76,6 +80,7 @@ interface DynamicPricingPanelProps {
     audit: PricingAuditEntry;
     snapshots: SubscriptionPriceSnapshot[];
   }) => Promise<void>;
+  onPersistDeleteDraft?: (versionId: string, audit: PricingAuditEntry) => Promise<void>;
 }
 
 const VERSION_BADGE: Record<PricingPlanVersion['status'], string> = {
@@ -114,6 +119,7 @@ export function DynamicPricingPanel({
   onPersistDraft,
   onPersistTransition,
   onPersistPublish,
+  onPersistDeleteDraft,
 }: DynamicPricingPanelProps) {
   const actor = adminEmail || 'Platform Owner';
   const [section, setSection] = useState<'versions' | 'snapshots' | 'coupons' | 'enterprise' | 'notices' | 'audit'>('versions');
@@ -142,9 +148,28 @@ export function DynamicPricingPanel({
   const [changeSummary, setChangeSummary] = useState('');
   const [approvalRef, setApprovalRef] = useState('FIN-2026-Q1');
   const [rollbackReason, setRollbackReason] = useState('Revert to prior immutable snapshot');
+  const [rollbackTargetId, setRollbackTargetId] = useState<string>('');
 
   // Impact preview target
   const [previewVersionId, setPreviewVersionId] = useState<string | null>(null);
+
+  // Version details slide-over & draft discard confirmation modal
+  const [detailVersion, setDetailVersion] = useState<PricingPlanVersion | null>(null);
+  const [discardTarget, setDiscardTarget] = useState<PricingPlanVersion | null>(null);
+  const [discardReason, setDiscardReason] = useState('');
+
+  const rollbackCandidates = useMemo(() => {
+    const archived = versions.filter((v) => v.status === 'archived');
+    const published = versions.filter((v) => v.status === 'published');
+    return [...archived, ...published];
+  }, [versions]);
+
+  const effectiveRollbackTargetId = useMemo(() => {
+    if (rollbackTargetId && rollbackCandidates.some((v) => v.versionId === rollbackTargetId)) {
+      return rollbackTargetId;
+    }
+    return rollbackCandidates[0]?.versionId ?? '';
+  }, [rollbackTargetId, rollbackCandidates]);
 
   // Coupon creator state
   const [couponCode, setCouponCode] = useState('');
@@ -551,6 +576,54 @@ export function DynamicPricingPanel({
     }
   };
 
+  const handleConfirmDiscardDraft = async () => {
+    if (!discardTarget) return;
+    setFeedback(null);
+    const res = discardDraftPricingVersion(versions, {
+      versionId: discardTarget.versionId,
+      actor,
+      reason: discardReason,
+    });
+    if (!res.ok) {
+      setFeedback({ type: 'err', msg: res.error });
+      setDiscardTarget(null);
+      return;
+    }
+    setBusyId(discardTarget.versionId);
+    try {
+      if (onPersistDeleteDraft) {
+        await onPersistDeleteDraft(discardTarget.versionId, res.audit);
+      }
+      onVersionsChange(res.versions);
+      onAuditAppend(res.audit);
+      if (previewVersionId === discardTarget.versionId) setPreviewVersionId(null);
+      if (detailVersion?.versionId === discardTarget.versionId) setDetailVersion(null);
+      setFeedback({
+        type: 'ok',
+        msg: `Discarded unpublished draft "${discardTarget.label}". Active subscriptions, published snapshots, and historical invoices remain unchanged.`,
+      });
+      setDiscardTarget(null);
+      setDiscardReason('');
+    } catch (err) {
+      setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'Could not discard draft version.' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleTopRestoreAsNewDraft = async () => {
+    const target = rollbackCandidates.find((v) => v.versionId === effectiveRollbackTargetId);
+    if (!target) {
+      setFeedback({ type: 'err', msg: 'Select a prior published or archived version to restore as a new draft.' });
+      return;
+    }
+    if (!rollbackReason.trim()) {
+      setFeedback({ type: 'err', msg: 'Please enter a Rollback note before restoring a version as a new draft.' });
+      return;
+    }
+    await handleRollback(target);
+  };
+
   const handleAddCoupon = () => {
     setFeedback(null);
     const code = couponCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
@@ -913,16 +986,44 @@ export function DynamicPricingPanel({
 
           {/* Version History Table */}
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-slate-900">Immutable Pricing Version History</h3>
-              <div className="flex items-center gap-2 text-[11px]">
-                <span className="text-slate-500">Rollback note:</span>
+            <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-900">Immutable Pricing Version History</h3>
+                <p className="text-[11px] text-slate-500">
+                  Drafts can be discarded before approval. Published &amp; Archived versions are locked forever.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="text-slate-500 font-medium">Rollback Note:</span>
+                <select
+                  aria-label="Version to restore"
+                  value={effectiveRollbackTargetId}
+                  onChange={(e) => setRollbackTargetId(e.target.value)}
+                  className="px-2 py-1 bg-slate-50 border border-slate-200 rounded text-[11px] max-w-[200px]"
+                >
+                  {rollbackCandidates.map((c) => (
+                    <option key={c.versionId} value={c.versionId}>
+                      {c.label} ({c.status})
+                    </option>
+                  ))}
+                </select>
                 <input
                   type="text"
+                  maxLength={240}
                   value={rollbackReason}
                   onChange={(e) => setRollbackReason(e.target.value)}
-                  className="px-2 py-1 bg-slate-50 border border-slate-200 rounded text-[11px] w-56"
+                  placeholder="Enter rollback reason..."
+                  className="px-2 py-1 bg-slate-50 border border-slate-200 rounded text-[11px] w-52"
                 />
+                <button
+                  type="button"
+                  disabled={!effectiveRollbackTargetId || busyId === effectiveRollbackTargetId}
+                  onClick={() => void handleTopRestoreAsNewDraft()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 disabled:opacity-50 rounded cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Restore as New Draft
+                </button>
               </div>
             </div>
             <div className="overflow-x-auto">
@@ -935,110 +1036,137 @@ export function DynamicPricingPanel({
                     <th className="text-right px-3 py-2 font-medium">MMK / USD / THB / SGD</th>
                     <th className="text-right px-3 py-2 font-medium">Limits &amp; Cycle</th>
                     <th className="text-left px-3 py-2 font-medium">Policy</th>
-                    <th className="text-right px-3 py-2 font-medium">Next Step</th>
+                    <th className="text-right px-3 py-2 font-medium">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {versions.map((v) => (
-                    <tr key={v.versionId} className="hover:bg-slate-50">
-                      <td className="px-3 py-2">
-                        <div className="font-semibold text-slate-900">{v.label}</div>
-                        <div className="text-[10px] font-mono text-slate-400">
-                          {v.versionId}
-                          {v.rollbackFromVersionId ? ` · rb:${v.rollbackFromVersionId}` : ''}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2 capitalize text-slate-700">{v.tier}</td>
-                      <td className="px-3 py-2">
-                        <span className={`px-2 py-0.5 text-[10px] font-semibold rounded border uppercase whitespace-nowrap ${VERSION_BADGE[v.status]}`}>
-                          {STATUS_LABEL[v.status]}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono text-[11px] text-slate-700 whitespace-nowrap">
-                        <div className="font-semibold text-slate-900">{formatBillingCurrency(v.monthlyFees.MMK, 'MMK')}</div>
-                        <div className="text-slate-500">
-                          {formatBillingCurrency(v.monthlyFees.USD, 'USD')} · {formatBillingCurrency(v.monthlyFees.THB, 'THB')} · {formatBillingCurrency(v.monthlyFees.SGD, 'SGD')}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono text-[11px] text-slate-600 whitespace-nowrap">
-                        <div>{v.featureFlags.maxProducts.toLocaleString()} SKU · {v.featureFlags.maxUsers} staff</div>
-                        <div>{v.durationDays}d · {(v.commissionBps / 100).toFixed(2)}% comm</div>
-                      </td>
-                      <td className="px-3 py-2 text-[11px] text-slate-600">
-                        {PRICE_CHANGE_POLICY_META[v.policy].label}
-                      </td>
-                      <td className="px-3 py-2 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
-                          {v.status === 'draft' && (
+                  {versions.map((v) => {
+                    const canDiscard = v.status === 'draft' || v.status === 'impact_reviewed';
+                    return (
+                      <tr key={v.versionId} className="hover:bg-slate-50">
+                        <td className="px-3 py-2">
+                          <div className="font-semibold text-slate-900">{v.label}</div>
+                          <div className="text-[10px] font-mono text-slate-400">
+                            {v.versionId}
+                            {v.rollbackFromVersionId ? ` · rb:${v.rollbackFromVersionId}` : ''}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 capitalize text-slate-700">{v.tier}</td>
+                        <td className="px-3 py-2">
+                          <span className={`px-2 py-0.5 text-[10px] font-semibold rounded border uppercase whitespace-nowrap ${VERSION_BADGE[v.status]}`}>
+                            {STATUS_LABEL[v.status]}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-[11px] text-slate-700 whitespace-nowrap">
+                          <div className="font-semibold text-slate-900">{formatBillingCurrency(v.monthlyFees.MMK, 'MMK')}</div>
+                          <div className="text-slate-500">
+                            {formatBillingCurrency(v.monthlyFees.USD, 'USD')} · {formatBillingCurrency(v.monthlyFees.THB, 'THB')} · {formatBillingCurrency(v.monthlyFees.SGD, 'SGD')}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                          <div>{v.featureFlags.maxProducts.toLocaleString()} SKU · {v.featureFlags.maxUsers} staff</div>
+                          <div>{v.durationDays}d · {(v.commissionBps / 100).toFixed(2)}% comm</div>
+                        </td>
+                        <td className="px-3 py-2 text-[11px] text-slate-600">
+                          {PRICE_CHANGE_POLICY_META[v.policy].label}
+                        </td>
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
                             <button
                               type="button"
-                              disabled={busyId === v.versionId}
-                              onClick={() => void handleRecordImpactPreview(v)}
-                              className="px-2.5 py-1 text-[10px] font-semibold text-sky-900 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded cursor-pointer"
+                              onClick={() => setDetailVersion(v)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded cursor-pointer"
+                              title="View full version details"
                             >
-                              Preview Impact
+                              <Eye className="w-3 h-3" />
+                              View Details
                             </button>
-                          )}
-                          {v.status === 'impact_reviewed' && (
-                            <button
-                              type="button"
-                              disabled={busyId === v.versionId}
-                              onClick={() => void handleApprove(v)}
-                              className="px-2.5 py-1 text-[10px] font-semibold text-indigo-900 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded cursor-pointer"
-                            >
-                              Approve
-                            </button>
-                          )}
-                          {v.status === 'approved' && (
-                            <>
+                            {v.status === 'draft' && (
                               <button
                                 type="button"
                                 disabled={busyId === v.versionId}
-                                onClick={() => void handleSchedule(v)}
-                                className="px-2 py-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded cursor-pointer"
+                                onClick={() => void handleRecordImpactPreview(v)}
+                                className="px-2.5 py-1 text-[10px] font-semibold text-sky-900 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded cursor-pointer"
                               >
-                                Schedule
+                                Preview Impact
                               </button>
+                            )}
+                            {v.status === 'impact_reviewed' && (
+                              <button
+                                type="button"
+                                disabled={busyId === v.versionId}
+                                onClick={() => void handleApprove(v)}
+                                className="px-2.5 py-1 text-[10px] font-semibold text-indigo-900 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded cursor-pointer"
+                              >
+                                Approve
+                              </button>
+                            )}
+                            {v.status === 'approved' && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busyId === v.versionId}
+                                  onClick={() => void handleSchedule(v)}
+                                  className="px-2 py-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded cursor-pointer"
+                                >
+                                  Schedule
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyId === v.versionId}
+                                  onClick={() => void handlePublish(v)}
+                                  className="px-2.5 py-1 text-[10px] font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded cursor-pointer"
+                                >
+                                  Publish
+                                </button>
+                              </>
+                            )}
+                            {v.status === 'scheduled' && (
                               <button
                                 type="button"
                                 disabled={busyId === v.versionId}
                                 onClick={() => void handlePublish(v)}
                                 className="px-2.5 py-1 text-[10px] font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded cursor-pointer"
                               >
-                                Publish
+                                Publish Now
                               </button>
-                            </>
-                          )}
-                          {v.status === 'scheduled' && (
-                            <button
-                              type="button"
-                              disabled={busyId === v.versionId}
-                              onClick={() => void handlePublish(v)}
-                              className="px-2.5 py-1 text-[10px] font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded cursor-pointer"
-                            >
-                              Publish Now
-                            </button>
-                          )}
-                          {v.status === 'published' && (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 px-2 py-1">
-                              <ShieldCheck className="w-3 h-3" /> Active
-                            </span>
-                          )}
-                          {v.status === 'archived' && (
-                            <button
-                              type="button"
-                              disabled={busyId === v.versionId}
-                              onClick={() => void handleRollback(v)}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded cursor-pointer"
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                              Rollback (New Draft)
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                            )}
+                            {v.status === 'published' && (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 px-1.5 py-1">
+                                <ShieldCheck className="w-3 h-3" /> Active
+                              </span>
+                            )}
+                            {v.status === 'archived' && (
+                              <button
+                                type="button"
+                                disabled={busyId === v.versionId}
+                                onClick={() => void handleRollback(v)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Restore Draft
+                              </button>
+                            )}
+                            {canDiscard && (
+                              <button
+                                type="button"
+                                disabled={busyId === v.versionId}
+                                onClick={() => {
+                                  setDiscardTarget(v);
+                                  setDiscardReason('');
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 hover:bg-rose-100 rounded cursor-pointer"
+                                title="Discard unpublished draft"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                Discard
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1350,6 +1478,277 @@ export function DynamicPricingPanel({
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* VIEW DETAILS SLIDE-OVER DRAWER                                    */}
+      {/* ================================================================= */}
+      {detailVersion && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 flex justify-end"
+          onClick={() => setDetailVersion(null)}
+        >
+          <div
+            className="w-full max-w-lg bg-white h-full shadow-2xl flex flex-col border-l border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-semibold text-slate-900">{detailVersion.label}</h3>
+                  <span className={`px-2 py-0.5 text-[10px] font-semibold rounded border uppercase ${VERSION_BADGE[detailVersion.status]}`}>
+                    {STATUS_LABEL[detailVersion.status]}
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                  {detailVersion.versionId} · v{detailVersion.versionNumber}
+                  {detailVersion.rollbackFromVersionId ? ` · Rolled back from ${detailVersion.rollbackFromVersionId}` : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailVersion(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+                aria-label="Close details"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-[11px] text-slate-500">Tier</div>
+                  <div className="font-semibold text-slate-900 capitalize mt-0.5">{BILLING_TIERS[detailVersion.tier].label}</div>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-[11px] text-slate-500">Policy</div>
+                  <div className="font-semibold text-slate-900 mt-0.5">{PRICE_CHANGE_POLICY_META[detailVersion.policy].label}</div>
+                  <div className="text-[10px] text-slate-500 mt-0.5">{PRICE_CHANGE_POLICY_META[detailVersion.policy].description}</div>
+                </div>
+              </div>
+
+              <div className="border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-800 text-[11px]">
+                  All Currency Prices
+                </div>
+                <table className="w-full text-[11px] font-mono">
+                  <thead className="text-slate-500 border-b border-slate-100">
+                    <tr>
+                      <th className="text-left px-3 py-1.5 font-medium">Currency</th>
+                      <th className="text-right px-3 py-1.5 font-medium">Per Cycle ({detailVersion.durationDays}d)</th>
+                      <th className="text-right px-3 py-1.5 font-medium">Annual</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {(['MMK', 'USD', 'THB', 'SGD'] as const).map((cur) => (
+                      <tr key={cur}>
+                        <td className="px-3 py-1.5 font-semibold text-slate-700">{cur}</td>
+                        <td className="px-3 py-1.5 text-right text-slate-900">{formatBillingCurrency(detailVersion.monthlyFees[cur], cur)}</td>
+                        <td className="px-3 py-1.5 text-right text-slate-600">{formatBillingCurrency(detailVersion.annualFees[cur], cur)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-[10px] text-slate-500">Max SKU</div>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5">{detailVersion.featureFlags.maxProducts.toLocaleString()}</div>
+                </div>
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-[10px] text-slate-500">Max Staff</div>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5">{detailVersion.featureFlags.maxUsers.toLocaleString()}</div>
+                </div>
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg col-span-2 sm:col-span-1">
+                  <div className="text-[10px] text-slate-500">Cycle Days</div>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5">{detailVersion.durationDays} days</div>
+                </div>
+              </div>
+
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5 font-mono text-[11px]">
+                <div className="flex justify-between">
+                  <span className="font-sans text-slate-500">Commission</span>
+                  <span className="font-semibold text-slate-900">
+                    {detailVersion.commissionBps} bps ({(detailVersion.commissionBps / 100).toFixed(2)}%) + {formatBillingCurrency(detailVersion.flatTxFeeMmk, 'MMK')} flat
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="font-sans text-slate-500">Effective Date</span>
+                  <span className="text-slate-900">{new Date(detailVersion.effectiveAtMs).toISOString().slice(0, 10)}</span>
+                </div>
+                {detailVersion.scheduledPublishAtMs && (
+                  <div className="flex justify-between">
+                    <span className="font-sans text-slate-500">Scheduled Publish</span>
+                    <span className="text-amber-800">{new Date(detailVersion.scheduledPublishAtMs).toISOString().slice(0, 10)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between">
+                  <span className="font-sans text-slate-500">Approval Ref</span>
+                  <span className="text-slate-900">{detailVersion.approvalRef || '—'}</span>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="text-[11px] font-semibold text-slate-700">Change Summary</div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-slate-700 whitespace-pre-wrap">
+                  {detailVersion.changeSummary || 'No summary provided.'}
+                </div>
+              </div>
+
+              {detailVersion.impactSummary && (
+                <div className="p-3 bg-sky-50/70 border border-sky-200 rounded-lg space-y-1 text-[11px]">
+                  <div className="font-semibold text-sky-900">Recorded Financial Impact Review</div>
+                  <div className="text-sky-800 font-mono">
+                    Affected: {detailVersion.impactSummary.affectedTenantsCount} · Locked: {detailVersion.impactSummary.grandfatheredTenantsCount} · Delta:{' '}
+                    {detailVersion.impactSummary.monthlyDeltaMmk >= 0 ? '+' : ''}
+                    {formatBillingCurrency(detailVersion.impactSummary.monthlyDeltaMmk, 'MMK')} ({detailVersion.impactSummary.monthlyDeltaPct}%)
+                  </div>
+                  {detailVersion.impactReviewedBy && detailVersion.impactReviewedAtMs && (
+                    <div className="text-[10px] text-sky-700">
+                      Reviewed by {detailVersion.impactReviewedBy} on {new Date(detailVersion.impactReviewedAtMs).toISOString().replace('T', ' ').slice(0, 19)} UTC
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="border-t border-slate-200 pt-3 space-y-1.5 text-[11px]">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Created By / At</span>
+                  <span className="font-mono text-slate-800 text-right">
+                    {detailVersion.createdBy} · {new Date(detailVersion.createdAtMs).toISOString().replace('T', ' ').slice(0, 19)} UTC
+                  </span>
+                </div>
+                {detailVersion.approvedBy && detailVersion.approvedAtMs && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">Approved By / At</span>
+                    <span className="font-mono text-slate-800 text-right">
+                      {detailVersion.approvedBy} · {new Date(detailVersion.approvedAtMs).toISOString().replace('T', ' ').slice(0, 19)} UTC
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Published By / At</span>
+                  <span className="font-mono text-slate-800 text-right">
+                    {detailVersion.publishedAtMs
+                      ? `${detailVersion.publishedBy || 'system'} · ${new Date(detailVersion.publishedAtMs).toISOString().replace('T', ' ').slice(0, 19)} UTC`
+                      : 'Not yet published'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {(detailVersion.status === 'draft' || detailVersion.status === 'impact_reviewed') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDiscardTarget(detailVersion);
+                      setDiscardReason('');
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 hover:bg-rose-100 rounded-lg cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Discard Draft
+                  </button>
+                )}
+                {(detailVersion.status === 'archived' || detailVersion.status === 'published') && (
+                  <button
+                    type="button"
+                    disabled={busyId === detailVersion.versionId}
+                    onClick={() => {
+                      const target = detailVersion;
+                      setDetailVersion(null);
+                      void handleRollback(target);
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-lg cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Restore as New Draft
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailVersion(null)}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* CONFIRM DISCARD UNPUBLISHED DRAFT MODAL                           */}
+      {/* ================================================================= */}
+      {discardTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          onClick={() => setDiscardTarget(null)}
+        >
+          <div
+            className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-rose-600" />
+                Discard Unpublished Draft
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDiscardTarget(null)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                aria-label="Cancel discard"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3">
+              <p className="text-slate-700">
+                Permanently discard <strong>{discardTarget.label}</strong>{' '}
+                <span className="font-mono text-[11px] text-slate-500">({discardTarget.versionId})</span> from stage{' '}
+                <strong className="uppercase">{STATUS_LABEL[discardTarget.status]}</strong>?
+              </p>
+              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-[11px] text-emerald-900">
+                This only removes an unpublished draft. Active subscriptions, published pricing snapshots, archived versions, and issued invoices are completely unaffected. An immutable <code>DRAFT_DISCARDED</code> audit entry will be recorded.
+              </div>
+              <label className="block space-y-1">
+                <span className="text-[11px] text-slate-500">Discard reason (optional audit note)</span>
+                <input
+                  type="text"
+                  maxLength={200}
+                  value={discardReason}
+                  onChange={(e) => setDiscardReason(e.target.value)}
+                  placeholder="e.g. Superseded by revised Q2 pricing draft"
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </label>
+            </div>
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDiscardTarget(null)}
+                className="px-3 py-1.5 text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busyId === discardTarget.versionId}
+                onClick={() => void handleConfirmDiscardDraft()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 font-semibold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 rounded-lg cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {busyId === discardTarget.versionId ? 'Discarding...' : 'Confirm Discard Draft'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

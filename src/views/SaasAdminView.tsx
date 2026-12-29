@@ -35,6 +35,7 @@ import {
 } from '../lib/dynamicPricing';
 import { buildTenantBillingRecords } from '../lib/saasBilling';
 import {
+  persistDeleteDraftVersion,
   persistNewPricingDraft,
   persistPricingWorkflowTransition,
   persistPublishWithSnapshots,
@@ -1576,6 +1577,7 @@ export function SaasAdminView({
           onPersistDraft={persistNewPricingDraft}
           onPersistTransition={persistPricingWorkflowTransition}
           onPersistPublish={persistPublishWithSnapshots}
+          onPersistDeleteDraft={persistDeleteDraftVersion}
         />
       )}
 
@@ -1618,6 +1620,7 @@ export function SaasAdminView({
             onPersistDraft: persistNewPricingDraft,
             onPersistTransition: persistPricingWorkflowTransition,
             onPersistPublish: persistPublishWithSnapshots,
+            onPersistDeleteDraft: persistDeleteDraftVersion,
           }}
           onApplyLicenseStatus={async (storeId, status) => {
             await setTenantStatus(storeId, status);
