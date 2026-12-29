@@ -1,5 +1,6 @@
 name: Deploy Firebase Hosting to Staging (Hosting Only)
 # Staging Hosting-only deployment. No Firestore Rules or Functions deployment.
+# This workflow is also manually dispatchable for approved Staging Hosting releases.
 
 on:
   workflow_dispatch:
