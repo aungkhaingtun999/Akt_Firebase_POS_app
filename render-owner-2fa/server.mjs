@@ -127,7 +127,8 @@ async function route(req,res){
   if(req.method==="GET" && requestUrl.pathname==="/healthz") return json(res,200,{ok:true,service:"owner-2fa"});
   const user=await authenticate(req);
   enforceOwnerRateLimit(user.uid);
-  const ownerAuditId=createHash("sha256").update(user.uid).digest("hex").slice(0,16);\n  console.info(JSON.stringify({event:"owner_2fa_request",ownerAuditId,method:req.method,path:requestUrl.pathname,at:new Date().toISOString()}));
+  const ownerAuditId=createHash("sha256").update(user.uid).digest("hex").slice(0,16);
+  console.info(JSON.stringify({event:"owner_2fa_request",ownerAuditId,method:req.method,path:requestUrl.pathname,at:new Date().toISOString()}));
   const body=req.method==="POST"?await readBody(req):{};
   const now=Date.now();
   const pub=user.publicRef, priv=user.privateRef;
