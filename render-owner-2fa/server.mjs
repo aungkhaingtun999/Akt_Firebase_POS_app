@@ -81,7 +81,7 @@ function verifyTotp(secret, token, now=Date.now()) {
   const clean=String(token).replace(/\s+/g,"");
   if(!/^\d{6}$/.test(clean)) return null;
   const supplied=Buffer.from(clean), current=Math.floor(now/30000);
-  for(let offset=-1;offset<=1;offset++){
+  for(let offset=-2;offset<=2;offset++){
     const step=current+offset; if(step<0) continue;
     const expected=Buffer.from(hotp(secret,step));
     if(supplied.length===expected.length && timingSafeEqual(supplied,expected)) return step;
