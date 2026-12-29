@@ -1,8 +1,8 @@
 name: Deploy Firebase Hosting to Staging (Hosting Only)
-# Trigger approved Platform Owner 2FA diagnostics Hosting-only rollout.
-# Hosting-only deployment authorized by user on 2026-12-28 for Staging commit 9e0e5079614284e343c5b164f2e9db600e8a9436.
+# Staging Hosting-only deployment. No Firestore Rules or Functions deployment.
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - staging/firebase-isolation-20261225
