@@ -599,7 +599,7 @@ function NexoraWorkspace() {
     return () => window.clearTimeout(timer);
   }, [ownerSecurity?.totpEnabled, twoFactorVerified, ownerTwoFactorExpiresAtMs]);
 
-  // Tenant 2FA is a browser-local, per-Firebase-UID opt-in gate. Platform Owner MFA remains separate.
+  // Tenant 2FA is a server-verified, per-tenant-user opt-in gate. Platform Owner MFA remains separate.
   useEffect(() => {
     if (!authReady || !uid || isPlatformAdmin || !activeStoreId || !ownerSecurityReady || !twoFactorVerified) {
       setTenantTwoFactorReady(false);
@@ -635,7 +635,7 @@ function NexoraWorkspace() {
     return () => { active = false; };
   }, [authReady, uid, isPlatformAdmin, activeStoreId, ownerSecurityReady, twoFactorVerified, tenantTwoFactorRetryTick]);
 
-  // Re-check the browser-local Tenant 2FA session whenever Firebase changes the ID token.
+  // Re-check the server-verified Tenant 2FA session whenever Firebase changes the ID token.
   useEffect(() => {
     if (!authReady || !uid || isPlatformAdmin || !tenantTwoFactorEnabled || !activeStoreId) return;
     let active = true;
