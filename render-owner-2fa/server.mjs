@@ -47,7 +47,8 @@ function enforceOwnerRateLimit(uid, now = Date.now()) {
       if (now - value.startedAt >= OWNER_RATE_WINDOW_MS) ownerRequestWindows.delete(key);
     }
     while (ownerRequestWindows.size > MAX_RATE_LIMIT_KEYS) ownerRequestWindows.delete(ownerRequestWindows.keys().next().value);
-  }\n  const current = ownerRequestWindows.get(uid);
+  }
+  const current = ownerRequestWindows.get(uid);
   if (!current || now - current.startedAt >= OWNER_RATE_WINDOW_MS) {
     ownerRequestWindows.set(uid, { startedAt: now, count: 1 });
     return;
