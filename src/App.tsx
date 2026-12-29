@@ -2621,6 +2621,7 @@ function NexoraWorkspace() {
               store={store}
               warehouses={warehouses}
               isStoreOwner={accountRole === 'owner'}
+              isPlatformAdmin={isPlatformAdmin}
               ownerUid={uid}
               ownerSecurity={ownerSecurity}
               platformSessionPolicy={platformSessionPolicy}
