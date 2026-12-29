@@ -102,9 +102,8 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
         <div>
           <h3 className="text-sm font-semibold text-slate-900">My Login Two-Factor Authentication (Tenant 2FA)</h3>
           <p className="mt-1 text-xs text-slate-500">
-            Browser-local protection for this individual Store Owner or Staff login. Platform Owner MFA is separate.
+            Server-verified protection for this individual Store Owner or Staff login. Platform Owner MFA is separate.
           </p>
-          <p className="mt-1 text-[11px] text-amber-700">This 2FA setup is stored in this browser only. It does not sync to other devices and is not enforced by Firestore/server authorization.</p>
         </div>
         <span className={`rounded-md border px-2.5 py-1 text-[11px] font-medium ${enabled ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50 text-slate-600'}`}>
           {loading ? 'Checking...' : statusLoadFailed ? 'Status unavailable' : enabled ? '2FA Active' : 'Not Enabled'}
