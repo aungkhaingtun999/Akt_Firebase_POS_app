@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   CalendarClock,
   CheckCircle2,
   FileCheck2,
   History,
+  Lock,
   Plus,
   RotateCcw,
   ShieldCheck,
@@ -15,11 +17,15 @@ import {
 import {
   BILLING_GATEWAY_ADAPTERS,
   PRICE_CHANGE_POLICY_META,
+  approvePricingVersion,
+  buildTenantPriceSnapshotsForPublish,
   createDraftPricingVersion,
   formatBillingCurrency,
   getPublishedVersion,
   previewPricingChangeImpact,
   publishPricingVersion,
+  recordPricingImpactReview,
+  restoreBaselineAsNewDraft,
   rollbackPricingVersion,
   schedulePricingVersion,
   type BillingDisplayCurrency,
@@ -28,6 +34,7 @@ import {
   type PricingAuditEntry,
   type PricingCoupon,
   type PricingPlanVersion,
+  type SubscriptionPriceSnapshot,
   type TenantNegotiatedPrice,
 } from '../lib/dynamicPricing';
 import { BILLING_TIERS, BILLING_TIER_ORDER, type BillingTier, type TenantBillingRecord } from '../lib/saasBilling';
@@ -36,6 +43,8 @@ interface DynamicPricingPanelProps {
   tenants: TenantBillingRecord[];
   versions: PricingPlanVersion[];
   onVersionsChange: (next: PricingPlanVersion[]) => void;
+  snapshots?: SubscriptionPriceSnapshot[];
+  onSnapshotsAppend?: (created: SubscriptionPriceSnapshot[]) => void;
   coupons: PricingCoupon[];
   onCouponsChange: (next: PricingCoupon[]) => void;
   negotiatedPrices: TenantNegotiatedPrice[];
@@ -45,19 +54,54 @@ interface DynamicPricingPanelProps {
   auditLog: PricingAuditEntry[];
   onAuditAppend: (entry: PricingAuditEntry) => void;
   adminEmail?: string | null;
+  onPersistDraft?: (version: PricingPlanVersion, audit: PricingAuditEntry) => Promise<void>;
+  onPersistTransition?: (
+    version: PricingPlanVersion,
+    audit: PricingAuditEntry,
+    fields: (
+      | 'status'
+      | 'impactReviewedAtMs'
+      | 'impactReviewedBy'
+      | 'impactSummaryJson'
+      | 'approvalRef'
+      | 'approvedAtMs'
+      | 'approvedBy'
+      | 'scheduledPublishAtMs'
+      | 'effectiveAtMs'
+    )[],
+  ) => Promise<void>;
+  onPersistPublish?: (params: {
+    published: PricingPlanVersion;
+    archivedVersionId: string | null;
+    audit: PricingAuditEntry;
+    snapshots: SubscriptionPriceSnapshot[];
+  }) => Promise<void>;
 }
 
 const VERSION_BADGE: Record<PricingPlanVersion['status'], string> = {
   draft: 'bg-slate-100 text-slate-700 border-slate-200',
+  impact_reviewed: 'bg-sky-50 text-sky-800 border-sky-200',
+  approved: 'bg-indigo-50 text-indigo-800 border-indigo-200',
   scheduled: 'bg-amber-50 text-amber-800 border-amber-200',
   published: 'bg-emerald-50 text-emerald-800 border-emerald-200',
   archived: 'bg-slate-50 text-slate-500 border-slate-200',
+};
+
+const STATUS_LABEL: Record<PricingPlanVersion['status'], string> = {
+  draft: '1. Draft',
+  impact_reviewed: '2. Impact Reviewed',
+  approved: '3. Approved',
+  scheduled: 'Scheduled',
+  published: '4. Published',
+  archived: 'Archived',
 };
 
 export function DynamicPricingPanel({
   tenants,
   versions,
   onVersionsChange,
+  snapshots = [],
+  onSnapshotsAppend,
   coupons,
   onCouponsChange,
   negotiatedPrices,
@@ -67,30 +111,37 @@ export function DynamicPricingPanel({
   auditLog,
   onAuditAppend,
   adminEmail,
+  onPersistDraft,
+  onPersistTransition,
+  onPersistPublish,
 }: DynamicPricingPanelProps) {
   const actor = adminEmail || 'Platform Owner';
-  const [section, setSection] = useState<'versions' | 'coupons' | 'enterprise' | 'notices' | 'audit'>('versions');
+  const [section, setSection] = useState<'versions' | 'snapshots' | 'coupons' | 'enterprise' | 'notices' | 'audit'>('versions');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
 
-  // Draft version builder state
+  // Draft version builder state (all required fields)
   const [draftTier, setDraftTier] = useState<BillingTier>('pro');
   const publishedForTier = useMemo(() => getPublishedVersion(versions, draftTier), [versions, draftTier]);
 
   const [label, setLabel] = useState('');
-  const [mmkMonthly, setMmkMonthly] = useState('75000');
-  const [usdMonthly, setUsdMonthly] = useState('34');
-  const [thbMonthly, setThbMonthly] = useState('1150');
-  const [sgdMonthly, setSgdMonthly] = useState('45');
-  const [commissionBps, setCommissionBps] = useState('45');
+  const [mmkMonthly, setMmkMonthly] = useState('65000');
+  const [usdMonthly, setUsdMonthly] = useState('29');
+  const [thbMonthly, setThbMonthly] = useState('990');
+  const [sgdMonthly, setSgdMonthly] = useState('39');
+  const [commissionBps, setCommissionBps] = useState('50');
   const [flatTxFeeMmk, setFlatTxFeeMmk] = useState('25');
+  const [maxProducts, setMaxProducts] = useState('10000');
+  const [maxUsers, setMaxUsers] = useState('20');
+  const [durationDays, setDurationDays] = useState('30');
   const [policy, setPolicy] = useState<PriceChangePolicy>('EXISTING_AT_RENEWAL');
   const [effectiveDate, setEffectiveDate] = useState(() => {
     const d = new Date(Date.now() + 30 * 86_400_000);
     return d.toISOString().slice(0, 10);
   });
-  const [changeSummary, setChangeSummary] = useState('Annual tier alignment with expanded multi-warehouse capacity.');
+  const [changeSummary, setChangeSummary] = useState('');
   const [approvalRef, setApprovalRef] = useState('FIN-2026-Q1');
-  const [rollbackReason, setRollbackReason] = useState('Restored prior baseline rate');
+  const [rollbackReason, setRollbackReason] = useState('Revert to prior immutable snapshot');
 
   // Impact preview target
   const [previewVersionId, setPreviewVersionId] = useState<string | null>(null);
@@ -115,7 +166,32 @@ export function DynamicPricingPanel({
   const [negCurrency, setNegCurrency] = useState<BillingDisplayCurrency>('MMK');
   const [negNotes, setNegNotes] = useState('12-month volume commitment rate');
 
-  const candidateForPreview = useMemo(() => {
+  const syncFormToTier = (next: BillingTier) => {
+    setDraftTier(next);
+    const pub = getPublishedVersion(versions, next);
+    const spec = BILLING_TIERS[next];
+    if (pub) {
+      setMmkMonthly(String(pub.monthlyFees.MMK));
+      setUsdMonthly(String(pub.monthlyFees.USD));
+      setThbMonthly(String(pub.monthlyFees.THB));
+      setSgdMonthly(String(pub.monthlyFees.SGD));
+      setCommissionBps(String(pub.commissionBps));
+      setFlatTxFeeMmk(String(pub.flatTxFeeMmk));
+      setMaxProducts(String(pub.featureFlags.maxProducts));
+      setMaxUsers(String(pub.featureFlags.maxUsers));
+      setDurationDays(String(pub.durationDays || (next === 'free' ? 14 : 30)));
+    } else {
+      setMmkMonthly(String(spec.monthlyFeeMmk));
+      setCommissionBps(String(spec.commissionBps));
+      setFlatTxFeeMmk(String(spec.flatTxFeeMmk));
+      setMaxProducts(String(spec.maxProducts));
+      setMaxUsers(String(spec.maxUsers));
+      setDurationDays(String(next === 'free' ? 14 : 30));
+    }
+    setPreviewVersionId(null);
+  };
+
+  const candidateForPreview: PricingPlanVersion = useMemo(() => {
     if (previewVersionId) {
       const found = versions.find((v) => v.versionId === previewVersionId);
       if (found) return found;
@@ -125,8 +201,8 @@ export function DynamicPricingPanel({
       versionId: 'preview_draft',
       versionNumber: 0,
       tier: draftTier,
-      status: 'draft' as const,
-      label: label || `${BILLING_TIERS[draftTier].label} Preview`,
+      status: 'draft',
+      label: label || `${BILLING_TIERS[draftTier].label} Draft Preview`,
       monthlyFees: {
         MMK: mmk,
         USD: Math.max(0, Number(usdMonthly) || 0),
@@ -140,24 +216,32 @@ export function DynamicPricingPanel({
         SGD: (Number(sgdMonthly) || 0) * 10,
       },
       regionOverrides: publishedForTier?.regionOverrides ?? [],
-      featureFlags: publishedForTier?.featureFlags ?? {
-        maxProducts: BILLING_TIERS[draftTier].maxProducts,
-        maxUsers: BILLING_TIERS[draftTier].maxUsers,
-        includedTxPerMonth: BILLING_TIERS[draftTier].includedTxPerMonth,
-        fifoInventory: true,
-        makerChecker: draftTier === 'pro' || draftTier === 'enterprise',
-        doubleEntryGl: draftTier === 'pro' || draftTier === 'enterprise',
-        multiWarehouse: draftTier === 'pro' || draftTier === 'enterprise',
-        customApiWebhooks: draftTier === 'enterprise',
-        ssoRetention: draftTier === 'enterprise',
-        prioritySupport: draftTier === 'pro' || draftTier === 'enterprise',
+      featureFlags: {
+        ...(publishedForTier?.featureFlags ?? {
+          includedTxPerMonth: BILLING_TIERS[draftTier].includedTxPerMonth,
+          fifoInventory: true,
+          makerChecker: draftTier === 'pro' || draftTier === 'enterprise',
+          doubleEntryGl: draftTier === 'pro' || draftTier === 'enterprise',
+          multiWarehouse: draftTier === 'pro' || draftTier === 'enterprise',
+          customApiWebhooks: draftTier === 'enterprise',
+          ssoRetention: draftTier === 'enterprise',
+          prioritySupport: draftTier === 'pro' || draftTier === 'enterprise',
+        }),
+        maxProducts: Math.max(1, Number(maxProducts) || 100),
+        maxUsers: Math.max(1, Number(maxUsers) || 1),
       },
       commissionBps: Math.max(0, Number(commissionBps) || 0),
       flatTxFeeMmk: Math.max(0, Number(flatTxFeeMmk) || 0),
+      durationDays: Math.max(1, Math.min(3650, Number(durationDays) || 30)),
       policy,
       effectiveAtMs: Date.parse(effectiveDate) || Date.now() + 30 * 86_400_000,
       scheduledPublishAtMs: null,
+      impactReviewedAtMs: null,
+      impactReviewedBy: null,
+      impactSummary: null,
       approvalRef: null,
+      approvedAtMs: null,
+      approvedBy: null,
       changeSummary,
       rollbackFromVersionId: null,
       createdBy: actor,
@@ -175,6 +259,9 @@ export function DynamicPricingPanel({
     sgdMonthly,
     commissionBps,
     flatTxFeeMmk,
+    maxProducts,
+    maxUsers,
+    durationDays,
     policy,
     effectiveDate,
     changeSummary,
@@ -192,8 +279,12 @@ export function DynamicPricingPanel({
     [candidateForPreview, tenants, negotiatedPrices],
   );
 
-  const handleCreateDraft = () => {
+  const handleCreateDraft = async () => {
     setFeedback(null);
+    if (!changeSummary.trim() || changeSummary.trim().length < 5) {
+      setFeedback({ type: 'err', msg: 'Please enter a brief Change Summary (at least 5 characters) for audit history.' });
+      return;
+    }
     const mmk = Math.max(0, Number(mmkMonthly) || 0);
     const usd = Math.max(0, Number(usdMonthly) || 0);
     const thb = Math.max(0, Number(thbMonthly) || 0);
@@ -203,6 +294,9 @@ export function DynamicPricingPanel({
       label: label.trim() || undefined,
       monthlyFees: { MMK: mmk, USD: usd, THB: thb, SGD: sgd },
       annualFees: { MMK: mmk * 10, USD: usd * 10, THB: thb * 10, SGD: sgd * 10 },
+      maxProducts: Number(maxProducts) || 100,
+      maxUsers: Number(maxUsers) || 1,
+      durationDays: Number(durationDays) || (draftTier === 'free' ? 14 : 30),
       commissionBps: Number(commissionBps) || 0,
       flatTxFeeMmk: Number(flatTxFeeMmk) || 0,
       policy,
@@ -210,14 +304,120 @@ export function DynamicPricingPanel({
       changeSummary,
       createdBy: actor,
     });
-    onVersionsChange(res.versions);
-    onAuditAppend(res.audit);
-    setPreviewVersionId(res.created.versionId);
-    setLabel('');
-    setFeedback({ type: 'ok', msg: `Created immutable draft ${res.created.label} (${res.created.versionId}).` });
+    setBusyId('create_draft');
+    try {
+      if (onPersistDraft) await onPersistDraft(res.created, res.audit);
+      onVersionsChange(res.versions);
+      onAuditAppend(res.audit);
+      setPreviewVersionId(res.created.versionId);
+      setLabel('');
+      setChangeSummary('');
+      setFeedback({
+        type: 'ok',
+        msg: `Saved immutable draft ${res.created.label}. Next step: click "Preview Impact" in the table below.`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'Could not persist pricing draft.' });
+    } finally {
+      setBusyId(null);
+    }
   };
 
-  const handleSchedule = (v: PricingPlanVersion) => {
+  const handleRestoreBaselineAsDraft = async () => {
+    setFeedback(null);
+    const res = restoreBaselineAsNewDraft(versions, {
+      tier: draftTier,
+      actor,
+      effectiveAtMs: Date.parse(effectiveDate) || Date.now() + 30 * 86_400_000,
+    });
+    setBusyId('restore_baseline');
+    try {
+      if (onPersistDraft) await onPersistDraft(res.created, res.audit);
+      onVersionsChange(res.versions);
+      onAuditAppend(res.audit);
+      setPreviewVersionId(res.created.versionId);
+      setFeedback({
+        type: 'ok',
+        msg: `Restored baseline ${BILLING_TIERS[draftTier].label} defaults as new draft (${res.created.versionId}). Published versions & invoices were not modified.`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'Could not create baseline draft.' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRecordImpactPreview = async (v: PricingPlanVersion) => {
+    setFeedback(null);
+    setPreviewVersionId(v.versionId);
+    const computed = previewPricingChangeImpact({ candidate: v, tenants, negotiatedPrices });
+    const res = recordPricingImpactReview(versions, {
+      versionId: v.versionId,
+      impact: computed,
+      actor,
+    });
+    if (!res.ok) {
+      setFeedback({ type: 'err', msg: res.error });
+      return;
+    }
+    setBusyId(v.versionId);
+    try {
+      if (onPersistTransition) {
+        await onPersistTransition(res.reviewed, res.audit, [
+          'status',
+          'impactReviewedAtMs',
+          'impactReviewedBy',
+          'impactSummaryJson',
+        ]);
+      }
+      onVersionsChange(res.versions);
+      onAuditAppend(res.audit);
+      setFeedback({
+        type: 'ok',
+        msg: `Impact review recorded for ${v.label} (${computed.affectedTenantsCount} affected, ${computed.grandfatheredTenantsCount} locked). Ready for Approval.`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'Could not record impact review.' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleApprove = async (v: PricingPlanVersion) => {
+    setFeedback(null);
+    const res = approvePricingVersion(versions, {
+      versionId: v.versionId,
+      actor,
+      approvalRef,
+    });
+    if (!res.ok) {
+      setFeedback({ type: 'err', msg: res.error });
+      return;
+    }
+    setBusyId(v.versionId);
+    try {
+      if (onPersistTransition) {
+        await onPersistTransition(res.approved, res.audit, [
+          'status',
+          'approvalRef',
+          'approvedAtMs',
+          'approvedBy',
+        ]);
+      }
+      onVersionsChange(res.versions);
+      onAuditAppend(res.audit);
+      setFeedback({
+        type: 'ok',
+        msg: `Approved ${v.label} (ref: ${res.approved.approvalRef}). Now ready to Schedule or Publish.`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'Could not approve version.' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSchedule = async (v: PricingPlanVersion) => {
     setFeedback(null);
     const targetMs = Math.max(v.effectiveAtMs, Date.now() + 86_400_000);
     const res = schedulePricingVersion(versions, {
@@ -230,30 +430,45 @@ export function DynamicPricingPanel({
       setFeedback({ type: 'err', msg: res.error });
       return;
     }
-    onVersionsChange(res.versions);
-    onAuditAppend(res.audit);
-    const preview = previewPricingChangeImpact({ candidate: v, tenants, negotiatedPrices });
-    if (preview.noticesToSend.length > 0) {
-      const existingKeys = new Set(notices.map((n) => n.noticeId));
-      const fresh = preview.noticesToSend.filter((n) => !existingKeys.has(n.noticeId));
-      if (fresh.length > 0) {
-        onNoticesChange([
-          ...fresh.map((n) => ({
-            ...n,
-            status: n.status === 'grandfathered' ? ('grandfathered' as const) : ('notified' as const),
-            notifiedAtMs: Date.now(),
-          })),
-          ...notices,
+    setBusyId(v.versionId);
+    try {
+      if (onPersistTransition) {
+        await onPersistTransition(res.scheduled, res.audit, [
+          'status',
+          'scheduledPublishAtMs',
+          'effectiveAtMs',
+          'approvalRef',
         ]);
       }
+      onVersionsChange(res.versions);
+      onAuditAppend(res.audit);
+      const preview = previewPricingChangeImpact({ candidate: res.scheduled, tenants, negotiatedPrices });
+      if (preview.noticesToSend.length > 0) {
+        const existingKeys = new Set(notices.map((n) => n.noticeId));
+        const fresh = preview.noticesToSend.filter((n) => !existingKeys.has(n.noticeId));
+        if (fresh.length > 0) {
+          onNoticesChange([
+            ...fresh.map((n) => ({
+              ...n,
+              status: n.status === 'grandfathered' ? ('grandfathered' as const) : ('notified' as const),
+              notifiedAtMs: Date.now(),
+            })),
+            ...notices,
+          ]);
+        }
+      }
+      setFeedback({
+        type: 'ok',
+        msg: `Scheduled ${v.label} for ${new Date(targetMs).toISOString().slice(0, 10)} and queued ${preview.noticesToSend.length} tenant notice(s).`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'Could not schedule version.' });
+    } finally {
+      setBusyId(null);
     }
-    setFeedback({
-      type: 'ok',
-      msg: `Scheduled ${v.label} for ${new Date(targetMs).toISOString().slice(0, 10)} and queued ${preview.noticesToSend.length} tenant notice(s).`,
-    });
   };
 
-  const handlePublish = (v: PricingPlanVersion) => {
+  const handlePublish = async (v: PricingPlanVersion) => {
     setFeedback(null);
     const res = publishPricingVersion(versions, {
       versionId: v.versionId,
@@ -264,47 +479,76 @@ export function DynamicPricingPanel({
       setFeedback({ type: 'err', msg: res.error });
       return;
     }
-    onVersionsChange(res.versions);
-    onAuditAppend(res.audit);
-    const preview = previewPricingChangeImpact({ candidate: res.published, tenants, negotiatedPrices });
-    if (preview.noticesToSend.length > 0) {
-      const existingKeys = new Set(notices.map((n) => n.noticeId));
-      const fresh = preview.noticesToSend.filter((n) => !existingKeys.has(n.noticeId));
-      if (fresh.length > 0) {
-        onNoticesChange([
-          ...fresh.map((n) => ({
-            ...n,
-            status: n.status === 'grandfathered' ? ('grandfathered' as const) : ('notified' as const),
-            notifiedAtMs: Date.now(),
-          })),
-          ...notices,
-        ]);
-      }
-    }
-    setFeedback({
-      type: 'ok',
-      msg: `Published ${res.published.label}. Previous version archived read-only (never deleted).`,
+    const createdSnapshots = buildTenantPriceSnapshotsForPublish({
+      published: res.published,
+      tenants,
+      negotiatedPrices,
     });
+    setBusyId(v.versionId);
+    try {
+      if (onPersistPublish) {
+        await onPersistPublish({
+          published: res.published,
+          archivedVersionId: res.archivedVersionId,
+          audit: res.audit,
+          snapshots: createdSnapshots,
+        });
+      }
+      onVersionsChange(res.versions);
+      onAuditAppend(res.audit);
+      onSnapshotsAppend?.(createdSnapshots);
+      const preview = previewPricingChangeImpact({ candidate: res.published, tenants, negotiatedPrices });
+      if (preview.noticesToSend.length > 0) {
+        const existingKeys = new Set(notices.map((n) => n.noticeId));
+        const fresh = preview.noticesToSend.filter((n) => !existingKeys.has(n.noticeId));
+        if (fresh.length > 0) {
+          onNoticesChange([
+            ...fresh.map((n) => ({
+              ...n,
+              status: n.status === 'grandfathered' ? ('grandfathered' as const) : ('notified' as const),
+              notifiedAtMs: Date.now(),
+            })),
+            ...notices,
+          ]);
+        }
+      }
+      setFeedback({
+        type: 'ok',
+        msg: `Published ${res.published.label}. Locked ${createdSnapshots.length} tenant snapshot(s); prior version archived read-only.`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'Could not publish version.' });
+    } finally {
+      setBusyId(null);
+    }
   };
 
-  const handleRollback = (v: PricingPlanVersion) => {
+  const handleRollback = async (v: PricingPlanVersion) => {
     setFeedback(null);
     const res = rollbackPricingVersion(versions, {
       targetVersionId: v.versionId,
       actor,
       reason: rollbackReason,
-      approvalRef,
     });
     if (!res.ok) {
       setFeedback({ type: 'err', msg: res.error });
       return;
     }
-    onVersionsChange(res.versions);
-    onAuditAppend(res.audit);
-    setFeedback({
-      type: 'ok',
-      msg: `Created new version ${res.created.label} restoring rates from ${v.versionId} without overwriting history.`,
-    });
+    setBusyId(v.versionId);
+    try {
+      if (onPersistDraft) await onPersistDraft(res.created, res.audit);
+      onVersionsChange(res.versions);
+      onAuditAppend(res.audit);
+      setPreviewVersionId(res.created.versionId);
+      setFeedback({
+        type: 'ok',
+        msg: `Created rollback draft ${res.created.label} from ${v.versionId}. Complete Preview Impact → Approve → Publish to activate.`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'Could not create rollback draft.' });
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const handleAddCoupon = () => {
@@ -387,11 +631,29 @@ export function DynamicPricingPanel({
 
   return (
     <div className="space-y-4">
+      {/* Strict Workflow Governance Bar */}
+      <div className="bg-slate-900 text-white rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2 font-medium">
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 border border-slate-700">1. Draft</span>
+          <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-900/70 border border-sky-700 text-sky-100">2. Preview Impact</span>
+          <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-900/70 border border-indigo-700 text-indigo-100">3. Approve</span>
+          <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-900/70 border border-emerald-700 text-emerald-100">4. Publish</span>
+        </div>
+        <div className="text-[11px] text-slate-300 flex items-center gap-1.5">
+          <Lock className="w-3.5 h-3.5 text-emerald-400" />
+          Historical versions &amp; issued invoices are immutable. Rollback creates a new draft version.
+        </div>
+      </div>
+
       {/* Sub-section bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-xl p-2">
         <div className="flex flex-wrap gap-1">
           {([
             { id: 'versions', label: `Plan Versions (${versions.length})`, icon: TrendingUp },
+            { id: 'snapshots', label: `Locked Snapshots (${snapshots.length})`, icon: Lock },
             { id: 'coupons', label: `Coupons (${coupons.length})`, icon: Tag },
             { id: 'enterprise', label: `Custom Enterprise (${negotiatedPrices.length})`, icon: Users },
             { id: 'notices', label: `Price Notices (${notices.length})`, icon: CalendarClock },
@@ -413,10 +675,15 @@ export function DynamicPricingPanel({
             );
           })}
         </div>
-        <span className="text-[11px] text-slate-500 px-2 flex items-center gap-1">
-          <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
-          Immutable versioning · Rollback creates a new version
-        </span>
+        <button
+          type="button"
+          disabled={busyId === 'restore_baseline'}
+          onClick={() => void handleRestoreBaselineAsDraft()}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 disabled:opacity-50 rounded-lg cursor-pointer"
+        >
+          <RotateCcw className="w-3.5 h-3.5" />
+          <span>{busyId === 'restore_baseline' ? 'Creating Draft...' : 'Restore Baseline as New Draft'}</span>
+        </button>
       </div>
 
       {feedback && (
@@ -437,16 +704,16 @@ export function DynamicPricingPanel({
       )}
 
       {/* ================================================================= */}
-      {/* 1. PLAN VERSIONS + IMPACT PREVIEW                                 */}
+      {/* 1. PLAN VERSIONS + DRAFT FORM + IMPACT PREVIEW                    */}
       {/* ================================================================= */}
       {section === 'versions' && (
         <div className="space-y-4">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            {/* Draft creator */}
+            {/* Upgraded Create New Pricing Draft Form */}
             <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 space-y-3 text-xs">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-slate-900">Create New Pricing Draft</h3>
-                <span className="text-[11px] text-slate-500">Zero code changes required</span>
+                <span className="text-[11px] text-slate-500">All changes enter Draft → Impact → Approve → Publish</span>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
@@ -454,20 +721,7 @@ export function DynamicPricingPanel({
                   <span className="text-[11px] text-slate-500">Tier</span>
                   <select
                     value={draftTier}
-                    onChange={(e) => {
-                      const next = e.target.value as BillingTier;
-                      setDraftTier(next);
-                      const pub = getPublishedVersion(versions, next);
-                      if (pub) {
-                        setMmkMonthly(String(pub.monthlyFees.MMK));
-                        setUsdMonthly(String(pub.monthlyFees.USD));
-                        setThbMonthly(String(pub.monthlyFees.THB));
-                        setSgdMonthly(String(pub.monthlyFees.SGD));
-                        setCommissionBps(String(pub.commissionBps));
-                        setFlatTxFeeMmk(String(pub.flatTxFeeMmk));
-                      }
-                      setPreviewVersionId(null);
-                    }}
+                    onChange={(e) => syncFormToTier(e.target.value as BillingTier)}
                     className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
                   >
                     {BILLING_TIER_ORDER.map((t) => (
@@ -481,6 +735,7 @@ export function DynamicPricingPanel({
                   <span className="text-[11px] text-slate-500">Version Label</span>
                   <input
                     type="text"
+                    maxLength={60}
                     value={label}
                     onChange={(e) => setLabel(e.target.value)}
                     placeholder={`e.g. ${BILLING_TIERS[draftTier].label} Q1 2027`}
@@ -491,24 +746,24 @@ export function DynamicPricingPanel({
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <label className="space-y-1">
-                  <span className="text-[11px] text-slate-500">MMK / month</span>
+                  <span className="text-[11px] text-slate-500">MMK / cycle</span>
                   <input type="number" min="0" value={mmkMonthly} onChange={(e) => { setMmkMonthly(e.target.value); setPreviewVersionId(null); }} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-[11px] text-slate-500">USD / month</span>
+                  <span className="text-[11px] text-slate-500">USD / cycle</span>
                   <input type="number" min="0" step="0.01" value={usdMonthly} onChange={(e) => { setUsdMonthly(e.target.value); setPreviewVersionId(null); }} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-[11px] text-slate-500">THB / month</span>
+                  <span className="text-[11px] text-slate-500">THB / cycle</span>
                   <input type="number" min="0" step="0.01" value={thbMonthly} onChange={(e) => { setThbMonthly(e.target.value); setPreviewVersionId(null); }} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-[11px] text-slate-500">SGD / month</span>
+                  <span className="text-[11px] text-slate-500">SGD / cycle</span>
                   <input type="number" min="0" step="0.01" value={sgdMonthly} onChange={(e) => { setSgdMonthly(e.target.value); setPreviewVersionId(null); }} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
                 </label>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
                 <label className="space-y-1">
                   <span className="text-[11px] text-slate-500">Commission (bps)</span>
                   <input type="number" min="0" max="2500" value={commissionBps} onChange={(e) => setCommissionBps(e.target.value)} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
@@ -518,35 +773,50 @@ export function DynamicPricingPanel({
                   <input type="number" min="0" value={flatTxFeeMmk} onChange={(e) => setFlatTxFeeMmk(e.target.value)} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-[11px] text-slate-500">Effective Date</span>
-                  <input type="date" value={effectiveDate} onChange={(e) => setEffectiveDate(e.target.value)} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg" />
+                  <span className="text-[11px] text-slate-500">Max Products (SKU)</span>
+                  <input type="number" min="1" max="1000000" value={maxProducts} onChange={(e) => setMaxProducts(e.target.value)} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-[11px] text-slate-500">Approval Ref</span>
-                  <input type="text" value={approvalRef} onChange={(e) => setApprovalRef(e.target.value)} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
+                  <span className="text-[11px] text-slate-500">Max Staff</span>
+                  <input type="number" min="1" max="10000" value={maxUsers} onChange={(e) => setMaxUsers(e.target.value)} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-slate-500">Cycle Duration (days)</span>
+                  <input type="number" min="1" max="3650" value={durationDays} onChange={(e) => setDurationDays(e.target.value)} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
                 </label>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <label className="space-y-1">
+                  <span className="text-[11px] text-slate-500">Effective Date</span>
+                  <input type="date" value={effectiveDate} onChange={(e) => setEffectiveDate(e.target.value)} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg" />
+                </label>
+                <label className="space-y-1 sm:col-span-2">
                   <span className="text-[11px] text-slate-500">Price Change Policy</span>
                   <select
                     value={policy}
                     onChange={(e) => { setPolicy(e.target.value as PriceChangePolicy); setPreviewVersionId(null); }}
                     className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
                   >
-                    {(Object.keys(PRICE_CHANGE_POLICY_META) as PriceChangePolicy[]).map((p) => (
-                      <option key={p} value={p}>
-                        {PRICE_CHANGE_POLICY_META[p].label}
-                      </option>
-                    ))}
+                    <option value="NEW_CUSTOMERS_ONLY">New Customers Only</option>
+                    <option value="EXISTING_AT_RENEWAL">Existing at Next Renewal</option>
+                    <option value="GRANDFATHER">Grandfather Pricing</option>
+                    <option value="SCHEDULED">Scheduled Price Change</option>
                   </select>
                 </label>
-                <label className="space-y-1">
-                  <span className="text-[11px] text-slate-500">Change Summary</span>
-                  <input type="text" value={changeSummary} onChange={(e) => setChangeSummary(e.target.value)} className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg" />
-                </label>
               </div>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] text-slate-500">Change Summary (required for audit log)</span>
+                <textarea
+                  rows={2}
+                  maxLength={400}
+                  value={changeSummary}
+                  onChange={(e) => setChangeSummary(e.target.value)}
+                  placeholder="Describe why prices, limits, or cycle duration are changing..."
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              </label>
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <span className="text-[11px] text-slate-500">
@@ -554,16 +824,17 @@ export function DynamicPricingPanel({
                 </span>
                 <button
                   type="button"
-                  onClick={handleCreateDraft}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                  disabled={busyId === 'create_draft'}
+                  onClick={() => void handleCreateDraft()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Save Draft Version
+                  {busyId === 'create_draft' ? 'Saving Draft...' : 'Save Pricing Draft'}
                 </button>
               </div>
             </div>
 
-            {/* Financial Impact Preview */}
+            {/* Financial Impact Preview + Approval Ref */}
             <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-4 space-y-3 text-xs">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
@@ -622,9 +893,20 @@ export function DynamicPricingPanel({
                 </div>
               </div>
 
+              <label className="block space-y-1">
+                <span className="text-[11px] text-slate-500">Approval Reference (required for Step 3 Approve)</span>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={approvalRef}
+                  onChange={(e) => setApprovalRef(e.target.value)}
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                />
+              </label>
+
               <div className="text-[11px] text-slate-600">
-                Policy: <strong>{PRICE_CHANGE_POLICY_META[impact.policy].label}</strong>.{' '}
-                {impact.noticesToSend.length} tenant notification record(s) will be generated upon schedule/publish.
+                Policy: <strong>{PRICE_CHANGE_POLICY_META[impact.policy].label}</strong> ·{' '}
+                {impact.noticesToSend.length} notice(s) generated on publish/schedule.
               </div>
             </div>
           </div>
@@ -639,7 +921,7 @@ export function DynamicPricingPanel({
                   type="text"
                   value={rollbackReason}
                   onChange={(e) => setRollbackReason(e.target.value)}
-                  className="px-2 py-1 bg-slate-50 border border-slate-200 rounded text-[11px] w-48"
+                  className="px-2 py-1 bg-slate-50 border border-slate-200 rounded text-[11px] w-56"
                 />
               </div>
             </div>
@@ -649,12 +931,11 @@ export function DynamicPricingPanel({
                   <tr>
                     <th className="text-left px-3 py-2 font-medium">Version</th>
                     <th className="text-left px-3 py-2 font-medium">Tier</th>
-                    <th className="text-left px-3 py-2 font-medium">Status</th>
-                    <th className="text-right px-3 py-2 font-medium">MMK / mo</th>
-                    <th className="text-right px-3 py-2 font-medium">USD / THB / SGD</th>
-                    <th className="text-right px-3 py-2 font-medium">Comm.</th>
+                    <th className="text-left px-3 py-2 font-medium">Workflow Stage</th>
+                    <th className="text-right px-3 py-2 font-medium">MMK / USD / THB / SGD</th>
+                    <th className="text-right px-3 py-2 font-medium">Limits &amp; Cycle</th>
                     <th className="text-left px-3 py-2 font-medium">Policy</th>
-                    <th className="text-right px-3 py-2 font-medium">Actions</th>
+                    <th className="text-right px-3 py-2 font-medium">Next Step</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -669,57 +950,89 @@ export function DynamicPricingPanel({
                       </td>
                       <td className="px-3 py-2 capitalize text-slate-700">{v.tier}</td>
                       <td className="px-3 py-2">
-                        <span className={`px-2 py-0.5 text-[10px] font-semibold rounded border uppercase ${VERSION_BADGE[v.status]}`}>
-                          {v.status}
+                        <span className={`px-2 py-0.5 text-[10px] font-semibold rounded border uppercase whitespace-nowrap ${VERSION_BADGE[v.status]}`}>
+                          {STATUS_LABEL[v.status]}
                         </span>
                       </td>
-                      <td className="px-3 py-2 text-right font-mono tabular-nums font-medium text-slate-900">
-                        {formatBillingCurrency(v.monthlyFees.MMK, 'MMK')}
+                      <td className="px-3 py-2 text-right font-mono text-[11px] text-slate-700 whitespace-nowrap">
+                        <div className="font-semibold text-slate-900">{formatBillingCurrency(v.monthlyFees.MMK, 'MMK')}</div>
+                        <div className="text-slate-500">
+                          {formatBillingCurrency(v.monthlyFees.USD, 'USD')} · {formatBillingCurrency(v.monthlyFees.THB, 'THB')} · {formatBillingCurrency(v.monthlyFees.SGD, 'SGD')}
+                        </div>
                       </td>
-                      <td className="px-3 py-2 text-right font-mono text-[11px] text-slate-600">
-                        {formatBillingCurrency(v.monthlyFees.USD, 'USD')} · {formatBillingCurrency(v.monthlyFees.THB, 'THB')} · {formatBillingCurrency(v.monthlyFees.SGD, 'SGD')}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono text-slate-700">
-                        {(v.commissionBps / 100).toFixed(2)}%
+                      <td className="px-3 py-2 text-right font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                        <div>{v.featureFlags.maxProducts.toLocaleString()} SKU · {v.featureFlags.maxUsers} staff</div>
+                        <div>{v.durationDays}d · {(v.commissionBps / 100).toFixed(2)}% comm</div>
                       </td>
                       <td className="px-3 py-2 text-[11px] text-slate-600">
                         {PRICE_CHANGE_POLICY_META[v.policy].label}
                       </td>
-                      <td className="px-3 py-2 text-right">
+                      <td className="px-3 py-2 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => setPreviewVersionId(v.versionId)}
-                            className="px-2 py-1 text-[10px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
-                          >
-                            Impact
-                          </button>
                           {v.status === 'draft' && (
                             <button
                               type="button"
-                              onClick={() => handleSchedule(v)}
-                              className="px-2 py-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded cursor-pointer"
+                              disabled={busyId === v.versionId}
+                              onClick={() => void handleRecordImpactPreview(v)}
+                              className="px-2.5 py-1 text-[10px] font-semibold text-sky-900 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded cursor-pointer"
                             >
-                              Schedule
+                              Preview Impact
                             </button>
                           )}
-                          {(v.status === 'draft' || v.status === 'scheduled') && (
+                          {v.status === 'impact_reviewed' && (
                             <button
                               type="button"
-                              onClick={() => handlePublish(v)}
-                              className="px-2 py-1 text-[10px] font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded cursor-pointer"
+                              disabled={busyId === v.versionId}
+                              onClick={() => void handleApprove(v)}
+                              className="px-2.5 py-1 text-[10px] font-semibold text-indigo-900 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded cursor-pointer"
                             >
-                              Publish
+                              Approve
                             </button>
+                          )}
+                          {v.status === 'approved' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busyId === v.versionId}
+                                onClick={() => void handleSchedule(v)}
+                                className="px-2 py-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded cursor-pointer"
+                              >
+                                Schedule
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === v.versionId}
+                                onClick={() => void handlePublish(v)}
+                                className="px-2.5 py-1 text-[10px] font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded cursor-pointer"
+                              >
+                                Publish
+                              </button>
+                            </>
+                          )}
+                          {v.status === 'scheduled' && (
+                            <button
+                              type="button"
+                              disabled={busyId === v.versionId}
+                              onClick={() => void handlePublish(v)}
+                              className="px-2.5 py-1 text-[10px] font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded cursor-pointer"
+                            >
+                              Publish Now
+                            </button>
+                          )}
+                          {v.status === 'published' && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 px-2 py-1">
+                              <ShieldCheck className="w-3 h-3" /> Active
+                            </span>
                           )}
                           {v.status === 'archived' && (
                             <button
                               type="button"
-                              onClick={() => handleRollback(v)}
+                              disabled={busyId === v.versionId}
+                              onClick={() => void handleRollback(v)}
                               className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded cursor-pointer"
                             >
                               <RotateCcw className="w-3 h-3" />
-                              Rollback (new v)
+                              Rollback (New Draft)
                             </button>
                           )}
                         </div>
@@ -747,11 +1060,7 @@ export function DynamicPricingPanel({
                   <div className="text-[10px] font-mono text-slate-600 pt-1">
                     Currencies: {gw.supportedCurrencies.join(', ')}
                     <br />
-                    Sig: {gw.webhookSignatureHeader}
-                    <br />
-                    Idemp: {gw.idempotencyHeader}
-                    <br />
-                    Retries: {gw.retryScheduleHours.join('h / ')}h
+                    Sig: {gw.webhookSignatureHeader} · Idemp: {gw.idempotencyHeader}
                   </div>
                 </div>
               ))}
@@ -761,7 +1070,54 @@ export function DynamicPricingPanel({
       )}
 
       {/* ================================================================= */}
-      {/* 2. COUPONS & DISCOUNTS                                            */}
+      {/* 2. IMMUTABLE PER-TENANT LOCKED PRICE SNAPSHOTS                    */}
+      {/* ================================================================= */}
+      {section === 'snapshots' && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between text-xs">
+            <h3 className="font-semibold text-slate-900">Per-Tenant Locked Contract Price Snapshots</h3>
+            <span className="text-[11px] text-slate-500">Created automatically on Publish — immutable forever</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 text-[11px]">
+                <tr>
+                  <th className="text-left px-3 py-2 font-medium">Tenant ID</th>
+                  <th className="text-left px-3 py-2 font-medium">Version</th>
+                  <th className="text-left px-3 py-2 font-medium">Tier</th>
+                  <th className="text-right px-3 py-2 font-medium">Locked Fee</th>
+                  <th className="text-right px-3 py-2 font-medium">Comm.</th>
+                  <th className="text-left px-3 py-2 font-medium">Policy</th>
+                  <th className="text-left px-3 py-2 font-medium">Grandfathered</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
+                {snapshots.map((s) => (
+                  <tr key={s.snapshotId}>
+                    <td className="px-3 py-2 text-slate-900 font-semibold">{s.tenantId}</td>
+                    <td className="px-3 py-2 text-slate-600">{s.versionId}</td>
+                    <td className="px-3 py-2 capitalize font-sans">{s.tier}</td>
+                    <td className="px-3 py-2 text-right font-semibold text-teal-800">{formatBillingCurrency(s.lockedFee, s.currency)}</td>
+                    <td className="px-3 py-2 text-right">{(s.lockedCommissionBps / 100).toFixed(2)}%</td>
+                    <td className="px-3 py-2 font-sans text-slate-600">{PRICE_CHANGE_POLICY_META[s.policy].label}</td>
+                    <td className="px-3 py-2 font-sans">{s.grandfathered ? 'Locked' : 'New Rate'}</td>
+                  </tr>
+                ))}
+                {snapshots.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="px-3 py-8 text-center text-slate-400 font-sans">
+                      Publish an approved pricing version to record immutable per-tenant locked price snapshots.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* 3. COUPONS & DISCOUNTS                                            */}
       {/* ================================================================= */}
       {section === 'coupons' && (
         <div className="space-y-4">
@@ -841,7 +1197,7 @@ export function DynamicPricingPanel({
       )}
 
       {/* ================================================================= */}
-      {/* 3. CUSTOM ENTERPRISE NEGOTIATED PRICING                           */}
+      {/* 4. CUSTOM ENTERPRISE NEGOTIATED PRICING                           */}
       {/* ================================================================= */}
       {section === 'enterprise' && (
         <div className="space-y-4">
@@ -903,7 +1259,7 @@ export function DynamicPricingPanel({
       )}
 
       {/* ================================================================= */}
-      {/* 4. PRICE CHANGE NOTICES                                           */}
+      {/* 5. PRICE CHANGE NOTICES                                           */}
       {/* ================================================================= */}
       {section === 'notices' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -960,7 +1316,7 @@ export function DynamicPricingPanel({
                 </tr>
               ))}
               {notices.length === 0 && (
-                <tr><td colSpan={7} className="px-3 py-6 text-center text-slate-400">No price change notices queued yet. Schedule or publish a version to generate notices.</td></tr>
+                <tr><td colSpan={7} className="px-3 py-6 text-center text-slate-400">No price change notices queued yet. Schedule or publish an approved version to generate notices.</td></tr>
               )}
             </tbody>
           </table>
@@ -968,7 +1324,7 @@ export function DynamicPricingPanel({
       )}
 
       {/* ================================================================= */}
-      {/* 5. APPEND-ONLY PRICING AUDIT LOG                                  */}
+      {/* 6. APPEND-ONLY PRICING AUDIT LOG                                  */}
       {/* ================================================================= */}
       {section === 'audit' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">

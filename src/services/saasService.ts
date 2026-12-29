@@ -23,7 +23,7 @@ import {
   initializeTenantTrialLicenseCallable,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
-import { SAAS_PLANS, SAAS_PLAN_ORDER, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
+import { SAAS_PLANS, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
 import { tenantEmailLockId, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
@@ -623,48 +623,5 @@ export async function deleteSignupRequest(requestId: string): Promise<void> {
     await deleteDoc(doc(db, 'signupRequests', requestId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `signupRequests/${requestId}`);
-  }
-}
-
-export async function saveSaasPlanConfig(plan: SaasPlanConfig): Promise<void> {
-  const ref = doc(db, 'saasPlans', plan.id);
-  const payload = {
-    id: plan.id,
-    label: plan.label.trim().slice(0, 60) || SAAS_PLANS[plan.id].label,
-    labelMm: plan.labelMm.trim().slice(0, 80) || SAAS_PLANS[plan.id].labelMm,
-    monthlyFeeMmk: Math.max(0, Math.min(100000000, Math.round(Number(plan.monthlyFeeMmk) || 0))),
-    maxProducts: Math.max(1, Math.min(1000000, Math.round(Number(plan.maxProducts) || 100))),
-    maxUsers: Math.max(1, Math.min(10000, Math.round(Number(plan.maxUsers) || 1))),
-    durationDays: Math.max(1, Math.min(3650, Math.round(Number(plan.durationDays) || (plan.id === 'trial' ? 14 : 30)))),
-    summary: plan.summary.trim().slice(0, 240),
-    updatedAt: serverTimestamp(),
-  };
-  try {
-    await setDoc(ref, payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `saasPlans/${plan.id}`);
-  }
-}
-
-export async function resetSaasPlansToDefault(): Promise<void> {
-  try {
-    const batch = writeBatch(db);
-    for (const id of SAAS_PLAN_ORDER) {
-      const p = SAAS_PLANS[id];
-      batch.set(doc(db, 'saasPlans', id), {
-        id: p.id,
-        label: p.label,
-        labelMm: p.labelMm,
-        monthlyFeeMmk: p.monthlyFeeMmk,
-        maxProducts: p.maxProducts,
-        maxUsers: p.maxUsers,
-        durationDays: p.durationDays ?? (id === 'trial' ? 14 : 30),
-        summary: p.summary,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'saasPlans');
   }
 }

@@ -324,6 +324,80 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPricingVersion(data, versionId) {
+      return data.keys().hasAll(['versionId', 'versionNumber', 'tier', 'status', 'label', 'monthlyFeesJson', 'annualFeesJson', 'regionOverridesJson', 'featureFlagsJson', 'commissionBps', 'flatTxFeeMmk', 'durationDays', 'policy', 'effectiveAtMs', 'changeSummary', 'createdBy', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['versionId', 'versionNumber', 'tier', 'status', 'label', 'monthlyFeesJson', 'annualFeesJson', 'regionOverridesJson', 'featureFlagsJson', 'commissionBps', 'flatTxFeeMmk', 'durationDays', 'policy', 'effectiveAtMs', 'scheduledPublishAtMs', 'impactReviewedAtMs', 'impactReviewedBy', 'impactSummaryJson', 'approvalRef', 'approvedAtMs', 'approvedBy', 'changeSummary', 'rollbackFromVersionId', 'createdBy', 'createdAtMs', 'publishedAtMs', 'createdAt', 'updatedAt'])
+        && data.versionId == versionId
+        && data.versionNumber is number && data.versionNumber >= 1 && data.versionNumber <= 100000
+        && data.tier in ['free', 'basic', 'pro', 'enterprise']
+        && data.status in ['draft', 'impact_reviewed', 'approved', 'scheduled', 'published', 'archived']
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 60
+        && data.monthlyFeesJson is string && data.monthlyFeesJson.size() >= 2 && data.monthlyFeesJson.size() <= 600
+        && data.annualFeesJson is string && data.annualFeesJson.size() >= 2 && data.annualFeesJson.size() <= 600
+        && data.regionOverridesJson is string && data.regionOverridesJson.size() <= 4000
+        && data.featureFlagsJson is string && data.featureFlagsJson.size() >= 2 && data.featureFlagsJson.size() <= 1200
+        && data.commissionBps is number && data.commissionBps >= 0 && data.commissionBps <= 2500
+        && data.flatTxFeeMmk is number && data.flatTxFeeMmk >= 0 && data.flatTxFeeMmk <= 1000000
+        && data.durationDays is number && data.durationDays >= 1 && data.durationDays <= 3650
+        && data.policy in ['NEW_CUSTOMERS_ONLY', 'EXISTING_AT_RENEWAL', 'GRANDFATHER', 'SCHEDULED']
+        && data.effectiveAtMs is number && data.effectiveAtMs >= 0
+        && (!('scheduledPublishAtMs' in data) || data.scheduledPublishAtMs == null || data.scheduledPublishAtMs is number)
+        && (!('impactReviewedAtMs' in data) || data.impactReviewedAtMs == null || data.impactReviewedAtMs is number)
+        && (!('impactReviewedBy' in data) || data.impactReviewedBy == null || (data.impactReviewedBy is string && data.impactReviewedBy.size() <= 120))
+        && (!('impactSummaryJson' in data) || data.impactSummaryJson == null || (data.impactSummaryJson is string && data.impactSummaryJson.size() <= 1000))
+        && (!('approvalRef' in data) || data.approvalRef == null || (data.approvalRef is string && data.approvalRef.size() <= 80))
+        && (!('approvedAtMs' in data) || data.approvedAtMs == null || data.approvedAtMs is number)
+        && (!('approvedBy' in data) || data.approvedBy == null || (data.approvedBy is string && data.approvedBy.size() <= 120))
+        && data.changeSummary is string && data.changeSummary.size() <= 400
+        && (!('rollbackFromVersionId' in data) || data.rollbackFromVersionId == null || (data.rollbackFromVersionId is string && data.rollbackFromVersionId.size() <= 128))
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 120
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && (!('publishedAtMs' in data) || data.publishedAtMs == null || data.publishedAtMs is number)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPricingTransition(fromStatus, toStatus) {
+      return (fromStatus == 'draft' && toStatus == 'impact_reviewed')
+        || (fromStatus == 'impact_reviewed' && toStatus in ['impact_reviewed', 'approved'])
+        || (fromStatus == 'approved' && toStatus in ['scheduled', 'published'])
+        || (fromStatus == 'scheduled' && toStatus == 'published')
+        || (fromStatus == 'published' && toStatus == 'archived');
+    }
+
+    function isValidPriceSnapshot(data, snapshotId) {
+      return data.keys().hasAll(['snapshotId', 'tenantId', 'tier', 'versionId', 'versionNumber', 'currency', 'cycle', 'lockedFee', 'lockedCommissionBps', 'lockedFlatTxFee', 'policy', 'lockedAtMs', 'renewalAtMs', 'grandfathered', 'createdAt'])
+        && data.keys().hasOnly(['snapshotId', 'tenantId', 'tier', 'versionId', 'versionNumber', 'currency', 'cycle', 'lockedFee', 'lockedCommissionBps', 'lockedFlatTxFee', 'policy', 'lockedAtMs', 'renewalAtMs', 'negotiatedContractRef', 'grandfathered', 'createdAt'])
+        && data.snapshotId == snapshotId
+        && isValidId(data.tenantId)
+        && data.tier in ['free', 'basic', 'pro', 'enterprise']
+        && isValidId(data.versionId)
+        && data.versionNumber is number && data.versionNumber >= 1
+        && data.currency in ['MMK', 'USD', 'THB', 'SGD']
+        && data.cycle in ['monthly', 'annual']
+        && data.lockedFee is number && data.lockedFee >= 0 && data.lockedFee <= 1000000000
+        && data.lockedCommissionBps is number && data.lockedCommissionBps >= 0 && data.lockedCommissionBps <= 2500
+        && data.lockedFlatTxFee is number && data.lockedFlatTxFee >= 0 && data.lockedFlatTxFee <= 1000000
+        && data.policy in ['NEW_CUSTOMERS_ONLY', 'EXISTING_AT_RENEWAL', 'GRANDFATHER', 'SCHEDULED']
+        && data.lockedAtMs is number && data.lockedAtMs >= 0
+        && data.renewalAtMs is number && data.renewalAtMs >= 0
+        && (!('negotiatedContractRef' in data) || data.negotiatedContractRef == null || (data.negotiatedContractRef is string && data.negotiatedContractRef.size() <= 80))
+        && data.grandfathered is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPricingAuditLog(data, logId) {
+      return data.keys().hasAll(['id', 'action', 'actor', 'summary', 'occurredAtMs', 'createdAt'])
+        && data.keys().hasOnly(['id', 'action', 'actor', 'versionId', 'summary', 'occurredAtMs', 'createdAt'])
+        && data.id == logId
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 64
+        && data.actor is string && data.actor.size() >= 1 && data.actor.size() <= 120
+        && (!('versionId' in data) || data.versionId == null || (data.versionId is string && data.versionId.size() <= 128))
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400
+        && data.occurredAtMs is number && data.occurredAtMs >= 0
+        && data.createdAt is timestamp;
+    }
+
     function isValidTenantPayment(data) {
       return data.keys().hasAll(['storeId', 'storeName', 'ownerEmail', 'plan', 'monthsAdded', 'amount', 'paymentMethod', 'newExpiresAtMs', 'createdAt'])
         && data.keys().hasOnly(['storeId', 'storeName', 'ownerEmail', 'plan', 'monthsAdded', 'amount', 'paymentMethod', 'paymentRef', 'newExpiresAtMs', 'note', 'createdAt'])
@@ -871,7 +945,7 @@ service cloud.firestore {
         );
     }
 
-    // Customizable SaaS Pricing Plans (readable by signed-in users, editable ONLY by Platform Admin)
+    // Customizable SaaS Pricing Plans (read-only mirror synced exclusively on version Publish by Platform Admin)
     match /saasPlans/{planId} {
       allow get, list: if isSignedIn();
       allow create, update: if isValidId(planId)
@@ -880,6 +954,60 @@ service cloud.firestore {
         && isValidSaasPlan(incoming(), planId)
         && incoming().updatedAt == request.time;
       allow delete: if false;
+    }
+
+    // Immutable Dynamic Pricing Versions (enforces Draft -> Impact Reviewed -> Approved -> Scheduled/Published -> Archived)
+    match /pricingVersions/{versionId} {
+      allow get: if isValidId(versionId) && (isPlatformAdmin() || (isSignedIn() && existing().status == 'published'));
+      allow list: if isPlatformAdmin();
+      allow create: if isValidId(versionId)
+        && isPlatformAdmin()
+        && isValidPricingVersion(incoming(), versionId)
+        && incoming().status == 'draft'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(versionId)
+        && isPlatformAdmin()
+        && isValidPricingVersion(incoming(), versionId)
+        && isValidPricingTransition(existing().status, incoming().status)
+        && incoming().versionId == existing().versionId
+        && incoming().versionNumber == existing().versionNumber
+        && incoming().tier == existing().tier
+        && incoming().monthlyFeesJson == existing().monthlyFeesJson
+        && incoming().annualFeesJson == existing().annualFeesJson
+        && incoming().regionOverridesJson == existing().regionOverridesJson
+        && incoming().featureFlagsJson == existing().featureFlagsJson
+        && incoming().commissionBps == existing().commissionBps
+        && incoming().flatTxFeeMmk == existing().flatTxFeeMmk
+        && incoming().durationDays == existing().durationDays
+        && incoming().policy == existing().policy
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAtMs == existing().createdAtMs
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'impactReviewedAtMs', 'impactReviewedBy', 'impactSummaryJson', 'approvalRef', 'approvedAtMs', 'approvedBy', 'scheduledPublishAtMs', 'effectiveAtMs', 'publishedAtMs', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Immutable Per-Tenant Locked Subscription Price Snapshots
+    match /subscriptionPriceSnapshots/{snapshotId} {
+      allow get: if isValidId(snapshotId) && (isPlatformAdmin() || isStoreMember(existing().tenantId));
+      allow list: if isPlatformAdmin();
+      allow create: if isValidId(snapshotId)
+        && isPlatformAdmin()
+        && isValidPriceSnapshot(incoming(), snapshotId)
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Append-Only Dynamic Pricing Governance Audit Trail
+    match /pricingAuditLogs/{logId} {
+      allow get, list: if isPlatformAdmin();
+      allow create: if isValidId(logId)
+        && isPlatformAdmin()
+        && isValidPricingAuditLog(incoming(), logId)
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
     }
 
     // SaaS Rental Tenant Licenses (Landlord super-admin controls all upgrades/renewals/suspensions)

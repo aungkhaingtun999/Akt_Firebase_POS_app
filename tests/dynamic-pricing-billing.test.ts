@@ -5,13 +5,17 @@ import test from 'node:test';
 import {
   BILLING_GATEWAY_ADAPTERS,
   applyCouponDiscount,
+  approvePricingVersion,
   assertBalancedSaaSJournal,
   buildCreditNote,
   buildSaaSJournalEntry,
+  buildTenantPriceSnapshotsForPublish,
   createDraftPricingVersion,
   previewPricingChangeImpact,
   publishPricingVersion,
+  recordPricingImpactReview,
   resolveEffectivePlanPrice,
+  restoreBaselineAsNewDraft,
   rollbackPricingVersion,
   schedulePricingVersion,
   seedDefaultPricingVersions,
@@ -76,7 +80,8 @@ function makeSampleTenants() {
   return buildTenantBillingRecords(licenses, [], BASE_MS);
 }
 
-test('immutable pricing versioning: draft -> schedule -> publish archives prior and rollback creates new version', () => {
+test('strict pricing workflow: draft -> preview impact -> approve -> schedule -> publish, and rollback creates new draft', () => {
+  const tenants = makeSampleTenants();
   const seed = seedDefaultPricingVersions(BASE_MS);
   const v1Pro = seed.find((v) => v.tier === 'pro')!;
   assert.equal(v1Pro.versionNumber, 1);
@@ -89,24 +94,102 @@ test('immutable pricing versioning: draft -> schedule -> publish archives prior 
     annualFees: { MMK: 750_000, USD: 340, THB: 11500, SGD: 450 },
     commissionBps: 45,
     flatTxFeeMmk: 25,
+    maxProducts: 15_000,
+    maxUsers: 25,
+    durationDays: 30,
     policy: 'EXISTING_AT_RENEWAL',
     effectiveAtMs: BASE_MS + 30 * 86_400_000,
     changeSummary: 'Expand included cloud warehouse sync.',
     createdBy: 'admin@test.io',
     nowMs: BASE_MS + 1000,
   });
+  assert.equal(draftRes.created.status, 'draft');
+  assert.equal(draftRes.created.durationDays, 30);
+  assert.equal(draftRes.created.featureFlags.maxProducts, 15_000);
+  assert.equal(draftRes.created.featureFlags.maxUsers, 25);
 
-  // Schedule requires future date & approval ref
-  const badSched = schedulePricingVersion(draftRes.versions, {
+  // Skipping steps must fail
+  assert.equal(
+    approvePricingVersion(draftRes.versions, {
+      versionId: draftRes.created.versionId,
+      actor: 'admin@test.io',
+      approvalRef: 'FIN-2026-01',
+      nowMs: BASE_MS + 1100,
+    }).ok,
+    false,
+  );
+  assert.equal(
+    schedulePricingVersion(draftRes.versions, {
+      versionId: draftRes.created.versionId,
+      scheduledPublishAtMs: BASE_MS + 14 * 86_400_000,
+      actor: 'admin@test.io',
+      approvalRef: 'FIN-2026-01',
+      nowMs: BASE_MS + 1100,
+    }).ok,
+    false,
+  );
+  assert.equal(
+    publishPricingVersion(draftRes.versions, {
+      versionId: draftRes.created.versionId,
+      actor: 'admin@test.io',
+      approvalRef: 'FIN-2026-01',
+      nowMs: BASE_MS + 1100,
+    }).ok,
+    false,
+  );
+
+  // Step 2: Preview Impact
+  const impact = previewPricingChangeImpact({ candidate: draftRes.created, tenants, nowMs: BASE_MS + 1200 });
+  const impactRes = recordPricingImpactReview(draftRes.versions, {
     versionId: draftRes.created.versionId,
-    scheduledPublishAtMs: BASE_MS + 2000,
     actor: 'admin@test.io',
-    approvalRef: '',
+    impact,
+    nowMs: BASE_MS + 1200,
+  });
+  assert.equal(impactRes.ok, true);
+  assert.equal(impactRes.reviewed.status, 'impact_reviewed');
+
+  // Cannot publish directly from impact_reviewed without approval
+  assert.equal(
+    publishPricingVersion(impactRes.versions, {
+      versionId: draftRes.created.versionId,
+      actor: 'admin@test.io',
+      approvalRef: 'FIN-2026-01',
+      nowMs: BASE_MS + 1300,
+    }).ok,
+    false,
+  );
+
+  // Step 3: Approve requires approvalRef
+  assert.equal(
+    approvePricingVersion(impactRes.versions, {
+      versionId: draftRes.created.versionId,
+      actor: 'admin@test.io',
+      approvalRef: '',
+      nowMs: BASE_MS + 1400,
+    }).ok,
+    false,
+  );
+  const approveRes = approvePricingVersion(impactRes.versions, {
+    versionId: draftRes.created.versionId,
+    actor: 'admin@test.io',
+    approvalRef: 'FIN-2026-01',
+    nowMs: BASE_MS + 1400,
+  });
+  assert.equal(approveRes.ok, true);
+  assert.equal(approveRes.approved.status, 'approved');
+
+  // Schedule requires future date
+  const badSched = schedulePricingVersion(approveRes.versions, {
+    versionId: draftRes.created.versionId,
+    scheduledPublishAtMs: BASE_MS + 1000,
+    actor: 'admin@test.io',
+    approvalRef: 'FIN-2026-01',
     nowMs: BASE_MS + 1500,
   });
   assert.equal(badSched.ok, false);
 
-  const schedRes = schedulePricingVersion(draftRes.versions, {
+  const schedRes = schedulePricingVersion(approveRes.versions, {
     versionId: draftRes.created.versionId,
     scheduledPublishAtMs: BASE_MS + 14 * 86_400_000,
     actor: 'admin@test.io',
@@ -114,7 +197,9 @@ test('immutable pricing versioning: draft -> schedule -> publish archives prior 
     nowMs: BASE_MS + 2000,
   });
   assert.equal(schedRes.ok, true);
+  assert.equal(schedRes.scheduled.status, 'scheduled');
 
+  // Step 4: Publish archives prior published version & generates per-tenant locked snapshots
   const pubRes = publishPricingVersion(schedRes.versions, {
     versionId: draftRes.created.versionId,
     actor: 'admin@test.io',
@@ -124,28 +209,48 @@ test('immutable pricing versioning: draft -> schedule -> publish archives prior 
   assert.equal(pubRes.ok, true);
   assert.equal(pubRes.archivedVersionId, v1Pro.versionId);
 
+  const snaps = buildTenantPriceSnapshotsForPublish({
+    published: pubRes.published,
+    tenants,
+    nowMs: BASE_MS + 3000,
+  });
+  assert.equal(snaps.length, 2);
+  assert.equal(snaps[0].lockedFee, 65_000);
+  assert.equal(snaps[0].policy, 'EXISTING_AT_RENEWAL');
+
   // Original v1 snapshot remains completely unchanged & archived
   const preservedV1 = pubRes.versions.find((v) => v.versionId === v1Pro.versionId)!;
   assert.equal(preservedV1.status, 'archived');
   assert.equal(preservedV1.monthlyFees.MMK, 65_000);
 
-  // Rollback creates v3 referencing v1 (never deletes v2)
+  // Rollback creates v3 as a brand-new DRAFT referencing v1 (never overwrites v2 or publishes directly)
   const rbRes = rollbackPricingVersion(pubRes.versions, {
     targetVersionId: v1Pro.versionId,
     actor: 'admin@test.io',
     reason: 'Revert pending merchant feedback',
-    approvalRef: 'FIN-2026-02',
     nowMs: BASE_MS + 4000,
   });
   assert.equal(rbRes.ok, true);
   assert.equal(rbRes.created.versionNumber, 3);
+  assert.equal(rbRes.created.status, 'draft');
   assert.equal(rbRes.created.rollbackFromVersionId, v1Pro.versionId);
   assert.equal(rbRes.created.monthlyFees.MMK, 65_000);
-  assert.equal(rbRes.versions.find((v) => v.versionId === draftRes.created.versionId)?.status, 'archived');
+  assert.equal(rbRes.versions.find((v) => v.versionId === draftRes.created.versionId)?.status, 'published');
+
+  // Restore baseline creates a new draft without overwriting published/archived versions
+  const baselineRes = restoreBaselineAsNewDraft(rbRes.versions, {
+    tier: 'pro',
+    actor: 'admin@test.io',
+    nowMs: BASE_MS + 5000,
+  });
+  assert.equal(baselineRes.created.status, 'draft');
+  assert.equal(baselineRes.created.versionNumber, 4);
+  assert.equal(baselineRes.versions.find((v) => v.versionId === draftRes.created.versionId)?.status, 'published');
 });
 
 test('price resolution hierarchy honors negotiated Enterprise > grandfathered snapshot > region override > coupon', () => {
   const seed = seedDefaultPricingVersions(BASE_MS);
+  const tenants = makeSampleTenants();
   const draft = createDraftPricingVersion(seed, {
     tier: 'pro',
     monthlyFees: { MMK: 80_000, USD: 39, THB: 1290, SGD: 49 },
@@ -158,7 +263,22 @@ test('price resolution hierarchy honors negotiated Enterprise > grandfathered sn
     createdBy: 'admin',
     nowMs: BASE_MS,
   });
-  const pub = publishPricingVersion(draft.versions, {
+  const impact = previewPricingChangeImpact({ candidate: draft.created, tenants, nowMs: BASE_MS });
+  const reviewed = recordPricingImpactReview(draft.versions, {
+    versionId: draft.created.versionId,
+    actor: 'admin',
+    impact,
+    nowMs: BASE_MS,
+  });
+  assert.equal(reviewed.ok, true);
+  const approved = approvePricingVersion(reviewed.versions, {
+    versionId: draft.created.versionId,
+    actor: 'admin',
+    approvalRef: 'APR-1',
+    nowMs: BASE_MS,
+  });
+  assert.equal(approved.ok, true);
+  const pub = publishPricingVersion(approved.versions, {
     versionId: draft.created.versionId,
     actor: 'admin',
     approvalRef: 'APR-1',
@@ -378,4 +498,13 @@ test('SQL migration 002 enforces FORCE RLS, immutability triggers, and deferred 
   assert.match(sql, /trg_protect_published_pricing_version/);
   assert.match(sql, /trg_sle_immutable/);
   assert.match(sql, /trg_credit_notes_immutable/);
+});
+
+test('firestore.rules enforces dynamic pricing workflow transitions and immutable snapshots/audit logs', () => {
+  const rules = readFileSync(join(process.cwd(), 'firestore.rules'), 'utf8');
+  assert.match(rules, /match \/pricingVersions\/\{versionId\}/);
+  assert.match(rules, /match \/subscriptionPriceSnapshots\/\{snapshotId\}/);
+  assert.match(rules, /match \/pricingAuditLogs\/\{logId\}/);
+  assert.match(rules, /function isValidPricingTransition/);
+  assert.match(rules, /allow update, delete: if false;/);
 });

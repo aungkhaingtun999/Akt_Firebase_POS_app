@@ -61,14 +61,53 @@ import {
   type PricingAuditEntry,
   type PricingCoupon,
   type PricingPlanVersion,
+  type SubscriptionPriceSnapshot,
   type TenantNegotiatedPrice,
 } from '../lib/dynamicPricing';
 import type { TenantLicense, TenantPayment } from '../types/erp';
+
+export interface SharedPricingBridge {
+  versions: PricingPlanVersion[];
+  onVersionsChange: (next: PricingPlanVersion[]) => void;
+  snapshots: SubscriptionPriceSnapshot[];
+  onSnapshotsAppend: (created: SubscriptionPriceSnapshot[]) => void;
+  coupons: PricingCoupon[];
+  onCouponsChange: (next: PricingCoupon[]) => void;
+  negotiatedPrices: TenantNegotiatedPrice[];
+  onNegotiatedPricesChange: (next: TenantNegotiatedPrice[]) => void;
+  notices: PriceChangeNotice[];
+  onNoticesChange: (next: PriceChangeNotice[]) => void;
+  auditLog: PricingAuditEntry[];
+  onAuditAppend: (entry: PricingAuditEntry) => void;
+  onPersistDraft?: (version: PricingPlanVersion, audit: PricingAuditEntry) => Promise<void>;
+  onPersistTransition?: (
+    version: PricingPlanVersion,
+    audit: PricingAuditEntry,
+    fields: (
+      | 'status'
+      | 'impactReviewedAtMs'
+      | 'impactReviewedBy'
+      | 'impactSummaryJson'
+      | 'approvalRef'
+      | 'approvedAtMs'
+      | 'approvedBy'
+      | 'scheduledPublishAtMs'
+      | 'effectiveAtMs'
+    )[],
+  ) => Promise<void>;
+  onPersistPublish?: (params: {
+    published: PricingPlanVersion;
+    archivedVersionId: string | null;
+    audit: PricingAuditEntry;
+    snapshots: SubscriptionPriceSnapshot[];
+  }) => Promise<void>;
+}
 
 interface SaasBillingHubProps {
   licenses: TenantLicense[];
   payments: TenantPayment[];
   adminEmail?: string | null;
+  sharedPricing?: SharedPricingBridge;
   onApplyLicenseStatus?: (storeId: string, status: 'active' | 'suspended' | 'expired' | 'trial') => Promise<void>;
 }
 
@@ -108,15 +147,17 @@ export function SaasBillingHub({
   licenses,
   payments,
   adminEmail,
+  sharedPricing,
   onApplyLicenseStatus,
 }: SaasBillingHubProps) {
   const [subTab, setSubTab] = useState<'dashboard' | 'tenants' | 'pricing' | 'calculators' | 'architecture'>('dashboard');
   const [statusOverrides, setStatusOverrides] = useState<Record<string, TenantLifecycleStatus>>({});
   const [statusHistory, setStatusHistory] = useState<StatusHistoryRecord[]>([]);
 
-  // Isolated dynamic pricing state (immutable versions, coupons, negotiated contracts, notices, audit)
-  const [pricingVersions, setPricingVersions] = useState<PricingPlanVersion[]>(() => seedDefaultPricingVersions());
-  const [coupons, setCoupons] = useState<PricingCoupon[]>([
+  // Local fallback dynamic pricing state when SaasBillingHub is mounted standalone
+  const [localVersions, setLocalVersions] = useState<PricingPlanVersion[]>(() => seedDefaultPricingVersions());
+  const [localSnapshots, setLocalSnapshots] = useState<SubscriptionPriceSnapshot[]>([]);
+  const [localCoupons, setLocalCoupons] = useState<PricingCoupon[]>([
     {
       code: 'LAUNCH15',
       label: 'Early Merchant 15% Off',
@@ -132,9 +173,9 @@ export function SaasBillingHub({
       createdAtMs: Date.now(),
     },
   ]);
-  const [negotiatedPrices, setNegotiatedPrices] = useState<TenantNegotiatedPrice[]>([]);
-  const [priceNotices, setPriceNotices] = useState<PriceChangeNotice[]>([]);
-  const [pricingAudit, setPricingAudit] = useState<PricingAuditEntry[]>([
+  const [localNegotiated, setLocalNegotiated] = useState<TenantNegotiatedPrice[]>([]);
+  const [localNotices, setLocalNotices] = useState<PriceChangeNotice[]>([]);
+  const [localAudit, setLocalAudit] = useState<PricingAuditEntry[]>([
     {
       id: 'pa_seed_init',
       action: 'VERSION_PUBLISHED',
@@ -144,6 +185,19 @@ export function SaasBillingHub({
       occurredAtMs: Date.UTC(2026, 0, 1),
     },
   ]);
+
+  const pricingVersions = sharedPricing?.versions ?? localVersions;
+  const setPricingVersions = sharedPricing?.onVersionsChange ?? setLocalVersions;
+  const pricingSnapshots = sharedPricing?.snapshots ?? localSnapshots;
+  const appendSnapshots = sharedPricing?.onSnapshotsAppend ?? ((created: SubscriptionPriceSnapshot[]) => setLocalSnapshots((prev) => [...created, ...prev]));
+  const coupons = sharedPricing?.coupons ?? localCoupons;
+  const setCoupons = sharedPricing?.onCouponsChange ?? setLocalCoupons;
+  const negotiatedPrices = sharedPricing?.negotiatedPrices ?? localNegotiated;
+  const setNegotiatedPrices = sharedPricing?.onNegotiatedPricesChange ?? setLocalNegotiated;
+  const priceNotices = sharedPricing?.notices ?? localNotices;
+  const setPriceNotices = sharedPricing?.onNoticesChange ?? setLocalNotices;
+  const pricingAudit = sharedPricing?.auditLog ?? localAudit;
+  const appendAudit = sharedPricing?.onAuditAppend ?? ((entry: PricingAuditEntry) => setLocalAudit((prev) => [entry, ...prev]));
 
   // Directory filters & cursor pagination
   const [search, setSearch] = useState('');
@@ -601,6 +655,8 @@ export function SaasBillingHub({
           tenants={allRecords}
           versions={pricingVersions}
           onVersionsChange={setPricingVersions}
+          snapshots={pricingSnapshots}
+          onSnapshotsAppend={appendSnapshots}
           coupons={coupons}
           onCouponsChange={setCoupons}
           negotiatedPrices={negotiatedPrices}
@@ -608,8 +664,11 @@ export function SaasBillingHub({
           notices={priceNotices}
           onNoticesChange={setPriceNotices}
           auditLog={pricingAudit}
-          onAuditAppend={(entry) => setPricingAudit((prev) => [entry, ...prev])}
+          onAuditAppend={appendAudit}
           adminEmail={adminEmail}
+          onPersistDraft={sharedPricing?.onPersistDraft}
+          onPersistTransition={sharedPricing?.onPersistTransition}
+          onPersistPublish={sharedPricing?.onPersistPublish}
         />
       )}
 

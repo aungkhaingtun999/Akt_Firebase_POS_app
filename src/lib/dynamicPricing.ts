@@ -1,5 +1,6 @@
 import { BILLING_TIERS, BILLING_TIER_ORDER, type BillingGateway, type BillingTier, type TenantBillingRecord } from './saasBilling';
-import type { CurrencyCode } from '../types/erp';
+import { SAAS_PLANS, type SaasPlanConfig } from './saas';
+import type { CurrencyCode, SubscriptionPlan } from '../types/erp';
 
 // ============================================================================
 // 1. Display Currency Helper (extends app CurrencyCode safely for regional tiers)
@@ -27,7 +28,13 @@ export function formatBillingCurrency(amount: number, currency: BillingDisplayCu
 // 2. Versioned Dynamic Pricing Model & Price Change Policies
 // ============================================================================
 
-export type PricingVersionStatus = 'draft' | 'scheduled' | 'published' | 'archived';
+export type PricingVersionStatus =
+  | 'draft'
+  | 'impact_reviewed'
+  | 'approved'
+  | 'scheduled'
+  | 'published'
+  | 'archived';
 
 export type PriceChangePolicy =
   | 'NEW_CUSTOMERS_ONLY'
@@ -87,6 +94,15 @@ export interface PricingFeatureFlags {
   prioritySupport: boolean;
 }
 
+export interface PricingImpactSummary {
+  affectedTenantsCount: number;
+  grandfatheredTenantsCount: number;
+  currentMonthlyRevenueMmk: number;
+  projectedMonthlyRevenueMmk: number;
+  monthlyDeltaMmk: number;
+  monthlyDeltaPct: number;
+}
+
 export interface PricingPlanVersion {
   versionId: string;
   versionNumber: number;
@@ -99,10 +115,16 @@ export interface PricingPlanVersion {
   featureFlags: PricingFeatureFlags;
   commissionBps: number;
   flatTxFeeMmk: number;
+  durationDays: number;
   policy: PriceChangePolicy;
   effectiveAtMs: number;
   scheduledPublishAtMs: number | null;
+  impactReviewedAtMs: number | null;
+  impactReviewedBy: string | null;
+  impactSummary: PricingImpactSummary | null;
   approvalRef: string | null;
+  approvedAtMs: number | null;
+  approvedBy: string | null;
   changeSummary: string;
   rollbackFromVersionId: string | null;
   createdBy: string;
@@ -180,6 +202,9 @@ export interface PricingAuditEntry {
   id: string;
   action:
     | 'DRAFT_CREATED'
+    | 'BASELINE_RESTORED_DRAFT'
+    | 'IMPACT_REVIEWED'
+    | 'VERSION_APPROVED'
     | 'VERSION_SCHEDULED'
     | 'VERSION_PUBLISHED'
     | 'VERSION_ARCHIVED'
@@ -306,10 +331,16 @@ export function seedDefaultPricingVersions(baseTimeMs: number = Date.UTC(2026, 0
       featureFlags: { ...preset.flags },
       commissionBps: spec.commissionBps,
       flatTxFeeMmk: spec.flatTxFeeMmk,
+      durationDays: tier === 'free' ? 14 : 30,
       policy: 'GRANDFATHER',
       effectiveAtMs: baseTimeMs,
       scheduledPublishAtMs: null,
+      impactReviewedAtMs: baseTimeMs,
+      impactReviewedBy: 'system',
+      impactSummary: null,
       approvalRef: 'INIT-BASELINE-2026',
+      approvedAtMs: baseTimeMs,
+      approvedBy: 'system',
       changeSummary: 'Initial baseline pricing version aligned with SaaS tier specs.',
       rollbackFromVersionId: null,
       createdBy: 'system',
@@ -317,6 +348,34 @@ export function seedDefaultPricingVersions(baseTimeMs: number = Date.UTC(2026, 0
       publishedAtMs: baseTimeMs,
     };
   });
+}
+
+export function mapTierToLegacyPlan(tier: BillingTier): SubscriptionPlan {
+  switch (tier) {
+    case 'free':
+      return 'trial';
+    case 'basic':
+      return 'starter';
+    case 'pro':
+      return 'business';
+    case 'enterprise':
+      return 'enterprise';
+  }
+}
+
+export function toLegacyPlanConfig(version: PricingPlanVersion): SaasPlanConfig {
+  const id = mapTierToLegacyPlan(version.tier);
+  const base = SAAS_PLANS[id];
+  return {
+    id,
+    label: version.label.slice(0, 60) || base.label,
+    labelMm: base.labelMm,
+    monthlyFeeMmk: Math.max(0, Math.round(version.monthlyFees.MMK)),
+    maxProducts: Math.max(1, Math.round(version.featureFlags.maxProducts)),
+    maxUsers: Math.max(1, Math.round(version.featureFlags.maxUsers)),
+    durationDays: Math.max(1, Math.min(3650, Math.round(version.durationDays || base.durationDays || 30))),
+    summary: version.changeSummary.slice(0, 240) || base.summary,
+  };
 }
 
 // ============================================================================
@@ -348,6 +407,9 @@ export interface CreateDraftPricingInput {
   annualFees: Record<BillingDisplayCurrency, number>;
   regionOverrides?: PricingRegionOverride[];
   featureFlags?: PricingFeatureFlags;
+  maxProducts?: number;
+  maxUsers?: number;
+  durationDays?: number;
   commissionBps: number;
   flatTxFeeMmk: number;
   policy: PriceChangePolicy;
@@ -379,12 +441,31 @@ export function createDraftPricingVersion(
     SGD: Math.max(0, Math.round(input.annualFees.SGD * 100) / 100),
   };
 
+  const baseFlags = input.featureFlags
+    ? { ...input.featureFlags }
+    : prev
+      ? { ...prev.featureFlags }
+      : { ...DEFAULT_CURRENCY_FEES[input.tier].flags };
+
+  if (input.maxProducts !== undefined && Number.isFinite(input.maxProducts)) {
+    baseFlags.maxProducts = Math.max(1, Math.min(1_000_000, Math.round(input.maxProducts)));
+  }
+  if (input.maxUsers !== undefined && Number.isFinite(input.maxUsers)) {
+    baseFlags.maxUsers = Math.max(1, Math.min(10_000, Math.round(input.maxUsers)));
+  }
+
+  const defaultDays = input.tier === 'free' ? 14 : 30;
+  const durationDays =
+    input.durationDays !== undefined && Number.isFinite(input.durationDays)
+      ? Math.max(1, Math.min(3_650, Math.round(input.durationDays)))
+      : prev?.durationDays ?? defaultDays;
+
   const created: PricingPlanVersion = {
     versionId,
     versionNumber: nextNum,
     tier: input.tier,
     status: 'draft',
-    label: (input.label ?? `${BILLING_TIERS[input.tier].label} v${nextNum}`).trim(),
+    label: (input.label ?? `${BILLING_TIERS[input.tier].label} v${nextNum}`).trim().slice(0, 60),
     monthlyFees: sanitizedMonthly,
     annualFees: sanitizedAnnual,
     regionOverrides: input.regionOverrides
@@ -392,17 +473,19 @@ export function createDraftPricingVersion(
       : prev
         ? prev.regionOverrides.map((r) => ({ ...r }))
         : [],
-    featureFlags: input.featureFlags
-      ? { ...input.featureFlags }
-      : prev
-        ? { ...prev.featureFlags }
-        : { ...DEFAULT_CURRENCY_FEES[input.tier].flags },
+    featureFlags: baseFlags,
     commissionBps: Math.max(0, Math.min(2_500, Math.round(input.commissionBps))),
     flatTxFeeMmk: Math.max(0, Math.round(input.flatTxFeeMmk)),
+    durationDays,
     policy: input.policy,
     effectiveAtMs: input.effectiveAtMs,
     scheduledPublishAtMs: null,
+    impactReviewedAtMs: null,
+    impactReviewedBy: null,
+    impactSummary: null,
     approvalRef: null,
+    approvedAtMs: null,
+    approvedBy: null,
     changeSummary: input.changeSummary.trim().slice(0, 400) || `Updated ${input.tier} pricing draft`,
     rollbackFromVersionId: null,
     createdBy: input.createdBy.trim() || 'platform_admin',
@@ -415,59 +498,203 @@ export function createDraftPricingVersion(
     action: 'DRAFT_CREATED',
     actor: created.createdBy,
     versionId,
-    summary: `Created draft ${created.label} (${created.policy})`,
+    summary: `Created draft ${created.label} (${created.policy}, ${created.durationDays}d, ${created.featureFlags.maxProducts} SKUs, ${created.featureFlags.maxUsers} staff)`,
     occurredAtMs: nowMs,
   };
 
   return { versions: [created, ...existing], created, audit };
 }
 
-export function schedulePricingVersion(
+/**
+ * Replaces legacy destructive "Reset Defaults".
+ * Never overwrites published or historical pricing — creates a fresh immutable draft
+ * cloned from platform baseline specifications, ready for Preview Impact -> Approve -> Publish.
+ */
+export function restoreBaselineAsNewDraft(
   existing: PricingPlanVersion[],
-  params: { versionId: string; scheduledPublishAtMs: number; actor: string; approvalRef: string; nowMs?: number },
-): { ok: true; versions: PricingPlanVersion[]; audit: PricingAuditEntry } | { ok: false; error: string } {
+  params: { tier: BillingTier; actor: string; effectiveAtMs?: number; nowMs?: number },
+): { versions: PricingPlanVersion[]; created: PricingPlanVersion; audit: PricingAuditEntry } {
+  const nowMs = params.nowMs ?? Date.now();
+  const baseline = DEFAULT_CURRENCY_FEES[params.tier];
+  const spec = BILLING_TIERS[params.tier];
+  const res = createDraftPricingVersion(existing, {
+    tier: params.tier,
+    label: `${spec.label} Baseline Draft`,
+    monthlyFees: { ...baseline.monthly },
+    annualFees: { ...baseline.annual },
+    featureFlags: { ...baseline.flags },
+    maxProducts: baseline.flags.maxProducts,
+    maxUsers: baseline.flags.maxUsers,
+    durationDays: params.tier === 'free' ? 14 : 30,
+    commissionBps: spec.commissionBps,
+    flatTxFeeMmk: spec.flatTxFeeMmk,
+    policy: 'EXISTING_AT_RENEWAL',
+    effectiveAtMs: params.effectiveAtMs ?? nowMs + 30 * 86_400_000,
+    changeSummary: `Restored baseline ${spec.label} defaults as a new draft version (no historical records modified).`,
+    createdBy: params.actor,
+    nowMs,
+  });
+
+  const audit: PricingAuditEntry = {
+    ...res.audit,
+    action: 'BASELINE_RESTORED_DRAFT',
+    summary: `Restored baseline ${spec.label} as new draft ${res.created.versionId} (requires Impact Preview → Approve → Publish).`,
+  };
+  return { versions: res.versions, created: res.created, audit };
+}
+
+/** Step 2: Record mandatory Financial Impact Preview before approval */
+export function recordPricingImpactReview(
+  existing: PricingPlanVersion[],
+  params: { versionId: string; impact: PricingImpactPreview; actor: string; nowMs?: number },
+): { ok: true; versions: PricingPlanVersion[]; reviewed: PricingPlanVersion; audit: PricingAuditEntry } | { ok: false; error: string } {
   const nowMs = params.nowMs ?? Date.now();
   const target = existing.find((v) => v.versionId === params.versionId);
   if (!target) return { ok: false, error: 'Pricing version not found.' };
-  if (target.status !== 'draft') {
-    return { ok: false, error: `Only draft versions can be scheduled (current status: ${target.status}).` };
+  if (target.status !== 'draft' && target.status !== 'impact_reviewed') {
+    return {
+      ok: false,
+      error: `Impact preview can only run on draft versions (current status: ${target.status}).`,
+    };
   }
-  if (!params.approvalRef.trim()) {
+
+  const summary: PricingImpactSummary = {
+    affectedTenantsCount: params.impact.affectedTenantsCount,
+    grandfatheredTenantsCount: params.impact.grandfatheredTenantsCount,
+    currentMonthlyRevenueMmk: params.impact.currentMonthlyRevenueMmk,
+    projectedMonthlyRevenueMmk: params.impact.projectedMonthlyRevenueMmk,
+    monthlyDeltaMmk: params.impact.monthlyDeltaMmk,
+    monthlyDeltaPct: params.impact.monthlyDeltaPct,
+  };
+
+  let reviewed!: PricingPlanVersion;
+  const next = existing.map((v) => {
+    if (v.versionId !== params.versionId) return v;
+    reviewed = {
+      ...v,
+      status: 'impact_reviewed',
+      impactReviewedAtMs: nowMs,
+      impactReviewedBy: params.actor.trim() || 'platform_admin',
+      impactSummary: summary,
+    };
+    return reviewed;
+  });
+
+  return {
+    ok: true,
+    versions: next,
+    reviewed,
+    audit: {
+      id: `pa_imp_${nowMs.toString(36)}`,
+      action: 'IMPACT_REVIEWED',
+      actor: reviewed.impactReviewedBy!,
+      versionId: params.versionId,
+      summary: `Reviewed impact for ${target.label}: ${summary.affectedTenantsCount} affected, ${summary.grandfatheredTenantsCount} locked, delta ${summary.monthlyDeltaMmk >= 0 ? '+' : ''}${summary.monthlyDeltaMmk.toLocaleString('en-US')} MMK`,
+      occurredAtMs: nowMs,
+    },
+  };
+}
+
+/** Step 3: Approve version strictly AFTER impact review */
+export function approvePricingVersion(
+  existing: PricingPlanVersion[],
+  params: { versionId: string; actor: string; approvalRef: string; nowMs?: number },
+): { ok: true; versions: PricingPlanVersion[]; approved: PricingPlanVersion; audit: PricingAuditEntry } | { ok: false; error: string } {
+  const nowMs = params.nowMs ?? Date.now();
+  const target = existing.find((v) => v.versionId === params.versionId);
+  if (!target) return { ok: false, error: 'Pricing version not found.' };
+  if (target.status !== 'impact_reviewed') {
+    return {
+      ok: false,
+      error: `Version must complete Impact Preview before approval (current status: ${target.status}).`,
+    };
+  }
+  const ref = params.approvalRef.trim();
+  if (ref.length < 3) {
+    return { ok: false, error: 'A valid approval reference (min 3 characters) is required.' };
+  }
+
+  let approved!: PricingPlanVersion;
+  const next = existing.map((v) => {
+    if (v.versionId !== params.versionId) return v;
+    approved = {
+      ...v,
+      status: 'approved',
+      approvalRef: ref.slice(0, 80),
+      approvedAtMs: nowMs,
+      approvedBy: params.actor.trim() || 'platform_admin',
+    };
+    return approved;
+  });
+
+  return {
+    ok: true,
+    versions: next,
+    approved,
+    audit: {
+      id: `pa_apr_${nowMs.toString(36)}`,
+      action: 'VERSION_APPROVED',
+      actor: approved.approvedBy!,
+      versionId: params.versionId,
+      summary: `Approved ${target.label} (ref: ${approved.approvalRef}) — ready to schedule or publish.`,
+      occurredAtMs: nowMs,
+    },
+  };
+}
+
+export function schedulePricingVersion(
+  existing: PricingPlanVersion[],
+  params: { versionId: string; scheduledPublishAtMs: number; actor: string; approvalRef?: string; nowMs?: number },
+): { ok: true; versions: PricingPlanVersion[]; scheduled: PricingPlanVersion; audit: PricingAuditEntry } | { ok: false; error: string } {
+  const nowMs = params.nowMs ?? Date.now();
+  const target = existing.find((v) => v.versionId === params.versionId);
+  if (!target) return { ok: false, error: 'Pricing version not found.' };
+  if (target.status !== 'approved') {
+    return {
+      ok: false,
+      error: `Only approved versions can be scheduled (current status: ${target.status}). Complete Preview Impact → Approve first.`,
+    };
+  }
+  const ref = (params.approvalRef ?? target.approvalRef ?? '').trim();
+  if (!ref) {
     return { ok: false, error: 'Approval reference is required before scheduling a price change.' };
   }
   if (params.scheduledPublishAtMs <= nowMs) {
     return { ok: false, error: 'Scheduled publish date must be in the future.' };
   }
 
-  const next = existing.map((v) =>
-    v.versionId === params.versionId
-      ? {
-          ...v,
-          status: 'scheduled' as const,
-          scheduledPublishAtMs: params.scheduledPublishAtMs,
-          effectiveAtMs: Math.max(v.effectiveAtMs, params.scheduledPublishAtMs),
-          approvalRef: params.approvalRef.trim(),
-        }
-      : v,
-  );
+  let scheduled!: PricingPlanVersion;
+  const next = existing.map((v) => {
+    if (v.versionId !== params.versionId) return v;
+    scheduled = {
+      ...v,
+      status: 'scheduled',
+      scheduledPublishAtMs: params.scheduledPublishAtMs,
+      effectiveAtMs: Math.max(v.effectiveAtMs, params.scheduledPublishAtMs),
+      approvalRef: ref,
+    };
+    return scheduled;
+  });
 
   return {
     ok: true,
     versions: next,
+    scheduled,
     audit: {
       id: `pa_sched_${nowMs.toString(36)}`,
       action: 'VERSION_SCHEDULED',
       actor: params.actor,
       versionId: params.versionId,
-      summary: `Scheduled ${target.label} for ${new Date(params.scheduledPublishAtMs).toISOString().slice(0, 10)} (ref: ${params.approvalRef.trim()})`,
+      summary: `Scheduled ${target.label} for ${new Date(params.scheduledPublishAtMs).toISOString().slice(0, 10)} (ref: ${ref})`,
       occurredAtMs: nowMs,
     },
   };
 }
 
+/** Step 4: Publish strictly from approved/scheduled state; archives prior version immutably */
 export function publishPricingVersion(
   existing: PricingPlanVersion[],
-  params: { versionId: string; actor: string; approvalRef: string; nowMs?: number },
+  params: { versionId: string; actor: string; approvalRef?: string; nowMs?: number },
 ):
   | {
       ok: true;
@@ -480,13 +707,14 @@ export function publishPricingVersion(
   const nowMs = params.nowMs ?? Date.now();
   const target = existing.find((v) => v.versionId === params.versionId);
   if (!target) return { ok: false, error: 'Pricing version not found.' };
-  if (target.status !== 'draft' && target.status !== 'scheduled') {
+  if (target.status !== 'approved' && target.status !== 'scheduled') {
     return {
       ok: false,
-      error: `Version ${target.label} is already ${target.status} and cannot be republished in-place.`,
+      error: `Cannot publish from "${target.status}". Enforce workflow: Draft → Preview Impact → Approve → Publish.`,
     };
   }
-  if (!params.approvalRef.trim()) {
+  const ref = (params.approvalRef ?? target.approvalRef ?? '').trim();
+  if (!ref) {
     return { ok: false, error: 'Approval reference is required to publish a pricing version.' };
   }
 
@@ -498,7 +726,7 @@ export function publishPricingVersion(
       publishedRecord = {
         ...v,
         status: 'published',
-        approvalRef: params.approvalRef.trim(),
+        approvalRef: ref,
         publishedAtMs: nowMs,
       };
       return publishedRecord;
@@ -520,7 +748,7 @@ export function publishPricingVersion(
       action: 'VERSION_PUBLISHED',
       actor: params.actor,
       versionId: params.versionId,
-      summary: `Published ${target.label} (${target.policy}, ref: ${params.approvalRef.trim()})${
+      summary: `Published ${target.label} (${target.policy}, ref: ${ref})${
         archivedVersionId ? `; archived ${archivedVersionId}` : ''
       }`,
       occurredAtMs: nowMs,
@@ -530,17 +758,17 @@ export function publishPricingVersion(
 
 /**
  * Rollback NEVER deletes or overwrites historical versions.
- * It clones an archived/previous version into a brand-new immutable version number.
+ * It clones an archived/previous version into a brand-new immutable DRAFT version
+ * that must pass Preview Impact -> Approve -> Publish.
  */
 export function rollbackPricingVersion(
   existing: PricingPlanVersion[],
-  params: { targetVersionId: string; actor: string; reason: string; approvalRef: string; nowMs?: number },
+  params: { targetVersionId: string; actor: string; reason: string; approvalRef?: string; nowMs?: number },
 ): { ok: true; versions: PricingPlanVersion[]; created: PricingPlanVersion; audit: PricingAuditEntry } | { ok: false; error: string } {
   const nowMs = params.nowMs ?? Date.now();
   const source = existing.find((v) => v.versionId === params.targetVersionId);
   if (!source) return { ok: false, error: 'Source version to roll back to was not found.' };
   if (!params.reason.trim()) return { ok: false, error: 'Rollback reason is required.' };
-  if (!params.approvalRef.trim()) return { ok: false, error: 'Approval reference is required for rollback.' };
 
   const nextNum = getNextVersionNumber(existing, source.tier);
   const newVersionId = `pv_${source.tier}_v${nextNum}_rb_${nowMs.toString(36).slice(-4)}`;
@@ -549,39 +777,90 @@ export function rollbackPricingVersion(
     ...source,
     versionId: newVersionId,
     versionNumber: nextNum,
-    status: 'published',
-    label: `${BILLING_TIERS[source.tier].label} v${nextNum} (Rollback from v${source.versionNumber})`,
+    status: 'draft',
+    label: `${BILLING_TIERS[source.tier].label} v${nextNum} (Rollback v${source.versionNumber})`.slice(0, 60),
     monthlyFees: { ...source.monthlyFees },
     annualFees: { ...source.annualFees },
     regionOverrides: source.regionOverrides.map((r) => ({ ...r })),
     featureFlags: { ...source.featureFlags },
     rollbackFromVersionId: source.versionId,
-    approvalRef: params.approvalRef.trim(),
-    changeSummary: `Rollback to v${source.versionNumber}: ${params.reason.trim()}`,
-    createdBy: params.actor,
-    createdAtMs: nowMs,
-    publishedAtMs: nowMs,
-    effectiveAtMs: nowMs,
+    impactReviewedAtMs: null,
+    impactReviewedBy: null,
+    impactSummary: null,
+    approvalRef: null,
+    approvedAtMs: null,
+    approvedBy: null,
     scheduledPublishAtMs: null,
+    changeSummary: `Rollback draft to v${source.versionNumber}: ${params.reason.trim()}`.slice(0, 400),
+    createdBy: params.actor.trim() || 'platform_admin',
+    createdAtMs: nowMs,
+    publishedAtMs: null,
+    effectiveAtMs: nowMs + 7 * 86_400_000,
   };
-
-  const updated = existing.map((v) =>
-    v.tier === source.tier && v.status === 'published' ? { ...v, status: 'archived' as const } : v,
-  );
 
   return {
     ok: true,
-    versions: [created, ...updated],
+    versions: [created, ...existing],
     created,
     audit: {
       id: `pa_rb_${nowMs.toString(36)}`,
       action: 'VERSION_ROLLBACK_CREATED',
-      actor: params.actor,
+      actor: created.createdBy,
       versionId: newVersionId,
-      summary: `Created ${created.label} restoring immutable snapshot ${source.versionId}`,
+      summary: `Created rollback draft ${created.label} from ${source.versionId} (requires Impact Preview → Approve → Publish).`,
       occurredAtMs: nowMs,
     },
   };
+}
+
+/**
+ * Generates immutable per-tenant price lock snapshots when a pricing version is published.
+ * Preserves signed contractual rates under NEW_CUSTOMERS_ONLY, GRANDFATHER, and pre-renewal windows.
+ */
+export function buildTenantPriceSnapshotsForPublish(params: {
+  published: PricingPlanVersion;
+  tenants: TenantBillingRecord[];
+  negotiatedPrices?: TenantNegotiatedPrice[];
+  nowMs?: number;
+}): SubscriptionPriceSnapshot[] {
+  const nowMs = params.nowMs ?? Date.now();
+  const negotiatedMap = new Map((params.negotiatedPrices ?? []).map((n) => [n.tenantId, n]));
+  const tierTenants = params.tenants.filter((t) => t.tier === params.published.tier);
+  const snapshots: SubscriptionPriceSnapshot[] = [];
+
+  for (const t of tierTenants) {
+    const negotiated = negotiatedMap.get(t.tenant_id);
+    const hasNegotiated = Boolean(negotiated && nowMs >= negotiated.validFromMs && nowMs <= negotiated.validUntilMs);
+    const preserveExisting =
+      hasNegotiated ||
+      params.published.policy === 'NEW_CUSTOMERS_ONLY' ||
+      params.published.policy === 'GRANDFATHER' ||
+      params.published.policy === 'EXISTING_AT_RENEWAL';
+
+    snapshots.push({
+      snapshotId: `snap_${t.tenant_id}_${params.published.versionId}`,
+      tenantId: t.tenant_id,
+      tier: params.published.tier,
+      versionId: params.published.versionId,
+      versionNumber: params.published.versionNumber,
+      currency: hasNegotiated ? negotiated!.currency : t.currency,
+      cycle: 'monthly',
+      lockedFee: hasNegotiated
+        ? negotiated!.monthlyFee
+        : preserveExisting
+          ? Math.max(0, t.MRR)
+          : Math.max(0, params.published.monthlyFees.MMK),
+      lockedCommissionBps: hasNegotiated ? negotiated!.commissionBps : params.published.commissionBps,
+      lockedFlatTxFee: hasNegotiated ? negotiated!.flatTxFee : params.published.flatTxFeeMmk,
+      policy: params.published.policy,
+      lockedAtMs: nowMs,
+      renewalAtMs: Math.max(t.expiresAtMs || nowMs, nowMs + params.published.durationDays * 86_400_000),
+      negotiatedContractRef: hasNegotiated ? negotiated!.contractRef : null,
+      grandfathered: preserveExisting,
+    });
+  }
+
+  return snapshots;
 }
 
 // ============================================================================

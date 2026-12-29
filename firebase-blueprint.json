@@ -706,6 +706,70 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "entryNo", "entryType", "refType", "refId", "refNo", "entryDate", "memo", "lines", "totalDebit", "totalCredit", "status", "idempotencyKey", "createdAt"]
+    },
+    "PricingVersion": {
+      "title": "PricingVersion",
+      "description": "Immutable dynamic SaaS pricing version enforcing Draft -> Impact Reviewed -> Approved -> Scheduled/Published -> Archived lifecycle.",
+      "type": "object",
+      "properties": {
+        "versionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "versionNumber": { "type": "number" },
+        "tier": { "type": "string", "enum": ["free", "basic", "pro", "enterprise"] },
+        "status": { "type": "string", "enum": ["draft", "impact_reviewed", "approved", "scheduled", "published", "archived"] },
+        "label": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "monthlyFeesJson": { "type": "string", "maxLength": 600 },
+        "annualFeesJson": { "type": "string", "maxLength": 600 },
+        "regionOverridesJson": { "type": "string", "maxLength": 4000 },
+        "featureFlagsJson": { "type": "string", "maxLength": 1200 },
+        "commissionBps": { "type": "number" },
+        "flatTxFeeMmk": { "type": "number" },
+        "durationDays": { "type": "number" },
+        "policy": { "type": "string", "enum": ["NEW_CUSTOMERS_ONLY", "EXISTING_AT_RENEWAL", "GRANDFATHER", "SCHEDULED"] },
+        "effectiveAtMs": { "type": "number" },
+        "changeSummary": { "type": "string", "maxLength": 400 },
+        "createdBy": { "type": "string", "maxLength": 120 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["versionId", "versionNumber", "tier", "status", "label", "monthlyFeesJson", "annualFeesJson", "featureFlagsJson", "commissionBps", "flatTxFeeMmk", "durationDays", "policy", "effectiveAtMs", "changeSummary", "createdBy", "createdAtMs", "createdAt", "updatedAt"]
+    },
+    "SubscriptionPriceSnapshot": {
+      "title": "SubscriptionPriceSnapshot",
+      "description": "Immutable per-tenant locked contract price snapshot written when a pricing version is published.",
+      "type": "object",
+      "properties": {
+        "snapshotId": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tier": { "type": "string", "enum": ["free", "basic", "pro", "enterprise"] },
+        "versionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "versionNumber": { "type": "number" },
+        "currency": { "type": "string", "enum": ["MMK", "USD", "THB", "SGD"] },
+        "cycle": { "type": "string", "enum": ["monthly", "annual"] },
+        "lockedFee": { "type": "number" },
+        "lockedCommissionBps": { "type": "number" },
+        "lockedFlatTxFee": { "type": "number" },
+        "policy": { "type": "string", "enum": ["NEW_CUSTOMERS_ONLY", "EXISTING_AT_RENEWAL", "GRANDFATHER", "SCHEDULED"] },
+        "lockedAtMs": { "type": "number" },
+        "renewalAtMs": { "type": "number" },
+        "grandfathered": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["snapshotId", "tenantId", "tier", "versionId", "versionNumber", "currency", "cycle", "lockedFee", "lockedCommissionBps", "lockedFlatTxFee", "policy", "lockedAtMs", "renewalAtMs", "grandfathered", "createdAt"]
+    },
+    "PricingAuditLog": {
+      "title": "PricingAuditLog",
+      "description": "Append-only immutable audit trail for dynamic pricing drafts, reviews, approvals, schedules, publishes, and rollbacks.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "actor": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "occurredAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "action", "actor", "summary", "occurredAtMs", "createdAt"]
     }
   },
   "firestore": {
@@ -740,6 +804,9 @@
     "/ownerSecurity/{ownerUid}": { "schema": { "$ref": "#/entities/OwnerSecurity" }, "description": "Private owner-only TOTP 2FA configuration and recovery code hashes." },
     "/ownerChangeLogs/{logId}": { "schema": { "$ref": "#/entities/OwnerChangeLog" }, "description": "Immutable governance change log with mandatory comments." },
     "/userSessions/{userUid}": { "schema": { "$ref": "#/entities/UserSession" }, "description": "Per-user single active session lock preventing concurrent logins across devices." },
-    "/platformSettings/{settingsId}": { "schema": { "$ref": "#/entities/PlatformSessionPolicy" }, "description": "Global platform security policy managed exclusively by the POS App Owner." }
+    "/platformSettings/{settingsId}": { "schema": { "$ref": "#/entities/PlatformSessionPolicy" }, "description": "Global platform security policy managed exclusively by the POS App Owner." },
+    "/pricingVersions/{versionId}": { "schema": { "$ref": "#/entities/PricingVersion" }, "description": "Immutable dynamic SaaS pricing plan versions (Draft -> Impact Reviewed -> Approved -> Scheduled/Published -> Archived)." },
+    "/subscriptionPriceSnapshots/{snapshotId}": { "schema": { "$ref": "#/entities/SubscriptionPriceSnapshot" }, "description": "Immutable per-tenant locked contract price snapshots." },
+    "/pricingAuditLogs/{logId}": { "schema": { "$ref": "#/entities/PricingAuditLog" }, "description": "Append-only audit trail for dynamic pricing governance." }
   }
 }
