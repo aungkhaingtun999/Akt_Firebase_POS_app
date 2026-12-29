@@ -803,6 +803,7 @@ export type AppRoute =
   | 'users'
   | 'saas_admin'
   | 'audit'
+  | 'billing_portal'
   | 'settings';
 
 export type CustomerDisplayState = 'idle' | 'active' | 'completed';

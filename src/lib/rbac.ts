@@ -217,6 +217,7 @@ export function canAccessRoute(
       return false;
     case 'audit':
       return perms.audit || role === 'admin' || role === 'manager';
+    case 'billing_portal':
     case 'settings':
       return perms.settings || role === 'admin';
     default:

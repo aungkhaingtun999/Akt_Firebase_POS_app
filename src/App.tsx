@@ -22,6 +22,7 @@ import {
   Building2,
   Clock,
   ClipboardList,
+  CreditCard,
   DatabaseBackup,
   Eye,
   Keyboard,
@@ -202,6 +203,7 @@ import type {
 import { ApprovalsView } from './views/ApprovalsView';
 import { AuditView } from './views/AuditView';
 import { BarcodesView } from './views/BarcodesView';
+import { BillingPortalView } from './views/BillingPortalView';
 import { DashboardView } from './views/DashboardView';
 import { CustomersView, SuppliersView } from './views/DirectoryView';
 import { ExpensesView } from './views/ExpensesView';
@@ -1652,6 +1654,7 @@ function NexoraWorkspace() {
           : []),
         { id: 'users', label: t(lang, 'nav.users'), icon: UserCog },
         { id: 'import_backup', label: t(lang, 'nav.importBackup'), icon: DatabaseBackup },
+        { id: 'billing_portal', label: lang === 'my' ? 'လစဉ်ကြေးနှင့် စာရင်း' : 'Billing & Subscription', icon: CreditCard },
         { id: 'settings', label: t(lang, 'nav.settings'), icon: Settings },
       ],
     },
@@ -1687,6 +1690,7 @@ function NexoraWorkspace() {
     users: t(lang, 'nav.users'),
     saas_admin: t(lang, 'nav.saasAdmin'),
     audit: t(lang, 'nav.audit'),
+    billing_portal: lang === 'my' ? 'လစဉ်ကြေးနှင့် စာရင်း' : 'Billing & Subscription',
     settings: t(lang, 'nav.settings'),
   };
 
@@ -2364,6 +2368,18 @@ function NexoraWorkspace() {
           )}
           {route === 'audit' && isManagerUpRole(effectiveRole) && (
             <AuditView logs={auditLogs} ownerChangeLogs={ownerChangeLogs} />
+          )}
+          {route === 'billing_portal' && isOwnerOrAdminRole(effectiveRole) && storeLicense && (
+            <BillingPortalView
+              store={store}
+              license={storeLicense}
+              payments={allPayments}
+              products={products}
+              members={members}
+              sales={sales}
+              planConfigs={planConfigs}
+              userEmail={user.email}
+            />
           )}
           {route === 'settings' && isOwnerOrAdminRole(effectiveRole) && (
             <SettingsView

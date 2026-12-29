@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Search,
   ShieldCheck,
+  Tag,
   TrendingUp,
   X,
 } from 'lucide-react';
@@ -52,6 +53,16 @@ import {
   type TenantPaymentStatus,
   type TenantQueryParams,
 } from '../lib/saasBilling';
+import { DynamicPricingPanel } from './DynamicPricingPanel';
+import {
+  formatBillingCurrency,
+  seedDefaultPricingVersions,
+  type PriceChangeNotice,
+  type PricingAuditEntry,
+  type PricingCoupon,
+  type PricingPlanVersion,
+  type TenantNegotiatedPrice,
+} from '../lib/dynamicPricing';
 import type { TenantLicense, TenantPayment } from '../types/erp';
 
 interface SaasBillingHubProps {
@@ -99,9 +110,40 @@ export function SaasBillingHub({
   adminEmail,
   onApplyLicenseStatus,
 }: SaasBillingHubProps) {
-  const [subTab, setSubTab] = useState<'dashboard' | 'tenants' | 'calculators' | 'architecture'>('dashboard');
+  const [subTab, setSubTab] = useState<'dashboard' | 'tenants' | 'pricing' | 'calculators' | 'architecture'>('dashboard');
   const [statusOverrides, setStatusOverrides] = useState<Record<string, TenantLifecycleStatus>>({});
   const [statusHistory, setStatusHistory] = useState<StatusHistoryRecord[]>([]);
+
+  // Isolated dynamic pricing state (immutable versions, coupons, negotiated contracts, notices, audit)
+  const [pricingVersions, setPricingVersions] = useState<PricingPlanVersion[]>(() => seedDefaultPricingVersions());
+  const [coupons, setCoupons] = useState<PricingCoupon[]>([
+    {
+      code: 'LAUNCH15',
+      label: 'Early Merchant 15% Off',
+      discountType: 'percent',
+      discountValue: 15,
+      currency: 'MMK',
+      eligibleTiers: ['basic', 'pro'],
+      maxRedemptions: 100,
+      usedCount: 12,
+      expiresAtMs: Date.now() + 90 * 86_400_000,
+      active: true,
+      createdBy: 'system',
+      createdAtMs: Date.now(),
+    },
+  ]);
+  const [negotiatedPrices, setNegotiatedPrices] = useState<TenantNegotiatedPrice[]>([]);
+  const [priceNotices, setPriceNotices] = useState<PriceChangeNotice[]>([]);
+  const [pricingAudit, setPricingAudit] = useState<PricingAuditEntry[]>([
+    {
+      id: 'pa_seed_init',
+      action: 'VERSION_PUBLISHED',
+      actor: 'system',
+      versionId: 'pv_basic_v1',
+      summary: 'Initialized immutable baseline v1 pricing for Free, Basic, Pro, and Enterprise tiers.',
+      occurredAtMs: Date.UTC(2026, 0, 1),
+    },
+  ]);
 
   // Directory filters & cursor pagination
   const [search, setSearch] = useState('');
@@ -315,6 +357,7 @@ export function SaasBillingHub({
           {([
             { id: 'dashboard', label: 'Billing Dashboard', icon: TrendingUp },
             { id: 'tenants', label: `Tenants Directory (${allRecords.length})`, icon: Layers },
+            { id: 'pricing', label: 'Dynamic Pricing', icon: Tag },
             { id: 'calculators', label: 'Billing Calculators & Dunning', icon: Calculator },
             { id: 'architecture', label: 'Schema, RLS & REST API', icon: Database },
           ] as const).map((item) => {
@@ -515,7 +558,59 @@ export function SaasBillingHub({
               </div>
             </div>
           </div>
+
+          {/* Scheduled Pricing Changes Overview Widget */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div>
+              <div className="font-semibold text-slate-900">
+                Scheduled &amp; Active Pricing Changes
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {pricingVersions.filter((v) => v.status === 'scheduled').length} scheduled ·{' '}
+                {pricingVersions.filter((v) => v.status === 'draft').length} draft ·{' '}
+                {coupons.filter((c) => c.active).length} active coupon(s) ·{' '}
+                {negotiatedPrices.length} custom Enterprise contract(s)
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {pricingVersions
+                .filter((v) => v.status === 'scheduled')
+                .slice(0, 2)
+                .map((v) => (
+                  <span key={v.versionId} className="px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg font-mono text-[11px]">
+                    {v.label}: {formatBillingCurrency(v.monthlyFees.MMK, 'MMK')}
+                  </span>
+                ))}
+              <button
+                type="button"
+                onClick={() => setSubTab('pricing')}
+                className="px-3 py-1.5 font-semibold text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg cursor-pointer"
+              >
+                Manage Dynamic Pricing
+              </button>
+            </div>
+          </div>
         </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* 1B. DYNAMIC PRICING, POLICIES, COUPONS & ENTERPRISE CONTRACTS     */}
+      {/* ================================================================= */}
+      {subTab === 'pricing' && (
+        <DynamicPricingPanel
+          tenants={allRecords}
+          versions={pricingVersions}
+          onVersionsChange={setPricingVersions}
+          coupons={coupons}
+          onCouponsChange={setCoupons}
+          negotiatedPrices={negotiatedPrices}
+          onNegotiatedPricesChange={setNegotiatedPrices}
+          notices={priceNotices}
+          onNoticesChange={setPriceNotices}
+          auditLog={pricingAudit}
+          onAuditAppend={(entry) => setPricingAudit((prev) => [entry, ...prev])}
+          adminEmail={adminEmail}
+        />
       )}
 
       {/* ================================================================= */}
@@ -937,7 +1032,9 @@ export function SaasBillingHub({
                 <li>• webhook_events (HMAC + event_id deduplication)</li>
               </ul>
               <div className="text-[11px] text-slate-500 pt-1">
-                Full DDL, composite/partial indexes, and RLS policies saved in <span className="font-mono text-slate-800">docs/SAAS_BILLING_ARCHITECTURE.sql</span>.
+                Full DDL, composite/partial indexes, and RLS policies saved in{' '}
+                <span className="font-mono text-slate-800">docs/SAAS_BILLING_ARCHITECTURE.sql</span> &amp;{' '}
+                <span className="font-mono text-slate-800">migrations/002_dynamic_pricing_and_ledger.sql</span>.
               </div>
             </div>
 
@@ -951,11 +1048,14 @@ export function SaasBillingHub({
                 <li>• GET /api/v1/tenants/:id (profile, invoices, status history)</li>
                 <li>• GET /api/v1/tenants/export (formula-safe CSV stream)</li>
                 <li>• PATCH /api/v1/tenants/:id/status (validated transition + audit)</li>
-                <li>• GET /api/v1/tenants/stats (KPIs, churn trend, top 10)</li>
-                <li>• POST /api/v1/billing/webhooks/:gateway (Stripe/KBZPay/WavePay)</li>
+                <li>• POST /api/v2/billing/pricing/versions/:id/publish &amp; rollback</li>
+                <li>• GET /api/v2/portal/* (Tenant Billing Portal scoped by JWT)</li>
+                <li>• POST /api/v2/webhooks/:gateway (Stripe/KBZPay/WavePay)</li>
               </ul>
               <div className="text-[11px] text-slate-500 pt-1">
-                Complete contract documented in <span className="font-mono text-slate-800">docs/SAAS_BILLING_API_SPEC.md</span>.
+                Complete contracts saved in{' '}
+                <span className="font-mono text-slate-800">docs/SAAS_BILLING_API_SPEC.md</span> &amp;{' '}
+                <span className="font-mono text-slate-800">docs/ENTERPRISE_BILLING_API_SPEC.md</span>.
               </div>
             </div>
           </div>
