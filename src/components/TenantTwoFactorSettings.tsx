@@ -56,7 +56,7 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
   const startEnrollment = async () => {
     setBusy(true); setError(''); setMessage('');
     try {
-      setEnrollment(await beginTenantTotpEnrollment(storeId));
+      setEnrollment(await beginTenantTotpEnrollment(storeId, uid));
       setCode('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not start enrollment.');
@@ -66,7 +66,7 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
   const confirmEnrollment = async () => {
     setBusy(true); setError('');
     try {
-      const result = await confirmTenantTotpEnrollment(storeId, code);
+      const result = await confirmTenantTotpEnrollment(storeId, uid, code);
       setEnabled(true);
       setEnrollment(null);
       setCode('');
@@ -81,12 +81,12 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
     setBusy(true); setError(''); setMessage('');
     try {
       if (action === 'disable') {
-        await disableTenantTotp(storeId, code);
+        await disableTenantTotp(storeId, uid, code);
         setEnabled(false);
         setRecoveryCodes(null);
         setMessage('Tenant 2FA has been disabled for this account.');
       } else {
-        const result = await regenerateTenantRecoveryCodes(storeId, code);
+        const result = await regenerateTenantRecoveryCodes(storeId, uid, code);
         setRecoveryCodes(result.recoveryCodes);
         setMessage('New recovery codes created. Previous codes are no longer valid.');
       }
@@ -102,8 +102,9 @@ export function TenantTwoFactorSettings({ storeId, uid }: TenantTwoFactorSetting
         <div>
           <h3 className="text-sm font-semibold text-slate-900">My Login Two-Factor Authentication (Tenant 2FA)</h3>
           <p className="mt-1 text-xs text-slate-500">
-            Optional protection for this individual Store Owner or Staff login. Platform Owner MFA is separate.
+            Browser-local protection for this individual Store Owner or Staff login. Platform Owner MFA is separate.
           </p>
+          <p className="mt-1 text-[11px] text-amber-700">This 2FA setup is stored in this browser only. It does not sync to other devices and is not enforced by Firestore/server authorization.</p>
         </div>
         <span className={`rounded-md border px-2.5 py-1 text-[11px] font-medium ${enabled ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50 text-slate-600'}`}>
           {loading ? 'Checking...' : statusLoadFailed ? 'Status unavailable' : enabled ? '2FA Active' : 'Not Enabled'}
