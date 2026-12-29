@@ -295,8 +295,8 @@ const server=createServer(async(req,res)=>{
   }
   try { await route(req,res); }
   catch(err){
-    const status=err instanceof ApiError?err.status:500;
-    if(status===500) console.error("Owner 2FA API internal error:",err?.message||"unknown");
+    const status=err instanceof ApiError || Number.isInteger(err?.status) ? err.status : 500;
+    if(status===500) console.error("2FA API internal error:",err?.message||"unknown");
     json(res,status,{error:status===500?"Internal security service error.":err.message});
   }
 });
