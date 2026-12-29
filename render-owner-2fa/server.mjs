@@ -37,6 +37,18 @@ const SESSION_TTL_MS = 15 * 60 * 1000;
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const LOCK_MS = 60 * 1000;
 const MAX_ATTEMPTS = 5;
+const OWNER_RATE_WINDOW_MS = 60 * 1000;
+const OWNER_RATE_LIMIT = 30;
+const ownerRequestWindows = new Map();
+function enforceOwnerRateLimit(uid, now = Date.now()) {
+  const current = ownerRequestWindows.get(uid);
+  if (!current || now - current.startedAt >= OWNER_RATE_WINDOW_MS) {
+    ownerRequestWindows.set(uid, { startedAt: now, count: 1 });
+    return;
+  }
+  current.count += 1;
+  if (current.count > OWNER_RATE_LIMIT) throw new ApiError(429, "Too many Owner security requests. Wait one minute and retry.");
+}
 
 class ApiError extends Error {
   constructor(status, message) {
@@ -107,15 +119,17 @@ async function route(req,res){
   const requestUrl = new URL(req.url || "/", "http://localhost");
   if(req.method==="GET" && requestUrl.pathname==="/healthz") return json(res,200,{ok:true,service:"owner-2fa"});
   const user=await authenticate(req);
+  enforceOwnerRateLimit(user.uid);
+  console.info(JSON.stringify({event:"owner_2fa_request",uid:user.uid,method:req.method,path:requestUrl.pathname,at:new Date().toISOString()}));
   const body=req.method==="POST"?await readBody(req):{};
   const now=Date.now();
   const pub=user.publicRef, priv=user.privateRef;
-  if(req.method==="GET" && req.url==="/v1/owner/status"){
+  if(req.method==="GET" && requestUrl.pathname==="/v1/owner/status"){
     const d=user.publicSnap.data()||{};
     const expires=Number(d.verifiedSessions?.[String(user.authTime)]||0);
     return json(res,200,{enabled:d.totpEnabled===true,verified:d.totpEnabled===true&&expires>now,expiresAtMs:expires,recoveryCodesRemaining:Number(d.recoveryCodesRemaining||0)});
   }
-  if(req.method==="POST" && req.url==="/v1/owner/migrate"){
+  if(req.method==="POST" && requestUrl.pathname==="/v1/owner/migrate"){
     const result=await db.runTransaction(async tx=>{
       const [ps,ss]=await Promise.all([tx.get(pub),tx.get(priv)]);
       if(!ps.exists) return {migrated:false};
@@ -137,7 +151,7 @@ async function route(req,res){
     });
     return json(res,200,result);
   }
-  if(req.method==="POST" && req.url==="/v1/owner/enrollment/start"){
+  if(req.method==="POST" && requestUrl.pathname==="/v1/owner/enrollment/start"){
     const p=await pub.get();
     if(p.exists&&p.get("totpEnabled")===true) throw new ApiError(409,"Owner 2FA is already enabled.");
     const secret=b32Encode(randomBytes(20)), generated=makeRecoveryCodes(), expiry=now+PENDING_TTL_MS;
@@ -148,7 +162,7 @@ async function route(req,res){
     });
     return json(res,200,{totpSecret:secret,recoveryCodes:generated.codes,expiresAtMs:expiry});
   }
-  if(req.method==="POST" && req.url==="/v1/owner/enrollment/confirm"){
+  if(req.method==="POST" && requestUrl.pathname==="/v1/owner/enrollment/confirm"){
     const code=validateCode(body.code);
     const result=await db.runTransaction(async tx=>{
       const [ps,ss]=await Promise.all([tx.get(pub),tx.get(priv)]);
@@ -168,7 +182,7 @@ async function route(req,res){
     });
     return json(res,200,result);
   }
-  if(req.method==="POST" && req.url==="/v1/owner/verify"){
+  if(req.method==="POST" && requestUrl.pathname==="/v1/owner/verify"){
     const code=validateCode(body.code), method=body.method==="recovery"?"recovery":"totp";
     const result=await db.runTransaction(async tx=>{
       const [ps,ss]=await Promise.all([tx.get(pub),tx.get(priv)]);
@@ -196,7 +210,7 @@ async function route(req,res){
     });
     return json(res,200,result);
   }
-  if(req.method==="POST" && req.url==="/v1/owner/rekey/start"){
+  if(req.method==="POST" && requestUrl.pathname==="/v1/owner/rekey/start"){
     const code=validateCode(body.currentCode);
     const result=await db.runTransaction(async tx=>{
       const [ps,ss]=await Promise.all([tx.get(pub),tx.get(priv)]);
@@ -216,7 +230,7 @@ async function route(req,res){
     });
     return json(res,200,result);
   }
-  if(req.method==="POST" && req.url==="/v1/owner/disable"){
+  if(req.method==="POST" && requestUrl.pathname==="/v1/owner/disable"){
     const code=validateCode(body.code), method=body.method==="recovery"?"recovery":"totp";
     const disabled=await db.runTransaction(async tx=>{
       const [ps,ss]=await Promise.all([tx.get(pub),tx.get(priv)]);
@@ -235,7 +249,7 @@ async function route(req,res){
     });
     return json(res,200,{disabled});
   }
-  if(req.method==="POST" && req.url==="/v1/owner/recovery/regenerate"){
+  if(req.method==="POST" && requestUrl.pathname==="/v1/owner/recovery/regenerate"){
     const code=validateCode(body.code);
     const generated=makeRecoveryCodes();
     const result=await db.runTransaction(async tx=>{
