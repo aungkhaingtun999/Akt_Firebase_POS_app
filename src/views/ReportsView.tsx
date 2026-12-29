@@ -20,6 +20,8 @@ import {
 } from 'lucide-react';
 import { ReportExportModal } from '../components/ReportExportModal';
 import { SalesAnalyticsPanel } from '../components/SalesAnalyticsPanel';
+import { ReadOnlyTrialBalancePanel } from '../components/ReadOnlyTrialBalancePanel';
+import type { ReadOnlyJournalEntry } from '../lib/accounting-readonly';
 import { TaxDiscountReportPanel } from '../components/TaxDiscountReportPanel';
 import {
   aggregateTaxDiscountReport,
@@ -87,6 +89,7 @@ interface ReportsViewProps {
   supplierPayments?: SupplierPayment[];
   shifts?: Shift[];
   refunds?: Refund[];
+  journalEntries?: ReadOnlyJournalEntry[];
 }
 
 type ReportTab =
@@ -101,7 +104,8 @@ type ReportTab =
   | 'purchases'
   | 'parties'
   | 'inventory'
-  | 'shifts';
+  | 'shifts'
+  | 'accounting';
 type RangePreset = 'today' | '7d' | '30d' | 'month' | 'all' | 'custom';
 
 const CHART_COLORS = [
@@ -160,6 +164,7 @@ export function ReportsView({
   supplierPayments = [],
   shifts = [],
   refunds = [],
+  journalEntries = [],
 }: ReportsViewProps) {
   const [tab, setTab] = useState<ReportTab>('pnl');
   const [preset, setPreset] = useState<RangePreset>('30d');
@@ -1131,6 +1136,7 @@ export function ReportsView({
     { id: 'parties', label: 'Receivables & Payables' },
     { id: 'inventory', label: 'Inventory & Expiry' },
     { id: 'shifts', label: 'Shifts (Z-Reports)' },
+    { id: 'accounting', label: 'Trial Balance' },
   ];
 
   const printableSections = useMemo(() => {
@@ -1253,6 +1259,7 @@ export function ReportsView({
 
       {/* Tab Content (Hidden during print; #nexora-print-report takes over for crisp A4 output) */}
       <div className="print:hidden space-y-5">
+        {tab === 'accounting' && <ReadOnlyTrialBalancePanel entries={journalEntries} currency={store.currency} />}
         {tab === 'tax_discount' && (
           <TaxDiscountReportPanel
             store={store}

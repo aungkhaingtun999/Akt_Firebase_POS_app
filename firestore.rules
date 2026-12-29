@@ -1633,6 +1633,13 @@ service cloud.firestore {
           && ((isManagerUp(storeId) && isTenantSyncAuthorized(storeId)) || canPlatformAdminPurgeStore(storeId));
       }
 
+      // General Ledger: managers/owners may read; the ledger remains immutable from clients.
+      match /journalEntries/{entryId} {
+        allow get: if isValidId(entryId) && isMissingOrInTenant(storeId) && isManagerUp(storeId);
+        allow list: if isManagerUp(storeId);
+        allow create, update, delete: if false;
+      }
+
       // Operating Expenses
       match /expenses/{expenseId} {
         allow get: if isValidId(expenseId) && isMissingOrInTenant(storeId) && (isManagerUp(storeId) || isPlatformAdmin());
