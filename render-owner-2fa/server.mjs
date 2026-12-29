@@ -42,7 +42,12 @@ const OWNER_RATE_LIMIT = 20;
 const MAX_RATE_LIMIT_KEYS = 1000;
 const ownerRequestWindows = new Map();
 function enforceOwnerRateLimit(uid, now = Date.now()) {
-  if (ownerRequestWindows.size > MAX_RATE_LIMIT_KEYS) {\n    for (const [key, value] of ownerRequestWindows) {\n      if (now - value.startedAt >= OWNER_RATE_WINDOW_MS) ownerRequestWindows.delete(key);\n    }\n    while (ownerRequestWindows.size > MAX_RATE_LIMIT_KEYS) ownerRequestWindows.delete(ownerRequestWindows.keys().next().value);\n  }\n  const current = ownerRequestWindows.get(uid);
+  if (ownerRequestWindows.size > MAX_RATE_LIMIT_KEYS) {
+    for (const [key, value] of ownerRequestWindows) {
+      if (now - value.startedAt >= OWNER_RATE_WINDOW_MS) ownerRequestWindows.delete(key);
+    }
+    while (ownerRequestWindows.size > MAX_RATE_LIMIT_KEYS) ownerRequestWindows.delete(ownerRequestWindows.keys().next().value);
+  }\n  const current = ownerRequestWindows.get(uid);
   if (!current || now - current.startedAt >= OWNER_RATE_WINDOW_MS) {
     ownerRequestWindows.set(uid, { startedAt: now, count: 1 });
     return;
