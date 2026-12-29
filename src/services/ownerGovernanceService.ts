@@ -8,12 +8,12 @@ import {
 } from '../lib/firebase';
 import type { OwnerChangeLog, OwnerSecurityConfig } from '../types/erp';
 
-const OWNER_2FA_API_URL = String(import.meta.env.VITE_OWNER_2FA_API_URL || '').replace(/\\/$/, '');
+const OWNER_2FA_API_URL = String(import.meta.env.VITE_OWNER_2FA_API_URL || '').replace(/\/$/, '');
 
 async function ownerTwoFactorRequest<T>(path: string, method: 'GET' | 'POST' = 'POST', payload?: unknown): Promise<T> {
   const currentUser = auth.currentUser;
   if (!currentUser) throw new Error('Sign in before using Platform Owner 2FA.');
-  if (!OWNER_2FA_API_URL || !/^https:\\/\\//i.test(OWNER_2FA_API_URL)) {
+  if (!OWNER_2FA_API_URL || !/^https:\/\//i.test(OWNER_2FA_API_URL)) {
     throw new Error('Platform Owner 2FA service is not configured. Access remains locked.');
   }
   const token = await currentUser.getIdToken();
