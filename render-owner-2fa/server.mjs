@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { b32Encode, b32Decode, hotp, verifyTotp, makeRecoveryCodes, matchRecovery } from "./core.mjs";
 import { cert, getApps, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
@@ -38,10 +38,11 @@ const PENDING_TTL_MS = 10 * 60 * 1000;
 const LOCK_MS = 60 * 1000;
 const MAX_ATTEMPTS = 5;
 const OWNER_RATE_WINDOW_MS = 60 * 1000;
-const OWNER_RATE_LIMIT = 30;
+const OWNER_RATE_LIMIT = 20;
+const MAX_RATE_LIMIT_KEYS = 1000;
 const ownerRequestWindows = new Map();
 function enforceOwnerRateLimit(uid, now = Date.now()) {
-  const current = ownerRequestWindows.get(uid);
+  if (ownerRequestWindows.size > MAX_RATE_LIMIT_KEYS) {\n    for (const [key, value] of ownerRequestWindows) {\n      if (now - value.startedAt >= OWNER_RATE_WINDOW_MS) ownerRequestWindows.delete(key);\n    }\n    while (ownerRequestWindows.size > MAX_RATE_LIMIT_KEYS) ownerRequestWindows.delete(ownerRequestWindows.keys().next().value);\n  }\n  const current = ownerRequestWindows.get(uid);
   if (!current || now - current.startedAt >= OWNER_RATE_WINDOW_MS) {
     ownerRequestWindows.set(uid, { startedAt: now, count: 1 });
     return;
@@ -120,7 +121,7 @@ async function route(req,res){
   if(req.method==="GET" && requestUrl.pathname==="/healthz") return json(res,200,{ok:true,service:"owner-2fa"});
   const user=await authenticate(req);
   enforceOwnerRateLimit(user.uid);
-  console.info(JSON.stringify({event:"owner_2fa_request",uid:user.uid,method:req.method,path:requestUrl.pathname,at:new Date().toISOString()}));
+  const ownerAuditId=createHash("sha256").update(user.uid).digest("hex").slice(0,16);\n  console.info(JSON.stringify({event:"owner_2fa_request",ownerAuditId,method:req.method,path:requestUrl.pathname,at:new Date().toISOString()}));
   const body=req.method==="POST"?await readBody(req):{};
   const now=Date.now();
   const pub=user.publicRef, priv=user.privateRef;
