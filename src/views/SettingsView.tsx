@@ -53,6 +53,7 @@ interface SettingsViewProps {
   store: StoreSettings;
   warehouses: Warehouse[];
   isStoreOwner?: boolean;
+  isPlatformAdmin?: boolean;
   ownerUid?: string;
   ownerSecurity?: OwnerSecurityConfig | null;
   platformSessionPolicy?: SessionSecurityPolicy;
@@ -81,6 +82,7 @@ export function SettingsView({
   store,
   warehouses,
   isStoreOwner = false,
+  isPlatformAdmin = false,
   ownerUid,
   ownerSecurity,
   platformSessionPolicy = DEFAULT_SESSION_POLICY,
@@ -738,7 +740,7 @@ export function SettingsView({
       </div>
 
       {/* Owner Two-Factor Authentication (2FA) */}
-      {isStoreOwner && ownerUid && (
+      {isPlatformAdmin && isStoreOwner && ownerUid && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-xs">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex items-center gap-2.5">
