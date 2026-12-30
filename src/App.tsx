@@ -279,6 +279,8 @@ function NexoraWorkspace() {
   const [platformAdminAuthorizationIssue, setPlatformAdminAuthorizationIssue] = useState<string | null>(null);
   const [twoFactorVerified, setTwoFactorVerified] = useState(false);
   const [tenantTwoFactorReady, setTenantTwoFactorReady] = useState(false);
+  const [tenantTwoFactorStatusError, setTenantTwoFactorStatusError] = useState(false);
+  const [tenantTwoFactorRetryTick, setTenantTwoFactorRetryTick] = useState(0);
   const [tenantTwoFactorEnabled, setTenantTwoFactorEnabled] = useState(false);
   const [tenantTwoFactorVerified, setTenantTwoFactorVerified] = useState(false);
   const [tenantTwoFactorExpiresAtMs, setTenantTwoFactorExpiresAtMs] = useState(0);
@@ -597,10 +599,11 @@ function NexoraWorkspace() {
     return () => window.clearTimeout(timer);
   }, [ownerSecurity?.totpEnabled, twoFactorVerified, ownerTwoFactorExpiresAtMs]);
 
-  // Tenant 2FA is a browser-local, per-Firebase-UID opt-in gate. Platform Owner MFA remains separate.
+  // Tenant 2FA is a server-verified, per-tenant-user opt-in gate. Platform Owner MFA remains separate.
   useEffect(() => {
     if (!authReady || !uid || isPlatformAdmin || !activeStoreId || !ownerSecurityReady || !twoFactorVerified) {
       setTenantTwoFactorReady(false);
+      setTenantTwoFactorStatusError(false);
       setTenantTwoFactorEnabled(false);
       setTenantTwoFactorVerified(false);
       setTenantTwoFactorExpiresAtMs(0);
@@ -608,6 +611,7 @@ function NexoraWorkspace() {
     }
     let active = true;
     setTenantTwoFactorReady(false);
+    setTenantTwoFactorStatusError(false);
     setTenantTwoFactorVerified(false);
     getTenantTwoFactorStatus(activeStoreId, uid)
       .then((status) => {
@@ -620,15 +624,18 @@ function NexoraWorkspace() {
       .catch((error: unknown) => {
         if (!active) return;
         console.error('Tenant 2FA status verification failed:', error);
-        setTenantTwoFactorEnabled(true);
+        // A failed status lookup must never be interpreted as Tenant 2FA being enabled.
+        // Keep access fail-closed, but show a status error instead of a false TOTP challenge.
+        setTenantTwoFactorEnabled(false);
         setTenantTwoFactorVerified(false);
         setTenantTwoFactorExpiresAtMs(0);
+        setTenantTwoFactorStatusError(true);
         setTenantTwoFactorReady(true);
       });
     return () => { active = false; };
-  }, [authReady, uid, isPlatformAdmin, activeStoreId, ownerSecurityReady, twoFactorVerified]);
+  }, [authReady, uid, isPlatformAdmin, activeStoreId, ownerSecurityReady, twoFactorVerified, tenantTwoFactorRetryTick]);
 
-  // Re-check the browser-local Tenant 2FA session whenever Firebase changes the ID token.
+  // Re-check the server-verified Tenant 2FA session whenever Firebase changes the ID token.
   useEffect(() => {
     if (!authReady || !uid || isPlatformAdmin || !tenantTwoFactorEnabled || !activeStoreId) return;
     let active = true;
@@ -1732,6 +1739,30 @@ function NexoraWorkspace() {
         }}
         onSignOut={() => void logOut()}
       />
+    );
+  }
+
+  if (!isPlatformAdmin && activeStoreId && tenantTwoFactorStatusError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm space-y-4">
+          <div className="text-xs font-semibold uppercase tracking-wide text-teal-700">Tenant Security</div>
+          <h1 className="text-xl font-semibold text-slate-900">
+            {lang === 'my' ? 'လုံခြုံရေးအခြေအနေကို စစ်ဆေးမရပါ' : 'Security status unavailable'}
+          </h1>
+          <p className="text-sm text-slate-600">
+            {lang === 'my'
+              ? 'Server မှ Tenant 2FA အခြေအနေကို အတည်မပြုနိုင်ပါ။ 2FA ဖွင့်ထားသည်ဟု မယူဆပါ။ ပြန်လည်ဝင်ရောက်ကြည့်ပါ။'
+              : 'The server could not verify this account’s 2FA status. This does not mean 2FA is enabled. Retry or sign in again.'}
+          </p>
+          <button type="button" onClick={() => setTenantTwoFactorRetryTick((tick) => tick + 1)} className="w-full rounded-lg bg-teal-700 px-4 py-3 font-semibold text-white hover:bg-teal-800">
+            {lang === 'my' ? 'ပြန်စစ်မည်' : 'Retry'}
+          </button>
+          <button type="button" onClick={() => void logOut()} className="w-full rounded-lg border border-slate-300 px-4 py-3 font-medium text-slate-700 hover:bg-slate-50">
+            {lang === 'my' ? 'ထွက်မည်' : 'Sign out'}
+          </button>
+        </div>
+      </div>
     );
   }
 

@@ -33,7 +33,7 @@ export function TenantTwoFactorGate({ storeId, uid, lang = 'en', onVerified, onS
     <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
       <form onSubmit={(event) => void submit(event)} className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm space-y-5">
         <div>
-          <div className="text-xs font-semibold uppercase tracking-wide text-teal-700">NEXORA · Tenant Security</div>
+          <div className="text-xs font-semibold uppercase tracking-wide text-teal-700">Tenant Security</div>
           <h1 className="mt-2 text-xl font-semibold text-slate-900">
             {lang === 'my' ? 'အကောင့် 2FA အတည်ပြုပါ' : 'Verify your sign-in'}
           </h1>
