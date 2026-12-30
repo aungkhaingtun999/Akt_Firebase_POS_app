@@ -1,9 +1,9 @@
 # Billing database migration — review draft only
 
-Target application environment: Staging only, after a separate explicit approval. The first disposable PostgreSQL 17 integration branch was deleted after testing. A second isolated test branch (`billing-lifecycle-itest-disposable-20261231`) is currently retained pending explicit cleanup authorization.
+Target application environment: Staging only, after a separate explicit approval. Both disposable PostgreSQL 17 integration branches have been deleted after testing; no test branch remains active.
 
 ## Status
-- The migration was executed successfully against a disposable PostgreSQL 17 child branch for integration testing only; that branch has been cleaned up.
+- The migration was executed successfully against disposable PostgreSQL 17 child branches for integration testing only; both branches have been cleaned up.
 - The migration has NOT been applied to the Staging billing database, Production, Firebase, or the existing POS database.
 - No tenant, invoice, payment, POS sale, or customer financial records were copied or transformed.
 - Do not apply this draft to Staging until the schema/domain gaps in `DOMAIN_MAPPING.draft.md` are closed and a separate Staging execution approval is obtained.
