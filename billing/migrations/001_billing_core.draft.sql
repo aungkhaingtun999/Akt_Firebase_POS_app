@@ -40,19 +40,51 @@ CREATE TABLE IF NOT EXISTS billing.tenant_subscriptions (
   tenant_id text NOT NULL,
   plan_id text NOT NULL REFERENCES billing.pricing_plans(plan_id),
   pricing_version_id uuid NOT NULL REFERENCES billing.pricing_versions(pricing_version_id),
-  status text NOT NULL CHECK (status IN ('trialing','active','past_due','suspended','cancelled')),
+  status text NOT NULL CHECK (status IN ('trialing','active','past_due','suspended','cancelled','churned')),
   billing_cycle text NOT NULL CHECK (billing_cycle IN ('monthly','annual')),
   currency char(3) NOT NULL DEFAULT 'MMK',
   started_at timestamptz NOT NULL DEFAULT now(),
   current_period_start timestamptz NOT NULL,
   current_period_end timestamptz NOT NULL,
   cancel_at_period_end boolean NOT NULL DEFAULT false,
+  grace_started_at timestamptz,
+  grace_ends_at timestamptz,
+  cancellation_requested_at timestamptz,
+  cancellation_effective_at timestamptz,
+  cancellation_reason text,
+  churned_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
-  CHECK (current_period_end > current_period_start)
+  CHECK (current_period_end > current_period_start),
+  CHECK ((grace_started_at IS NULL AND grace_ends_at IS NULL) OR
+         (grace_started_at IS NOT NULL AND grace_ends_at IS NOT NULL AND grace_ends_at >= grace_started_at)),
+  CHECK (churned_at IS NULL OR (status = 'churned' AND cancellation_effective_at IS NOT NULL)),
+  CHECK (cancellation_effective_at IS NULL OR cancellation_effective_at >= started_at)
 );
 CREATE INDEX IF NOT EXISTS tenant_subscriptions_tenant_status_idx
   ON billing.tenant_subscriptions(tenant_id, status);
+
+CREATE TABLE IF NOT EXISTS billing.subscription_lifecycle_events (
+  lifecycle_event_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  subscription_id uuid NOT NULL REFERENCES billing.tenant_subscriptions(subscription_id),
+  tenant_id text NOT NULL,
+  event_type text NOT NULL CHECK (event_type IN (
+    'trial_started','activated','past_due','grace_started','grace_ended',
+    'suspended','cancellation_scheduled','cancelled','churned','reactivated'
+  )),
+  from_status text,
+  to_status text NOT NULL CHECK (to_status IN ('trialing','active','past_due','suspended','cancelled','churned')),
+  occurred_at timestamptz NOT NULL DEFAULT now(),
+  effective_at timestamptz NOT NULL,
+  reason text,
+  policy_snapshot jsonb NOT NULL DEFAULT '{}'::jsonb,
+  source_event_id text NOT NULL,
+  actor_uid text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(subscription_id, source_event_id)
+);
+CREATE INDEX IF NOT EXISTS subscription_lifecycle_tenant_time_idx
+  ON billing.subscription_lifecycle_events(tenant_id, effective_at DESC);
 
 CREATE TABLE IF NOT EXISTS billing.usage_records (
   usage_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -81,13 +113,20 @@ CREATE TABLE IF NOT EXISTS billing.invoices (
   tax_minor bigint NOT NULL DEFAULT 0 CHECK (tax_minor >= 0),
   total_minor bigint NOT NULL CHECK (total_minor >= 0),
   amount_paid_minor bigint NOT NULL DEFAULT 0 CHECK (amount_paid_minor >= 0),
-  status text NOT NULL CHECK (status IN ('draft','issued','partially_paid','paid','void','overdue')),
+  status text NOT NULL CHECK (status IN ('draft','issued','partially_paid','paid','void','overdue','uncollectible')),
+  write_off_reason text,
+  written_off_at timestamptz,
+  written_off_by text,
   period_start timestamptz,
   period_end timestamptz,
   due_at timestamptz,
   issued_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
-  CHECK (amount_paid_minor <= total_minor)
+  CHECK (amount_paid_minor <= total_minor),
+  CHECK ((status = 'uncollectible' AND NULLIF(btrim(write_off_reason), '') IS NOT NULL
+          AND written_off_at IS NOT NULL AND NULLIF(btrim(written_off_by), '') IS NOT NULL)
+      OR (status <> 'uncollectible' AND write_off_reason IS NULL
+          AND written_off_at IS NULL AND written_off_by IS NULL))
 );
 CREATE INDEX IF NOT EXISTS invoices_tenant_due_idx
   ON billing.invoices(tenant_id, status, due_at);
