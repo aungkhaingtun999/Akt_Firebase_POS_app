@@ -64,6 +64,9 @@ jobs:
       - name: Run SaaS Billing and Dynamic Pricing regression tests
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/feat/staging-saas-billing-dynamic-pricing-20261230'
         run: npm run test:saas-billing
+      - name: Run isolated Billing API authorization tests
+        if: github.event_name == 'pull_request'
+        run: npm run test:billing-api
       - name: Run bulk product image matching tests
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-bulk-product-images-20261230'
         run: npx tsx --test tests/bulk-images.test.ts
