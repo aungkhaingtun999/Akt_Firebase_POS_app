@@ -26,3 +26,7 @@ Never commit or print credentials. Do not use the backup-only Neon project or Pr
 
 ## Deployment gate
 Do not create/deploy a Render service or configure secrets until the migration is reviewed and separately approved for execution on the isolated Neon branch. No service is deployed by this change.
+
+
+## Rate limiting
+The API applies a bounded per-Firebase-UID in-memory limit of 60 requests per minute. This is a local per-process safety guard only; it is not a distributed limit across multiple Render instances and resets on restart. Before public deployment, add a shared gateway/Redis-backed limiter (and appropriate abuse monitoring). Do not treat this in-memory guard as a substitute for edge protection.
