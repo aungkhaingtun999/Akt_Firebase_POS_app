@@ -1,6 +1,6 @@
 # Billing database migration — review draft only
 
-Target application environment: Staging only, after a separate explicit approval. The disposable PostgreSQL 17 integration branch used for validation has already been deleted.
+Target application environment: Staging only, after a separate explicit approval. The first disposable PostgreSQL 17 integration branch was deleted after testing. A second isolated test branch (`billing-lifecycle-itest-disposable-20261231`) is currently retained pending explicit cleanup authorization.
 
 ## Status
 - The migration was executed successfully against a disposable PostgreSQL 17 child branch for integration testing only; that branch has been cleaned up.
@@ -23,6 +23,7 @@ Target application environment: Staging only, after a separate explicit approval
 4. Expected invalid invoice reconciliation, published-pricing mutation, approved/paid settlement mutation/deletion, and missing payout-reference cases were rejected.
 5. Read-only role catalog/privilege checks passed: NOLOGIN role, no unsafe role attributes, schema USAGE without CREATE, SELECT-only table grants, no sequence write grants, and zero role memberships.
 6. The database connection used for integration testing could not `SET ROLE billing_api_reader`; this was expected because the test connection was not a member. Actual Render LOGIN-role membership and startup verification remain untested.
+7. Updated 14-relation draft executed transactionally on the second disposable PostgreSQL 17 branch. Synthetic grace/churn lifecycle and uncollectible invoice fixtures passed; missing write-off metadata, missing terminal churn metadata, and duplicate lifecycle event IDs were rejected. Read-only privilege audit still reports schema USAGE without CREATE and zero writable relations.
 
 ## Remaining gates before Staging
 1. Grace/churn lifecycle history and uncollectible write-off columns/events are now present in the draft; add transition authorization and database-level consistency tests before write-side use.
