@@ -57,16 +57,35 @@ async function verifyDatabaseReadOnly() {
   const result = await pool.query(`
     SELECT current_user AS role_name,
            current_setting('default_transaction_read_only') AS read_only,
-           COUNT(c.oid)::integer AS billing_table_count,
+           COUNT(c.oid)::integer AS billing_relation_count,
            COALESCE(SUM(CASE WHEN
              has_table_privilege(current_user, c.oid, 'INSERT') OR
              has_table_privilege(current_user, c.oid, 'UPDATE') OR
              has_table_privilege(current_user, c.oid, 'DELETE') OR
-             has_table_privilege(current_user, c.oid, 'TRUNCATE')
-             THEN 1 ELSE 0 END), 0)::integer AS writable_table_count,
-           has_schema_privilege(current_user, 'billing', 'CREATE') AS can_create_in_schema
-      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-     WHERE n.nspname = 'billing' AND c.relkind IN ('r', 'p')
+             has_table_privilege(current_user, c.oid, 'TRUNCATE') OR
+             has_table_privilege(current_user, c.oid, 'REFERENCES') OR
+             has_table_privilege(current_user, c.oid, 'TRIGGER')
+             THEN 1 ELSE 0 END), 0)::integer AS writable_relation_count,
+           (SELECT COUNT(*)::integer FROM pg_class s
+             JOIN pg_namespace sn ON sn.oid = s.relnamespace
+             WHERE sn.nspname = 'billing' AND s.relkind = 'S') AS billing_sequence_count,
+           COALESCE((SELECT bool_or(
+             has_sequence_privilege(current_user, s.oid, 'USAGE') OR
+             has_sequence_privilege(current_user, s.oid, 'UPDATE')
+           ) FROM pg_class s JOIN pg_namespace sn ON sn.oid = s.relnamespace
+             WHERE sn.nspname = 'billing' AND s.relkind = 'S'), false) AS has_sequence_write_privilege,
+           CASE WHEN has_schema_privilege(current_user, 'billing', 'USAGE') THEN 1 ELSE 0 END AS billing_schema_usage,
+           has_schema_privilege(current_user, 'billing', 'CREATE') AS can_create_in_schema,
+           r.rolsuper AS is_superuser,
+           r.rolcreaterole AS can_create_roles,
+           r.rolcreatedb AS can_create_databases,
+           r.rolreplication AS can_replicate,
+           r.rolbypassrls AS bypasses_rls
+      FROM pg_roles r
+      LEFT JOIN pg_class c ON c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'billing')
+                         AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+     WHERE r.rolname = current_user
+     GROUP BY r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication, r.rolbypassrls
   `);
   assertReadOnlyDatabaseState(result.rows[0]);
   databaseReadOnlyVerified = true;
