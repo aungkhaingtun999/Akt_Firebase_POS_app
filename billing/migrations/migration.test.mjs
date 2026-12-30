@@ -11,7 +11,7 @@ test("draft migration has balanced PostgreSQL dollar-quoted bodies", () => {
   assert.equal((migration.match(/CREATE OR REPLACE FUNCTION/g) || []).length, 16);
   assert.equal(migration.split("LANGUAGE plpgsql AS " + String.fromCharCode(36, 36)).length - 1, 15);
   assert.equal(migration.split("LANGUAGE plpgsql AS $fn$").length - 1, 1);
-  assert.equal((migration.match(/\n\$\$;/g) || []).length, 7);
+  assert.equal((migration.match(/\n\$\$;/g) || []).length, 15);
   assert.equal((migration.match(/\n\$fn\$;/g) || []).length, 1);
   assert.match(migration, /DO \$\$[\s\S]*?\n\$\$;/);
 });
