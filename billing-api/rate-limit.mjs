@@ -26,6 +26,11 @@ export function createRateLimiter({ windowMs = 60_000, maxRequests = 60, now = D
       prune(timestamp);
       let bucket = buckets.get(key);
       if (!bucket || bucket.resetAt <= timestamp) {
+        while (buckets.size >= maxKeys) {
+          const oldest = buckets.keys().next().value;
+          if (oldest === undefined) break;
+          buckets.delete(oldest);
+        }
         bucket = { count: 0, resetAt: timestamp + windowMs };
         buckets.set(key, bucket);
       }
