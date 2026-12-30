@@ -4,6 +4,7 @@ import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 import pg from "pg";
 import { ApiError, authorizePlatformOwner, authorizeTenant, requireTenantBillingOwner } from "./security.mjs";
+import { createRateLimiter } from "./rate-limit.mjs";
 
 const { Pool } = pg;
 const PROJECT_ID = process.env.FIREBASE_PROJECT_ID;
@@ -26,6 +27,8 @@ if (apps.length && apps[0].options.projectId !== PROJECT_ID) throw new Error("Fi
 const app = apps[0] || initializeApp({ credential: firebaseCredential(), projectId: PROJECT_ID });
 const auth = getAuth(app);
 const db = getFirestore(app);
+const billingRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 60 });
+
 const pool = new Pool({
   connectionString: DATABASE_URL,
   max: 5,
@@ -72,6 +75,11 @@ async function handle(req, res) {
   if (req.method !== "GET") throw new ApiError(405, "Method not allowed.");
   await verifyDatabaseReadOnly();
   const token = await authenticate(req);
+  const rate = billingRateLimiter.consume(token.uid);
+  if (!rate.allowed) {
+    res.setHeader("retry-after", String(Math.max(1, Math.ceil(rate.retryAfterMs / 1000))));
+    throw new ApiError(429, "Billing API rate limit exceeded. Retry shortly.");
+  }
 
   if (url.pathname === "/v1/billing/tenant/summary") {
     const context = requireTenantBillingOwner(await authorizeTenant({ token, storeId: url.searchParams.get("storeId"), db }));
