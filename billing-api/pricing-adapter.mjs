@@ -161,7 +161,7 @@ function validateVersion(version) {
       && (!version.approvalRef?.trim() || version.approvedAtMs === null || !version.approvedBy?.trim())) {
     fail("approved-or-later versions require approval metadata");
   }
-  if (version.status === "published" && (version.publishedAtMs === null || !version.publishedBy?.trim())) {
+  if (version.status === "scheduled" && version.scheduledPublishAtMs === null) {\n    fail("scheduled versions require scheduledPublishAtMs");\n  }\n  if (["published", "archived"].includes(version.status)\n      && (version.publishedAtMs === null || !version.publishedBy?.trim())) {
     fail("published versions require publishedAtMs");
   }
   return { monthlyMinor, annualMinor };
@@ -179,7 +179,7 @@ function deepJsonCopy(value) {
  */
 export function toPricingVersionRow(version) {
   const { monthlyMinor } = validateVersion(version);
-  const source = deepJsonCopy({ ...version, publishedBy: version.publishedBy ?? null });
+  const source = deepJsonCopy(version);
   return {
     plan_id: PLAN_IDS[version.tier],
     version_no: version.versionNumber,
