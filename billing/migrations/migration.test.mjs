@@ -36,6 +36,27 @@ test("approved and paid settlement items are protected on insert, update and del
     "approved -> paid must include a non-empty payout reference");
 });
 
+test("subscription schema preserves grace, cancellation and terminal churn history", () => {
+  assert.match(migration, /grace_started_at timestamptz/);
+  assert.match(migration, /grace_ends_at timestamptz/);
+  assert.match(migration, /cancellation_effective_at timestamptz/);
+  assert.match(migration, /cancellation_reason text/);
+  assert.match(migration, /churned_at timestamptz/);
+  assert.match(migration, /CREATE TABLE IF NOT EXISTS billing\\.subscription_lifecycle_events/);
+  assert.match(migration, /UNIQUE\\(subscription_id, source_event_id\\)/);
+  assert.match(migration, /'grace_started'.*'grace_ended'/s);
+  assert.match(migration, /'cancellation_scheduled'.*'cancelled'.*'churned'/s);
+});
+
+test("uncollectible invoices require an auditable write-off reason, time and actor", () => {
+  assert.match(migration, /'uncollectible'/);
+  assert.match(migration, /write_off_reason text/);
+  assert.match(migration, /written_off_at timestamptz/);
+  assert.match(migration, /written_off_by text/);
+  assert.match(migration, /status = 'uncollectible'[\\s\\S]*?written_off_at IS NOT NULL/);
+  assert.match(migration, /status <> 'uncollectible'[\\s\\S]*?written_off_at IS NULL/);
+});
+
 test("migration remains transactional and explicitly grants only read access to API role", () => {
   assert.match(migration, /^BEGIN;$/m);
   assert.match(migration.trimEnd(), /COMMIT;$/);
