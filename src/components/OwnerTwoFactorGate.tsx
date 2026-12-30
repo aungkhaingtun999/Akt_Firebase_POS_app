@@ -426,7 +426,7 @@ export function OwnerTwoFactorGate({
             {useRecovery
               ? isMy
                 ? 'အရေးပေါ် Recovery Code တစ်ခု ရိုက်ထည့်ပါ'
-                : 'Enter one of your unused 8-character recovery codes'
+                : 'Enter one of your unused 16-character recovery codes'
               : isMy
                 ? `${ownerEmail} အတွက် Authenticator app မှ 6-digit code ကို ရိုက်ထည့်ပါ`
                 : `Enter the 6-digit code from your authenticator app for ${ownerEmail}`}
@@ -445,7 +445,7 @@ export function OwnerTwoFactorGate({
             autoFocus
             value={codeInput}
             inputMode={useRecovery ? 'text' : 'numeric'}
-            maxLength={useRecovery ? 12 : 6}
+            maxLength={useRecovery ? 19 : 6}
             disabled={lockRemainingSec > 0 || busy}
             onChange={(e) =>
               setCodeInput(
@@ -454,7 +454,7 @@ export function OwnerTwoFactorGate({
                   : e.target.value.replace(/\D/g, '').slice(0, 6),
               )
             }
-            placeholder={useRecovery ? 'XXXX-XXXX' : '000000'}
+            placeholder={useRecovery ? 'XXXX-XXXX-XXXX-XXXX' : '000000'}
             className="w-full px-4 py-3 text-center text-lg font-mono tracking-[0.28em] bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700"
           />
 
