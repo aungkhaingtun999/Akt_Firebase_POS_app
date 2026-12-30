@@ -3,7 +3,7 @@ import { cert, getApps, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 import pg from "pg";
-import { ApiError, authorizePlatformOwner, authorizeTenant } from "./security.mjs";
+import { ApiError, authorizePlatformOwner, authorizeTenant, requireTenantBillingOwner } from "./security.mjs";
 
 const { Pool } = pg;
 const PROJECT_ID = process.env.FIREBASE_PROJECT_ID;
@@ -49,7 +49,7 @@ async function handle(req, res) {
   const token = await authenticate(req);
 
   if (url.pathname === "/v1/billing/tenant/summary") {
-    const context = await authorizeTenant({ token, storeId: url.searchParams.get("storeId"), db });
+    const context = requireTenantBillingOwner(await authorizeTenant({ token, storeId: url.searchParams.get("storeId"), db }));
     const [subscription, invoices, usage] = await Promise.all([
       pool.query("SELECT subscription_id, plan_id, status, billing_cycle, currency, current_period_start, current_period_end, cancel_at_period_end FROM billing.tenant_subscriptions WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 1", [context.storeId]),
       pool.query("SELECT invoice_id, invoice_number, currency, total_minor, amount_paid_minor, status, due_at, issued_at FROM billing.invoices WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 20", [context.storeId]),
