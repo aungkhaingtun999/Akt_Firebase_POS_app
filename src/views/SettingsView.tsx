@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { MultiDeviceSyncCard } from '../components/MultiDeviceSyncCard';
+import { WarehousesManagerCard } from '../components/settings/WarehousesManagerCard';
 import { useSyncState } from '../components/SyncStatusControl';
 import {
   buildTenantPinScope,
@@ -49,7 +50,7 @@ import {
 import { formatRelativeSyncTime, syncManager } from '../lib/syncManager';
 import { generateRecoveryCodes } from '../lib/totp';
 import { toggleStoreLock, updateStoreAdminPin } from '../services/erpAdvancedService';
-import { saveWarehouse, updateStoreSettings } from '../services/erpService';
+import { updateStoreSettings } from '../services/erpService';
 import { disableOwnerTotp, updateRecoveryCodes } from '../services/ownerGovernanceService';
 import type {
   CurrencyCode,
@@ -67,6 +68,8 @@ interface SettingsViewProps {
   store: StoreSettings;
   warehouses: Warehouse[];
   isStoreOwner?: boolean;
+  canManageWarehouses?: boolean;
+  actorEmail?: string;
   ownerUid?: string;
   ownerSecurity?: OwnerSecurityConfig | null;
   platformSessionPolicy?: SessionSecurityPolicy;
@@ -95,6 +98,8 @@ export function SettingsView({
   store,
   warehouses,
   isStoreOwner = false,
+  canManageWarehouses,
+  actorEmail,
   ownerUid,
   ownerSecurity,
   platformSessionPolicy = DEFAULT_SESSION_POLICY,
@@ -141,10 +146,6 @@ export function SettingsView({
   const [paymentAccounts, setPaymentAccounts] = useState(store.paymentAccounts ?? {});
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState('');
-
-  const [whCode, setWhCode] = useState('');
-  const [whName, setWhName] = useState('');
-  const [whLoc, setWhLoc] = useState('');
 
   // Store Admin Password / Lock PIN
   const [currentPin, setCurrentPin] = useState('');
@@ -222,20 +223,6 @@ export function SettingsView({
     } finally {
       setSaving(false);
     }
-  };
-
-  const handleAddWarehouse = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (readOnly || !whCode.trim() || !whName.trim()) return;
-    await saveWarehouse(store.id, {
-      code: whCode,
-      name: whName,
-      location: whLoc,
-      isDefault: false,
-    });
-    setWhCode('');
-    setWhName('');
-    setWhLoc('');
   };
 
   const handleSavePassword = async (e: React.FormEvent) => {
@@ -534,35 +521,12 @@ export function SettingsView({
         </fieldset>
       </form>
 
-      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-xs">
-        <div>
-          <h3 className="text-sm font-semibold text-slate-900">Warehouses & Branches</h3>
-          <p className="text-xs text-slate-500">Storage locations linked to POS sales and purchase receipts.</p>
-        </div>
-        <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
-          {warehouses.map((w) => (
-            <div key={w.id} className="px-4 py-2.5 flex items-center justify-between">
-              <div>
-                <span className="font-mono font-medium text-slate-900">{w.code}</span>
-                <span className="mx-2 text-slate-300">·</span>
-                <span className="text-slate-700">{w.name}</span>
-              </div>
-              <span className="text-slate-500">{w.location || (w.isDefault ? 'Default' : '')}</span>
-            </div>
-          ))}
-        </div>
-        {!readOnly && (
-          <form onSubmit={handleAddWarehouse} className="grid grid-cols-1 sm:grid-cols-4 gap-2">
-            <input required value={whCode} onChange={(e) => setWhCode(e.target.value)} placeholder="Code (e.g. MDY)" className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
-            <input required value={whName} onChange={(e) => setWhName(e.target.value)} placeholder="Warehouse Name" className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg" />
-            <input value={whLoc} onChange={(e) => setWhLoc(e.target.value)} placeholder="City / Address" className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg" />
-            <button type="submit" className="inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer">
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Branch</span>
-            </button>
-          </form>
-        )}
-      </div>
+      <WarehousesManagerCard
+        storeId={store.id}
+        warehouses={warehouses}
+        canManage={(canManageWarehouses ?? isStoreOwner) && !readOnly}
+        actorEmail={actorEmail}
+      />
 
       {/* Security & Password Change */}
       <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-xs">

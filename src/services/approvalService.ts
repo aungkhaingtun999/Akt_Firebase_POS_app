@@ -1825,32 +1825,43 @@ export async function cancelApprovalRequest(params: {
   note?: string;
 }): Promise<void> {
   const reqRef = doc(subCol(params.store.id, 'approvalRequests'), params.request.id);
-  const batch = writeBatch(db);
-  batch.update(reqRef, {
-    status: 'CANCELLED',
-    checkerNote: (params.note?.trim() || `Cancelled by ${params.actor.name}`).slice(0, 400),
-    decidedAtMs: Date.now(),
-    updatedAt: serverTimestamp(),
-  });
-  batch.set(
-    doc(subCol(params.store.id, 'auditLogs')),
-    makeAudit(
-      params.store.id,
-      'APPROVAL_CANCEL',
-      'approval',
-      `[${params.request.actionType}] Cancelled by ${params.actor.name}`,
-      params.request.entityRef || params.request.id.slice(0, 12),
-      params.actor.email,
-    ),
-  );
+  const safeActorName = (params.actor.name || 'User').trim().slice(0, 120) || 'User';
+  const checkerNote = (params.note?.trim() || `Cancelled by ${safeActorName}`).slice(0, 400);
+  const nowMs = Date.now();
   try {
-    await commitOfflineSafe(batch.commit(), `Cancel approval: ${params.request.actionType}`);
+    await commitOfflineSafe(
+      updateDoc(reqRef, {
+        status: 'CANCELLED',
+        checkerNote,
+        decidedAtMs: nowMs,
+        updatedAt: serverTimestamp(),
+      }),
+      `Cancel approval: ${params.request.actionType}`,
+    );
   } catch (error) {
     handleFirestoreError(
       error,
       OperationType.UPDATE,
       `stores/${params.store.id}/approvalRequests/${params.request.id}`,
     );
+  }
+  try {
+    await commitOfflineSafe(
+      setDoc(
+        doc(subCol(params.store.id, 'auditLogs')),
+        makeAudit(
+          params.store.id,
+          'APPROVAL_CANCEL',
+          'approval',
+          `[${params.request.actionType}] Cancelled by ${safeActorName}`,
+          params.request.entityRef || params.request.id.slice(0, 12),
+          params.actor.email,
+        ),
+      ),
+      `Audit cancel approval: ${params.request.actionType}`,
+    );
+  } catch (auditErr) {
+    console.warn('Approval cancelled, audit log write failed:', auditErr);
   }
 }
 

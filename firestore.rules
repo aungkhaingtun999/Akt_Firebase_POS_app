@@ -529,12 +529,17 @@ service cloud.firestore {
 
     function isValidWarehouse(data, storeId) {
       return data.keys().hasAll(['ownerId', 'code', 'name', 'isDefault', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'code', 'name', 'location', 'isDefault', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'code', 'name', 'location', 'isDefault', 'isActive', 'archivedAtMs', 'archivedBy', 'archiveReason', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.code is string && data.code.size() >= 1 && data.code.size() <= 32
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
         && optStr(data, 'location', 160)
         && data.isDefault is bool
+        && (!('isActive' in data) || data.isActive is bool)
+        && (!('isActive' in data) || data.isActive == true || data.isDefault == false)
+        && optNum(data, 'archivedAtMs')
+        && optStr(data, 'archivedBy', 120)
+        && optStr(data, 'archiveReason', 300)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -703,6 +708,82 @@ service cloud.firestore {
         && data.purchaseDate is string && data.purchaseDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidPurchaseOrder(data, storeId) {
+      return data.keys().hasAll(['ownerId', 'poNumber', 'supplierId', 'supplierName', 'warehouseId', 'status', 'costPolicy', 'sourceType', 'items', 'orderedTotal', 'receivedTotal', 'paidAmount', 'currency', 'makerId', 'makerName', 'revision', 'hasVariance', 'createdAtMs', 'updatedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'poNumber', 'grnNumber', 'supplierId', 'supplierName', 'warehouseId', 'warehouseName', 'status', 'costPolicy', 'sourceType', 'importFileName', 'expectedDate', 'supplierInvoiceNo', 'dueDate', 'note', 'items', 'orderedTotal', 'receivedTotal', 'paidAmount', 'paidMethod', 'fundingSource', 'currency', 'makerId', 'makerName', 'makerEmail', 'makerRole', 'checkerId', 'checkerName', 'checkerEmail', 'checkerRole', 'checkedAtMs', 'checkerComment', 'adminOverride', 'overrideReason', 'receiveMakerId', 'receiveMakerName', 'receiveCheckerId', 'receiveCheckerName', 'receiveCheckedAtMs', 'receiveAdminOverride', 'receiveOverrideReason', 'revision', 'hasVariance', 'idempotencyKey', 'postedPurchaseId', 'postedAtMs', 'cancelReason', 'createdAtMs', 'updatedAtMs', 'createdAt', 'updatedAt'])
+        && data.ownerId == storeId
+        && data.poNumber is string && data.poNumber.size() >= 1 && data.poNumber.size() <= 48
+        && optStr(data, 'grnNumber', 48)
+        && isValidId(data.supplierId)
+        && data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 120
+        && isValidId(data.warehouseId)
+        && optStr(data, 'warehouseName', 120)
+        && data.status in ['draft', 'pending_checker', 'approved', 'rejected', 'pending_receive_check', 'partially_received', 'completed', 'completed_variance', 'cancelled']
+        && data.costPolicy in ['last_cost', 'wac']
+        && data.sourceType in ['manual', 'bulk_import']
+        && optStr(data, 'importFileName', 160)
+        && optStr(data, 'expectedDate', 10)
+        && optStr(data, 'supplierInvoiceNo', 64)
+        && optStr(data, 'dueDate', 10)
+        && optStr(data, 'note', 300)
+        && data.items is list && data.items.size() > 0 && data.items.size() <= 200 && data.items[0] is map
+        && data.orderedTotal is number && data.orderedTotal >= 0 && data.orderedTotal <= 10000000000
+        && data.receivedTotal is number && data.receivedTotal >= 0 && data.receivedTotal <= 10000000000
+        && data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= 10000000000
+        && (!('paidMethod' in data) || data.paidMethod in ['cash', 'bank', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'credit_note'])
+        && (!('fundingSource' in data) || data.fundingSource in ['DRAWER', 'SAFE', 'BANK'])
+        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 8
+        && data.makerId is string && data.makerId.size() >= 1 && data.makerId.size() <= 128
+        && data.makerName is string && data.makerName.size() >= 1 && data.makerName.size() <= 120
+        && optStr(data, 'makerEmail', 120)
+        && optStr(data, 'makerRole', 40)
+        && optStr(data, 'checkerId', 128)
+        && optStr(data, 'checkerName', 120)
+        && optStr(data, 'checkerEmail', 120)
+        && optStr(data, 'checkerRole', 40)
+        && optNum(data, 'checkedAtMs')
+        && optStr(data, 'checkerComment', 300)
+        && (!('adminOverride' in data) || data.adminOverride is bool)
+        && optStr(data, 'overrideReason', 300)
+        && optStr(data, 'receiveMakerId', 128)
+        && optStr(data, 'receiveMakerName', 120)
+        && optStr(data, 'receiveCheckerId', 128)
+        && optStr(data, 'receiveCheckerName', 120)
+        && optNum(data, 'receiveCheckedAtMs')
+        && (!('receiveAdminOverride' in data) || data.receiveAdminOverride is bool)
+        && optStr(data, 'receiveOverrideReason', 300)
+        && data.revision is number && data.revision >= 1 && data.revision <= 1000
+        && data.hasVariance is bool
+        && optStr(data, 'idempotencyKey', 128)
+        && (!('postedPurchaseId' in data) || isValidId(data.postedPurchaseId))
+        && optNum(data, 'postedAtMs')
+        && optStr(data, 'cancelReason', 300)
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.updatedAtMs is number && data.updatedAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPoAuditLog(data, storeId) {
+      return data.keys().hasAll(['ownerId', 'poId', 'poNumber', 'action', 'toStatus', 'actorId', 'actorName', 'adminOverride', 'createdAtMs', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'poId', 'poNumber', 'action', 'fromStatus', 'toStatus', 'actorId', 'actorName', 'actorEmail', 'actorRole', 'adminOverride', 'comment', 'metaJson', 'createdAtMs', 'createdAt'])
+        && data.ownerId == storeId
+        && isValidId(data.poId)
+        && data.poNumber is string && data.poNumber.size() >= 1 && data.poNumber.size() <= 48
+        && data.action in ['CREATED', 'IMPORTED_DRAFT', 'UPDATED_DRAFT', 'SUBMITTED_FOR_CHECK', 'RETURNED_TO_DRAFT', 'APPROVED', 'REJECTED', 'ADMIN_OVERRIDE_APPROVED', 'SUBMITTED_FOR_RECEIVE_CHECK', 'RECEIPT_POSTED', 'RECEIPT_POSTED_PARTIAL', 'RECEIPT_POSTED_VARIANCE', 'CANCELLED']
+        && (!('fromStatus' in data) || data.fromStatus in ['draft', 'pending_checker', 'approved', 'rejected', 'pending_receive_check', 'partially_received', 'completed', 'completed_variance', 'cancelled'])
+        && data.toStatus in ['draft', 'pending_checker', 'approved', 'rejected', 'pending_receive_check', 'partially_received', 'completed', 'completed_variance', 'cancelled']
+        && data.actorId is string && data.actorId.size() >= 1 && data.actorId.size() <= 128
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+        && optStr(data, 'actorEmail', 120)
+        && optStr(data, 'actorRole', 40)
+        && data.adminOverride is bool
+        && optStr(data, 'comment', 300)
+        && optStr(data, 'metaJson', 2000)
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.createdAt is timestamp;
     }
 
     function isValidRefund(data, storeId) {
@@ -1476,9 +1557,10 @@ service cloud.firestore {
           && isDocInTenant(storeId)
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
+          && incoming().code == existing().code
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'location', 'isDefault', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'location', 'isDefault', 'isActive', 'archivedAtMs', 'archivedBy', 'archiveReason', 'updatedAt'])
           && exists(licensePath(storeId))
           && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin']);
         allow delete: if isValidId(warehouseId)
@@ -1679,6 +1761,56 @@ service cloud.firestore {
           && exists(licensePath(storeId))
           && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
         allow delete: if isValidId(purchaseId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Pre-staged Purchase Orders (Maker-Checker lifecycle, terminal lock, zero stock on create)
+      match /purchaseOrders/{poId} {
+        allow get: if isValidId(poId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(poId)
+          && isValidPurchaseOrder(incoming(), storeId)
+          && incoming().status == 'draft'
+          && !('postedAtMs' in incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
+        allow update: if isValidPurchaseOrder(incoming(), storeId)
+          && isValidId(poId)
+          && isDocInTenant(storeId)
+          && !(existing().status in ['completed', 'completed_variance', 'cancelled'])
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().poNumber == existing().poNumber
+          && incoming().makerId == existing().makerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Prevent skipping straight to posted/completed from draft or pending_checker
+            !(existing().status in ['draft', 'pending_checker', 'rejected'] && incoming().status in ['completed', 'completed_variance', 'partially_received'])
+          )
+          && (
+            // Enforce Maker-Checker SoD unless explicit audited adminOverride with reason is set
+            !('checkerId' in incoming())
+            || incoming().checkerId != existing().makerId
+            || (incoming().get('adminOverride', false) == true && incoming().get('overrideReason', '').size() >= 5)
+          )
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
+        allow delete: if isValidId(poId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Immutable Purchase Order Audit Logs
+      match /poAuditLogs/{logId} {
+        allow get: if isValidId(logId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(logId)
+          && isValidPoAuditLog(incoming(), storeId)
+          && incoming().createdAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
+        allow update: if false;
+        allow delete: if isValidId(logId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
 
       // Refunds (immutable)
@@ -1923,26 +2055,25 @@ service cloud.firestore {
           );
         allow update: if isValidId(requestId)
           && isDocInTenant(storeId)
-          && isValidApprovalRequest(incoming(), storeId)
           && existing().status in ['PENDING', 'MODIFIED']
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
-          && incoming().tenantId == storeId
-          && incoming().tenantId == existing().tenantId
-          && incoming().branchId == existing().branchId
+          && (!('tenantId' in existing()) || (incoming().tenantId == storeId && incoming().tenantId == existing().tenantId))
+          && (!('branchId' in existing()) || incoming().branchId == existing().branchId)
           && incoming().actionType == existing().actionType
           && incoming().entityType == existing().entityType
           && incoming().entityId == existing().entityId
           && incoming().makerUserId == existing().makerUserId
           && incoming().makerRole == existing().makerRole
-          && incoming().idempotencyKey == existing().idempotencyKey
-          && incoming().createdAtMs == existing().createdAtMs
+          && (!('idempotencyKey' in existing()) || incoming().idempotencyKey == existing().idempotencyKey)
+          && (!('createdAtMs' in existing()) || incoming().createdAtMs == existing().createdAtMs)
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && exists(licensePath(storeId))
           && (
             (
-              incoming().status in ['APPROVED', 'REJECTED']
+              isValidApprovalRequest(incoming(), storeId)
+              && incoming().status in ['APPROVED', 'REJECTED']
               && (incoming().status == 'REJECTED' || existing().status == 'PENDING')
               && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager'])
               && incoming().payloadJson == existing().payloadJson
@@ -1959,7 +2090,8 @@ service cloud.firestore {
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvalMode', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'decidedAtMs', 'executedAtMs', 'executionError', 'updatedAt'])
             )
             || (
-              incoming().status in ['PENDING', 'MODIFIED']
+              isValidApprovalRequest(incoming(), storeId)
+              && incoming().status in ['PENDING', 'MODIFIED']
               && existing().approvalMode == 'queue'
               && incoming().approvalMode == 'queue'
               && (
@@ -1995,15 +2127,30 @@ service cloud.firestore {
             )
             || (
               incoming().status == 'CANCELLED'
-              && isSyncAndStoreMember(storeId, get(licensePath(storeId)).data)
-              && (existing().makerUserId == request.auth.uid || isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager']))
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkerNote', 'decidedAtMs', 'updatedAt'])
+              && (!('checkerNote' in incoming()) || isStrMax(incoming().checkerNote, 400))
+              && ('decidedAtMs' in incoming())
+              && incoming().decidedAtMs is number
+              && incoming().decidedAtMs > 0
+              && (
+                isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager'])
+                || (
+                  isSyncAndStoreMember(storeId, get(licensePath(storeId)).data)
+                  && (
+                    existing().makerUserId == request.auth.uid
+                    || (hasAuthEmail() && ('makerEmail' in existing()) && existing().makerEmail == authEmailLower())
+                  )
+                )
+              )
             )
             || (
               incoming().status == 'EXPIRED'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decidedAtMs', 'updatedAt'])
+              && ('decidedAtMs' in incoming())
+              && incoming().decidedAtMs is number
+              && incoming().decidedAtMs > 0
               && isSyncAndStoreMember(storeId, get(licensePath(storeId)).data)
               && existing().expiresAtMs <= request.time.toMillis()
-              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decidedAtMs', 'updatedAt'])
             )
           );
         allow delete: if isValidId(requestId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);

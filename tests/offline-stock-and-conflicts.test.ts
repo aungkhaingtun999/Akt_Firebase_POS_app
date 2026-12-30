@@ -162,6 +162,36 @@ describe('offlineStockCache', () => {
     assert.equal(state.products[0].stock, 2);
     assert.equal(state.pendingSaleCount, 1);
   });
+
+  it('caches warehouses per tenant and never wipes them with empty arrays or product-only snapshots', () => {
+    const wh = {
+      id: 'wh_main',
+      ownerId: STORE_ID,
+      code: 'MAIN',
+      name: 'Main Store Warehouse',
+      location: 'Yangon',
+      isDefault: true,
+    };
+    const otherTenantWh = {
+      id: 'wh_other',
+      ownerId: 'store_other',
+      code: 'OTH',
+      name: 'Other Tenant WH',
+      location: 'Mandalay',
+      isDefault: true,
+    };
+
+    offlineStockCache.saveWarehousesSnapshot(STORE_ID, [wh, otherTenantWh]);
+    // Empty update and subsequent product-only snapshot must preserve cached warehouses
+    offlineStockCache.saveWarehousesSnapshot(STORE_ID, []);
+    offlineStockCache.saveServerSnapshot(STORE_ID, [], []);
+
+    const cached = offlineStockCache.getCachedWarehouses(STORE_ID);
+    assert.equal(cached.length, 1);
+    assert.equal(cached[0].id, 'wh_main');
+    assert.equal(cached[0].name, 'Main Store Warehouse');
+    assert.deepEqual(offlineStockCache.getCachedWarehouses('store_other'), []);
+  });
 });
 
 describe('syncConflicts classification & store', () => {

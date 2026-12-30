@@ -674,7 +674,11 @@ export function buildAllTenantsBackupFilename(): string {
 
 const ALLOWED_KEYS_MAP: Record<StoreBackupCollectionName, readonly string[]> = {
   categories: ['ownerId', 'name', 'nameMm', 'createdAt', 'updatedAt'],
-  warehouses: ['ownerId', 'code', 'name', 'location', 'isDefault', 'createdAt', 'updatedAt'],
+  warehouses: [
+    'ownerId', 'code', 'name', 'location', 'isDefault',
+    'isActive', 'archivedAtMs', 'archivedBy', 'archiveReason',
+    'createdAt', 'updatedAt',
+  ],
   products: [
     'ownerId', 'sku', 'barcode', 'name', 'nameMm', 'categoryId', 'unit',
     'retailPrice', 'wholesalePrice', 'lastCost', 'stock', 'minStock',

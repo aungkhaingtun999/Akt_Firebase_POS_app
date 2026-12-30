@@ -137,6 +137,7 @@ import {
 import {
   buildLocalTrialSample,
   clearLocalTrialSample,
+  ensureDefaultWarehouseIfMissing,
   ensureStoreExists,
   loadLocalTrialSample,
   saveLocalTrialSample,
@@ -251,6 +252,8 @@ function NexoraWorkspace() {
 
   const [categories, setCategories] = useState<Category[]>([]);
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
+  const [warehousesLoaded, setWarehousesLoaded] = useState(false);
+  const defaultWhAttemptedRef = useRef<Set<string>>(new Set());
   const [products, setProducts] = useState<Product[]>([]);
   const [fifoLots, setFifoLots] = useState<FifoLot[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -387,9 +390,18 @@ function NexoraWorkspace() {
           ? await findPreApprovedLicenseByEmail(userEmail)
           : null;
         if (!active) return;
-        const resolvedId = preApproved?.storeId || uid;
+        const cachedWs = loadWorkspaceCache(uid);
+        const cachedMatchesUser =
+          cachedWs &&
+          cachedWs.email.trim().toLowerCase() === userEmail.trim().toLowerCase() &&
+          isValidEntityId(cachedWs.storeId);
+        const resolvedId =
+          preApproved?.storeId ||
+          (cachedMatchesUser ? cachedWs.storeId : uid);
         if (preApproved) {
           setStoreLicense(preApproved);
+        } else if (cachedMatchesUser && cachedWs.license) {
+          setStoreLicense(cachedWs.license);
         }
         setOwnStoreId(resolvedId);
         const rawUrlStore = new URLSearchParams(window.location.search).get('store');
@@ -401,8 +413,11 @@ function NexoraWorkspace() {
         setOwnStoreReady(true);
       } catch {
         if (!active) return;
-        setOwnStoreId(uid);
-        setActiveStoreId((prev) => prev || uid);
+        const cachedWs = loadWorkspaceCache(uid);
+        const fallbackId =
+          cachedWs && isValidEntityId(cachedWs.storeId) ? cachedWs.storeId : uid;
+        setOwnStoreId(fallbackId);
+        setActiveStoreId((prev) => prev || fallbackId);
         setOwnStoreReady(true);
       }
     };
@@ -766,6 +781,7 @@ function NexoraWorkspace() {
     setJournalEntries([]);
     setExpenses([]);
     setAuditLogs([]);
+    setWarehousesLoaded(false);
 
     const attachListeners = (storeId: string, role: EffectiveRole) => {
       const listen = <T,>(
@@ -805,7 +821,52 @@ function NexoraWorkspace() {
       };
 
       listen<Category>('categories', setCategories, 100);
-      listen<Warehouse>('warehouses', setWarehouses, 50);
+      {
+        const whPath = `stores/${storeId}/warehouses`;
+        const whQuery = query(collection(db, 'stores', storeId, 'warehouses'), limit(50));
+        const uWh = trackFirestoreListener(
+          onSnapshot(
+            whQuery,
+            { includeMetadataChanges: true },
+            (snap) => {
+              syncManager.reportCollectionMeta(
+                `${storeId}/warehouses`,
+                snap.metadata.hasPendingWrites,
+                snap.metadata.fromCache,
+              );
+              const mapped = snap.docs.map((d) => ({
+                id: d.id,
+                ...d.data(),
+              })) as Array<{ id: string; ownerId?: unknown }>;
+              const scoped = filterSameTenantDocs(storeId, mapped) as unknown as Warehouse[];
+              setWarehouses(scoped);
+              if (!snap.metadata.fromCache || scoped.length > 0) {
+                setWarehousesLoaded(true);
+              }
+              if (
+                !snap.metadata.fromCache &&
+                scoped.length === 0 &&
+                !isPlatformAdmin &&
+                isOwnerOrAdminRole(role) &&
+                !defaultWhAttemptedRef.current.has(storeId)
+              ) {
+                if (mapped.length > 0) {
+                  console.warn(
+                    `[warehouses] ${mapped.length} doc(s) filtered out due to missing/mismatched ownerId for ${storeId}`,
+                  );
+                }
+                defaultWhAttemptedRef.current.add(storeId);
+                void ensureDefaultWarehouseIfMissing(storeId);
+              }
+            },
+            (error) => {
+              if (isSigningOut() || !auth.currentUser) return;
+              handleFirestoreError(error, OperationType.LIST, whPath);
+            },
+          ),
+        );
+        unsubscribers.push(uWh);
+      }
       listen<Product>('products', setProducts, 300);
       listen<FifoLot>('fifoLots', setFifoLots, 400);
       listen<Customer>('customers', setCustomers, 200);
@@ -836,14 +897,24 @@ function NexoraWorkspace() {
         const myStoreId = ownStoreId || uid;
         if (activeStoreId === myStoreId) {
           // Check license first so ensureStoreExists knows whether subcollection writes are authorized
+          const cachedWsForBootstrap = isPlatformAdmin
+            ? null
+            : loadWorkspaceCache(uid, activeStoreId);
           const lic = isPlatformAdmin
             ? null
             : (await findPreApprovedLicenseByEmail(userEmail)) ??
+              (await syncManager
+                .runWithTemporaryNetwork(() => fetchTenantLicenseFromServer(activeStoreId))
+                .catch(() => null)) ??
               (await ensureTenantTrialLicense({
                 storeId: activeStoreId,
                 storeName: user?.displayName ? `${user.displayName} Store` : 'Akt_A_SS Store',
                 ownerEmail: userEmail,
-              }));
+              })) ??
+              (cachedWsForBootstrap &&
+              cachedWsForBootstrap.email.trim().toLowerCase() === userEmail.trim().toLowerCase()
+                ? cachedWsForBootstrap.license
+                : null);
           if (!active) return;
           const syncAuth = isTenantSyncAuthorized(lic, userEmail);
           setStoreLicense(lic);
@@ -1317,10 +1388,31 @@ function NexoraWorkspace() {
     }
   }, [activeStoreId, products, fifoLots]);
 
+  useEffect(() => {
+    if (!activeStoreId) return;
+    if (warehouses.length > 0) {
+      offlineStockCache.saveWarehousesSnapshot(activeStoreId, warehouses);
+    }
+  }, [activeStoreId, warehouses]);
+
   const overlaidStock = useMemo(
     () => offlineStockCache.applyOverlay(activeStoreId || '', products, fifoLots),
     [activeStoreId, products, fifoLots, stockCacheTick],
   );
+
+  const fallbackCachedWarehouses = useMemo(() => {
+    if (warehouses.length > 0 || !activeStoreId) return warehouses;
+    if (
+      !warehousesLoaded ||
+      overlaidStock.fromLocalSnapshot ||
+      !isSyncAuthorized ||
+      !syncManager.isEffectivelyOnline()
+    ) {
+      const cached = offlineStockCache.getCachedWarehouses(activeStoreId);
+      if (cached.length > 0) return cached;
+    }
+    return warehouses;
+  }, [activeStoreId, warehouses, warehousesLoaded, overlaidStock.fromLocalSnapshot, isSyncAuthorized, stockCacheTick]);
 
   const mergedSyncConflicts = useMemo(
     () => syncConflictsStore.mergeCloudAndLocalConflicts(activeStoreId || '', cloudSyncConflicts),
@@ -1336,10 +1428,11 @@ function NexoraWorkspace() {
     lanMode === 'secondary' && secondaryHostCatalog?.categories?.length
       ? secondaryHostCatalog.categories
       : categories;
-  const effectivePosWarehouses =
+  const effectivePosWarehouses = (
     lanMode === 'secondary' && secondaryHostCatalog?.warehouses?.length
       ? secondaryHostCatalog.warehouses
-      : warehouses;
+      : fallbackCachedWarehouses
+  ).filter((w) => w.isActive !== false);
   const effectivePosProducts =
     lanMode === 'secondary' && secondaryHostCatalog?.products?.length
       ? secondaryHostCatalog.products
@@ -2214,6 +2307,11 @@ function NexoraWorkspace() {
               members={members}
               maker={currentMakerActor}
               isSyncAuthorized={isSyncAuthorized}
+              warehousesLoaded={warehousesLoaded}
+              onCheckSyncAuthorization={handleCheckSyncAuthorization}
+              onOpenSettings={
+                effectivePermissions.settings ? () => navigate('settings') : undefined
+              }
               lanMode={lanMode}
               lanHostStatus={lanHostStatus}
               incomingLanScan={incomingLanScan}
@@ -2466,6 +2564,8 @@ function NexoraWorkspace() {
               store={store}
               warehouses={warehouses}
               isStoreOwner={accountRole === 'owner'}
+              canManageWarehouses={isOwnerOrAdminRole(effectiveRole) && !isOwnerReadOnly}
+              actorEmail={userEmail}
               ownerUid={uid}
               ownerSecurity={ownerSecurity}
               platformSessionPolicy={platformSessionPolicy}

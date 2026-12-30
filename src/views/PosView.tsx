@@ -139,6 +139,9 @@ interface PosViewProps {
   members?: StoreMember[];
   maker?: ApprovalActor;
   isSyncAuthorized?: boolean;
+  warehousesLoaded?: boolean;
+  onCheckSyncAuthorization?: () => Promise<boolean>;
+  onOpenSettings?: () => void;
   lanMode?: DeviceSyncMode;
   lanHostStatus?: LanHostStatus | null;
   incomingLanScan?: IncomingPhoneScan | null;
@@ -199,6 +202,9 @@ export function PosView({
   members = [],
   maker,
   isSyncAuthorized = true,
+  warehousesLoaded = true,
+  onCheckSyncAuthorization,
+  onOpenSettings,
   lanMode = 'standalone',
   lanHostStatus = null,
   incomingLanScan = null,
@@ -356,6 +362,19 @@ export function PosView({
   const activeCustomer = customers.find((c) => c.id === selectedCustomerId) ?? null;
   const activeWarehouse =
     warehouses.find((w) => w.id === selectedWarehouseId) ?? warehouses[0];
+  const getMissingWarehouseMessage = () => {
+    if (!isSyncAuthorized) {
+      return lang === 'my'
+        ? 'Cloud Sync ပိတ်ထားသဖြင့် Warehouse စာရင်း မဝင်လာသေးပါ။ အပေါ်က "Check Approval" ကို နှိပ်ပြီး ပြန်စစ်ပါ။'
+        : 'Cloud Sync is locked, so warehouses could not load from the server. Click "Check Approval" to reconnect.';
+    }
+    if (!warehousesLoaded) {
+      return lang === 'my'
+        ? 'Warehouse စာရင်းကို Server မှ ခေါ်ယူနေပါသည်။ ခဏစောင့်ပြီး ပြန်စမ်းပါ။'
+        : 'Warehouses are still loading from the server. Please wait a moment and try again.';
+    }
+    return 'Please configure at least one warehouse in Settings.';
+  };
   const today = todayIsoDate();
   const stockMethod = store.stockMethod ?? 'FIFO';
   const alertDays = store.expiryAlertDays ?? 30;
@@ -1272,7 +1291,7 @@ export function PosView({
       return;
     }
     if (!activeWarehouse) {
-      setError('Please configure at least one warehouse in Settings.');
+      setError(getMissingWarehouseMessage());
       return;
     }
     if (paymentMethod === 'credit' && !activeCustomer) {
@@ -2115,16 +2134,59 @@ export function PosView({
           <div>
             <label className="block text-[11px] text-slate-500 mb-1">Warehouse</label>
             <select
-              value={selectedWarehouseId}
+              value={activeWarehouse?.id ?? ''}
               onChange={(e) => setSelectedWarehouseId(e.target.value)}
               className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700"
             >
+              {warehouses.length === 0 && (
+                <option value="">
+                  {!isSyncAuthorized
+                    ? 'Sync locked'
+                    : !warehousesLoaded
+                      ? 'Loading...'
+                      : 'No warehouse'}
+                </option>
+              )}
               {warehouses.map((w) => (
                 <option key={w.id} value={w.id}>
                   {w.name}
                 </option>
               ))}
             </select>
+            {warehouses.length === 0 && (
+              <div className="mt-1 flex items-center justify-between gap-2 text-[10px]">
+                <span className={!isSyncAuthorized ? 'text-amber-700' : 'text-slate-500'}>
+                  {!isSyncAuthorized
+                    ? lang === 'my'
+                      ? 'Sync ပိတ်ထားသည်'
+                      : 'Sync locked'
+                    : !warehousesLoaded
+                      ? lang === 'my'
+                        ? 'ခေါ်ယူနေ...'
+                        : 'Loading...'
+                      : lang === 'my'
+                        ? 'Settings တွင် ထည့်ပါ'
+                        : 'Add in Settings'}
+                </span>
+                {!isSyncAuthorized && onCheckSyncAuthorization ? (
+                  <button
+                    type="button"
+                    onClick={() => void onCheckSyncAuthorization()}
+                    className="font-medium text-teal-700 hover:underline cursor-pointer"
+                  >
+                    {lang === 'my' ? 'ပြန်စစ်' : 'Check Approval'}
+                  </button>
+                ) : warehousesLoaded && onOpenSettings ? (
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="font-medium text-teal-700 hover:underline cursor-pointer"
+                  >
+                    {lang === 'my' ? 'Settings ဖွင့်' : 'Open Settings'}
+                  </button>
+                ) : null}
+              </div>
+            )}
           </div>
         </div>
 
@@ -2779,7 +2841,7 @@ export function PosView({
                           return;
                         }
                         if (!activeWarehouse) {
-                          setError('Please configure at least one warehouse in Settings.');
+                          setError(getMissingWarehouseMessage());
                           return;
                         }
                         if (!paymentRuntime.provider) {

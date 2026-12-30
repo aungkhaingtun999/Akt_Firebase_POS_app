@@ -139,5 +139,14 @@ describe('Maker-Checker re-edit & resubmit workflow', () => {
     assert.match(service, /resolveApprovalStatusTransition\(freshReq\.status, 'APPROVE'\)/);
     assert.match(service, /if \(liveRev !== expectedRev\)/);
     assert.match(service, /resolveApprovalStatusTransition\(fresh\.status, input\.action\)/);
+
+    // CANCELLED and EXPIRED branches validate mutated fields cleanly without re-running full 33-field validator
+    const updateIdx = block.indexOf('allow update:');
+    const branchIdx = block.indexOf('isValidApprovalRequest(incoming(), storeId)', updateIdx);
+    const cancelIdx = block.indexOf("incoming().status == 'CANCELLED'", updateIdx);
+    assert.ok(updateIdx !== -1 && branchIdx > updateIdx);
+    assert.ok(cancelIdx > branchIdx, 'isValidApprovalRequest must be scoped inside approve/reject/modify branches');
+    assert.match(block, /incoming\(\)\.diff\(existing\(\)\)\.affectedKeys\(\)\.hasOnly\(\['status', 'checkerNote', 'decidedAtMs', 'updatedAt'\]\)/);
+    assert.match(block, /incoming\(\)\.diff\(existing\(\)\)\.affectedKeys\(\)\.hasOnly\(\['status', 'decidedAtMs', 'updatedAt'\]\)/);
   });
 });

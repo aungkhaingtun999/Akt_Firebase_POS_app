@@ -1,6 +1,6 @@
 import { buildSaleArtifactsFromLotMap, type CheckoutAllocationLine } from './stock-allocation';
 import { todayIsoDate } from './format';
-import type { FifoLot, Product, StockMethod } from '../types/erp';
+import type { FifoLot, Product, StockMethod, Warehouse } from '../types/erp';
 
 const STORAGE_PREFIX = 'akt_ass_local_stock_cache_v1:';
 const MAX_RESERVATIONS = 200;
@@ -17,6 +17,7 @@ export interface StockReservation {
 export interface StoreStockSnapshot {
   products: Product[];
   fifoLots: FifoLot[];
+  warehouses?: Warehouse[];
   savedAtMs: number;
   reservations: Record<string, StockReservation>;
 }
@@ -33,6 +34,7 @@ function emptyStore(): StoreStockSnapshot {
   return {
     products: [],
     fifoLots: [],
+    warehouses: [],
     savedAtMs: 0,
     reservations: {},
   };
@@ -69,6 +71,7 @@ class OfflineStockCache {
           loaded = {
             products: Array.isArray(parsed.products) ? parsed.products : [],
             fifoLots: Array.isArray(parsed.fifoLots) ? parsed.fifoLots : [],
+            warehouses: Array.isArray(parsed.warehouses) ? parsed.warehouses : [],
             savedAtMs: typeof parsed.savedAtMs === 'number' ? parsed.savedAtMs : 0,
             reservations:
               parsed.reservations && typeof parsed.reservations === 'object'
@@ -167,10 +170,36 @@ class OfflineStockCache {
         : products.length > 0 && state.fifoLots.length === 0
           ? []
           : state.fifoLots,
+      warehouses: state.warehouses ?? [],
       savedAtMs: Date.now(),
       reservations: state.reservations,
     };
     this.save(storeId, nextState);
+  }
+
+  /**
+   * Persists the latest online warehouse list so offline or cold-start POS sessions
+   * never show cached products without a matching warehouse selector.
+   * Never overwrites a populated cache with an empty array.
+   */
+  saveWarehousesSnapshot(storeId: string, warehouses: Warehouse[]): void {
+    if (!storeId || warehouses.length === 0) return;
+    const state = this.load(storeId);
+    const cleaned = warehouses
+      .filter((w) => !w.ownerId || w.ownerId === storeId)
+      .map((w) => this.stripNonSerializable(w));
+    if (cleaned.length === 0) return;
+    this.save(storeId, {
+      ...state,
+      warehouses: cleaned,
+      savedAtMs: Date.now(),
+    });
+  }
+
+  getCachedWarehouses(storeId: string): Warehouse[] {
+    if (!storeId) return [];
+    const list = this.load(storeId).warehouses ?? [];
+    return list.filter((w) => !w.ownerId || w.ownerId === storeId);
   }
 
   /**
@@ -373,6 +402,7 @@ class OfflineStockCache {
     const nextState: StoreStockSnapshot = {
       products: state.products.length > 0 ? state.products : baseProducts.map((p) => this.stripNonSerializable(p)),
       fifoLots: state.fifoLots.length > 0 ? state.fifoLots : baseLots.map((l) => this.stripNonSerializable(l)),
+      warehouses: state.warehouses ?? [],
       savedAtMs: state.savedAtMs || Date.now(),
       reservations: {
         ...state.reservations,

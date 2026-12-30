@@ -1,12 +1,14 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocFromCache,
   getDocFromServer,
   getDocs,
   getDocsFromServer,
+  limit,
   query,
   runTransaction,
   where,
@@ -1051,36 +1053,292 @@ export async function removeCategory(storeId: string, id: string) {
 }
 
 // Warehouses CRUD
+export interface WarehouseReferenceCheck {
+  blocked: boolean;
+  counts: {
+    sales: number;
+    purchases: number;
+    purchaseOrders: number;
+    movements: number;
+    activeFifoLots: number;
+  };
+  reasons: string[];
+}
+
+export async function checkWarehouseReferences(
+  storeId: string,
+  warehouseId: string,
+): Promise<WarehouseReferenceCheck> {
+  if (!syncManager.isEffectivelyOnline()) {
+    throw new Error('Cannot verify warehouse references while offline or Sync Locked.');
+  }
+  const safeStoreId = assertTenantScope(storeId);
+  const fetchCount = async (colName: string, max = 5) => {
+    const q = query(
+      collection(db, 'stores', safeStoreId, colName),
+      where('warehouseId', '==', warehouseId),
+      limit(max),
+    );
+    const snap = await readWithTimeout(getDocsFromServer(q), 8000);
+    return snap.docs;
+  };
+
+  const [salesDocs, purchaseDocs, poDocs, movementDocs, lotDocs] = await Promise.all([
+    fetchCount('sales', 1),
+    fetchCount('purchases', 1),
+    fetchCount('purchaseOrders', 1).catch(() => []),
+    fetchCount('inventoryMovements', 1),
+    fetchCount('fifoLots', 50),
+  ]);
+
+  const activeFifoLots = lotDocs.filter((d) => Number(d.data()?.qtyRemaining) > 0).length;
+  const counts = {
+    sales: salesDocs.length,
+    purchases: purchaseDocs.length,
+    purchaseOrders: poDocs.length,
+    movements: movementDocs.length,
+    activeFifoLots,
+  };
+  const reasons: string[] = [];
+  if (counts.sales > 0) reasons.push('POS sales transactions');
+  if (counts.purchases > 0) reasons.push('purchase receipts (GRN)');
+  if (counts.purchaseOrders > 0) reasons.push('purchase orders (PO)');
+  if (counts.movements > 0) reasons.push('stock movements');
+  if (counts.activeFifoLots > 0) reasons.push(`${counts.activeFifoLots} active FIFO stock lot(s) with qty > 0`);
+
+  return {
+    blocked: reasons.length > 0,
+    counts,
+    reasons,
+  };
+}
+
 export async function saveWarehouse(
   storeId: string,
-  input: { id?: string; code: string; name: string; location?: string; isDefault: boolean },
+  input: {
+    id?: string;
+    code: string;
+    name: string;
+    location?: string;
+    isDefault: boolean;
+    isActive?: boolean;
+    archiveReason?: string;
+    actorEmail?: string;
+    existingWarehouses?: Warehouse[];
+  },
 ) {
   const col = subCol(storeId, 'warehouses');
   const ref = input.id ? doc(col, input.id) : doc(col);
+  const cleanCode = input.code.trim().toUpperCase().slice(0, 32);
+  const cleanName = input.name.trim().slice(0, 100);
+  const cleanLoc = input.location !== undefined ? input.location.trim().slice(0, 160) : undefined;
+  const nextActive = input.isActive !== undefined ? input.isActive : true;
+
+  if (!input.id && !/^[A-Z0-9_-]{2,32}$/.test(cleanCode)) {
+    throw new Error('Code must be 2–32 characters using A–Z, 0–9, underscore, or hyphen.');
+  }
+  if (cleanName.length < 2) {
+    throw new Error('Warehouse / Branch name must be at least 2 characters.');
+  }
+  if (!nextActive && input.isDefault) {
+    throw new Error('An archived warehouse cannot be set as Default.');
+  }
+
   try {
+    const batch = writeBatch(db);
+    if (input.isDefault && nextActive && input.existingWarehouses?.length) {
+      for (const other of input.existingWarehouses) {
+        if (other.id !== input.id && other.isDefault) {
+          batch.update(doc(col, other.id), {
+            isDefault: false,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    }
+
     if (input.id) {
       const payload: Record<string, unknown> = {
-        code: input.code.trim().toUpperCase().slice(0, 32),
-        name: input.name.trim().slice(0, 100),
-        isDefault: input.isDefault,
+        name: cleanName,
+        isDefault: Boolean(input.isDefault && nextActive),
+        isActive: nextActive,
         updatedAt: serverTimestamp(),
       };
-      if (input.location !== undefined) payload.location = input.location.trim().slice(0, 160);
-      await commitOfflineSafe(updateDoc(ref, payload), `Update warehouse: ${input.name}`);
+      if (cleanLoc !== undefined) {
+        payload.location = cleanLoc ? cleanLoc : deleteField();
+      }
+      if (!nextActive) {
+        const cleanReason = (input.archiveReason ?? '').trim().slice(0, 300);
+        if (cleanReason.length < 5) {
+          throw new Error('Archive reason must be at least 5 characters.');
+        }
+        payload.archivedAtMs = Date.now();
+        payload.archivedBy = (input.actorEmail || auth.currentUser?.email || 'admin').slice(0, 120);
+        payload.archiveReason = cleanReason;
+      } else {
+        payload.archivedAtMs = deleteField();
+        payload.archivedBy = deleteField();
+        payload.archiveReason = deleteField();
+      }
+      batch.update(ref, payload);
+      const auditRef = doc(subCol(storeId, 'auditLogs'));
+      batch.set(
+        auditRef,
+        makeAuditPayload(
+          storeId,
+          nextActive ? 'WAREHOUSE_UPDATE' : 'WAREHOUSE_ARCHIVE',
+          'warehouse',
+          nextActive
+            ? `Updated warehouse ${cleanCode} (${cleanName})${input.isDefault ? ' [Default]' : ''}`
+            : `Archived warehouse ${cleanCode} (${cleanName}) — Reason: ${(input.archiveReason ?? '').trim()}`,
+          cleanCode,
+        ),
+      );
+      await commitOfflineSafe(batch.commit(), `Update warehouse: ${cleanName}`);
     } else {
       const payload: Record<string, unknown> = {
         ownerId: storeId,
-        code: input.code.trim().toUpperCase().slice(0, 32),
-        name: input.name.trim().slice(0, 100),
-        isDefault: input.isDefault,
+        code: cleanCode,
+        name: cleanName,
+        isDefault: Boolean(input.isDefault),
+        isActive: true,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
-      if (input.location?.trim()) payload.location = input.location.trim().slice(0, 160);
-      await commitOfflineSafe(setDoc(ref, payload), `Add warehouse: ${input.name}`);
+      if (cleanLoc) payload.location = cleanLoc;
+      batch.set(ref, payload);
+      const auditRef = doc(subCol(storeId, 'auditLogs'));
+      batch.set(
+        auditRef,
+        makeAuditPayload(
+          storeId,
+          'WAREHOUSE_CREATE',
+          'warehouse',
+          `Created warehouse ${cleanCode} (${cleanName})${input.isDefault ? ' [Default]' : ''}`,
+          cleanCode,
+        ),
+      );
+      await commitOfflineSafe(batch.commit(), `Add warehouse: ${cleanName}`);
     }
   } catch (error) {
+    if (
+      error instanceof Error &&
+      /Code must be|name must be|archived warehouse|Archive reason/i.test(error.message)
+    ) {
+      throw error;
+    }
     handleFirestoreError(error, input.id ? OperationType.UPDATE : OperationType.CREATE, `stores/${storeId}/warehouses/${ref.id}`);
+  }
+}
+
+export async function archiveWarehouse(params: {
+  storeId: string;
+  warehouse: Warehouse;
+  allWarehouses: Warehouse[];
+  reason: string;
+  actorEmail?: string;
+}): Promise<void> {
+  const { storeId, warehouse, allWarehouses, reason, actorEmail } = params;
+  const cleanReason = reason.trim().slice(0, 300);
+  if (cleanReason.length < 5) {
+    throw new Error('Archive / delete reason is required (minimum 5 characters).');
+  }
+  const activeList = allWarehouses.filter((w) => w.isActive !== false);
+  if (warehouse.isDefault) {
+    throw new Error('Cannot delete the Default warehouse. Assign another active warehouse as Default first.');
+  }
+  if (activeList.length <= 1 && warehouse.isActive !== false) {
+    throw new Error('Cannot delete the last active warehouse.');
+  }
+  const refCheck = await checkWarehouseReferences(storeId, warehouse.id);
+  if (refCheck.blocked) {
+    throw new Error(
+      `Cannot delete ${warehouse.code}: linked to ${refCheck.reasons.join(', ')}.`,
+    );
+  }
+  const ref = doc(subCol(storeId, 'warehouses'), warehouse.id);
+  try {
+    const batch = writeBatch(db);
+    batch.update(ref, {
+      isActive: false,
+      isDefault: false,
+      archivedAtMs: Date.now(),
+      archivedBy: (actorEmail || auth.currentUser?.email || 'admin').slice(0, 120),
+      archiveReason: cleanReason,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(
+      doc(subCol(storeId, 'auditLogs')),
+      makeAuditPayload(
+        storeId,
+        'WAREHOUSE_ARCHIVE',
+        'warehouse',
+        `Soft-deleted (archived) ${warehouse.code} (${warehouse.name}) — Reason: ${cleanReason}`,
+        warehouse.code,
+      ),
+    );
+    await commitOfflineSafe(batch.commit(), `Archive warehouse: ${warehouse.name}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}/warehouses/${warehouse.id}`);
+  }
+}
+
+export async function restoreWarehouse(params: {
+  storeId: string;
+  warehouse: Warehouse;
+}): Promise<void> {
+  const { storeId, warehouse } = params;
+  const ref = doc(subCol(storeId, 'warehouses'), warehouse.id);
+  try {
+    const batch = writeBatch(db);
+    batch.update(ref, {
+      isActive: true,
+      archivedAtMs: deleteField(),
+      archivedBy: deleteField(),
+      archiveReason: deleteField(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(
+      doc(subCol(storeId, 'auditLogs')),
+      makeAuditPayload(
+        storeId,
+        'WAREHOUSE_RESTORE',
+        'warehouse',
+        `Restored archived warehouse ${warehouse.code} (${warehouse.name})`,
+        warehouse.code,
+      ),
+    );
+    await commitOfflineSafe(batch.commit(), `Restore warehouse: ${warehouse.name}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}/warehouses/${warehouse.id}`);
+  }
+}
+
+export async function ensureDefaultWarehouseIfMissing(
+  storeId: string,
+  location?: string,
+): Promise<boolean> {
+  if (!storeId || !syncManager.isEffectivelyOnline()) return false;
+  const whRef = doc(subCol(storeId, 'warehouses'), 'wh_main');
+  try {
+    const snap = await readWithTimeout(getDoc(whRef), 5000);
+    if (snap.exists()) return false;
+    await commitOfflineSafe(
+      setDoc(whRef, {
+        ownerId: storeId,
+        code: 'MAIN',
+        name: 'Main Store Warehouse',
+        location: (location || 'Yangon HQ').trim().slice(0, 160) || 'Yangon HQ',
+        isDefault: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+      'Initialize default warehouse',
+    );
+    return true;
+  } catch (err) {
+    console.warn('Could not auto-create default warehouse:', err);
+    return false;
   }
 }
 

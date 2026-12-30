@@ -476,7 +476,17 @@ export interface CachedWorkspace {
 
 export function saveWorkspaceCache(entry: Omit<CachedWorkspace, 'cachedAt'>) {
   try {
-    const payload: CachedWorkspace = { ...entry, cachedAt: Date.now() };
+    let license = entry.license;
+    if (!license) {
+      const prev = loadWorkspaceCache(entry.uid, entry.storeId);
+      if (
+        prev?.license &&
+        prev.email.trim().toLowerCase() === entry.email.trim().toLowerCase()
+      ) {
+        license = prev.license;
+      }
+    }
+    const payload: CachedWorkspace = { ...entry, license, cachedAt: Date.now() };
     localStorage.setItem(WORKSPACE_CACHE_KEY, JSON.stringify(payload));
   } catch {
     // ignore storage quota errors

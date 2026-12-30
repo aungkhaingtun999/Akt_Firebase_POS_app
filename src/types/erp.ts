@@ -80,6 +80,10 @@ export interface Warehouse {
   name: string;
   location?: string;
   isDefault: boolean;
+  isActive?: boolean;
+  archivedAtMs?: number;
+  archivedBy?: string;
+  archiveReason?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

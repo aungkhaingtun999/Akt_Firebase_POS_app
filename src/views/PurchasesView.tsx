@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { AlertTriangle, Clock, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
 import { ApprovalPinModal } from '../components/ApprovalPinModal';
+import { PurchaseOrdersPanel } from '../components/po/PurchaseOrdersPanel';
 import {
   MAX_APPROVAL_PAYLOAD_LEN,
   buildApprovalDiffRows,
@@ -68,7 +69,18 @@ export function PurchasesView({
   onOpenApprovals,
 }: PurchasesViewProps) {
   const readOnly = useReadOnly();
+  const [activeTab, setActiveTab] = useState<'orders' | 'grns'>('orders');
   const [showModal, setShowModal] = useState(false);
+  const effectiveActor: ApprovalActor = useMemo(
+    () =>
+      maker ?? {
+        userId: store.ownerId || 'owner',
+        name: ownerEmail?.split('@')[0] || 'Owner',
+        email: ownerEmail || '',
+        role: 'owner',
+      },
+    [maker, store.ownerId, ownerEmail],
+  );
   const [supplierId, setSupplierId] = useState(suppliers[0]?.id ?? '');
   const [warehouseId, setWarehouseId] = useState(
     warehouses.find((w) => w.isDefault)?.id ?? warehouses[0]?.id ?? 'wh_main',
@@ -298,22 +310,60 @@ export function PurchasesView({
     <div className="space-y-4">
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-slate-900">Purchase Orders & GRN</h2>
+          <h2 className="text-sm font-semibold text-slate-900">Purchase Orders &amp; GRN</h2>
           <p className="text-xs text-slate-500">
-            Receiving stock creates a GRN, AP entry, and {store.stockMethod ?? 'FIFO'} cost layer with optional due dates and drawer payout tracking.
+            Pre-staged Maker–Checker Purchase Orders (zero stock on create/import), arrival variance control, printable PO/GRN/Audit sheets, and direct GRN receiving.
           </p>
         </div>
-        {!readOnly && (
-          <button
-            onClick={openModal}
-            disabled={suppliers.length === 0 || products.length === 0}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Receive Purchase</span>
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => setActiveTab('orders')}
+              className={`rounded-md px-3 py-1.5 transition cursor-pointer ${
+                activeTab === 'orders'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Purchase Orders (PO)
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('grns')}
+              className={`rounded-md px-3 py-1.5 transition cursor-pointer ${
+                activeTab === 'grns'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Direct Receive / GRNs ({purchases.length})
+            </button>
+          </div>
+          {!readOnly && activeTab === 'grns' && (
+            <button
+              onClick={openModal}
+              disabled={suppliers.length === 0 || products.length === 0}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Receive Purchase</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {activeTab === 'orders' ? (
+        <PurchaseOrdersPanel
+          store={store}
+          suppliers={suppliers}
+          warehouses={warehouses}
+          products={products}
+          shifts={shifts}
+          actor={effectiveActor}
+        />
+      ) : (
+        <div className="space-y-4">
 
       {notice && (
         <div
@@ -837,6 +887,8 @@ export function PurchasesView({
           }}
           onClose={() => setPendingReceiveApproval(null)}
         />
+      )}
+        </div>
       )}
     </div>
   );
