@@ -2,7 +2,7 @@ const CURRENCY_EXPONENTS = Object.freeze({ MMK: 0, USD: 2, THB: 2, SGD: 2 });
 
 function parseDecimal(value) {
   const input = typeof value === "number" ? String(value) : value;
-  if (typeof input !== "string" || !/^[+-]?\\d+(?:\\.\\d+)?$/.test(input)) {
+  if (typeof input !== "string" || !/^[+-]?\d+(?:\.\d+)?$/.test(input)) {
     throw new TypeError("Amount must be a plain decimal number or decimal string.");
   }
   const negative = input.startsWith("-");
