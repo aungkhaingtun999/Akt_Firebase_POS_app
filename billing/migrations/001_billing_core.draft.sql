@@ -370,6 +370,7 @@ BEGIN
 
   IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
 END;
+$;
 CREATE TRIGGER settlement_items_immutable_after_approval
   BEFORE INSERT OR UPDATE OR DELETE ON billing.settlement_items
   FOR EACH ROW EXECUTE FUNCTION billing.guard_settlement_item_mutation();
