@@ -78,9 +78,12 @@ async function handle(req, res) {
     const [subscription, invoices, usage] = await Promise.all([
       pool.query("SELECT subscription_id, plan_id, status, billing_cycle, currency, current_period_start, current_period_end, cancel_at_period_end FROM billing.tenant_subscriptions WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 1", [context.storeId]),
       pool.query("SELECT invoice_id, invoice_number, currency, total_minor, amount_paid_minor, status, due_at, issued_at FROM billing.invoices WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 20", [context.storeId]),
-      pool.query("SELECT COALESCE(SUM(transaction_count),0)::text AS transaction_count, COALESCE(SUM(sales_volume_minor),0)::text AS sales_volume_minor FROM billing.usage_records WHERE tenant_id = $1
-        AND period_start >= date_trunc('month', now())
-        AND period_start < date_trunc('month', now()) + interval '1 month'", [context.storeId]),
+      pool.query(`SELECT COALESCE(SUM(transaction_count),0)::text AS transaction_count,
+        COALESCE(SUM(sales_volume_minor),0)::text AS sales_volume_minor
+        FROM billing.usage_records
+        WHERE tenant_id = $1
+          AND period_start >= date_trunc('month', now())
+          AND period_start < date_trunc('month', now()) + interval '1 month'`, [context.storeId]),
     ]);
     return send(res, 200, { subscription: subscription.rows[0] || null, invoices: invoices.rows, usage: usage.rows[0], tenantId: context.storeId });
   }
