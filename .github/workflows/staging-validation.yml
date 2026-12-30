@@ -61,6 +61,9 @@ jobs:
       - name: Run Pricing Engine and Barcode tests
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-accounting-rounding-20261230'
         run: npm run test:pricing
+      - name: Run SaaS Billing and Dynamic Pricing regression tests
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/feat/staging-saas-billing-dynamic-pricing-20261230'
+        run: npm run test:saas-billing
       - name: Run bulk product image matching tests
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-bulk-product-images-20261230'
         run: npx tsx --test tests/bulk-images.test.ts
