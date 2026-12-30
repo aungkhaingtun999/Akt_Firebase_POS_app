@@ -25,6 +25,7 @@ import {
   type CommissionSettlementStatus,
   type TenantSalesVolumeSnapshot,
 } from '../lib/platformRevenue.ts';
+import { verifyTenantAccess } from '../lib/saas.ts';
 import type { Sale, TenantLicense, TenantPayment } from '../types/erp.ts';
 
 const PLATFORM_ADMIN_EMAIL = 'aungkhaingtun.999@gmail.com';
@@ -605,6 +606,22 @@ export function createBillingApiRouter(): express.Router {
       if (!isAdmin && user.uid !== tenantId && ownerEmail !== user.email) {
         res.status(403).json({ error: 'Forbidden: cannot inspect another tenant billing summary.' });
         return;
+      }
+
+      if (!isAdmin) {
+        const access = verifyTenantAccess(license, {
+          userEmail: user.email,
+          requireSyncEnabled: true,
+          allowTrial: true,
+        });
+        if (!access.allowed) {
+          res.status(403).json({
+            error: access.message || 'Tenant access revoked or inactive.',
+            code: access.reasonCode || 'access_denied',
+            forceSignOut: access.reasonCode === 'deleted' || access.reasonCode === 'missing',
+          });
+          return;
+        }
       }
 
       const [paymentDocs, versionDocs, settlementDocs, saleDocs] = await Promise.all([

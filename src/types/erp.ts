@@ -608,7 +608,7 @@ export interface StoreInvite {
 }
 
 export type SubscriptionPlan = 'trial' | 'starter' | 'business' | 'enterprise';
-export type SubscriptionStatus = 'trial' | 'active' | 'suspended' | 'expired';
+export type SubscriptionStatus = 'trial' | 'active' | 'suspended' | 'expired' | 'deleted';
 
 export interface TenantLicense {
   id: string;
@@ -631,6 +631,10 @@ export interface TenantLicense {
   commissionOutstandingMmk?: number;
   lastCommissionPeriod?: string;
   unpaidBalanceDueAtMs?: number;
+  deletedAtMs?: number;
+  deletedByEmail?: string;
+  deleteReason?: string;
+  revokedAtMs?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

@@ -235,6 +235,14 @@ export function SaasAdminView({
   const [renewNote, setRenewNote] = useState('');
   const [renewing, setRenewing] = useState(false);
 
+  // Safe Tenant Delete & Unexpired Backup Guard Modal State
+  const [deleteTargetLicense, setDeleteTargetLicense] = useState<TenantLicense | null>(null);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
+  const [deleteReasonInput, setDeleteReasonInput] = useState('');
+  const [deleteBackupCompleted, setDeleteBackupCompleted] = useState(false);
+  const [deleteBackupBusy, setDeleteBackupBusy] = useState(false);
+  const [deletingTenant, setDeletingTenant] = useState(false);
+
   // Live Platform Commission Revenue, Custom Period & Bulk Billing State
   const currentMonthKey = getUtcMonthKey();
   const prevMonthKey = getPreviousUtcMonthKey();
@@ -921,24 +929,81 @@ export function SaasAdminView({
     }
   };
 
-  const handleDeleteLicense = async (lic: TenantLicense) => {
-    const check = await confirmAction({
-      severity: 'critical',
-      title: `Delete License Record: ${lic.storeName}`,
-      description: 'Permanently removes this tenant license record. Payment receipts remain archived, but plan limits and expiry rules will be cleared.',
-      target: `${lic.storeName} (${lic.storeId})`,
-      action: 'SAAS_DELETE_LICENSE',
-      entity: 'tenantLicense',
-      beforeAfter: `plan=${lic.plan}, status=${lic.status} → REMOVED`,
-      requireKeyword: 'DELETE',
-      confirmLabel: 'Delete License',
-    });
-    if (!check.confirmed) return;
+  const handleDeleteLicense = (lic: TenantLicense) => {
+    setDeleteTargetLicense(lic);
+    setDeleteConfirmInput('');
+    setDeleteReasonInput('');
+    setDeleteBackupCompleted(false);
+    setDeleteBackupBusy(false);
+    setDeletingTenant(false);
+    setErrorMsg('');
+  };
+
+  const handleRunDeleteGuardBackup = async (mode: 'single' | 'all') => {
+    if (!deleteTargetLicense) return;
+    setDeleteBackupBusy(true);
+    setErrorMsg('');
     try {
-      await deleteTenantLicense(lic.storeId, lic.ownerEmail);
-      setFeedback(`Removed license record for ${lic.storeName}.`);
+      if (mode === 'all') {
+        const snapshot = await exportAllTenantsBackup({
+          licenses,
+          payments,
+          exportedBy: adminEmail || 'platform-admin',
+          onProgress: setBackupProgress,
+        });
+        downloadJsonBackup(buildAllTenantsBackupFilename(), snapshot);
+      } else {
+        const snapshot = await exportSingleTenantBackup(deleteTargetLicense.storeId, {
+          storeName: deleteTargetLicense.storeName,
+          ownerEmail: deleteTargetLicense.ownerEmail,
+          plan: deleteTargetLicense.plan,
+          status: deleteTargetLicense.status,
+          isPlatformAdmin: true,
+        });
+        downloadJsonBackup(buildTenantBackupFilename(deleteTargetLicense.storeName), snapshot);
+      }
+      setDeleteBackupCompleted(true);
     } catch {
-      setErrorMsg('Could not remove license record.');
+      setErrorMsg('Backup failed. Store deletion stays blocked until backup succeeds.');
+    } finally {
+      setDeleteBackupBusy(false);
+      setBackupProgress(null);
+    }
+  };
+
+  const handleConfirmDeleteTenant = async () => {
+    const lic = deleteTargetLicense;
+    if (!lic) return;
+    const isUnexpired = lic.expiresAtMs > Date.now();
+    const typed = deleteConfirmInput.trim();
+    const matchesTarget = typed === lic.ownerEmail.trim() || typed === lic.storeId.trim();
+    const reasonClean = deleteReasonInput.trim();
+    if (isUnexpired && !deleteBackupCompleted) {
+      setErrorMsg('Download a store backup or full tenants backup before deleting an unexpired store.');
+      return;
+    }
+    if (!matchesTarget || reasonClean.length < 5) {
+      setErrorMsg('Type the exact owner email or store ID and provide a reason (min 5 characters).');
+      return;
+    }
+    setDeletingTenant(true);
+    setErrorMsg('');
+    try {
+      const res = await deleteTenantLicense(lic.storeId, lic.ownerEmail, {
+        adminEmail,
+        reason: reasonClean,
+      });
+      setFeedback(
+        `Soft-disabled & revoked ${lic.storeName} (${res.membersSuspended} member(s) suspended, ${res.invitesDeleted} invite(s) deleted, ${res.sessionsRevoked} session(s) revoked). Audit log recorded.`,
+      );
+      setDeleteTargetLicense(null);
+      setDeleteConfirmInput('');
+      setDeleteReasonInput('');
+      setDeleteBackupCompleted(false);
+    } catch {
+      setErrorMsg('Could not delete and revoke tenant store.');
+    } finally {
+      setDeletingTenant(false);
     }
   };
 
@@ -1760,6 +1825,7 @@ export function SaasAdminView({
               <option value="trial">Trial</option>
               <option value="expired">Expired</option>
               <option value="suspended">Suspended</option>
+              <option value="deleted">Deleted (Revoked)</option>
               <option value="sync_allowed">Sync Allowed</option>
               <option value="sync_locked">Sync Locked</option>
             </select>
@@ -1912,8 +1978,15 @@ export function SaasAdminView({
                             </button>
                             <button
                               onClick={() => void handleToggleSuspend(lic)}
-                              title={lic.status === 'suspended' ? 'Reactivate store' : 'Suspend store'}
-                              className="p-1.5 text-slate-500 hover:text-amber-700 rounded cursor-pointer"
+                              disabled={lic.status === 'deleted'}
+                              title={
+                                lic.status === 'deleted'
+                                  ? 'Deleted store cannot be toggled'
+                                  : lic.status === 'suspended'
+                                    ? 'Reactivate store'
+                                    : 'Suspend store'
+                              }
+                              className="p-1.5 text-slate-500 hover:text-amber-700 disabled:opacity-30 rounded cursor-pointer"
                             >
                               {lic.status === 'suspended' ? (
                                 <UserCheck className="w-3.5 h-3.5 text-teal-700" />
@@ -1922,9 +1995,14 @@ export function SaasAdminView({
                               )}
                             </button>
                             <button
-                              onClick={() => void handleDeleteLicense(lic)}
-                              title="Remove license record"
-                              className="p-1.5 text-slate-400 hover:text-red-600 rounded cursor-pointer"
+                              onClick={() => handleDeleteLicense(lic)}
+                              disabled={lic.status === 'deleted'}
+                              title={
+                                lic.status === 'deleted'
+                                  ? 'Store already deleted & revoked'
+                                  : 'Soft-disable store & revoke all sessions'
+                              }
+                              className="p-1.5 text-slate-400 hover:text-red-600 disabled:opacity-30 rounded cursor-pointer"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -2211,8 +2289,8 @@ export function SaasAdminView({
           onPolicySaved={(nextPolicy) => {
             onPlatformSessionPolicySaved?.(nextPolicy);
           }}
-          onForceReleaseUser={async (targetUid) => {
-            await adminReleaseUserSession(targetUid);
+          onForceReleaseUser={async (targetUid, meta) => {
+            await adminReleaseUserSession(targetUid, meta);
           }}
         />
       )}
@@ -3040,6 +3118,169 @@ export function SaasAdminView({
           </div>
         </div>
       )}
+
+      {deleteTargetLicense && (() => {
+        const isUnexpired = deleteTargetLicense.expiresAtMs > Date.now();
+        const typed = deleteConfirmInput.trim();
+        const matchesExact =
+          typed === deleteTargetLicense.ownerEmail.trim() ||
+          typed === deleteTargetLicense.storeId.trim();
+        const reasonOk = deleteReasonInput.trim().length >= 5;
+        const canDelete =
+          (!isUnexpired || deleteBackupCompleted) &&
+          matchesExact &&
+          reasonOk &&
+          !deletingTenant &&
+          !deleteBackupBusy;
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+            <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden text-xs">
+              <div className="px-5 py-4 bg-rose-50 border-b border-rose-200 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="text-sm font-semibold text-rose-950">
+                      Delete &amp; Revoke Tenant Store
+                    </h3>
+                    <p className="text-[11px] text-rose-800 mt-0.5">
+                      Soft-disables <span className="font-semibold">{deleteTargetLicense.storeName}</span>, disables cloud sync, suspends all members, removes invites, revokes active sessions immediately, and records an immutable audit log.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={deletingTenant || deleteBackupBusy}
+                  onClick={() => setDeleteTargetLicense(null)}
+                  className="text-rose-700/70 hover:text-rose-950 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4">
+                <div className="grid grid-cols-2 gap-2 p-3 bg-slate-50 border border-slate-200 rounded-lg text-[11px]">
+                  <div>
+                    <span className="text-slate-500 block">Owner Email</span>
+                    <span className="font-mono font-medium text-slate-900 break-all">
+                      {deleteTargetLicense.ownerEmail}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Store ID</span>
+                    <span className="font-mono font-medium text-slate-900 break-all">
+                      {deleteTargetLicense.storeId}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Plan / Status</span>
+                    <span className="font-medium text-slate-900 capitalize">
+                      {deleteTargetLicense.plan} · {deleteTargetLicense.status}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Expiry Date</span>
+                    <span className={`font-mono font-medium ${isUnexpired ? 'text-amber-700' : 'text-slate-700'}`}>
+                      {formatDateShort(deleteTargetLicense.expiresAtMs)}
+                      {isUnexpired ? ' (Unexpired)' : ' (Expired)'}
+                    </span>
+                  </div>
+                </div>
+
+                {isUnexpired && (
+                  <div
+                    className={`p-3 rounded-lg border space-y-2.5 ${
+                      deleteBackupCompleted
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-amber-50 border-amber-300 text-amber-950'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2">
+                      <DatabaseBackup className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div className="text-[11px]">
+                        <div className="font-semibold">
+                          {deleteBackupCompleted
+                            ? 'Backup snapshot completed — deletion unlocked'
+                            : 'Backup required before deleting an unexpired store'}
+                        </div>
+                        <div className="opacity-85 mt-0.5">
+                          This subscription has not expired yet. Download a store snapshot or Backup All Tenants first.
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={deleteBackupBusy || deletingTenant}
+                        onClick={() => void handleRunDeleteGuardBackup('single')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 rounded-md disabled:opacity-50 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        {deleteBackupBusy ? 'Backing up...' : 'Backup This Store'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deleteBackupBusy || deletingTenant}
+                        onClick={() => void handleRunDeleteGuardBackup('all')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 rounded-md disabled:opacity-50 cursor-pointer"
+                      >
+                        <DatabaseBackup className="w-3.5 h-3.5" />
+                        Backup All Tenants
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Type exact <span className="font-mono font-semibold">{deleteTargetLicense.ownerEmail}</span> or{' '}
+                    <span className="font-mono font-semibold">{deleteTargetLicense.storeId}</span> to confirm *
+                  </label>
+                  <input
+                    type="text"
+                    value={deleteConfirmInput}
+                    onChange={(e) => setDeleteConfirmInput(e.target.value)}
+                    placeholder={deleteTargetLicense.ownerEmail}
+                    autoComplete="off"
+                    className="w-full px-3 py-2 font-mono text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Deletion Reason (logged immutably, min 5 chars) *
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={deleteReasonInput}
+                    onChange={(e) => setDeleteReasonInput(e.target.value)}
+                    placeholder="e.g. Tenant requested account termination / chargeback revocation"
+                    className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-500"
+                  />
+                </div>
+              </div>
+
+              <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={deletingTenant || deleteBackupBusy}
+                  onClick={() => setDeleteTargetLicense(null)}
+                  className="px-3 py-1.5 text-slate-600 hover:text-slate-900 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!canDelete}
+                  onClick={() => void handleConfirmDeleteTenant()}
+                  className="px-4 py-1.5 font-semibold text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-40 rounded-lg cursor-pointer"
+                >
+                  {deletingTenant ? 'Revoking & Deleting...' : 'Delete & Revoke Access'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

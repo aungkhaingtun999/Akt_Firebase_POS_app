@@ -50,18 +50,29 @@ export function SubscriptionLockScreen({
             <CalendarClock className="w-5 h-5" />
           </div>
           <h1 className="text-lg font-semibold text-slate-900">
-            {hasCommissionArrears && eff === 'suspended'
-              ? 'Account Suspended — Unpaid Billing Balance'
-              : eff === 'suspended'
-                ? 'Store Subscription Suspended'
-                : 'Rental Subscription Expired'}
+            {eff === 'deleted'
+              ? 'Store Account Deleted & Access Revoked'
+              : hasCommissionArrears && eff === 'suspended'
+                ? 'Account Suspended — Unpaid Billing Balance'
+                : eff === 'suspended'
+                  ? 'Store Subscription Suspended'
+                  : 'Rental Subscription Expired'}
           </h1>
           <p className="text-xs text-slate-500 max-w-md">
-            {license.storeName} ({activePlans[license.plan]?.label}) ended on{' '}
-            <span className="font-mono font-medium text-slate-700">
-              {formatDateShort(license.expiresAtMs)}
-            </span>
-            . Contact the administrator to renew your rental plan. Your store data remains safely preserved.
+            {eff === 'deleted' ? (
+              <>
+                {license.storeName} has been permanently disabled and all active sessions have been revoked.
+                {license.deleteReason ? ` Reason: ${license.deleteReason}` : ''}
+              </>
+            ) : (
+              <>
+                {license.storeName} ({activePlans[license.plan]?.label}) ended on{' '}
+                <span className="font-mono font-medium text-slate-700">
+                  {formatDateShort(license.expiresAtMs)}
+                </span>
+                . Contact the administrator to renew your rental plan. Your store data remains safely preserved.
+              </>
+            )}
           </p>
         </div>
 

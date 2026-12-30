@@ -133,6 +133,7 @@ import {
   isPlatformAdminEmail,
   isTenantSyncAuthorized,
   mergeSaasPlans,
+  verifyTenantAccess,
   type SaasPlanConfig,
 } from './lib/saas';
 import {
@@ -403,8 +404,39 @@ function NexoraWorkspace() {
           preApproved?.storeId ||
           (cachedMatchesUser ? cachedWs.storeId : uid);
         if (preApproved) {
+          const access = verifyTenantAccess(preApproved, {
+            userEmail,
+            allowTrial: true,
+          });
+          if (!access.allowed && (access.reasonCode === 'deleted' || access.reasonCode === 'missing')) {
+            clearWorkspaceCache();
+            setStoreLicense(preApproved);
+            setLogoutNotice(
+              'session_revoked',
+              lang === 'my'
+                ? 'ဤဆိုင်အကောင့်ကို ဖျက်သိမ်းပြီး ဝင်ရောက်ခွင့် ပိတ်ထားပါသည်။'
+                : access.message || 'This store account has been deleted and access has been revoked.',
+            );
+            registerBeforeSignOutHook(null);
+            void logOut();
+            return;
+          }
           setStoreLicense(preApproved);
         } else if (cachedMatchesUser && cachedWs.license) {
+          const cachedAccess = verifyTenantAccess(cachedWs.license, {
+            userEmail,
+            allowTrial: true,
+          });
+          if (!cachedAccess.allowed && cachedAccess.reasonCode === 'deleted') {
+            clearWorkspaceCache();
+            setLogoutNotice(
+              'session_revoked',
+              cachedAccess.message || 'This store account has been deleted and access has been revoked.',
+            );
+            registerBeforeSignOutHook(null);
+            void logOut();
+            return;
+          }
           setStoreLicense(cachedWs.license);
         }
         setOwnStoreId(resolvedId);
@@ -735,12 +767,17 @@ function NexoraWorkspace() {
     };
   }, [authReady, uid, userEmail, ownStoreReady, activeStoreId, ownerSecurityReady, twoFactorVerified, sessionRetryTick]);
 
-  // Listen for remote takeover / lock reset on the active user's session lock doc
+  // Listen for remote takeover, admin force-release, or store-delete revocation
   useEffect(() => {
     if (sessionCheckState !== 'allowed' || !uid || !activeSession?.sessionId) return;
     const mySid = activeSession.sessionId;
+    let sawRemoteSession = false;
     const unsub = subscribeUserSession(uid, (remote) => {
       if (isSigningOut() || !auth.currentUser) return;
+      if (remote && remote.sessionId === mySid) {
+        sawRemoteSession = true;
+        return;
+      }
       if (remote && remote.sessionId && remote.sessionId !== mySid) {
         setLogoutNotice(
           'session_revoked',
@@ -750,10 +787,71 @@ function NexoraWorkspace() {
         );
         registerBeforeSignOutHook(null);
         void logOut();
+        return;
+      }
+      if (!remote && sawRemoteSession) {
+        setLogoutNotice(
+          'session_revoked',
+          lang === 'my'
+            ? 'သင့်ဝင်ရောက်ခွင့် Session ကို Admin မှ ပယ်ဖျက်လိုက်သဖြင့် Logout ထွက်သွားပါသည်။'
+            : 'Your active session was revoked by the platform administrator.',
+        );
+        registerBeforeSignOutHook(null);
+        void logOut();
       }
     });
     return unsub;
   }, [sessionCheckState, uid, activeSession?.sessionId, lang]);
+
+  // Real-time tenant license guard: immediately lock or sign out deleted/revoked stores
+  useEffect(() => {
+    if (!authReady || !uid || !activeStoreId || isPlatformAdmin) return;
+    let sawLicenseDoc = false;
+    const unsub = trackFirestoreListener(
+      onSnapshot(
+        doc(db, 'tenantLicenses', activeStoreId),
+        (snap) => {
+          if (isSigningOut() || !auth.currentUser) return;
+          if (!snap.exists()) {
+            if (sawLicenseDoc) {
+              clearWorkspaceCache();
+              setLogoutNotice(
+                'session_revoked',
+                lang === 'my'
+                  ? 'ဤဆိုင်လိုင်စင်ကို ဖယ်ရှားလိုက်သဖြင့် Logout ထွက်သွားပါသည်။'
+                  : 'This store account no longer exists or has been removed by the platform administrator.',
+              );
+              registerBeforeSignOutHook(null);
+              void logOut();
+            }
+            return;
+          }
+          sawLicenseDoc = true;
+          const liveLic = {
+            id: snap.id,
+            ...(snap.data() as Omit<TenantLicense, 'id'>),
+          };
+          setStoreLicense(liveLic);
+          if (liveLic.status === 'deleted') {
+            clearWorkspaceCache();
+            setLogoutNotice(
+              'session_revoked',
+              lang === 'my'
+                ? 'ဤဆိုင်အကောင့်ကို ဖျက်သိမ်းပြီး ဝင်ရောက်ခွင့် ပိတ်ထားပါသည်။'
+                : 'This store account has been deleted and all access has been revoked.',
+            );
+            registerBeforeSignOutHook(null);
+            void logOut();
+          }
+        },
+        (err) => {
+          if (isSigningOut() || !auth.currentUser) return;
+          console.warn('Live tenant license guard warning:', err);
+        },
+      ),
+    );
+    return unsub;
+  }, [authReady, uid, activeStoreId, isPlatformAdmin, lang]);
 
   // Load store + verify membership role before attaching collection listeners
   useEffect(() => {
@@ -922,6 +1020,25 @@ function NexoraWorkspace() {
                 ? cachedWsForBootstrap.license
                 : null);
           if (!active) return;
+          if (lic) {
+            const bootAccess = verifyTenantAccess(lic, {
+              userEmail,
+              allowTrial: true,
+            });
+            if (!bootAccess.allowed && bootAccess.reasonCode === 'deleted') {
+              clearWorkspaceCache();
+              setStoreLicense(lic);
+              setLogoutNotice(
+                'session_revoked',
+                lang === 'my'
+                  ? 'ဤဆိုင်အကောင့်ကို ဖျက်သိမ်းပြီး ဝင်ရောက်ခွင့် ပိတ်ထားပါသည်။'
+                  : bootAccess.message || 'This store account has been deleted and access has been revoked.',
+              );
+              registerBeforeSignOutHook(null);
+              void logOut();
+              return;
+            }
+          }
           const syncAuth = isTenantSyncAuthorized(lic, userEmail);
           setStoreLicense(lic);
           syncManager.setSyncAuthorized(
@@ -974,6 +1091,22 @@ function NexoraWorkspace() {
           fetchTenantLicense(activeStoreId),
         ]);
         if (!active) return;
+        const inviteAccess = verifyTenantAccess(lic, {
+          userEmail,
+          allowTrial: true,
+        });
+        if (!inviteAccess.allowed && (inviteAccess.reasonCode === 'deleted' || inviteAccess.reasonCode === 'missing')) {
+          clearWorkspaceCache();
+          setLogoutNotice(
+            'session_revoked',
+            lang === 'my'
+              ? 'ဤဆိုင်အကောင့်ကို ဖျက်သိမ်းပြီး ဝင်ရောက်ခွင့် ပိတ်ထားပါသည်။'
+              : inviteAccess.message || 'This store account has been deleted and access has been revoked.',
+          );
+          registerBeforeSignOutHook(null);
+          void logOut();
+          return;
+        }
         if (!snap.exists()) {
           setAccessDeniedMsg('The requested store workspace could not be found.');
           return;

@@ -32,7 +32,10 @@ interface SessionSecuritySettingsCardProps {
   idleRemainingSeconds?: number;
   lastHeartbeatAtMs?: number;
   onPolicySaved: (policy: SessionSecurityPolicy) => void;
-  onForceReleaseUser?: (targetUserUid: string) => Promise<void>;
+  onForceReleaseUser?: (
+    targetUserUid: string,
+    meta?: { storeId?: string; targetUserEmail?: string; adminEmail?: string | null; reason?: string },
+  ) => Promise<void>;
 }
 
 const IDLE_PRESETS = [15, 30, 45, 60, 120, 0];
@@ -111,10 +114,16 @@ export function SessionSecuritySettingsCard({
     setReleasingUid(session.userId);
     setMsg(null);
     try {
+      const releaseMeta = {
+        storeId: session.storeId,
+        targetUserEmail: session.email || session.userId,
+        adminEmail,
+        reason: res.comment,
+      };
       if (onForceReleaseUser) {
-        await onForceReleaseUser(session.userId);
+        await onForceReleaseUser(session.userId, releaseMeta);
       } else {
-        await adminReleaseUserSession(session.userId);
+        await adminReleaseUserSession(session.userId, releaseMeta);
       }
       setMsg({
         type: 'ok',
@@ -394,7 +403,7 @@ export function SessionSecuritySettingsCard({
                   Enforce Auto-Logout for Store Owners & Admins
                 </span>
                 <span className="text-[11px] text-slate-500">
-                  Recommended ON for zero-trust security across all privileged tenant accounts.
+                  Enabled by default (ON) for zero-trust security across all privileged tenant accounts.
                 </span>
               </span>
             </label>

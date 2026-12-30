@@ -19,6 +19,7 @@ import {
 } from 'firebase/firestore';
 import {
   OperationType,
+  auth,
   db,
   handleFirestoreError,
   initializeTenantTrialLicenseCallable,
@@ -403,13 +404,139 @@ export async function setTenantSyncEnabled(
   }
 }
 
-export async function deleteTenantLicense(storeId: string, _ownerEmail?: string): Promise<void> {
+export interface DeleteTenantLicenseOptions {
+  adminEmail?: string | null;
+  reason?: string;
+}
+
+export interface DeleteTenantLicenseResult {
+  membersSuspended: number;
+  invitesDeleted: number;
+  sessionsRevoked: number;
+}
+
+/**
+ * Atomic "Soft Disable + Revoke" for Tenant Store deletion:
+ * 1. Marks tenantLicenses/{storeId} as status='deleted' with syncEnabled=false and revocation metadata.
+ * 2. Preserves tenantEmails lock and payment receipts for forensic integrity & anti-re-enrollment.
+ * 3. Suspends all store member documents (stores/{storeId}/members/*).
+ * 4. Deletes pending/active storeInvites referencing this storeId.
+ * 5. Immediately deletes active userSessions lock docs for users belonging to this storeId.
+ * 6. Writes an immutable audit log entry in ownerChangeLogs.
+ */
+export async function deleteTenantLicense(
+  storeId: string,
+  ownerEmail?: string,
+  options?: DeleteTenantLicenseOptions,
+): Promise<DeleteTenantLicenseResult> {
+  const cleanStoreId = storeId.trim();
+  const actorUid = auth.currentUser?.uid;
+  const adminEmailClean = (options?.adminEmail || auth.currentUser?.email || '').trim().toLowerCase().slice(0, 120);
+  const rawReason = (options?.reason || 'Tenant store deleted and access revoked by platform admin.').trim();
+  const cleanReason = (rawReason.length >= 5 ? rawReason : 'Tenant store deleted and revoked by admin.').slice(0, 500);
+  const nowMs = Date.now();
+  const targetEmail = (ownerEmail || '').trim().toLowerCase();
+
+  let membersSuspended = 0;
+  let invitesDeleted = 0;
+  let sessionsRevoked = 0;
+
   try {
-    // Email authorization locks are permanent; deleting a license must not free
-    // an owner email for a second tenant or permit an accidental re-enrollment.
-    await deleteDoc(licenseRef(storeId));
+    const licRef = licenseRef(cleanStoreId);
+    const liveSnap = await getDocFromServer(licRef);
+    const prevData = liveSnap.exists() ? (liveSnap.data() as Partial<TenantLicense>) : {};
+    const prevStatus = String(prevData.status || 'unknown');
+    const prevPlan = String(prevData.plan || 'unknown');
+    const effectiveOwnerEmail = (targetEmail || String(prevData.ownerEmail || '')).trim().toLowerCase();
+
+    // Gather related docs before committing so we can batch atomically when <= 400 ops
+    const [membersSnap, invitesSnap, sessionsSnap] = await Promise.all([
+      getDocsFromServer(collection(db, 'stores', cleanStoreId, 'members')).catch(() => null),
+      getDocsFromServer(query(collection(db, 'storeInvites'), where('storeId', '==', cleanStoreId))).catch(() => null),
+      getDocsFromServer(query(collection(db, 'userSessions'), where('storeId', '==', cleanStoreId))).catch(() => null),
+    ]);
+
+    const memberRefs = (membersSnap?.docs ?? [])
+      .filter((d) => (d.data() as { status?: string }).status !== 'suspended')
+      .map((d) => d.ref);
+    const inviteRefs = (invitesSnap?.docs ?? []).map((d) => d.ref);
+    const sessionRefs = (sessionsSnap?.docs ?? []).map((d) => d.ref);
+
+    // Phase 1: Soft-disable license + immutable audit log + first chunk of revocations in one atomic batch
+    const MAX_BATCH = 400;
+    const primaryBatch = writeBatch(db);
+    primaryBatch.update(licRef, {
+      status: 'deleted',
+      syncEnabled: false,
+      deletedAtMs: nowMs,
+      revokedAtMs: nowMs,
+      ...(adminEmailClean ? { deletedByEmail: adminEmailClean } : {}),
+      deleteReason: cleanReason,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (actorUid) {
+      const logRef = doc(collection(db, 'ownerChangeLogs'));
+      primaryBatch.set(logRef, {
+        ownerUid: actorUid,
+        storeId: cleanStoreId,
+        action: 'SAAS_DELETE_TENANT_REVOKED',
+        severity: 'critical',
+        entity: 'tenantLicense',
+        target: (effectiveOwnerEmail || cleanStoreId).slice(0, 140),
+        comment: cleanReason,
+        beforeAfter: `plan=${prevPlan}, status=${prevStatus} → deleted (syncEnabled=false, members=${memberRefs.length}, invites=${inviteRefs.length}, sessions=${sessionRefs.length})`.slice(0, 300),
+        ...(adminEmailClean ? { actorEmail: adminEmailClean } : {}),
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    const overflowOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+    let opsInPrimary = 2;
+
+    for (const ref of memberRefs) {
+      if (opsInPrimary < MAX_BATCH) {
+        primaryBatch.update(ref, { status: 'suspended', updatedAt: serverTimestamp() });
+        opsInPrimary += 1;
+      } else {
+        overflowOps.push((b) => b.update(ref, { status: 'suspended', updatedAt: serverTimestamp() }));
+      }
+      membersSuspended += 1;
+    }
+
+    for (const ref of inviteRefs) {
+      if (opsInPrimary < MAX_BATCH) {
+        primaryBatch.delete(ref);
+        opsInPrimary += 1;
+      } else {
+        overflowOps.push((b) => b.delete(ref));
+      }
+      invitesDeleted += 1;
+    }
+
+    for (const ref of sessionRefs) {
+      if (opsInPrimary < MAX_BATCH) {
+        primaryBatch.delete(ref);
+        opsInPrimary += 1;
+      } else {
+        overflowOps.push((b) => b.delete(ref));
+      }
+      sessionsRevoked += 1;
+    }
+
+    await primaryBatch.commit();
+
+    // Commit any overflow revocation operations in bounded chunks
+    for (let i = 0; i < overflowOps.length; i += MAX_BATCH) {
+      const chunkBatch = writeBatch(db);
+      const slice = overflowOps.slice(i, i + MAX_BATCH);
+      for (const apply of slice) apply(chunkBatch);
+      await chunkBatch.commit();
+    }
+
+    return { membersSuspended, invitesDeleted, sessionsRevoked };
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${storeId}`);
+    handleFirestoreError(error, OperationType.UPDATE, `tenantLicenses/${cleanStoreId}`);
   }
 }
 

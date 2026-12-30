@@ -108,11 +108,87 @@ export function daysUntilExpiry(expiresAtMs: number): number {
   return Math.ceil((expiresAtMs - Date.now()) / 86400000);
 }
 
-export function getEffectiveLicenseStatus(license: TenantLicense | null): SubscriptionStatus {
+export type TenantAccessReasonCode =
+  | 'missing'
+  | 'deleted'
+  | 'suspended'
+  | 'expired'
+  | 'sync_disabled';
+
+export interface TenantAccessCheck {
+  allowed: boolean;
+  reasonCode?: TenantAccessReasonCode;
+  message?: string;
+}
+
+export function getEffectiveLicenseStatus(
+  license: TenantLicense | null,
+  nowMs: number = Date.now(),
+): SubscriptionStatus {
   if (!license) return 'active';
+  if (license.status === 'deleted') return 'deleted';
   if (license.status === 'suspended') return 'suspended';
-  if (license.expiresAtMs <= Date.now()) return 'expired';
+  if (license.expiresAtMs <= nowMs) return 'expired';
   return license.status;
+}
+
+export function verifyTenantAccess(
+  license: TenantLicense | null | undefined,
+  opts?: {
+    userEmail?: string | null;
+    requireSyncEnabled?: boolean;
+    allowTrial?: boolean;
+    nowMs?: number;
+  },
+): TenantAccessCheck {
+  if (isPlatformAdminEmail(opts?.userEmail)) {
+    return { allowed: true };
+  }
+  const nowMs = opts?.nowMs ?? Date.now();
+  if (!license) {
+    return {
+      allowed: false,
+      reasonCode: 'missing',
+      message: 'This store account no longer exists or has been removed by the platform administrator.',
+    };
+  }
+  if (license.status === 'deleted') {
+    return {
+      allowed: false,
+      reasonCode: 'deleted',
+      message: 'This store account has been deleted and all access has been revoked.',
+    };
+  }
+  if (license.status === 'suspended') {
+    return {
+      allowed: false,
+      reasonCode: 'suspended',
+      message: 'This store account is currently suspended. Contact the platform administrator.',
+    };
+  }
+  if (license.status === 'expired' || !(Number(license.expiresAtMs) > nowMs)) {
+    return {
+      allowed: false,
+      reasonCode: 'expired',
+      message: 'This store subscription has expired. Please renew to restore access.',
+    };
+  }
+  const allowTrial = opts?.allowTrial ?? true;
+  if (license.status !== 'active' && !(allowTrial && license.status === 'trial')) {
+    return {
+      allowed: false,
+      reasonCode: 'suspended',
+      message: 'This store account is not active.',
+    };
+  }
+  if (opts?.requireSyncEnabled && license.syncEnabled !== true) {
+    return {
+      allowed: false,
+      reasonCode: 'sync_disabled',
+      message: 'Cloud sync and API access are disabled for this store.',
+    };
+  }
+  return { allowed: true };
 }
 
 export function getCombinedUnpaidBalanceMmk(license: TenantLicense | null): {
@@ -147,7 +223,7 @@ export function isLicenseBlocked(
   if (isPlatformAdminEmail(userEmail)) return false;
   if (!license) return false;
   const eff = getEffectiveLicenseStatus(license);
-  if (eff === 'suspended' || eff === 'expired') return true;
+  if (eff === 'deleted' || eff === 'suspended' || eff === 'expired') return true;
   // Enforce Past Due -> Grace -> Suspended lock when commission invoice stays unpaid past 14-day grace window
   const arrears = getCombinedUnpaidBalanceMmk(license);
   return arrears.commissionOutstandingMmk > 0 && arrears.daysOverdue >= 14;

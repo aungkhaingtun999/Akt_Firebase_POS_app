@@ -10,6 +10,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   OperationType,
@@ -248,13 +249,45 @@ export async function releaseUserSession(uid: string, sessionId?: string): Promi
   }
 }
 
+export interface AdminReleaseSessionMeta {
+  storeId?: string;
+  targetUserEmail?: string;
+  adminEmail?: string | null;
+  reason?: string;
+}
+
 /**
- * POS App Owner (Platform Admin) ONLY: force-release any tenant/user active session lock.
+ * POS App Owner (Platform Admin) ONLY: force-release any tenant/user active session lock
+ * and record an immutable governance audit log in ownerChangeLogs.
  */
-export async function adminReleaseUserSession(targetUserUid: string): Promise<void> {
+export async function adminReleaseUserSession(
+  targetUserUid: string,
+  meta?: AdminReleaseSessionMeta,
+): Promise<void> {
   if (!targetUserUid) return;
+  const actorUid = auth.currentUser?.uid;
+  const adminEmailClean = (meta?.adminEmail || auth.currentUser?.email || '').trim().toLowerCase().slice(0, 120);
+  const rawReason = (meta?.reason || 'Admin force-released active session lock.').trim();
+  const cleanReason = (rawReason.length >= 5 ? rawReason : 'Admin force-released active session lock.').slice(0, 500);
+  const targetLabel = (meta?.targetUserEmail || targetUserUid).trim().slice(0, 140);
   try {
-    await deleteDoc(doc(db, 'userSessions', targetUserUid));
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'userSessions', targetUserUid));
+    if (actorUid) {
+      batch.set(doc(collection(db, 'ownerChangeLogs')), {
+        ownerUid: actorUid,
+        ...(meta?.storeId ? { storeId: meta.storeId } : {}),
+        action: 'FORCE_RELEASE_USER_SESSION',
+        severity: 'critical',
+        entity: 'userSessions',
+        target: targetLabel,
+        comment: cleanReason,
+        beforeAfter: `session=${targetUserUid} → REVOKED`,
+        ...(adminEmailClean ? { actorEmail: adminEmailClean } : {}),
+        createdAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `userSessions/${targetUserUid}`);
   }

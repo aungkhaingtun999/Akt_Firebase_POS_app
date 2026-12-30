@@ -291,13 +291,13 @@ service cloud.firestore {
 
     function isValidTenantLicense(data, storeId) {
       return data.keys().hasAll(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'monthlySalesVolumeMmk', 'monthlyTxCount', 'commissionAccruedMmk', 'commissionPaidMmk', 'commissionOutstandingMmk', 'lastCommissionPeriod', 'unpaidBalanceDueAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'monthlySalesVolumeMmk', 'monthlyTxCount', 'commissionAccruedMmk', 'commissionPaidMmk', 'commissionOutstandingMmk', 'lastCommissionPeriod', 'unpaidBalanceDueAtMs', 'deletedAtMs', 'deletedByEmail', 'deleteReason', 'revokedAtMs', 'createdAt', 'updatedAt'])
         && data.storeId == storeId
         && isValidId(data.storeId)
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120
         && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120
         && data.plan in ['trial', 'starter', 'business', 'enterprise']
-        && data.status in ['trial', 'active', 'suspended', 'expired']
+        && data.status in ['trial', 'active', 'suspended', 'expired', 'deleted']
         && data.monthlyFee is number && data.monthlyFee >= 0 && data.monthlyFee <= 100000000
         && data.maxProducts is number && data.maxProducts >= 1 && data.maxProducts <= 1000000
         && data.maxUsers is number && data.maxUsers >= 1 && data.maxUsers <= 10000
@@ -312,6 +312,10 @@ service cloud.firestore {
         && optNum(data, 'commissionOutstandingMmk')
         && (!('lastCommissionPeriod' in data) || data.lastCommissionPeriod == null || (data.lastCommissionPeriod is string && data.lastCommissionPeriod.size() <= 16))
         && optNum(data, 'unpaidBalanceDueAtMs')
+        && optNum(data, 'deletedAtMs')
+        && optStr(data, 'deletedByEmail', 120)
+        && optStr(data, 'deleteReason', 500)
+        && optNum(data, 'revokedAtMs')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1142,6 +1146,11 @@ service cloud.firestore {
             && (existing().role != 'admin' || isStoreWriter(existing().storeId))
           )
           || canPlatformAdminPurgeStore(existing().storeId)
+          || (
+            isPlatformAdmin()
+            && exists(licensePath(existing().storeId))
+            && get(licensePath(existing().storeId)).data.status in ['deleted', 'suspended']
+          )
         );
     }
 
@@ -1265,7 +1274,7 @@ service cloud.firestore {
         && incoming().storeId == existing().storeId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'monthlySalesVolumeMmk', 'monthlyTxCount', 'commissionAccruedMmk', 'commissionPaidMmk', 'commissionOutstandingMmk', 'lastCommissionPeriod', 'unpaidBalanceDueAtMs', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'monthlySalesVolumeMmk', 'monthlyTxCount', 'commissionAccruedMmk', 'commissionPaidMmk', 'commissionOutstandingMmk', 'lastCommissionPeriod', 'unpaidBalanceDueAtMs', 'deletedAtMs', 'deletedByEmail', 'deleteReason', 'revokedAtMs', 'updatedAt']);
       allow delete: if isValidId(storeId) && isPlatformAdmin();
     }
 
@@ -1571,16 +1580,25 @@ service cloud.firestore {
         allow update: if isValidStoreMember(incoming(), storeId)
           && isValidId(memberId)
           && isDocInTenant(storeId)
-          && exists(licensePath(storeId))
-          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin'])
-          && (existing().role != 'admin' || isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []))
-          && (incoming().role != 'admin' || isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []))
           && incoming().ownerId == storeId
           && incoming().ownerId == existing().ownerId
           && incoming().email == existing().email
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'role', 'status', 'permissions', 'maxDiscountPct', 'assignedWarehouseId', 'pinHash', 'pinSalt', 'note', 'updatedAt']);
+          && (
+            (
+              isPlatformAdmin()
+              && incoming().status == 'suspended'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+            || (
+              exists(licensePath(storeId))
+              && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin'])
+              && (existing().role != 'admin' || isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []))
+              && (incoming().role != 'admin' || isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, []))
+              && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'role', 'status', 'permissions', 'maxDiscountPct', 'assignedWarehouseId', 'pinHash', 'pinSalt', 'note', 'updatedAt'])
+            )
+          );
         allow delete: if isValidId(memberId)
           && isDocInTenant(storeId)
           && (
