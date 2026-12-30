@@ -123,7 +123,7 @@ export function EditApprovalRequestModal({
     if (initialPayload?.kind !== 'BULK_RETAIL_PRICE') return {};
     const map: Record<string, string> = {};
     for (const it of initialPayload.items) {
-      map[it.productId] = String(it.newRetailPrice);
+      map[it.productId] = String(it.nextRetailPrice);
     }
     return map;
   });
@@ -306,32 +306,15 @@ export function EditApprovalRequestModal({
 
     if (initialPayload.kind === 'BULK_RETAIL_PRICE') {
       const nextItems = initialPayload.items.map((it) => {
-        const newRetailPrice = Math.max(
+        const nextRetailPrice = Math.max(
           0,
-          Math.round(Number(bulkPrices[it.productId] ?? it.newRetailPrice) || 0),
+          Math.round(Number(bulkPrices[it.productId] ?? it.nextRetailPrice) || 0),
         );
-        const newMarginPct =
-          newRetailPrice > 0 && it.cost > 0
-            ? Math.round(((newRetailPrice - it.cost) / newRetailPrice) * 1000) / 10
-            : null;
-        const belowCost = it.cost > 0 && newRetailPrice < it.cost;
-        const belowMinMargin =
-          initialPayload.minMarginPct > 0 &&
-          newMarginPct !== null &&
-          newMarginPct < initialPayload.minMarginPct;
-        return {
-          ...it,
-          newRetailPrice,
-          newMarginPct,
-          belowCost,
-          belowMinMargin,
-        };
+        return { ...it, nextRetailPrice };
       });
       const next: BulkRetailPricePayloadSnapshot = {
         ...initialPayload,
         items: nextItems,
-        belowCostCount: nextItems.filter((i) => i.belowCost).length,
-        belowGuardrailCount: nextItems.filter((i) => i.belowCost || i.belowMinMargin).length,
       };
       return {
         payload: next,
@@ -688,7 +671,7 @@ export function EditApprovalRequestModal({
                     <input
                       type="number"
                       min={0}
-                      value={bulkPrices[it.productId] ?? String(it.newRetailPrice)}
+                      value={bulkPrices[it.productId] ?? String(it.nextRetailPrice)}
                       onChange={(e) =>
                         setBulkPrices((prev) => ({ ...prev, [it.productId]: e.target.value }))
                       }
