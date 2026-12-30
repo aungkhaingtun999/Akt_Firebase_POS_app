@@ -6,6 +6,7 @@ import {
   FolderPlus,
   HardDrive,
   ImagePlus,
+  Images,
   Pencil,
   Plus,
   ScanBarcode,
@@ -14,6 +15,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { BulkImageUploadModal } from '../components/BulkImageUploadModal';
 import { CameraBarcodeScannerModal } from '../components/CameraBarcodeScannerModal';
 import { useCriticalAction } from '../components/CriticalActionModal';
 import { ProductImage } from '../components/ProductImage';
@@ -68,6 +70,8 @@ export function ProductsView({
   const [pendingPreviewUrl, setPendingPreviewUrl] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
+  const [photoFilter, setPhotoFilter] = useState<'all' | 'with_photo' | 'missing'>('all');
+  const [showBulkImages, setShowBulkImages] = useState(false);
   const [editing, setEditing] = useState<Product | null>(null);
   const [showProductModal, setShowProductModal] = useState(false);
   const [showCatModal, setShowCatModal] = useState(false);
@@ -76,6 +80,11 @@ export function ProductsView({
   const [catNameMm, setCatNameMm] = useState('');
   const [customUnitMode, setCustomUnitMode] = useState(false);
   const [cameraTarget, setCameraTarget] = useState<'search' | 'form' | null>(null);
+
+  const missingPhotoCount = useMemo(
+    () => products.filter((p) => !localImages[p.id] && !p.imageUrl).length,
+    [products, localImages],
+  );
 
   const [form, setForm] = useState({
     sku: '',
@@ -104,6 +113,9 @@ export function ProductsView({
     const q = search.trim().toLowerCase();
     return products.filter((p) => {
       if (categoryFilter !== 'all' && p.categoryId !== categoryFilter) return false;
+      const hasPhoto = Boolean(localImages[p.id] || p.imageUrl);
+      if (photoFilter === 'with_photo' && !hasPhoto) return false;
+      if (photoFilter === 'missing' && hasPhoto) return false;
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
@@ -112,7 +124,7 @@ export function ProductsView({
         (p.nameMm?.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [products, search, categoryFilter]);
+  }, [products, search, categoryFilter, photoFilter, localImages]);
 
   const openNew = () => {
     if (readOnly) return;
@@ -377,9 +389,32 @@ export function ProductsView({
               </option>
             ))}
           </select>
+          <select
+            value={photoFilter}
+            onChange={(e) => setPhotoFilter(e.target.value as 'all' | 'with_photo' | 'missing')}
+            className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
+          >
+            <option value="all">All Photos</option>
+            <option value="with_photo">Has Photo</option>
+            <option value="missing">Missing Photo ({missingPhotoCount})</option>
+          </select>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {products.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowBulkImages(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Images className="w-3.5 h-3.5" />
+              <span>
+                {lang === 'my'
+                  ? `ပုံအစုလိုက်${missingPhotoCount > 0 ? ` (${missingPhotoCount})` : ''}`
+                  : `Bulk Images${missingPhotoCount > 0 ? ` (${missingPhotoCount})` : ''}`}
+              </span>
+            </button>
+          )}
           {onOpenBarcodes && (
             <button
               onClick={onOpenBarcodes}
@@ -1093,6 +1128,16 @@ export function ProductsView({
             return { code, message: code, status: 'ok' };
           }}
           onClose={() => setCameraTarget(null)}
+        />
+      )}
+      {showBulkImages && (
+        <BulkImageUploadModal
+          store={store}
+          products={products}
+          categories={categories}
+          localImages={localImages}
+          lang={lang}
+          onClose={() => setShowBulkImages(false)}
         />
       )}
     </div>
