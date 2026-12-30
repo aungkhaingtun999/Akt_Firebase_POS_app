@@ -16,7 +16,7 @@ Target isolated Neon branch: `akt-billing-dynamic-pricing-staging-20261230`
 - Published pricing versions and financial audit records must be treated as immutable by application policy and database privileges.
 
 ## Open design checks before execution
-1. Confirm tenant identity key and currency/minor-unit convention against the deployed app. Existing SaaS billing calculations round MMK to whole Kyat, while dynamic pricing also supports USD, THB, and SGD to two decimals; the SQL `*_minor` adapter must convert by currency exponent.
+1. Currency adapter is now implemented in `billing-api/money.mjs`: MMK uses exponent 0 (whole Kyat); USD, THB, and SGD use exponent 2. Exact decimal-string formatting and half-up conversion are covered by `billing-api/money.test.mjs`. Confirm business/accounting rounding policy before any write-side billing implementation.
 2. Map the complete `PricingPlanVersion` lifecycle (draft, impact_reviewed, approved, scheduled, published, archived), multi-currency fee maps, region overrides, feature flags, approval metadata, and seed versions into `pricing_config`. The SQL lifecycle guard now mirrors the status transitions, but seed/import behavior still needs an adapter.
 3. Map existing subscription, invoice, and commission settlement status vocabularies to SQL statuses. Main's `CommissionSettlementRecord` is not yet proven equivalent to the proposed commission settlement approval workflow.
 4. Review the draft's append-only pricing trigger, deferred invoice/settlement reconciliation triggers, and one-settlement-per-commission constraint against all intended billing workflows.
