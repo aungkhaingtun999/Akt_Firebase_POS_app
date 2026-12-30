@@ -27,7 +27,8 @@ test("approved and paid settlement items are protected on insert, update and del
   assert.match(migration, /BEFORE INSERT OR UPDATE OR DELETE ON billing\.settlement_items/);
   assert.match(migration, /Cannot add or move items into an approved or paid settlement/);
   assert.match(migration, /Approved or paid settlement items are immutable/);
-  assert.match(migration, /BEFORE UPDATE ON billing\.commission_settlements/);
+  assert.match(migration, /BEFORE UPDATE OR DELETE ON billing\.commission_settlements/);
+  assert.match(migration, /Approved or paid settlement records cannot be deleted/);
   assert.match(migration, /Approved or paid settlement records are immutable except approved -> paid with payout evidence/);
   assert.match(migration, /guard_settlement_parent_mutation\(\)[\s\S]*?LANGUAGE plpgsql AS \$fn\$/);
   assert.ok(migration.includes("NEW.status = 'paid'") && migration.includes("NEW.paid_at IS NOT NULL"));
