@@ -60,7 +60,11 @@ test("uncollectible invoices require an auditable write-off reason, time and act
 test("payments support multi-invoice allocations without binding to one invoice", () => {
   assert.match(migration, /CREATE TABLE IF NOT EXISTS billing\.payment_allocations/);
   assert.match(migration, /UNIQUE\(payment_id, invoice_id\)/);
-  const paymentTable = migration.match(/CREATE TABLE IF NOT EXISTS billing\.payments \([\s\S]*?\n\);/)?.[0] ?? "";
+  const paymentTableStart = migration.indexOf("CREATE TABLE IF NOT EXISTS billing.payments (");
+  const paymentTableEnd = migration.indexOf("\n);", paymentTableStart);
+  const paymentTable = paymentTableStart >= 0 && paymentTableEnd >= 0
+    ? migration.slice(paymentTableStart, paymentTableEnd + 3)
+    : "";
   assert.ok(paymentTable, "payments table must exist");
   assert.doesNotMatch(paymentTable, /invoice_id uuid NOT NULL/);
   assert.match(migration, /Payment allocations exceed captured payment amount/);
