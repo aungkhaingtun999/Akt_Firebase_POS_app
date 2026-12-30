@@ -53,7 +53,12 @@ export async function authorizeTenant({ token, storeId, db, now = Date.now() }) 
   if (!isOwner && !isLegacyOwner) {
     const memberKey = email.replace(/[^a-z0-9]/g, "_");
     const memberSnap = await db.collection("stores").doc(storeId).collection("members").doc(memberKey).get();
-    if (!memberSnap.exists || memberSnap.data()?.status !== "active") {
+    const member = memberSnap.data() || {};
+    if (!memberSnap.exists ||
+        member.status !== "active" ||
+        typeof member.email !== "string" ||
+        member.email.trim().toLowerCase() !== email ||
+        member.ownerId !== storeId) {
       throw new ApiError(403, "Active Store membership required.");
     }
   }
