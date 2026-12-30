@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { assertReadOnlyDatabaseState } from "./db-guard.mjs";
 
-// The current draft migration creates exactly 13 billing relations.
+// The current draft migration creates exactly 14 billing relations.
 const safeState = () => ({
   read_only: "on",
   billing_relation_count: 14,
