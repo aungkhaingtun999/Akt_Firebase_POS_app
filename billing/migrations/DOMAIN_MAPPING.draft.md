@@ -79,3 +79,34 @@ The API adapter supports MMK exponent 0 and USD/THB/SGD exponent 2. SQL `*_minor
 - Complete the pricing JSON adapter and trusted seed-import path.
 - Complete commission accrual/reversal/settlement state machine and its authorization model.
 - Validate all mapping rules with fixtures from Staging-shaped records before any database write.
+
+## 8. Source audit — verified Staging code facts
+
+The following facts were checked against the Staging base commit used by PR #74 (`037c188ab04d8eb355ed556c7a9cf4249180a6f5`):
+
+- `TenantLicense` stores `plan`, `status` (`trial | active | suspended | expired`), `monthlyFee`, `expiresAtMs`, optional `unpaidBalanceDueAtMs`, usage snapshots, and commission snapshots (`commissionAccruedMmk`, `commissionPaidMmk`, `commissionOutstandingMmk`).
+- `TenantPayment` is a platform-to-tenant subscription-extension/payment record: `storeId`, `plan`, `monthsAdded`, `amount`, `paymentMethod`, optional `paymentRef`, and `newExpiresAtMs`. It is not a payment-allocation ledger and has no invoice ID or allocation rows.
+- `TenantLifecycleStatus` and `TenantPaymentStatus` are currently projection/read-model types. `buildTenantBillingRecords` infers lifecycle from License status and days since `expiresAtMs`; payment status is then derived from that projection. Do not backfill these projected labels as verified invoice facts.
+- `DUNNING_SCHEDULE` defines policy offsets at days 0, 3, 7, 14, 44, and 90. The actions include retry/reminder, Grace, suspension, marking an open invoice uncollectible, cancellation, and churn archive. The current SQL has no grace deadline or lifecycle-event history to preserve these transitions.
+- POS `Sale` and `Refund` are merchant-to-customer operational records. A `Refund` references a POS `saleId`, invoice number, items, refund amount and restock flag. It must not be imported as a SaaS subscription refund or treated as a billing credit note.
+- `PricingPlanVersion` carries monthly/annual fees in MMK/USD/THB/SGD, region overrides, feature flags, commission BPS, flat MMK transaction fee, duration, price-change policy, impact review, approval metadata, schedule, rollback source, and publisher metadata. `toLegacyPlanConfig` currently projects only a subset into the legacy plan config; it is not a lossless persistence adapter.
+- `TenantLicense` commission values are aggregate snapshots. `buildMerchantSettlementBatch` operates on POS transaction settlement items (gross, refund, platform fee) and is not by itself proof of the SaaS commission payee/approval workflow.
+
+## 9. Required target mapping before write-side implementation
+
+| Domain | Required target behavior | Current SQL gap |
+|---|---|---|
+| Grace | Preserve `grace_started_at` and `grace_ends_at`; use the configured plan grace policy and the explicit dunning event, not an expiry-only guess. | `tenant_subscriptions` has no grace fields or lifecycle event history. |
+| Cancel / churn | Preserve cancellation effective time, reason, period-end behavior, and a distinct terminal churn event/time. | `cancelled` exists, but no churn state/event or cancellation metadata. |
+| Uncollectible | Keep invoice as an invoice with a write-off/uncollectible state and audit reason/time; do not void it. | Invoice status check constraint lacks `uncollectible` and write-off metadata. |
+| Refund / credit note | Record provider refund events against the original SaaS payment; issue separate credit notes against the invoice; preserve partial vs full refund and idempotency. Never map POS sale refunds into SaaS billing. | No refund table or credit-note header/line tables. |
+| Payment allocation | Permit one successful payment to be allocated across one or more invoices; reconcile invoice paid balance from successful allocations; reject over-allocation and currency mismatch. | `payments.invoice_id` hard-codes one invoice and there is no allocation table or allocation reconciliation trigger. |
+| Pricing config | Add a versioned, validated, lossless adapter for all `PricingPlanVersion` fields; preserve four currency fee maps and region overrides. | `pricing_config` is unvalidated JSON and no adapter/seed importer exists. |
+| Commission | Define the platform's commission receivable/payable direction, accrual source, unique source event, reversal linkage for refund/chargeback, settlement eligibility, maker-checker policy, and payout evidence before write endpoints. | Ledger supports only positive `subscription | usage | payment` rows and simple statuses; no explicit reversal linkage or authorization policy. |
+
+## 10. Safety boundaries and readiness
+
+- The current API remains read-only. No write-side invoice, payment, refund, pricing publication, or commission endpoint is approved by this draft.
+- Existing POS sale/refund, inventory, stock, and checkout flows remain outside this SaaS billing migration.
+- No Firestore tenant/license/payment records have been copied or transformed. No live tenant fixture or customer financial record was used in the PostgreSQL integration test.
+- The schema is not ready for Staging application until the gaps in Section 9 are implemented and tested, and the Render login-role membership/startup path is validated with a dedicated least-privilege connection.
