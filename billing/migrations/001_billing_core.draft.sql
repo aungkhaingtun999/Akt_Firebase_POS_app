@@ -391,6 +391,7 @@ BEGIN
     IF OLD.status = 'approved'
        AND NEW.status = 'paid'
        AND NEW.paid_at IS NOT NULL
+       AND NULLIF(btrim(NEW.external_reference), '') IS NOT NULL
        AND (to_jsonb(NEW) - ARRAY['status', 'paid_at', 'external_reference'])
            = (to_jsonb(OLD) - ARRAY['status', 'paid_at', 'external_reference']) THEN
       RETURN NEW;
