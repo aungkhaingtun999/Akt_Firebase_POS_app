@@ -1,6 +1,6 @@
 import path from 'node:path';
 import express from 'express';
-import { createBillingApiRouter } from './src/server/billingApiRouter';
+import { createBillingApiRouter } from './src/server/billingApiRouter.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';

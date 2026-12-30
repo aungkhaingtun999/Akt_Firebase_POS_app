@@ -815,6 +815,27 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["settlementId", "tenantId", "businessName", "tier", "periodKey", "cycle", "grossVolumeMmk", "refundsMmk", "netVolumeMmk", "txCount", "commissionBps", "flatFeeMmk", "commissionAccruedMmk", "flatFeeTotalMmk", "totalCommissionMmk", "paidAmountMmk", "outstandingAmountMmk", "status", "dueAtMs", "idempotencyKey", "createdAtMs", "createdAt", "updatedAt"]
+    },
+    "BulkBillingPolicy": {
+      "title": "BulkBillingPolicy",
+      "description": "Platform owner schedule and mode configuration for automated (1st-of-month previous period) or manual bulk commission billing.",
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["auto", "manual"] },
+        "autoEnabled": { "type": "boolean" },
+        "autoRunDay": { "type": "number" },
+        "defaultManualPeriod": { "type": ["string", "null"], "maxLength": 7 },
+        "skipZeroCommission": { "type": "boolean" },
+        "skipAlreadyIssued": { "type": "boolean" },
+        "lastAutoRunPeriod": { "type": ["string", "null"], "maxLength": 7 },
+        "lastRunAtMs": { "type": ["number", "null"] },
+        "lastRunMode": { "type": ["string", "null"], "enum": ["auto", "manual", null] },
+        "lastRunPeriod": { "type": ["string", "null"], "maxLength": 7 },
+        "lastRunSummary": { "type": ["string", "null"], "maxLength": 300 },
+        "updatedByEmail": { "type": ["string", "null"], "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["mode", "autoEnabled", "autoRunDay", "skipZeroCommission", "skipAlreadyIssued", "updatedAt"]
     }
   },
   "firestore": {
@@ -849,7 +870,7 @@
     "/ownerSecurity/{ownerUid}": { "schema": { "$ref": "#/entities/OwnerSecurity" }, "description": "Private owner-only TOTP 2FA configuration and recovery code hashes." },
     "/ownerChangeLogs/{logId}": { "schema": { "$ref": "#/entities/OwnerChangeLog" }, "description": "Immutable governance change log with mandatory comments." },
     "/userSessions/{userUid}": { "schema": { "$ref": "#/entities/UserSession" }, "description": "Per-user single active session lock preventing concurrent logins across devices." },
-    "/platformSettings/{settingsId}": { "schema": { "$ref": "#/entities/PlatformSessionPolicy" }, "description": "Global platform security policy managed exclusively by the POS App Owner." },
+    "/platformSettings/{settingsId}": { "schema": { "$ref": "#/entities/PlatformSessionPolicy" }, "description": "Global platform security policy (sessionPolicy) and admin-only bulk billing schedule (bulkBillingPolicy)." },
     "/pricingVersions/{versionId}": { "schema": { "$ref": "#/entities/PricingVersion" }, "description": "Immutable dynamic SaaS pricing plan versions (Draft -> Impact Reviewed -> Approved -> Scheduled/Published -> Archived)." },
     "/subscriptionPriceSnapshots/{snapshotId}": { "schema": { "$ref": "#/entities/SubscriptionPriceSnapshot" }, "description": "Immutable per-tenant locked contract price snapshots." },
     "/pricingAuditLogs/{logId}": { "schema": { "$ref": "#/entities/PricingAuditLog" }, "description": "Append-only audit trail for dynamic pricing governance." },

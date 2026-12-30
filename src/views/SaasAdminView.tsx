@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
+  Calendar,
   CalendarPlus,
   Check,
   Cloud,
@@ -11,6 +12,7 @@ import {
   Download,
   Eraser,
   FileSearch,
+  Layers,
   Pencil,
   Plus,
   Receipt,
@@ -36,16 +38,29 @@ import {
 } from '../lib/dynamicPricing';
 import { buildTenantBillingRecords } from '../lib/saasBilling';
 import {
+  DEFAULT_BULK_BILLING_POLICY,
   buildMonthlyCommissionSettlement,
   buildTenantBillingSummary,
+  computeLicenseCommissionTotals,
   computePlatformRevenueDashboard,
+  formatBillingPeriodLabel,
+  getPreviousUtcMonthKey,
   getUtcMonthKey,
+  isValidBillingPeriod,
+  planBulkBillingRun,
+  shouldTriggerAutoBulkBilling,
+  type BulkBillingMode,
+  type BulkBillingPlanResult,
+  type BulkBillingPolicy,
   type CommissionSettlementRecord,
   type TenantSalesVolumeSnapshot,
 } from '../lib/platformRevenue';
 import {
   fetchAllTenantsMonthlyVolume,
+  persistBulkCommissionSettlements,
   persistCommissionSettlement,
+  saveBulkBillingPolicy,
+  subscribeBulkBillingPolicy,
   subscribeCommissionSettlements,
 } from '../services/saasCommissionService';
 import {
@@ -220,14 +235,29 @@ export function SaasAdminView({
   const [renewNote, setRenewNote] = useState('');
   const [renewing, setRenewing] = useState(false);
 
-  // Live Platform Commission Revenue & Settlement State
-  const [volumeByStoreId, setVolumeByStoreId] = useState<Record<string, TenantSalesVolumeSnapshot>>({});
+  // Live Platform Commission Revenue, Custom Period & Bulk Billing State
+  const currentMonthKey = getUtcMonthKey();
+  const prevMonthKey = getPreviousUtcMonthKey();
+  const [selectedPeriod, setSelectedPeriod] = useState<string>(currentMonthKey);
+  const [modalPeriod, setModalPeriod] = useState<string>(currentMonthKey);
+  const [volumeByPeriod, setVolumeByPeriod] = useState<Record<string, Record<string, TenantSalesVolumeSnapshot>>>({});
   const [commissionSettlements, setCommissionSettlements] = useState<CommissionSettlementRecord[]>([]);
+  const [settlementsLoaded, setSettlementsLoaded] = useState(false);
   const [syncingVolume, setSyncingVolume] = useState(false);
   const [lastVolumeSyncAt, setLastVolumeSyncAt] = useState<string | null>(null);
   const [billingSummaryTenantId, setBillingSummaryTenantId] = useState<string | null>(null);
   const [settlementPayRef, setSettlementPayRef] = useState('');
   const [settlingTenant, setSettlingTenant] = useState(false);
+
+  // Auto / Manual Bulk Billing Policy State
+  const [bulkPolicy, setBulkPolicy] = useState<BulkBillingPolicy>(DEFAULT_BULK_BILLING_POLICY);
+  const [bulkPolicyLoaded, setBulkPolicyLoaded] = useState(false);
+  const [savingBulkPolicy, setSavingBulkPolicy] = useState(false);
+  const [bulkPreviewOpen, setBulkPreviewOpen] = useState(false);
+  const [bulkPreviewPlan, setBulkPreviewPlan] = useState<BulkBillingPlanResult | null>(null);
+  const [preparingBulk, setPreparingBulk] = useState(false);
+  const [runningBulk, setRunningBulk] = useState(false);
+  const autoRunInFlightRef = useRef(false);
 
   // Dynamic Pricing Governance State (immutable versions, snapshots, coupons, negotiated contracts, notices, audit)
   const [pricingVersions, setPricingVersions] = useState<PricingPlanVersion[]>(() => seedDefaultPricingVersions());
@@ -288,9 +318,21 @@ export function SaasAdminView({
       setPricingSnapshots(remote);
     });
     const unsubSettlements = subscribeCommissionSettlements(
-      (remote) => setCommissionSettlements(remote),
+      (remote) => {
+        setCommissionSettlements(remote);
+        setSettlementsLoaded(true);
+      },
       () => {
-        // Keep UI usable while rules propagate
+        setSettlementsLoaded(true);
+      },
+    );
+    const unsubBulkPolicy = subscribeBulkBillingPolicy(
+      (policy) => {
+        setBulkPolicy(policy);
+        setBulkPolicyLoaded(true);
+      },
+      () => {
+        setBulkPolicyLoaded(true);
       },
     );
     return () => {
@@ -298,6 +340,7 @@ export function SaasAdminView({
       unsubAudit();
       unsubSnaps();
       unsubSettlements();
+      unsubBulkPolicy();
     };
   }, [adminEmail]);
 
@@ -306,20 +349,33 @@ export function SaasAdminView({
     [licenses],
   );
 
-  const handleSyncLiveVolume = async (quiet = false) => {
+  const volumeByStoreId = useMemo(
+    () => volumeByPeriod[selectedPeriod] ?? {},
+    [volumeByPeriod, selectedPeriod],
+  );
+
+  const handleSyncLiveVolume = async (
+    targetPeriod: string = selectedPeriod,
+    quiet = false,
+  ): Promise<Record<string, TenantSalesVolumeSnapshot>> => {
+    const safePeriod = isValidBillingPeriod(targetPeriod) ? targetPeriod : getUtcMonthKey();
     const ids = licenses.map((l) => l.storeId);
-    if (ids.length === 0) return;
+    if (ids.length === 0) return {};
     setSyncingVolume(true);
     try {
-      const snaps = await fetchAllTenantsMonthlyVolume(ids, getUtcMonthKey());
-      setVolumeByStoreId(snaps);
-      setLastVolumeSyncAt(new Date().toLocaleTimeString());
+      const snaps = await fetchAllTenantsMonthlyVolume(ids, safePeriod);
+      setVolumeByPeriod((prev) => ({ ...prev, [safePeriod]: snaps }));
+      setLastVolumeSyncAt(`${safePeriod} @ ${new Date().toLocaleTimeString()}`);
       if (!quiet) {
         const count = Object.keys(snaps).length;
-        setFeedback(`Synced live ${getUtcMonthKey()} sales volume for ${count} tenant store(s).`);
+        setFeedback(
+          `Synced live ${formatBillingPeriodLabel(safePeriod)} (${safePeriod}) sales volume for ${count} tenant store(s).`,
+        );
       }
+      return snaps;
     } catch {
-      if (!quiet) setErrorMsg('Could not sync live tenant sales volume.');
+      if (!quiet) setErrorMsg(`Could not sync live sales volume for ${safePeriod}.`);
+      return {};
     } finally {
       setSyncingVolume(false);
     }
@@ -327,14 +383,84 @@ export function SaasAdminView({
 
   useEffect(() => {
     if (!adminEmail || !tenantIdsKey) return;
-    void handleSyncLiveVolume(true);
+    void handleSyncLiveVolume(selectedPeriod, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [adminEmail, tenantIdsKey]);
+  }, [adminEmail, tenantIdsKey, selectedPeriod]);
+
+  useEffect(() => {
+    if (!billingSummaryTenantId) return;
+    if (!adminEmail || !tenantIdsKey) return;
+    if (volumeByPeriod[modalPeriod]) return;
+    void handleSyncLiveVolume(modalPeriod, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [billingSummaryTenantId, modalPeriod, adminEmail, tenantIdsKey]);
 
   const tenantBillingRecords = useMemo(
     () => buildTenantBillingRecords(licenses, payments),
     [licenses, payments],
   );
+
+  // Automated 1st-of-month bulk billing for previous month (runs at most once per month)
+  useEffect(() => {
+    if (
+      !adminEmail ||
+      !bulkPolicyLoaded ||
+      !settlementsLoaded ||
+      !tenantIdsKey ||
+      tenantBillingRecords.length === 0 ||
+      autoRunInFlightRef.current
+    ) {
+      return;
+    }
+    const check = shouldTriggerAutoBulkBilling({ policy: bulkPolicy });
+    if (!check.shouldRun) return;
+
+    autoRunInFlightRef.current = true;
+    void (async () => {
+      try {
+        const snaps = await handleSyncLiveVolume(check.targetPeriod, true);
+        const plan = planBulkBillingRun({
+          records: tenantBillingRecords,
+          versions: pricingVersions,
+          volumeByStoreId: snaps,
+          settlements: commissionSettlements,
+          periodKey: check.targetPeriod,
+          skipZeroCommission: bulkPolicy.skipZeroCommission,
+          skipAlreadyIssued: bulkPolicy.skipAlreadyIssued,
+        });
+
+        let summaryText: string;
+        if (plan.toIssue.length === 0) {
+          summaryText = `Auto run ${check.targetPeriod}: 0 eligible (${plan.skippedPaid.length} paid, ${plan.skippedExisting.length} existing, ${plan.skippedZero.length} zero).`;
+        } else {
+          const existingIds = new Set(commissionSettlements.map((s) => s.settlementId));
+          const exec = await persistBulkCommissionSettlements({
+            items: plan.toIssue,
+            existingSettlementIds: existingIds,
+            actor: `${adminEmail} (auto)`,
+          });
+          summaryText = `Auto run ${check.targetPeriod}: issued ${exec.succeeded.length}/${plan.toIssue.length} invoice(s), ${exec.failed.length} failed.`;
+        }
+
+        const updatedPolicy: BulkBillingPolicy = {
+          ...bulkPolicy,
+          lastAutoRunPeriod: check.targetPeriod,
+          lastRunAtMs: Date.now(),
+          lastRunMode: 'auto',
+          lastRunPeriod: check.targetPeriod,
+          lastRunSummary: summaryText,
+        };
+        await saveBulkBillingPolicy(updatedPolicy, adminEmail);
+        setBulkPolicy(updatedPolicy);
+        setFeedback(summaryText);
+      } catch {
+        setErrorMsg(`Automated bulk billing failed for ${check.targetPeriod}. Please retry manually.`);
+      } finally {
+        autoRunInFlightRef.current = false;
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adminEmail, bulkPolicyLoaded, settlementsLoaded, tenantIdsKey, bulkPolicy.mode, bulkPolicy.autoEnabled, bulkPolicy.lastAutoRunPeriod]);
 
   const revenueDashboard = useMemo(
     () =>
@@ -343,8 +469,9 @@ export function SaasAdminView({
         versions: pricingVersions,
         volumeByStoreId,
         settlements: commissionSettlements,
+        periodKey: selectedPeriod,
       }),
-    [tenantBillingRecords, pricingVersions, volumeByStoreId, commissionSettlements],
+    [tenantBillingRecords, pricingVersions, volumeByStoreId, commissionSettlements, selectedPeriod],
   );
 
   const volumeByTenantId = useMemo(() => {
@@ -359,13 +486,21 @@ export function SaasAdminView({
     if (!billingSummaryTenantId) return null;
     const rec = tenantBillingRecords.find((r) => r.tenant_id === billingSummaryTenantId);
     if (!rec) return null;
+    const periodMap = volumeByPeriod[modalPeriod] ?? {};
     return buildTenantBillingSummary({
       record: rec,
       versions: pricingVersions,
-      volumeSnapshot: volumeByStoreId[billingSummaryTenantId] ?? null,
+      volumeSnapshot: periodMap[billingSummaryTenantId] ?? null,
       settlements: commissionSettlements,
+      periodKey: modalPeriod,
     });
-  }, [billingSummaryTenantId, tenantBillingRecords, pricingVersions, volumeByStoreId, commissionSettlements]);
+  }, [billingSummaryTenantId, modalPeriod, tenantBillingRecords, pricingVersions, volumeByPeriod, commissionSettlements]);
+
+  const modalPeriodSettlement = useMemo(() => {
+    if (!billingSummaryDetail) return null;
+    const id = `stl_${billingSummaryDetail.tenant_id}_monthly_${billingSummaryDetail.period_key}`;
+    return commissionSettlements.find((s) => s.settlementId === id) ?? null;
+  }, [billingSummaryDetail, commissionSettlements]);
 
   const metrics = useMemo(() => {
     let activePaid = 0;
@@ -961,6 +1096,105 @@ export function SaasAdminView({
     }
   };
 
+  const handleSaveBulkPolicy = async () => {
+    if (!adminEmail) return;
+    setSavingBulkPolicy(true);
+    setErrorMsg('');
+    try {
+      const next: BulkBillingPolicy = {
+        ...bulkPolicy,
+        autoEnabled: bulkPolicy.mode === 'auto',
+        autoRunDay: 1,
+        defaultManualPeriod: isValidBillingPeriod(selectedPeriod) ? selectedPeriod : null,
+      };
+      await saveBulkBillingPolicy(next, adminEmail);
+      setBulkPolicy(next);
+      setFeedback(
+        next.mode === 'auto'
+          ? `Saved Auto Bulk Billing: runs on the 1st of every month for the previous period automatically.`
+          : `Saved Manual Bulk Billing mode (default period ${selectedPeriod}).`,
+      );
+    } catch {
+      setErrorMsg('Could not save bulk billing schedule. Ensure Firestore rules are deployed.');
+    } finally {
+      setSavingBulkPolicy(false);
+    }
+  };
+
+  const handlePrepareBulkPreview = async (periodToRun: string = selectedPeriod) => {
+    const safePeriod = isValidBillingPeriod(periodToRun) ? periodToRun : prevMonthKey;
+    setPreparingBulk(true);
+    setErrorMsg('');
+    try {
+      const snaps = await handleSyncLiveVolume(safePeriod, true);
+      const plan = planBulkBillingRun({
+        records: tenantBillingRecords,
+        versions: pricingVersions,
+        volumeByStoreId: snaps,
+        settlements: commissionSettlements,
+        periodKey: safePeriod,
+        skipZeroCommission: bulkPolicy.skipZeroCommission,
+        skipAlreadyIssued: bulkPolicy.skipAlreadyIssued,
+      });
+      setBulkPreviewPlan(plan);
+      setBulkPreviewOpen(true);
+    } catch {
+      setErrorMsg(`Could not prepare bulk billing preview for ${safePeriod}.`);
+    } finally {
+      setPreparingBulk(false);
+    }
+  };
+
+  const handleExecuteBulkBilling = async () => {
+    if (!bulkPreviewPlan || bulkPreviewPlan.toIssue.length === 0) return;
+    const plan = bulkPreviewPlan;
+    const check = await confirmAction({
+      severity: 'warning',
+      title: `Confirm Bulk Billing: ${formatBillingPeriodLabel(plan.periodKey)} (${plan.periodKey})`,
+      description: `Issues and sends ${plan.toIssue.length} monthly commission invoice(s) totaling ${formatMoney(plan.totalCommissionMmk, 'MMK')} exclusively for ${plan.periodKey}. Already-paid invoices remain untouched.`,
+      target: `${plan.periodKey} (${plan.toIssue.length} tenants)`,
+      action: 'SAAS_BULK_INVOICE_COMMISSION',
+      entity: 'commissionSettlement',
+      beforeAfter: `period=${plan.periodKey}, total=${plan.totalCommissionMmk}`,
+      confirmLabel: 'Issue & Send Bulk Invoices',
+      commentPlaceholder: `e.g. Monthly bulk billing for ${plan.periodKey}`,
+    });
+    if (!check.confirmed) return;
+
+    setRunningBulk(true);
+    setErrorMsg('');
+    try {
+      const existingIds = new Set(commissionSettlements.map((s) => s.settlementId));
+      const exec = await persistBulkCommissionSettlements({
+        items: plan.toIssue,
+        existingSettlementIds: existingIds,
+        actor: adminEmail || 'Platform Owner',
+      });
+      const summaryText = `Manual run ${plan.periodKey}: issued ${exec.succeeded.length}/${plan.toIssue.length} invoice(s), ${exec.failed.length} failed (${formatMoney(plan.totalCommissionMmk, 'MMK')}).`;
+      const updatedPolicy: BulkBillingPolicy = {
+        ...bulkPolicy,
+        defaultManualPeriod: plan.periodKey,
+        lastRunAtMs: Date.now(),
+        lastRunMode: 'manual',
+        lastRunPeriod: plan.periodKey,
+        lastRunSummary: summaryText,
+      };
+      await saveBulkBillingPolicy(updatedPolicy, adminEmail || 'Platform Owner');
+      setBulkPolicy(updatedPolicy);
+      setBulkPreviewOpen(false);
+      setBulkPreviewPlan(null);
+      if (exec.failed.length > 0) {
+        setErrorMsg(`${summaryText} Failed: ${exec.failed.map((f) => f.businessName).join(', ')}`);
+      } else {
+        setFeedback(summaryText);
+      }
+    } catch {
+      setErrorMsg(`Bulk billing failed for ${plan.periodKey}. Please retry.`);
+    } finally {
+      setRunningBulk(false);
+    }
+  };
+
   const handleIssueOrSettleCommission = async (markPaid: boolean) => {
     if (!billingSummaryDetail) return;
     const summary = billingSummaryDetail;
@@ -978,42 +1212,41 @@ export function SaasAdminView({
     const check = await confirmAction({
       severity: markPaid ? 'critical' : 'warning',
       title: markPaid
-        ? `Mark Commission Settled (Paid): ${summary.business_name}`
-        : `Issue Monthly Commission Invoice: ${summary.business_name}`,
+        ? `Mark Commission Settled (Paid): ${summary.business_name} (${summary.period_key})`
+        : `Issue Monthly Commission Invoice: ${summary.business_name} (${summary.period_key})`,
       description: markPaid
-        ? `Records ${formatMoney(settlement.totalCommissionMmk, 'MMK')} as PAID and locks settlement ${settlement.invoiceNo ?? settlement.settlementId} permanently.`
-        : `Creates/updates monthly commission invoice ${settlement.invoiceNo ?? settlement.settlementId} for ${formatMoney(settlement.totalCommissionMmk, 'MMK')}.`,
+        ? `Records ${formatMoney(settlement.totalCommissionMmk, 'MMK')} for ${formatBillingPeriodLabel(summary.period_key)} as PAID and locks settlement ${settlement.invoiceNo ?? settlement.settlementId} permanently.`
+        : `Creates/updates monthly commission invoice ${settlement.invoiceNo ?? settlement.settlementId} exclusively for ${formatBillingPeriodLabel(summary.period_key)} (${formatMoney(settlement.totalCommissionMmk, 'MMK')}).`,
       target: `${summary.business_name} (${summary.period_key})`,
       action: markPaid ? 'SAAS_SETTLE_COMMISSION' : 'SAAS_INVOICE_COMMISSION',
       entity: 'commissionSettlement',
-      beforeAfter: `outstanding=${summary.commission_outstanding_mmk} → ${settlement.outstandingAmountMmk}`,
+      beforeAfter: `period=${summary.period_key}, outstanding=${summary.commission_outstanding_mmk} → ${settlement.outstandingAmountMmk}`,
       confirmLabel: markPaid ? 'Confirm Settlement Paid' : 'Issue Invoice',
-      commentPlaceholder: markPaid ? settlementPayRef || 'e.g. Verified KBZPay settlement transfer' : 'e.g. Monthly commission billing run',
+      commentPlaceholder: markPaid ? settlementPayRef || 'e.g. Verified KBZPay settlement transfer' : `e.g. Monthly commission billing (${summary.period_key})`,
     });
     if (!check.confirmed) return;
 
     setSettlingTenant(true);
     setErrorMsg('');
     try {
+      const targetLicense = licenses.find((l) => l.storeId === summary.tenant_id);
+      const licensePatch = computeLicenseCommissionTotals({
+        license: targetLicense,
+        existingSettlements: commissionSettlements,
+        nextSettlement: settlement,
+        summary,
+      });
       await persistCommissionSettlement({
         settlement,
         isNew: !existing,
         journalEntry,
         actor: adminEmail || 'Platform Owner',
-        licensePatch: {
-          monthlySalesVolumeMmk: summary.monthly_sales_volume_mmk,
-          monthlyTxCount: summary.monthly_tx_count,
-          commissionAccruedMmk: summary.commission_accrued_mmk,
-          commissionPaidMmk: settlement.paidAmountMmk,
-          commissionOutstandingMmk: settlement.outstandingAmountMmk,
-          lastCommissionPeriod: summary.period_key,
-          unpaidBalanceDueAtMs: settlement.outstandingAmountMmk > 0 ? settlement.dueAtMs : null,
-        },
+        licensePatch,
       });
       setFeedback(
         markPaid
           ? `Settled ${summary.period_key} commission for ${summary.business_name} (${formatMoney(settlement.totalCommissionMmk, 'MMK')}).`
-          : `Issued commission invoice ${settlement.invoiceNo} for ${summary.business_name}.`,
+          : `Issued commission invoice ${settlement.invoiceNo} exclusively for ${formatBillingPeriodLabel(summary.period_key)} (${summary.business_name}).`,
       );
       setSettlementPayRef('');
     } catch {
@@ -1082,12 +1315,124 @@ export function SaasAdminView({
           <button
             type="button"
             disabled={syncingVolume}
-            onClick={() => void handleSyncLiveVolume(false)}
+            onClick={() => void handleSyncLiveVolume(selectedPeriod, false)}
             className="mt-2 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 disabled:opacity-50 rounded-lg cursor-pointer"
           >
             <RefreshCw className={`w-3 h-3 ${syncingVolume ? 'animate-spin' : ''}`} />
             <span>{syncingVolume ? 'Syncing...' : 'Sync Live Volume'}</span>
           </button>
+        </div>
+      </div>
+
+      {/* Custom Billing Period & Auto/Manual Bulk Billing Controls */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900">
+              <Calendar className="w-4 h-4 text-teal-700" />
+              Billing Period:
+            </span>
+            <input
+              type="month"
+              value={selectedPeriod}
+              onChange={(e) => {
+                if (isValidBillingPeriod(e.target.value)) setSelectedPeriod(e.target.value);
+              }}
+              aria-label="Select billing period"
+              className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-slate-900"
+            />
+            <button
+              type="button"
+              onClick={() => setSelectedPeriod(prevMonthKey)}
+              className={`px-2.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
+                selectedPeriod === prevMonthKey
+                  ? 'bg-teal-700 text-white border-teal-700'
+                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              Prev ({prevMonthKey})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedPeriod(currentMonthKey)}
+              className={`px-2.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
+                selectedPeriod === currentMonthKey
+                  ? 'bg-teal-700 text-white border-teal-700'
+                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              Current ({currentMonthKey})
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 text-slate-600 font-medium">
+              <Layers className="w-3.5 h-3.5 text-slate-500" />
+              Bulk Mode:
+            </span>
+            <select
+              value={bulkPolicy.mode}
+              onChange={(e) => {
+                const nextMode = e.target.value as BulkBillingMode;
+                setBulkPolicy((prev) => ({
+                  ...prev,
+                  mode: nextMode,
+                  autoEnabled: nextMode === 'auto',
+                }));
+              }}
+              aria-label="Bulk billing mode"
+              className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-medium text-slate-800"
+            >
+              <option value="manual">Manual Trigger</option>
+              <option value="auto">Auto (1st of Month → Prev Month)</option>
+            </select>
+            <button
+              type="button"
+              disabled={savingBulkPolicy}
+              onClick={() => void handleSaveBulkPolicy()}
+              className="px-3 py-1.5 font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 disabled:opacity-50 rounded-lg cursor-pointer"
+            >
+              {savingBulkPolicy ? 'Saving...' : 'Save Schedule'}
+            </button>
+            <button
+              type="button"
+              disabled={preparingBulk || runningBulk || licenses.length === 0}
+              onClick={() => void handlePrepareBulkPreview(selectedPeriod)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
+            >
+              <Receipt className="w-3.5 h-3.5" />
+              <span>{preparingBulk ? 'Preparing...' : `Run Bulk Billing (${selectedPeriod})`}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-[11px] text-slate-600">
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={bulkPolicy.skipZeroCommission}
+                onChange={(e) => setBulkPolicy((p) => ({ ...p, skipZeroCommission: e.target.checked }))}
+                className="accent-teal-700"
+              />
+              <span>Skip 0 Ks tenants</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={bulkPolicy.skipAlreadyIssued}
+                onChange={(e) => setBulkPolicy((p) => ({ ...p, skipAlreadyIssued: e.target.checked }))}
+                className="accent-teal-700"
+              />
+              <span>Skip already-invoiced</span>
+            </label>
+          </div>
+          <div className="font-mono text-[10px] text-slate-500">
+            {bulkPolicy.mode === 'auto' && bulkPolicy.autoEnabled
+              ? `Auto ON · Day 1 targets ${prevMonthKey}${bulkPolicy.lastAutoRunPeriod ? ` (last auto: ${bulkPolicy.lastAutoRunPeriod})` : ''}`
+              : 'Manual mode · Invoices generate strictly for selected month'}
+            {bulkPolicy.lastRunSummary ? ` · ${bulkPolicy.lastRunSummary}` : ''}
+          </div>
         </div>
       </div>
 
@@ -1366,7 +1711,10 @@ export function SaasAdminView({
                       <td className="px-3 py-2 text-right">
                         <button
                           type="button"
-                          onClick={() => setBillingSummaryTenantId(row.tenant_id)}
+                          onClick={() => {
+                            setModalPeriod(selectedPeriod);
+                            setBillingSummaryTenantId(row.tenant_id);
+                          }}
                           className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-sky-800 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded cursor-pointer"
                         >
                           <Receipt className="w-3 h-3" />
@@ -1538,7 +1886,10 @@ export function SaasAdminView({
                             )}
                             <button
                               type="button"
-                              onClick={() => setBillingSummaryTenantId(lic.storeId)}
+                              onClick={() => {
+                                setModalPeriod(selectedPeriod);
+                                setBillingSummaryTenantId(lic.storeId);
+                              }}
                               title="View tenant billing & commission summary"
                               className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-sky-800 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded cursor-pointer whitespace-nowrap"
                             >
@@ -2270,28 +2621,82 @@ export function SaasAdminView({
           aria-modal="true"
         >
           <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden text-xs">
-            <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
                   Billing &amp; Commission Summary: {billingSummaryDetail.business_name}
                 </h3>
                 <div className="text-[11px] font-mono text-slate-500">
-                  {billingSummaryDetail.tenant_id} · {billingSummaryDetail.owner} · Period {billingSummaryDetail.period_key}
+                  {billingSummaryDetail.tenant_id} · {billingSummaryDetail.owner} · {formatBillingPeriodLabel(billingSummaryDetail.period_key)} ({billingSummaryDetail.period_key})
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setBillingSummaryTenantId(null);
-                  setSettlementPayRef('');
-                }}
-                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="month"
+                  value={modalPeriod}
+                  onChange={(e) => {
+                    if (isValidBillingPeriod(e.target.value)) setModalPeriod(e.target.value);
+                  }}
+                  aria-label="Invoice billing period"
+                  className="px-2 py-1 bg-white border border-slate-200 rounded-lg font-mono text-[11px] text-slate-800"
+                />
+                <button
+                  type="button"
+                  onClick={() => setModalPeriod(prevMonthKey)}
+                  className={`px-2 py-1 rounded border text-[10px] font-medium cursor-pointer ${
+                    modalPeriod === prevMonthKey
+                      ? 'bg-teal-700 text-white border-teal-700'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  Prev
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setModalPeriod(currentMonthKey)}
+                  className={`px-2 py-1 rounded border text-[10px] font-medium cursor-pointer ${
+                    modalPeriod === currentMonthKey
+                      ? 'bg-teal-700 text-white border-teal-700'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  Curr
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBillingSummaryTenantId(null);
+                    setSettlementPayRef('');
+                  }}
+                  className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             <div className="p-5 space-y-4 overflow-y-auto">
+              {modalPeriodSettlement && (
+                <div
+                  className={`px-3 py-2 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
+                    modalPeriodSettlement.status === 'paid'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-sky-50 border-sky-200 text-sky-900'
+                  }`}
+                >
+                  <span>
+                    Period <strong>{modalPeriod}</strong> invoice:{' '}
+                    <span className="font-mono font-semibold">
+                      {modalPeriodSettlement.invoiceNo || modalPeriodSettlement.settlementId}
+                    </span>{' '}
+                    ({modalPeriodSettlement.status.toUpperCase()})
+                    {modalPeriodSettlement.status === 'paid' ? ' — locked immutable.' : ''}
+                  </span>
+                  <span className="font-mono font-semibold">
+                    {formatMoney(modalPeriodSettlement.totalCommissionMmk, 'MMK')}
+                  </span>
+                </div>
+              )}
               {billingSummaryDetail.dunning_stage !== 'current' && (
                 <div
                   className={`p-3 rounded-lg border text-[11px] ${
@@ -2472,21 +2877,165 @@ export function SaasAdminView({
                 />
                 <button
                   type="button"
-                  disabled={settlingTenant || billingSummaryDetail.commission_accrued_mmk <= 0}
+                  disabled={
+                    settlingTenant ||
+                    billingSummaryDetail.commission_accrued_mmk <= 0 ||
+                    modalPeriodSettlement?.status === 'paid'
+                  }
                   onClick={() => void handleIssueOrSettleCommission(false)}
                   className="px-3 py-1.5 font-semibold text-sky-800 bg-sky-50 border border-sky-200 hover:bg-sky-100 disabled:opacity-40 rounded-lg cursor-pointer"
                 >
-                  Issue Monthly Invoice
+                  {modalPeriodSettlement?.status === 'paid'
+                    ? `Paid (${modalPeriod})`
+                    : `Issue ${modalPeriod} Invoice`}
                 </button>
                 <button
                   type="button"
-                  disabled={settlingTenant || billingSummaryDetail.commission_accrued_mmk <= 0}
+                  disabled={
+                    settlingTenant ||
+                    billingSummaryDetail.commission_accrued_mmk <= 0 ||
+                    modalPeriodSettlement?.status === 'paid'
+                  }
                   onClick={() => void handleIssueOrSettleCommission(true)}
                   className="px-3.5 py-1.5 font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-40 rounded-lg cursor-pointer"
                 >
                   {settlingTenant ? 'Saving...' : 'Mark Settled (Paid)'}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Billing Preview & Confirm Modal */}
+      {bulkPreviewOpen && bulkPreviewPlan && (
+        <div
+          className="fixed inset-0 z-[88] bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden text-xs">
+            <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Bulk Billing Preview: {formatBillingPeriodLabel(bulkPreviewPlan.periodKey)} ({bulkPreviewPlan.periodKey})
+                </h3>
+                <div className="text-[11px] text-slate-500">
+                  Includes exclusively {bulkPreviewPlan.periodKey} POS usage (all other months excluded).
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBulkPreviewOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 font-mono">
+                <div className="p-3 bg-teal-50 border border-teal-200 rounded-lg">
+                  <div className="text-[10px] font-sans text-teal-800">To Issue</div>
+                  <div className="text-base font-semibold text-teal-900 mt-0.5">{bulkPreviewPlan.toIssue.length}</div>
+                </div>
+                <div className="p-3 bg-sky-50 border border-sky-200 rounded-lg">
+                  <div className="text-[10px] font-sans text-sky-800">Total Commission</div>
+                  <div className="text-sm font-semibold text-sky-900 mt-0.5">
+                    {formatMoney(bulkPreviewPlan.totalCommissionMmk, 'MMK')}
+                  </div>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-[10px] font-sans text-slate-500">Skipped Paid / Exist</div>
+                  <div className="text-base font-semibold text-slate-700 mt-0.5">
+                    {bulkPreviewPlan.skippedPaid.length + bulkPreviewPlan.skippedExisting.length}
+                  </div>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-[10px] font-sans text-slate-500">Skipped 0 Ks</div>
+                  <div className="text-base font-semibold text-slate-700 mt-0.5">{bulkPreviewPlan.skippedZero.length}</div>
+                </div>
+              </div>
+
+              <div className="border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-800 text-[11px]">
+                  Invoices to Issue &amp; Send ({bulkPreviewPlan.toIssue.length})
+                </div>
+                {bulkPreviewPlan.toIssue.length === 0 ? (
+                  <div className="p-4 text-center text-slate-400">
+                    No eligible tenants to invoice for {bulkPreviewPlan.periodKey}.
+                  </div>
+                ) : (
+                  <table className="w-full text-[11px] font-mono">
+                    <thead className="bg-slate-50 text-slate-500 border-b border-slate-100">
+                      <tr>
+                        <th className="text-left px-3 py-1.5 font-sans font-medium">Tenant / Owner</th>
+                        <th className="text-left px-3 py-1.5 font-sans font-medium">Invoice Ref</th>
+                        <th className="text-right px-3 py-1.5 font-sans font-medium">Net Vol</th>
+                        <th className="text-right px-3 py-1.5 font-sans font-medium">Commission</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {bulkPreviewPlan.toIssue.map((item) => (
+                        <tr key={item.tenantId}>
+                          <td className="px-3 py-1.5 font-sans">
+                            <div className="font-semibold text-slate-900">{item.businessName}</div>
+                            <div className="text-[10px] text-slate-500">{item.ownerEmail}</div>
+                          </td>
+                          <td className="px-3 py-1.5 text-teal-800">{item.invoiceNo}</td>
+                          <td className="px-3 py-1.5 text-right text-slate-600">{formatMoney(item.volumeMmk, 'MMK')}</td>
+                          <td className="px-3 py-1.5 text-right font-semibold text-slate-900">{formatMoney(item.commissionMmk, 'MMK')}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              {(bulkPreviewPlan.skippedPaid.length > 0 ||
+                bulkPreviewPlan.skippedExisting.length > 0 ||
+                bulkPreviewPlan.skippedZero.length > 0) && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-600 space-y-1">
+                  {bulkPreviewPlan.skippedPaid.length > 0 && (
+                    <div>
+                      <strong>Locked (Paid):</strong>{' '}
+                      {bulkPreviewPlan.skippedPaid.map((s) => s.businessName).join(', ')}
+                    </div>
+                  )}
+                  {bulkPreviewPlan.skippedExisting.length > 0 && (
+                    <div>
+                      <strong>Already Invoiced:</strong>{' '}
+                      {bulkPreviewPlan.skippedExisting.map((s) => `${s.businessName} (${s.status})`).join(', ')}
+                    </div>
+                  )}
+                  {bulkPreviewPlan.skippedZero.length > 0 && (
+                    <div>
+                      <strong>Skipped (0 Ks usage):</strong>{' '}
+                      {bulkPreviewPlan.skippedZero.map((s) => s.businessName).join(', ')}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBulkPreviewOpen(false)}
+                className="px-3 py-1.5 text-slate-600 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={runningBulk || bulkPreviewPlan.toIssue.length === 0}
+                onClick={() => void handleExecuteBulkBilling()}
+                className="px-4 py-1.5 font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-40 rounded-lg cursor-pointer"
+              >
+                {runningBulk
+                  ? 'Issuing...'
+                  : `Issue & Send ${bulkPreviewPlan.toIssue.length} Invoice(s)`}
+              </button>
             </div>
           </div>
         </div>

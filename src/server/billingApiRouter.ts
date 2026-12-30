@@ -6,24 +6,26 @@ import {
   buildTenantBillingRecords,
   type BillingTier,
   type SettlementCycle,
-} from '../lib/saasBilling';
+} from '../lib/saasBilling.ts';
 import {
   getPublishedVersion,
   previewPricingChangeImpact,
   seedDefaultPricingVersions,
   type PriceChangePolicy,
   type PricingPlanVersion,
-} from '../lib/dynamicPricing';
+} from '../lib/dynamicPricing.ts';
 import {
   aggregateStoreSalesVolume,
   buildTenantBillingSummary,
   computePlatformRevenueDashboard,
+  getPreviousUtcMonthKey,
   getUtcMonthKey,
+  planBulkBillingRun,
   type CommissionSettlementRecord,
   type CommissionSettlementStatus,
   type TenantSalesVolumeSnapshot,
-} from '../lib/platformRevenue';
-import type { Sale, TenantLicense, TenantPayment } from '../types/erp';
+} from '../lib/platformRevenue.ts';
+import type { Sale, TenantLicense, TenantPayment } from '../types/erp.ts';
 
 const PLATFORM_ADMIN_EMAIL = 'aungkhaingtun.999@gmail.com';
 const FIREBASE_CERTS_URL =
@@ -665,6 +667,76 @@ export function createBillingApiRouter(): express.Router {
       });
     } catch {
       res.status(500).json({ error: 'Unable to list commission settlements.' });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // 5. GET /api/v1/commissions/bulk-plan
+  //    Previews an idempotent bulk billing run for a custom period_key (or previous month)
+  // --------------------------------------------------------------------------
+  router.get('/commissions/bulk-plan', requireAuth, requirePlatformAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const idToken = req.authUser!.idToken;
+      const periodKey = req.query.period_key ? String(req.query.period_key) : getPreviousUtcMonthKey();
+      if (!isValidPeriodKey(periodKey)) {
+        res.status(400).json({ error: 'Invalid period_key format. Expected YYYY-MM.' });
+        return;
+      }
+      const skipZeroCommission = req.query.skip_zero !== 'false';
+      const skipAlreadyIssued = req.query.skip_existing !== 'false';
+
+      const [licenseDocs, paymentDocs, versionDocs, settlementDocs] = await Promise.all([
+        fsListCollection(cfg, idToken, 'tenantLicenses', 300),
+        fsListCollection(cfg, idToken, 'tenantPayments', 200),
+        fsListCollection(cfg, idToken, 'pricingVersions', 120).catch(() => []),
+        fsListCollection(cfg, idToken, 'commissionSettlements', 200),
+      ]);
+
+      const licenses = licenseDocs as unknown as TenantLicense[];
+      const payments = paymentDocs as unknown as TenantPayment[];
+      const remoteVersions = versionDocs
+        .map(parseVersionFromDoc)
+        .filter((v): v is PricingPlanVersion => Boolean(v));
+      const versions = mergeWithBaselineVersions(remoteVersions);
+      const settlements = settlementDocs as unknown as CommissionSettlementRecord[];
+      const records = buildTenantBillingRecords(licenses, payments);
+      const volumeByStoreId = await loadStoreVolumes(
+        idToken,
+        records.map((r) => r.tenant_id),
+        periodKey,
+      );
+
+      const plan = planBulkBillingRun({
+        records,
+        versions,
+        volumeByStoreId,
+        settlements,
+        periodKey,
+        skipZeroCommission,
+        skipAlreadyIssued,
+      });
+
+      res.json({
+        period_key: plan.periodKey,
+        default_auto_period: getPreviousUtcMonthKey(),
+        total_commission_mmk: plan.totalCommissionMmk,
+        eligible_count: plan.toIssue.length,
+        to_issue: plan.toIssue.map((item) => ({
+          tenant_id: item.tenantId,
+          business_name: item.businessName,
+          owner_email: item.ownerEmail,
+          volume_mmk: item.volumeMmk,
+          tx_count: item.txCount,
+          commission_mmk: item.commissionMmk,
+          invoice_no: item.invoiceNo,
+          existing_status: item.existingStatus,
+        })),
+        skipped_paid: plan.skippedPaid,
+        skipped_existing: plan.skippedExisting,
+        skipped_zero: plan.skippedZero,
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to compute bulk billing plan.' });
     }
   });
 

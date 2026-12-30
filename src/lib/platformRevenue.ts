@@ -5,15 +5,15 @@ import {
   type SettlementCycle,
   type TenantBillingRecord,
   type TenantLifecycleStatus,
-} from './saasBilling';
+} from './saasBilling.ts';
 import {
   buildSaaSJournalEntry,
   getPublishedVersion,
   seedDefaultPricingVersions,
   type PricingPlanVersion,
   type SaaSJournalEntry,
-} from './dynamicPricing';
-import type { CurrencyCode, Sale, TenantLicense } from '../types/erp';
+} from './dynamicPricing.ts';
+import type { CurrencyCode, Sale, TenantLicense } from '../types/erp.ts';
 
 // ============================================================================
 // Transaction Commission Revenue & Platform Billing Summary Engine
@@ -140,9 +140,233 @@ export interface PlatformRevenueDashboard {
   top_tenants_by_commission: TopTenantCommissionRow[];
 }
 
+export type BulkBillingMode = 'auto' | 'manual';
+
+export interface BulkBillingPolicy {
+  mode: BulkBillingMode;
+  autoEnabled: boolean;
+  autoRunDay: number; // 1..28 (default 1 = 1st of every month)
+  defaultManualPeriod: string | null; // YYYY-MM or null
+  skipZeroCommission: boolean;
+  skipAlreadyIssued: boolean;
+  lastAutoRunPeriod: string | null; // Prevents duplicate auto runs for same month
+  lastRunAtMs: number | null;
+  lastRunMode: BulkBillingMode | null;
+  lastRunPeriod: string | null;
+  lastRunSummary: string | null;
+  updatedByEmail?: string | null;
+}
+
+export const DEFAULT_BULK_BILLING_POLICY: BulkBillingPolicy = {
+  mode: 'manual',
+  autoEnabled: false,
+  autoRunDay: 1,
+  defaultManualPeriod: null,
+  skipZeroCommission: true,
+  skipAlreadyIssued: true,
+  lastAutoRunPeriod: null,
+  lastRunAtMs: null,
+  lastRunMode: null,
+  lastRunPeriod: null,
+  lastRunSummary: null,
+  updatedByEmail: null,
+};
+
+export interface BulkBillingPlanItem {
+  tenantId: string;
+  businessName: string;
+  ownerEmail: string;
+  periodKey: string;
+  volumeMmk: number;
+  txCount: number;
+  commissionMmk: number;
+  invoiceNo: string;
+  existingStatus: CommissionSettlementStatus | null;
+  summary: TenantBillingSummary;
+  settlement: CommissionSettlementRecord;
+  journalEntry: SaaSJournalEntry | null;
+  licensePatch: {
+    monthlySalesVolumeMmk: number;
+    monthlyTxCount: number;
+    commissionAccruedMmk: number;
+    commissionPaidMmk: number;
+    commissionOutstandingMmk: number;
+    lastCommissionPeriod: string;
+    unpaidBalanceDueAtMs: number | null;
+  };
+}
+
+export interface BulkBillingPlanResult {
+  periodKey: string;
+  toIssue: BulkBillingPlanItem[];
+  skippedPaid: { tenantId: string; businessName: string; invoiceNo: string }[];
+  skippedExisting: { tenantId: string; businessName: string; invoiceNo: string; status: CommissionSettlementStatus }[];
+  skippedZero: { tenantId: string; businessName: string }[];
+  totalCommissionMmk: number;
+}
+
+export function isValidBillingPeriod(periodKey: string): boolean {
+  if (!/^\d{4}-\d{2}$/.test(periodKey)) return false;
+  const month = Number(periodKey.slice(5, 7));
+  const year = Number(periodKey.slice(0, 4));
+  return year >= 2020 && year <= 2100 && month >= 1 && month <= 12;
+}
+
 export function getUtcMonthKey(nowMs: number = Date.now()): string {
   const d = new Date(nowMs);
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+export function getPreviousUtcMonthKey(nowMs: number = Date.now()): string {
+  const d = new Date(nowMs);
+  const year = d.getUTCFullYear();
+  const monthIndex = d.getUTCMonth(); // 0..11
+  const prev = new Date(Date.UTC(year, monthIndex - 1, 1));
+  return `${prev.getUTCFullYear()}-${String(prev.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+/**
+ * Returns strict inclusive ISO date bounds (YYYY-MM-DD) for a single calendar month.
+ * Ensures querying e.g. 2026-11 on 2026-12-30 excludes all December sales.
+ */
+export function getMonthDateRange(periodKey: string): {
+  startDate: string;
+  endDate: string;
+  daysInMonth: number;
+} {
+  if (!isValidBillingPeriod(periodKey)) {
+    const fallback = getUtcMonthKey();
+    return getMonthDateRange(fallback);
+  }
+  const year = Number(periodKey.slice(0, 4));
+  const month = Number(periodKey.slice(5, 7)); // 1..12
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return {
+    startDate: `${periodKey}-01`,
+    endDate: `${periodKey}-${String(daysInMonth).padStart(2, '0')}`,
+    daysInMonth,
+  };
+}
+
+export function formatBillingPeriodLabel(periodKey: string): string {
+  if (!isValidBillingPeriod(periodKey)) return periodKey;
+  const year = Number(periodKey.slice(0, 4));
+  const month = Number(periodKey.slice(5, 7));
+  const d = new Date(Date.UTC(year, month - 1, 1));
+  return d.toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+}
+
+export function listSelectableBillingPeriods(nowMs: number = Date.now(), count = 18): string[] {
+  const d = new Date(nowMs);
+  const result: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const cur = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - i, 1));
+    result.push(`${cur.getUTCFullYear()}-${String(cur.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  return result;
+}
+
+/**
+ * Evaluates whether automated monthly bulk billing should fire right now.
+ * Fires on the configured day of the month (default: 1st) for the PREVIOUS month only,
+ * strictly once per period (guarded by lastAutoRunPeriod).
+ */
+export function shouldTriggerAutoBulkBilling(params: {
+  policy: BulkBillingPolicy;
+  nowMs?: number;
+}): { shouldRun: boolean; targetPeriod: string; reason: string } {
+  const nowMs = params.nowMs ?? Date.now();
+  const d = new Date(nowMs);
+  const targetPeriod = getPreviousUtcMonthKey(nowMs);
+  const runDay = Math.max(1, Math.min(28, Math.round(params.policy.autoRunDay || 1)));
+
+  if (params.policy.mode !== 'auto' || !params.policy.autoEnabled) {
+    return { shouldRun: false, targetPeriod, reason: 'Manual mode active' };
+  }
+  if (d.getUTCDate() !== runDay) {
+    return {
+      shouldRun: false,
+      targetPeriod,
+      reason: `Scheduled for day ${runDay} of each month (today is day ${d.getUTCDate()})`,
+    };
+  }
+  if (params.policy.lastAutoRunPeriod === targetPeriod) {
+    return {
+      shouldRun: false,
+      targetPeriod,
+      reason: `Already auto-billed ${targetPeriod}`,
+    };
+  }
+  return {
+    shouldRun: true,
+    targetPeriod,
+    reason: `Auto billing due for previous month (${targetPeriod})`,
+  };
+}
+
+/**
+ * Computes tenantLicenses cached commission summary across all periods so issuing
+ * a historical period (e.g. November on Dec 30) never erases unpaid balances from
+ * another period (e.g. December).
+ */
+export function computeLicenseCommissionTotals(params: {
+  license: TenantLicense | undefined;
+  existingSettlements: CommissionSettlementRecord[];
+  nextSettlement: CommissionSettlementRecord;
+  summary: TenantBillingSummary;
+}): {
+  monthlySalesVolumeMmk: number;
+  monthlyTxCount: number;
+  commissionAccruedMmk: number;
+  commissionPaidMmk: number;
+  commissionOutstandingMmk: number;
+  lastCommissionPeriod: string;
+  unpaidBalanceDueAtMs: number | null;
+} {
+  const { license, existingSettlements, nextSettlement, summary } = params;
+  const tenantId = nextSettlement.tenantId;
+  const byId = new Map<string, CommissionSettlementRecord>();
+  for (const s of existingSettlements) {
+    if (s.tenantId === tenantId) byId.set(s.settlementId, s);
+  }
+  byId.set(nextSettlement.settlementId, nextSettlement);
+
+  let totalOutstanding = 0;
+  let totalPaid = 0;
+  let totalAccrued = 0;
+  let earliestDueMs: number | null = null;
+  let latestPeriod = nextSettlement.periodKey;
+
+  for (const s of byId.values()) {
+    totalAccrued += Math.max(0, Math.round(s.totalCommissionMmk));
+    totalPaid += Math.max(0, Math.round(s.paidAmountMmk));
+    totalOutstanding += Math.max(0, Math.round(s.outstandingAmountMmk));
+    if (s.outstandingAmountMmk > 0 && s.status !== 'paid') {
+      if (earliestDueMs === null || s.dueAtMs < earliestDueMs) {
+        earliestDueMs = s.dueAtMs;
+      }
+    }
+    if (s.periodKey > latestPeriod) {
+      latestPeriod = s.periodKey;
+    }
+  }
+
+  const prevPeriod = license?.lastCommissionPeriod || '';
+  const isLatestOrNewer = !prevPeriod || nextSettlement.periodKey >= prevPeriod;
+
+  return {
+    monthlySalesVolumeMmk: isLatestOrNewer
+      ? summary.monthly_sales_volume_mmk
+      : Math.max(0, Math.round(license?.monthlySalesVolumeMmk ?? summary.monthly_sales_volume_mmk)),
+    monthlyTxCount: isLatestOrNewer
+      ? summary.monthly_tx_count
+      : Math.max(0, Math.round(license?.monthlyTxCount ?? summary.monthly_tx_count)),
+    commissionAccruedMmk: totalAccrued,
+    commissionPaidMmk: totalPaid,
+    commissionOutstandingMmk: totalOutstanding,
+    lastCommissionPeriod: latestPeriod,
+    unpaidBalanceDueAtMs: totalOutstanding > 0 ? earliestDueMs ?? nextSettlement.dueAtMs : null,
+  };
 }
 
 /**
@@ -336,13 +560,16 @@ export function buildTenantBillingSummary(params: {
     (s) => s.periodKey === periodKey || s.periodKey.startsWith(`${periodKey}-`),
   );
 
-  // Volume priority: live aggregated Firestore sales snapshot > license snapshot > record field
+  // Strict period isolation: only fall back to license cached figures when they belong to THIS exact periodKey
+  const licMatchesPeriod =
+    Boolean(lic) &&
+    (!lic?.lastCommissionPeriod || lic.lastCommissionPeriod === periodKey);
+
   const monthlyVolumeMmk = Math.max(
     0,
     Math.round(
       params.volumeSnapshot?.monthlySalesVolumeMmk ??
-        lic?.monthlySalesVolumeMmk ??
-        params.record.monthly_sales_volume_mmk ??
+        (licMatchesPeriod ? lic?.monthlySalesVolumeMmk : undefined) ??
         0,
     ),
   );
@@ -354,8 +581,7 @@ export function buildTenantBillingSummary(params: {
     0,
     Math.round(
       params.volumeSnapshot?.monthlyTxCount ??
-        lic?.monthlyTxCount ??
-        params.record.monthly_tx_count ??
+        (licMatchesPeriod ? lic?.monthlyTxCount : undefined) ??
         0,
     ),
   );
@@ -367,21 +593,25 @@ export function buildTenantBillingSummary(params: {
     flatFeeMmk: rates.flatFeeMmk,
   });
 
-  // Never lose previously recorded license/settlement accruals if live sales snapshot isn't loaded yet
+  // Never leak accruals or paid totals from a different billing period into periodKey
   const accruedFromSettlements = monthSettlements.reduce((s, r) => s + Math.max(0, r.totalCommissionMmk), 0);
   const commissionAccruedMmk =
     params.volumeSnapshot !== undefined && params.volumeSnapshot !== null
       ? breakdown.totalCommissionMmk
       : Math.max(
           breakdown.totalCommissionMmk,
-          Math.round(lic?.commissionAccruedMmk ?? 0),
           accruedFromSettlements,
+          licMatchesPeriod && monthSettlements.length === 0 ? Math.round(lic?.commissionAccruedMmk ?? 0) : 0,
         );
 
   const paidFromSettlements = monthSettlements.reduce((s, r) => s + Math.max(0, r.paidAmountMmk), 0);
   const commissionPaidMmk = Math.min(
     commissionAccruedMmk,
-    Math.max(paidFromSettlements, Math.round(lic?.commissionPaidMmk ?? 0)),
+    monthSettlements.length > 0
+      ? paidFromSettlements
+      : licMatchesPeriod
+        ? Math.round(lic?.commissionPaidMmk ?? 0)
+        : 0,
   );
   const commissionOutstandingMmk = Math.max(0, commissionAccruedMmk - commissionPaidMmk);
 
@@ -538,6 +768,120 @@ export function buildMonthlyCommissionSettlement(params: {
   };
 
   return { settlement, journalEntry };
+}
+
+/**
+ * Plans an idempotent bulk monthly commission billing run for a single exact periodKey.
+ * Strictly skips already-paid invoices; optionally skips already-invoiced or 0 Ks tenants.
+ */
+export function planBulkBillingRun(params: {
+  records: TenantBillingRecord[];
+  versions?: PricingPlanVersion[];
+  volumeByStoreId: Record<string, TenantSalesVolumeSnapshot>;
+  settlements: CommissionSettlementRecord[];
+  periodKey: string;
+  skipZeroCommission?: boolean;
+  skipAlreadyIssued?: boolean;
+  nowMs?: number;
+}): BulkBillingPlanResult {
+  const nowMs = params.nowMs ?? Date.now();
+  const skipZero = params.skipZeroCommission ?? true;
+  const skipExisting = params.skipAlreadyIssued ?? true;
+  const periodKey = isValidBillingPeriod(params.periodKey) ? params.periodKey : getPreviousUtcMonthKey(nowMs);
+
+  const toIssue: BulkBillingPlanItem[] = [];
+  const skippedPaid: BulkBillingPlanResult['skippedPaid'] = [];
+  const skippedExisting: BulkBillingPlanResult['skippedExisting'] = [];
+  const skippedZero: BulkBillingPlanResult['skippedZero'] = [];
+  let totalCommissionMmk = 0;
+
+  for (const record of params.records) {
+    const settlementId = `stl_${record.tenant_id}_monthly_${periodKey}`;
+    const existing = params.settlements.find((s) => s.settlementId === settlementId) ?? null;
+
+    if (existing && existing.status === 'paid') {
+      skippedPaid.push({
+        tenantId: record.tenant_id,
+        businessName: record.business_name,
+        invoiceNo: existing.invoiceNo || settlementId,
+      });
+      continue;
+    }
+
+    if (existing && skipExisting) {
+      skippedExisting.push({
+        tenantId: record.tenant_id,
+        businessName: record.business_name,
+        invoiceNo: existing.invoiceNo || settlementId,
+        status: existing.status,
+      });
+      continue;
+    }
+
+    // Use ONLY the fetched snapshot for this exact periodKey (never mix months)
+    const periodSnapshot = params.volumeByStoreId[record.tenant_id] ?? {
+      storeId: record.tenant_id,
+      periodKey,
+      monthlySalesVolumeMmk: 0,
+      monthlyRefundsMmk: 0,
+      monthlyTxCount: 0,
+      dailyBuckets: [],
+      aggregatedAtMs: nowMs,
+    };
+
+    const summary = buildTenantBillingSummary({
+      record,
+      versions: params.versions,
+      volumeSnapshot: periodSnapshot.periodKey === periodKey ? periodSnapshot : null,
+      settlements: params.settlements,
+      periodKey,
+      nowMs,
+    });
+
+    if (skipZero && summary.commission_accrued_mmk <= 0) {
+      skippedZero.push({ tenantId: record.tenant_id, businessName: record.business_name });
+      continue;
+    }
+
+    const { settlement, journalEntry } = buildMonthlyCommissionSettlement({
+      summary,
+      nowMs,
+      markPaid: false,
+    });
+
+    const licensePatch = computeLicenseCommissionTotals({
+      license: record.sourceLicense,
+      existingSettlements: params.settlements,
+      nextSettlement: settlement,
+      summary,
+    });
+
+    toIssue.push({
+      tenantId: record.tenant_id,
+      businessName: record.business_name,
+      ownerEmail: record.owner,
+      periodKey,
+      volumeMmk: summary.monthly_sales_volume_mmk,
+      txCount: summary.monthly_tx_count,
+      commissionMmk: settlement.totalCommissionMmk,
+      invoiceNo: settlement.invoiceNo || settlement.settlementId,
+      existingStatus: existing?.status ?? null,
+      summary,
+      settlement,
+      journalEntry,
+      licensePatch,
+    });
+    totalCommissionMmk += settlement.totalCommissionMmk;
+  }
+
+  return {
+    periodKey,
+    toIssue,
+    skippedPaid,
+    skippedExisting,
+    skippedZero,
+    totalCommissionMmk,
+  };
 }
 
 /**

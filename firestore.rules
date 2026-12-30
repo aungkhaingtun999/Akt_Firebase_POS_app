@@ -1326,14 +1326,37 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // Global platform security rules (readable by all signed-in users, writable ONLY by POS App Owner)
+    function isValidBulkBillingPolicy(data) {
+      return data.keys().hasAll(['mode', 'autoEnabled', 'autoRunDay', 'skipZeroCommission', 'skipAlreadyIssued', 'updatedAt'])
+        && data.keys().hasOnly(['mode', 'autoEnabled', 'autoRunDay', 'defaultManualPeriod', 'skipZeroCommission', 'skipAlreadyIssued', 'lastAutoRunPeriod', 'lastRunAtMs', 'lastRunMode', 'lastRunPeriod', 'lastRunSummary', 'updatedByEmail', 'updatedAt'])
+        && data.mode in ['auto', 'manual']
+        && data.autoEnabled is bool
+        && data.autoRunDay is number && data.autoRunDay >= 1 && data.autoRunDay <= 28
+        && (!('defaultManualPeriod' in data) || data.defaultManualPeriod == null || (data.defaultManualPeriod is string && data.defaultManualPeriod.matches('^[0-9]{4}-[0-9]{2}$')))
+        && data.skipZeroCommission is bool
+        && data.skipAlreadyIssued is bool
+        && (!('lastAutoRunPeriod' in data) || data.lastAutoRunPeriod == null || (data.lastAutoRunPeriod is string && data.lastAutoRunPeriod.matches('^[0-9]{4}-[0-9]{2}$')))
+        && (!('lastRunAtMs' in data) || data.lastRunAtMs == null || (data.lastRunAtMs is number && data.lastRunAtMs >= 0))
+        && (!('lastRunMode' in data) || data.lastRunMode == null || data.lastRunMode in ['auto', 'manual'])
+        && (!('lastRunPeriod' in data) || data.lastRunPeriod == null || (data.lastRunPeriod is string && data.lastRunPeriod.matches('^[0-9]{4}-[0-9]{2}$')))
+        && (!('lastRunSummary' in data) || data.lastRunSummary == null || (data.lastRunSummary is string && data.lastRunSummary.size() <= 300))
+        && (!('updatedByEmail' in data) || data.updatedByEmail == null || (data.updatedByEmail is string && data.updatedByEmail.size() <= 120))
+        && data.updatedAt is timestamp;
+    }
+
+    // Global platform settings (sessionPolicy readable by signed-in users; bulkBillingPolicy strictly admin-only)
     match /platformSettings/{settingsId} {
-      allow get: if isValidId(settingsId) && isSignedIn();
+      allow get: if isValidId(settingsId) && (
+        (settingsId == 'sessionPolicy' && isSignedIn())
+        || isPlatformAdmin()
+      );
       allow list: if isPlatformAdmin();
-      allow create, update: if settingsId == 'sessionPolicy'
-        && isPlatformAdmin()
-        && isValidPlatformSessionPolicy(incoming())
-        && incoming().updatedAt == request.time;
+      allow create, update: if isPlatformAdmin()
+        && incoming().updatedAt == request.time
+        && (
+          (settingsId == 'sessionPolicy' && isValidPlatformSessionPolicy(incoming()))
+          || (settingsId == 'bulkBillingPolicy' && isValidBulkBillingPolicy(incoming()))
+        );
       allow delete: if false;
     }
 

@@ -1,6 +1,6 @@
-import { BILLING_TIERS, BILLING_TIER_ORDER, type BillingGateway, type BillingTier, type TenantBillingRecord } from './saasBilling';
-import { SAAS_PLANS, type SaasPlanConfig } from './saas';
-import type { CurrencyCode, SubscriptionPlan } from '../types/erp';
+import { BILLING_TIERS, BILLING_TIER_ORDER, type BillingGateway, type BillingTier, type TenantBillingRecord } from './saasBilling.ts';
+import { SAAS_PLANS, type SaasPlanConfig } from './saas.ts';
+import type { CurrencyCode, SubscriptionPlan } from '../types/erp.ts';
 
 // ============================================================================
 // 1. Display Currency Helper (extends app CurrencyCode safely for regional tiers)

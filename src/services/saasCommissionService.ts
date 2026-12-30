@@ -8,13 +8,19 @@ import {
   orderBy,
   query,
   serverTimestamp,
+  setDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
 import { OperationType, db, handleFirestoreError } from '../lib/firebase';
 import {
+  DEFAULT_BULK_BILLING_POLICY,
   aggregateStoreSalesVolume,
+  getMonthDateRange,
   getUtcMonthKey,
+  isValidBillingPeriod,
+  type BulkBillingPlanItem,
+  type BulkBillingPolicy,
   type CommissionSettlementRecord,
   type CommissionSettlementStatus,
   type TenantSalesVolumeSnapshot,
@@ -27,6 +33,8 @@ const SETTLEMENTS_COL = 'commissionSettlements';
 const LICENSES_COL = 'tenantLicenses';
 const PAYMENTS_COL = 'tenantPayments';
 const AUDIT_COL = 'pricingAuditLogs';
+const PLATFORM_SETTINGS_COL = 'platformSettings';
+const BULK_BILLING_DOC_ID = 'bulkBillingPolicy';
 
 /**
  * Aggregates real completed/partial POS sales volume for each tenant store in a UTC month.
@@ -39,20 +47,22 @@ export async function fetchAllTenantsMonthlyVolume(
 ): Promise<Record<string, TenantSalesVolumeSnapshot>> {
   const uniqueIds = Array.from(new Set(storeIds.filter((id) => Boolean(id && id.trim()))));
   const result: Record<string, TenantSalesVolumeSnapshot> = {};
-  const monthStart = `${periodKey}-01`;
+  const safePeriod = isValidBillingPeriod(periodKey) ? periodKey : getUtcMonthKey();
+  const { startDate, endDate } = getMonthDateRange(safePeriod);
 
   await Promise.all(
     uniqueIds.map(async (storeId) => {
       try {
         const q = query(
           collection(db, 'stores', storeId, 'sales'),
-          where('saleDate', '>=', monthStart),
+          where('saleDate', '>=', startDate),
+          where('saleDate', '<=', endDate),
           orderBy('saleDate', 'desc'),
           limit(500),
         );
         const snap = await getDocs(q);
         const sales = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as Sale);
-        result[storeId] = aggregateStoreSalesVolume(storeId, sales, periodKey);
+        result[storeId] = aggregateStoreSalesVolume(storeId, sales, safePeriod);
       } catch {
         // Keep store absent from live map rather than fabricating volume
       }
@@ -406,4 +416,107 @@ export async function persistCommissionSettlement(params: PersistCommissionSettl
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${SETTLEMENTS_COL}/${settlement.settlementId}`);
   }
+}
+
+function deserializeBulkBillingPolicy(raw: Record<string, unknown> | undefined): BulkBillingPolicy {
+  if (!raw) return { ...DEFAULT_BULK_BILLING_POLICY };
+  const mode = raw.mode === 'auto' ? 'auto' : 'manual';
+  const rawDay = Number(raw.autoRunDay);
+  const autoRunDay = Number.isFinite(rawDay) ? Math.max(1, Math.min(28, Math.round(rawDay))) : 1;
+  const cleanPeriod = (v: unknown): string | null =>
+    typeof v === 'string' && isValidBillingPeriod(v) ? v : null;
+
+  return {
+    mode,
+    autoEnabled: Boolean(raw.autoEnabled),
+    autoRunDay,
+    defaultManualPeriod: cleanPeriod(raw.defaultManualPeriod),
+    skipZeroCommission: raw.skipZeroCommission === undefined ? true : Boolean(raw.skipZeroCommission),
+    skipAlreadyIssued: raw.skipAlreadyIssued === undefined ? true : Boolean(raw.skipAlreadyIssued),
+    lastAutoRunPeriod: cleanPeriod(raw.lastAutoRunPeriod),
+    lastRunAtMs: typeof raw.lastRunAtMs === 'number' && Number.isFinite(raw.lastRunAtMs) ? raw.lastRunAtMs : null,
+    lastRunMode: raw.lastRunMode === 'auto' || raw.lastRunMode === 'manual' ? raw.lastRunMode : null,
+    lastRunPeriod: cleanPeriod(raw.lastRunPeriod),
+    lastRunSummary: typeof raw.lastRunSummary === 'string' ? raw.lastRunSummary.slice(0, 300) : null,
+    updatedByEmail: typeof raw.updatedByEmail === 'string' ? raw.updatedByEmail.slice(0, 120) : null,
+  };
+}
+
+export function subscribeBulkBillingPolicy(
+  onData: (policy: BulkBillingPolicy) => void,
+  onError?: (err: unknown) => void,
+): () => void {
+  return onSnapshot(
+    doc(db, PLATFORM_SETTINGS_COL, BULK_BILLING_DOC_ID),
+    (snap) => {
+      onData(deserializeBulkBillingPolicy(snap.exists() ? (snap.data() as Record<string, unknown>) : undefined));
+    },
+    (err) => {
+      if (onError) onError(err);
+    },
+  );
+}
+
+export async function saveBulkBillingPolicy(
+  policy: BulkBillingPolicy,
+  updatedByEmail: string,
+): Promise<void> {
+  const cleanPeriod = (v: string | null | undefined): string | null =>
+    typeof v === 'string' && isValidBillingPeriod(v) ? v : null;
+
+  const payload: Record<string, unknown> = {
+    mode: policy.mode === 'auto' ? 'auto' : 'manual',
+    autoEnabled: Boolean(policy.autoEnabled),
+    autoRunDay: Math.max(1, Math.min(28, Math.round(policy.autoRunDay || 1))),
+    defaultManualPeriod: cleanPeriod(policy.defaultManualPeriod),
+    skipZeroCommission: Boolean(policy.skipZeroCommission),
+    skipAlreadyIssued: Boolean(policy.skipAlreadyIssued),
+    lastAutoRunPeriod: cleanPeriod(policy.lastAutoRunPeriod),
+    lastRunAtMs: typeof policy.lastRunAtMs === 'number' && Number.isFinite(policy.lastRunAtMs) ? Math.max(0, Math.round(policy.lastRunAtMs)) : null,
+    lastRunMode: policy.lastRunMode === 'auto' || policy.lastRunMode === 'manual' ? policy.lastRunMode : null,
+    lastRunPeriod: cleanPeriod(policy.lastRunPeriod),
+    lastRunSummary: policy.lastRunSummary ? policy.lastRunSummary.slice(0, 300) : null,
+    updatedByEmail: updatedByEmail.slice(0, 120),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, PLATFORM_SETTINGS_COL, BULK_BILLING_DOC_ID), payload, { merge: true });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `${PLATFORM_SETTINGS_COL}/${BULK_BILLING_DOC_ID}`);
+  }
+}
+
+/**
+ * Executes a planned bulk billing run atomically per tenant (preserving cross-period
+ * license balances and immutable audit logs) without aborting other tenants if one fails.
+ */
+export async function persistBulkCommissionSettlements(params: {
+  items: BulkBillingPlanItem[];
+  existingSettlementIds: Set<string>;
+  actor: string;
+}): Promise<{ succeeded: string[]; failed: { tenantId: string; businessName: string; message: string }[] }> {
+  const succeeded: string[] = [];
+  const failed: { tenantId: string; businessName: string; message: string }[] = [];
+
+  for (const item of params.items) {
+    try {
+      await persistCommissionSettlement({
+        settlement: item.settlement,
+        isNew: !params.existingSettlementIds.has(item.settlement.settlementId),
+        journalEntry: item.journalEntry,
+        actor: params.actor,
+        licensePatch: item.licensePatch,
+      });
+      succeeded.push(item.tenantId);
+    } catch (err) {
+      failed.push({
+        tenantId: item.tenantId,
+        businessName: item.businessName,
+        message: err instanceof Error ? err.message : 'Write failed',
+      });
+    }
+  }
+
+  return { succeeded, failed };
 }

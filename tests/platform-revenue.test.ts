@@ -3,12 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  DEFAULT_BULK_BILLING_POLICY,
   aggregateStoreSalesVolume,
   buildMonthlyCommissionSettlement,
   buildTenantBillingSummary,
   computeCommissionBreakdown,
+  computeLicenseCommissionTotals,
   computePlatformRevenueDashboard,
   evaluateCombinedBillingLock,
+  getMonthDateRange,
+  getPreviousUtcMonthKey,
+  planBulkBillingRun,
+  shouldTriggerAutoBulkBilling,
 } from '../src/lib/platformRevenue';
 import {
   createDraftPricingVersion,
@@ -274,4 +280,183 @@ test('firestore.rules protects commissionSettlements and allows optional commiss
   assert.ok(rules.includes('existing().tenantId == request.auth.uid'));
   assert.ok(rules.includes("'commissionOutstandingMmk'"));
   assert.ok(rules.includes("'unpaidBalanceDueAtMs'"));
+  assert.ok(rules.includes('function isValidBulkBillingPolicy('));
+  assert.ok(rules.includes("settingsId == 'bulkBillingPolicy'"));
+});
+
+test('getPreviousUtcMonthKey and getMonthDateRange handle year rollover and leap years strictly', () => {
+  assert.equal(getPreviousUtcMonthKey(Date.UTC(2026, 11, 30)), '2026-11');
+  assert.equal(getPreviousUtcMonthKey(Date.UTC(2027, 0, 1)), '2026-12');
+  assert.deepEqual(getMonthDateRange('2026-11'), {
+    startDate: '2026-11-01',
+    endDate: '2026-11-30',
+    daysInMonth: 30,
+  });
+  assert.deepEqual(getMonthDateRange('2026-12'), {
+    startDate: '2026-12-01',
+    endDate: '2026-12-31',
+    daysInMonth: 31,
+  });
+  assert.deepEqual(getMonthDateRange('2024-02'), {
+    startDate: '2024-02-01',
+    endDate: '2024-02-29',
+    daysInMonth: 29,
+  });
+});
+
+test('selecting November on December 30 isolates November usage and preserves December arrears', () => {
+  const dec30 = Date.UTC(2026, 11, 30);
+  const versions = seedDefaultPricingVersions();
+  const lic = makeLicense({
+    storeId: 'store_nov_iso',
+    storeName: 'Iso Mart',
+    ownerEmail: 'iso@example.com',
+    plan: 'starter',
+    commissionAccruedMmk: 15_914,
+    commissionPaidMmk: 0,
+    commissionOutstandingMmk: 15_914,
+    lastCommissionPeriod: '2026-12',
+    unpaidBalanceDueAtMs: dec30 + 7 * 86_400_000,
+  });
+  const records = buildTenantBillingRecords([lic], [], dec30);
+
+  const mixedSales: Sale[] = [
+    makeSale({ id: 'nov_1', saleDate: '2026-11-15', total: 200_000 }),
+    makeSale({ id: 'nov_2', saleDate: '2026-11-30', total: 100_000 }),
+    makeSale({ id: 'dec_1', saleDate: '2026-12-01', total: 900_000 }),
+    makeSale({ id: 'dec_2', saleDate: '2026-12-29', total: 500_000 }),
+  ];
+
+  // Aggregate strictly for 2026-11 -> December sales MUST be excluded
+  const novSnap = aggregateStoreSalesVolume('store_nov_iso', mixedSales, '2026-11');
+  assert.equal(novSnap.monthlySalesVolumeMmk, 300_000);
+  assert.equal(novSnap.monthlyTxCount, 2);
+
+  // Even without a loaded snapshot, December license cached figures must NOT leak into November
+  const novEmpty = buildTenantBillingSummary({
+    record: records[0],
+    versions,
+    volumeSnapshot: null,
+    settlements: [],
+    periodKey: '2026-11',
+    nowMs: dec30,
+  });
+  assert.equal(novEmpty.commission_accrued_mmk, 0);
+  assert.equal(novEmpty.monthly_sales_volume_mmk, 0);
+
+  // With November live snapshot, summary reflects ONLY November usage
+  const novSummary = buildTenantBillingSummary({
+    record: records[0],
+    versions,
+    volumeSnapshot: novSnap,
+    settlements: [],
+    periodKey: '2026-11',
+    nowMs: dec30,
+  });
+  assert.equal(novSummary.monthly_sales_volume_mmk, 300_000);
+  assert.ok(novSummary.commission_accrued_mmk > 0);
+  assert.equal(novSummary.daily_usage_preview.every((d) => d.date.startsWith('2026-11-')), true);
+
+  // Issuing November must keep December's existing 15,914 Ks unpaid settlement in license totals
+  const { settlement: decSettlement } = buildMonthlyCommissionSettlement({
+    summary: buildTenantBillingSummary({
+      record: records[0],
+      versions,
+      volumeSnapshot: aggregateStoreSalesVolume('store_nov_iso', mixedSales, '2026-12'),
+      settlements: [],
+      periodKey: '2026-12',
+      nowMs: dec30,
+    }),
+    nowMs: dec30,
+    markPaid: false,
+  });
+  const { settlement: novSettlement } = buildMonthlyCommissionSettlement({
+    summary: novSummary,
+    nowMs: dec30,
+    markPaid: false,
+  });
+  const patch = computeLicenseCommissionTotals({
+    license: lic,
+    existingSettlements: [decSettlement],
+    nextSettlement: novSettlement,
+    summary: novSummary,
+  });
+  assert.equal(patch.lastCommissionPeriod, '2026-12');
+  assert.equal(patch.commissionOutstandingMmk, decSettlement.totalCommissionMmk + novSettlement.totalCommissionMmk);
+});
+
+test('shouldTriggerAutoBulkBilling runs only on 1st of month in auto mode and once per period', () => {
+  const autoPolicy = { ...DEFAULT_BULK_BILLING_POLICY, mode: 'auto' as const, autoEnabled: true, autoRunDay: 1 };
+
+  // Manual mode never auto-runs even on the 1st
+  assert.equal(
+    shouldTriggerAutoBulkBilling({ policy: DEFAULT_BULK_BILLING_POLICY, nowMs: Date.UTC(2027, 0, 1) }).shouldRun,
+    false,
+  );
+  // Dec 30 is not the 1st
+  assert.equal(
+    shouldTriggerAutoBulkBilling({ policy: autoPolicy, nowMs: Date.UTC(2026, 11, 30) }).shouldRun,
+    false,
+  );
+  // Jan 1, 2027 triggers auto billing for previous month (2026-12)
+  const trigger = shouldTriggerAutoBulkBilling({ policy: autoPolicy, nowMs: Date.UTC(2027, 0, 1) });
+  assert.equal(trigger.shouldRun, true);
+  assert.equal(trigger.targetPeriod, '2026-12');
+  // Re-running on Jan 1 after 2026-12 completed is skipped (idempotent)
+  assert.equal(
+    shouldTriggerAutoBulkBilling({
+      policy: { ...autoPolicy, lastAutoRunPeriod: '2026-12' },
+      nowMs: Date.UTC(2027, 0, 1),
+    }).shouldRun,
+    false,
+  );
+});
+
+test('planBulkBillingRun skips paid, existing, and zero-usage tenants strictly for chosen period', () => {
+  const now = Date.UTC(2026, 11, 30);
+  const versions = seedDefaultPricingVersions();
+  const licEligible = makeLicense({ storeId: 't_elig', storeName: 'Eligible', ownerEmail: 'elig@example.com', plan: 'starter' });
+  const licPaid = makeLicense({ storeId: 't_paid', storeName: 'Already Paid', ownerEmail: 'paid@example.com', plan: 'starter' });
+  const licExisting = makeLicense({ storeId: 't_exist', storeName: 'Already Invoiced', ownerEmail: 'exist@example.com', plan: 'starter' });
+  const licZero = makeLicense({ storeId: 't_zero', storeName: 'Zero Sales', ownerEmail: 'zero@example.com', plan: 'starter' });
+  const records = buildTenantBillingRecords([licEligible, licPaid, licExisting, licZero], [], now);
+
+  const volumeByStoreId = {
+    t_elig: aggregateStoreSalesVolume('t_elig', [makeSale({ saleDate: '2026-11-12', total: 500_000 })], '2026-11'),
+    t_paid: aggregateStoreSalesVolume('t_paid', [makeSale({ saleDate: '2026-11-12', total: 500_000 })], '2026-11'),
+    t_exist: aggregateStoreSalesVolume('t_exist', [makeSale({ saleDate: '2026-11-12', total: 500_000 })], '2026-11'),
+    t_zero: aggregateStoreSalesVolume('t_zero', [makeSale({ saleDate: '2026-12-12', total: 900_000 })], '2026-11'),
+  };
+
+  const paidExisting = buildMonthlyCommissionSettlement({
+    summary: buildTenantBillingSummary({ record: records[1], versions, volumeSnapshot: volumeByStoreId.t_paid, periodKey: '2026-11', nowMs: now }),
+    nowMs: now,
+    markPaid: true,
+    paymentRef: 'PAID-REF',
+  }).settlement;
+  const invExisting = buildMonthlyCommissionSettlement({
+    summary: buildTenantBillingSummary({ record: records[2], versions, volumeSnapshot: volumeByStoreId.t_exist, periodKey: '2026-11', nowMs: now }),
+    nowMs: now,
+    markPaid: false,
+  }).settlement;
+
+  const plan = planBulkBillingRun({
+    records,
+    versions,
+    volumeByStoreId,
+    settlements: [paidExisting, invExisting],
+    periodKey: '2026-11',
+    skipZeroCommission: true,
+    skipAlreadyIssued: true,
+    nowMs: now,
+  });
+
+  assert.equal(plan.periodKey, '2026-11');
+  assert.equal(plan.toIssue.length, 1);
+  assert.equal(plan.toIssue[0].tenantId, 't_elig');
+  assert.equal(plan.toIssue[0].ownerEmail, 'elig@example.com');
+  assert.equal(plan.skippedPaid.length, 1);
+  assert.equal(plan.skippedExisting.length, 1);
+  assert.equal(plan.skippedZero.length, 1);
+  assert.ok(plan.totalCommissionMmk > 0);
 });
