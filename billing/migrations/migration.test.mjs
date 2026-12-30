@@ -8,9 +8,9 @@ test("draft migration has balanced PostgreSQL dollar-quoted bodies", () => {
   const delimiters = migration.match(/\$\$/g) || [];
   assert.ok(delimiters.length > 0);
   assert.equal(delimiters.length % 2, 0, "every $$ body opener must have a closer");
-  assert.equal((migration.match(/CREATE OR REPLACE FUNCTION/g) || []).length, 6);
+  assert.equal((migration.match(/CREATE OR REPLACE FUNCTION/g) || []).length, 7);
   assert.equal((migration.match(/LANGUAGE plpgsql AS \$\$/g) || []).length, 6);
-  assert.equal((migration.match(/\n\$\$;/g) || []).length, 7);
+  assert.equal((migration.match(/\n\$\$;/g) || []).length, 8);
   assert.match(migration, /DO \$\$[\s\S]*?\n\$\$;/);
 });
 
@@ -25,6 +25,9 @@ test("approved and paid settlement items are protected on insert, update and del
   assert.match(migration, /BEFORE INSERT OR UPDATE OR DELETE ON billing\.settlement_items/);
   assert.match(migration, /Cannot add or move items into an approved or paid settlement/);
   assert.match(migration, /Approved or paid settlement items are immutable/);
+  assert.match(migration, /BEFORE UPDATE ON billing\\.commission_settlements/);
+  assert.match(migration, /Approved or paid settlement records are immutable except approved -> paid with payout evidence/);
+  assert.match(migration, /NEW\\.status = 'paid'[\\s\\S]*?NEW\\.paid_at IS NOT NULL/);
 });
 
 test("migration remains transactional and explicitly grants only read access to API role", () => {
