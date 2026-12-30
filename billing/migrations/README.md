@@ -18,9 +18,9 @@ Target isolated Neon branch: `akt-billing-dynamic-pricing-staging-20261230`
 ## Open design checks before execution
 1. Confirm tenant identity key and currency/minor-unit convention against the deployed app.
 2. Confirm pricing configuration JSON contract with `saasBilling.ts` and `dynamicPricing.ts`.
-3. Add database constraints/triggers for immutable published versions, balanced settlement items, and invoice amount reconciliation.
-4. Define dedicated Render server DB role and grants; never use an owner connection string in the application.
-5. Confirm retention, backup, and migration rollback strategy.
+3. Review the draft's append-only pricing trigger, deferred invoice/settlement reconciliation triggers, and one-settlement-per-commission constraint against all intended billing workflows.
+4. Create a dedicated LOGIN role for Render and grant it membership in `billing_api_reader`; never use a Neon owner connection string in the application. The API refuses startup/health checks unless its connection is read-only and cannot INSERT into billing invoices.
+5. Confirm retention, backup, and migration rollback strategy. Test the migration and triggers on a disposable database before applying to the isolated Staging branch.
 
 ## Tables
 Pricing plans/versions, tenant subscriptions, usage records, invoices/lines, payments, commission ledger/settlements, settlement items, webhook events, idempotency records, and audit events.
