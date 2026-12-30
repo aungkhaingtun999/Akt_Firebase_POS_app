@@ -2,11 +2,13 @@
   "name": "akt-staging-billing-api",
   "private": true,
   "type": "module",
-  "engines": { "node": "24.x" },
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
     "start": "node server.mjs",
     "test": "node --test",
-    "check": "node --check server.mjs && node --check security.mjs"
+    "check": "node --check server.mjs && node --check security.mjs && node --check db-guard.mjs"
   },
   "dependencies": {
     "firebase-admin": "^13.6.0",
