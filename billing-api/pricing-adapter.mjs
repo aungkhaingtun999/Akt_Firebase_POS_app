@@ -132,7 +132,7 @@ function validateVersion(version) {
     validateCurrencyAmount(region.monthlyFee, region.currency, `regionOverrides[${index}].monthlyFee`);
     validateCurrencyAmount(region.annualFee, region.currency, `regionOverrides[${index}].annualFee`);
     finiteNumber(region.commissionBps, `regionOverrides[${index}].commissionBps`, { max: 10_000, integer: true });
-    finiteNumber(region.flatTxFee, `regionOverrides[${index}].flatTxFee`);
+    validateCurrencyAmount(region.flatTxFee, region.currency, `regionOverrides[${index}].flatTxFee`);
   }
   validateFlags(version.featureFlags);
   finiteNumber(version.commissionBps, "commissionBps", { max: 10_000, integer: true });
@@ -154,14 +154,14 @@ function validateVersion(version) {
   nullableTimestamp(version.publishedAtMs, "publishedAtMs");
   if (Object.hasOwn(version, "publishedBy")) nullableString(version.publishedBy, "publishedBy");
   if (["impact_reviewed", "approved", "scheduled", "published", "archived"].includes(version.status)
-      && (!version.impactReviewedAtMs || !version.impactReviewedBy || !version.impactSummary)) {
+      && (version.impactReviewedAtMs === null || !version.impactReviewedBy?.trim() || !version.impactSummary)) {
     fail("reviewed-or-later versions require impact review metadata");
   }
   if (["approved", "scheduled", "published", "archived"].includes(version.status)
-      && (!version.approvalRef || !version.approvedAtMs || !version.approvedBy)) {
+      && (!version.approvalRef?.trim() || version.approvedAtMs === null || !version.approvedBy?.trim())) {
     fail("approved-or-later versions require approval metadata");
   }
-  if (version.status === "published" && !version.publishedAtMs) {
+  if (version.status === "published" && (version.publishedAtMs === null || !version.publishedBy?.trim())) {
     fail("published versions require publishedAtMs");
   }
   return { monthlyMinor, annualMinor };
@@ -212,16 +212,25 @@ export function fromPricingVersionRow(row) {
   }
   const version = row.pricing_config.version;
   const { monthlyMinor } = validateVersion(version);
+  const effectiveFromMs = row.effective_from instanceof Date
+    ? row.effective_from.getTime()
+    : new Date(row.effective_from).getTime();
+  const publishedAtMs = row.published_at === null
+    ? null
+    : row.published_at instanceof Date
+      ? row.published_at.getTime()
+      : new Date(row.published_at).getTime();
+  const indexedBaseFee = typeof row.base_fee_minor === "string" ? Number(row.base_fee_minor) : row.base_fee_minor;
   if (row.plan_id !== PLAN_IDS[version.tier]
       || row.version_no !== version.versionNumber
       || row.status !== version.status
       || row.created_by !== version.createdBy
       || row.currency !== "MMK"
       || row.billing_model !== "hybrid"
-      || row.base_fee_minor !== monthlyMinor.MMK
-      || row.effective_from !== timestampIso(version.effectiveAtMs, "effectiveAtMs")
+      || indexedBaseFee !== monthlyMinor.MMK
+      || effectiveFromMs !== version.effectiveAtMs
       || row.effective_until !== null
-      || row.published_at !== (version.publishedAtMs === null ? null : timestampIso(version.publishedAtMs, "publishedAtMs"))
+      || publishedAtMs !== version.publishedAtMs
       || row.pricing_config.sourceVersionId !== version.versionId) {
     fail("indexed database columns do not match the versioned source payload");
   }
