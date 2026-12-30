@@ -28,12 +28,16 @@ Target application environment: Staging only, after a separate explicit approval
 ## Remaining gates before Staging
 1. Grace/churn lifecycle history and uncollectible write-off columns/events are now present in the draft; add transition authorization and database-level consistency tests before write-side use.
 2. SaaS payment allocation, refund allocation and credit-note schema passed the current disposable PostgreSQL integration fixture; complete remaining edge-case tests and application/API integration before Staging.
-3. Implement and test a lossless validated adapter for all `PricingPlanVersion` fields, plus a trusted import path for already-published baseline seed versions.
+3. Lossless `PricingPlanVersion` adapter and unit tests are implemented in `billing-api/pricing-adapter.mjs`; verify CI and add a narrowly scoped trusted import path for already-published baseline seed versions without weakening the normal lifecycle.
 4. Define commission receivable/payable direction, accrual idempotency, refund/chargeback reversals, settlement eligibility, maker-checker authorization, and payout evidence.
 5. Validate mappings with synthetic Staging-shaped fixtures only; do not use real tenant/customer financial records.
 6. Create a dedicated Render LOGIN role, grant only the intended reader membership, and verify API startup against that exact connection.
 7. Replace per-process in-memory rate limiting with a shared gateway/Redis-backed limiter before public deployment.
 8. Confirm retention, backup, and rollback strategy.
+
+## Pricing adapter
+- `billing-api/pricing-adapter.mjs` preserves the full `PricingPlanVersion` source object in versioned JSONB and cross-checks indexed columns and four-currency minor-unit snapshots.
+- `billing-api/pricing-adapter.test.mjs` covers round-trip preservation, missing currencies, precision, unknown fields, duplicate regions, missing approvals, indexed-column drift, and draft state handling. CI confirmation is pending.
 
 ## Current draft size
 - 19 billing relations and 18 PL/pgSQL functions.
