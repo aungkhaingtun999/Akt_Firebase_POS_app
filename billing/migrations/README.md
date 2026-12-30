@@ -1,27 +1,37 @@
 # Billing database migration — review draft only
 
-Target isolated Neon branch: `akt-billing-dynamic-pricing-staging-20261230`
+Target application environment: Staging only, after a separate explicit approval. The disposable PostgreSQL 17 integration branch used for validation has already been deleted.
 
 ## Status
-- This file is a migration draft only. It has NOT been executed.
-- No production database, Firebase project, or existing POS database is modified.
-- Do not apply until the schema is reviewed and the user explicitly authorizes execution on the isolated Neon branch.
+- The migration was executed successfully against a disposable PostgreSQL 17 child branch for integration testing only; that branch has been cleaned up.
+- The migration has NOT been applied to the Staging billing database, Production, Firebase, or the existing POS database.
+- No tenant, invoice, payment, POS sale, or customer financial records were copied or transformed.
+- Do not apply this draft to Staging until the schema/domain gaps in `DOMAIN_MAPPING.draft.md` are closed and a separate Staging execution approval is obtained.
 
 ## Security model
 - Browser clients must never connect to this database.
 - A server-side API must verify Firebase identity, tenant membership, role, and server-verified Platform Owner 2FA before privileged operations.
-- Tenant 2FA remains opt-in and separate from Platform Owner MFA; if enabled, require a server-verified tenant session.
+- Tenant 2FA remains opt-in and separate from Platform Owner MFA; if enabled, require the matching server-verified tenant session.
 - Do not create Firestore client-write paths for invoices, payments, pricing publication, or commission settlements.
 - Provider webhooks must verify signatures before changing payment state; use provider event IDs and idempotency keys to prevent replay/double processing.
 - Published pricing versions and financial audit records must be treated as immutable by application policy and database privileges.
 
-## Open design checks before execution
-1. Currency adapter is now implemented in `billing-api/money.mjs`: MMK uses exponent 0 (whole Kyat); USD, THB, and SGD use exponent 2. Exact decimal-string formatting and half-up conversion are covered by `billing-api/money.test.mjs`. Confirm business/accounting rounding policy before any write-side billing implementation.
-2. Map the complete `PricingPlanVersion` lifecycle (draft, impact_reviewed, approved, scheduled, published, archived), multi-currency fee maps, region overrides, feature flags, approval metadata, and seed versions into `pricing_config`. The SQL lifecycle guard now mirrors the status transitions, but seed/import behavior still needs an adapter.
-3. Map existing subscription, invoice, and commission settlement status vocabularies to SQL statuses. Main's `CommissionSettlementRecord` is not yet proven equivalent to the proposed commission settlement approval workflow.
-4. Review the draft's append-only pricing trigger, deferred invoice/settlement reconciliation triggers, and one-settlement-per-commission constraint against all intended billing workflows.
-5. Create a dedicated LOGIN role for Render and grant it membership in `billing_api_reader`; never use a Neon owner connection string in the application. The API refuses startup/health checks unless its connection is read-only and cannot INSERT into billing invoices.
-6. Confirm retention, backup, and migration rollback strategy. Test the migration and triggers on a disposable database before applying to the isolated Staging branch.
+## Validation completed
+1. Currency adapter in `billing-api/money.mjs`: MMK exponent 0; USD, THB, SGD exponent 2. Exact decimal-string formatting and half-up conversion tests pass.
+2. SQL draft parsed and executed transactionally on an isolated disposable PostgreSQL 17 branch. Schema creation and lifecycle triggers passed.
+3. Valid pricing lifecycle, invoice reconciliation, and settlement approval/payment fixtures passed.
+4. Expected invalid invoice reconciliation, published-pricing mutation, approved/paid settlement mutation/deletion, and missing payout-reference cases were rejected.
+5. Read-only role catalog/privilege checks passed: NOLOGIN role, no unsafe role attributes, schema USAGE without CREATE, SELECT-only table grants, no sequence write grants, and zero role memberships.
+6. The database connection used for integration testing could not `SET ROLE billing_api_reader`; this was expected because the test connection was not a member. Actual Render LOGIN-role membership and startup verification remain untested.
 
-## Tables
+## Remaining gates before Staging
+1. Complete grace/churn lifecycle history, uncollectible write-off, refund/credit-note, and multi-invoice payment-allocation schema and reconciliation.
+2. Implement and test a lossless validated adapter for all `PricingPlanVersion` fields, plus a trusted import path for already-published baseline seed versions.
+3. Define commission receivable/payable direction, accrual idempotency, refund/chargeback reversals, settlement eligibility, maker-checker authorization, and payout evidence.
+4. Validate mappings with synthetic Staging-shaped fixtures only; do not use real tenant/customer financial records.
+5. Create a dedicated Render LOGIN role, grant only the intended reader membership, and verify API startup against that exact connection.
+6. Replace per-process in-memory rate limiting with a shared gateway/Redis-backed limiter before public deployment.
+7. Confirm retention, backup, and rollback strategy.
+
+## Included tables
 Pricing plans/versions, tenant subscriptions, usage records, invoices/lines, payments, commission ledger/settlements, settlement items, webhook events, idempotency records, and audit events.
