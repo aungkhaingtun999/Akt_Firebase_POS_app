@@ -8,10 +8,10 @@ test("draft migration has balanced PostgreSQL dollar-quoted bodies", () => {
   const delimiters = migration.match(/\$\$/g) || [];
   assert.ok(delimiters.length > 0);
   assert.equal(delimiters.length % 2, 0, "every $$ body opener must have a closer");
-  assert.equal((migration.match(/CREATE OR REPLACE FUNCTION/g) || []).length, 16);
-  assert.equal(migration.split("LANGUAGE plpgsql AS " + String.fromCharCode(36, 36)).length - 1, 15);
+  assert.equal((migration.match(/CREATE OR REPLACE FUNCTION/g) || []).length, 18);
+  assert.equal(migration.split("LANGUAGE plpgsql AS " + String.fromCharCode(36, 36)).length - 1, 17);
   assert.equal(migration.split("LANGUAGE plpgsql AS $fn$").length - 1, 1);
-  assert.equal((migration.match(/\n\$\$;/g) || []).length, 15);
+  assert.equal((migration.match(/\n\$\$;/g) || []).length, 17);
   assert.equal((migration.match(/\n\$fn\$;/g) || []).length, 1);
   assert.match(migration, /DO \$\$[\s\S]*?\n\$\$;/);
 });
@@ -74,6 +74,14 @@ test("SaaS refunds are idempotent and allocated back to original payment allocat
   assert.match(migration, /Refund allocations exceed an individual refund amount/);
   assert.match(migration, /Refunds against an invoice allocation exceed its captured amount/);
   assert.match(migration, /Succeeded payment refunds are immutable/);
+});
+
+test("refund-linked allocations and succeeded refund records are immutable", () => {
+  assert.match(migration, /Payment allocations referenced by refunds are immutable/);
+  assert.match(migration, /Allocations for succeeded refunds are immutable/);
+  assert.match(migration, /CREATE TRIGGER payment_allocations_immutable_after_refund/);
+  assert.match(migration, /CREATE TRIGGER payment_refund_allocations_immutable_after_success/);
+  assert.match(migration, /i\.status NOT IN \('issued','partially_paid','paid','overdue'\)/);
 });
 
 test("credit notes reconcile to original SaaS invoices and become immutable after issue", () => {
