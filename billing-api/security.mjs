@@ -26,6 +26,11 @@ export async function authorizePlatformOwner({ token, db, now = Date.now() }) {
   return { uid: token.uid, role: "platform_owner" };
 }
 
+export function requireTenantBillingOwner(context) {
+  if (context?.role !== "tenant_owner") throw new ApiError(403, "Only the Tenant Owner may access billing records.");
+  return context;
+}
+
 export async function authorizeTenant({ token, storeId, db, now = Date.now() }) {
   if (token.email_verified !== true || typeof token.email !== "string" ||
       !Number.isSafeInteger(token.auth_time) || token.auth_time <= 0) {
