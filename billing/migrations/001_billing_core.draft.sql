@@ -380,6 +380,13 @@ CREATE TRIGGER settlement_items_immutable_after_approval
 CREATE OR REPLACE FUNCTION billing.guard_settlement_parent_mutation()
 RETURNS trigger LANGUAGE plpgsql AS $fn$
 BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF OLD.status IN ('approved', 'paid') THEN
+      RAISE EXCEPTION 'Approved or paid settlement records cannot be deleted';
+    END IF;
+    RETURN OLD;
+  END IF;
+
   IF OLD.status IN ('approved', 'paid') THEN
     IF OLD.status = 'approved'
        AND NEW.status = 'paid'
@@ -394,7 +401,7 @@ BEGIN
 END;
 $fn$;
 CREATE TRIGGER settlement_parent_immutable_after_approval
-  BEFORE UPDATE ON billing.commission_settlements
+  BEFORE UPDATE OR DELETE ON billing.commission_settlements
   FOR EACH ROW EXECUTE FUNCTION billing.guard_settlement_parent_mutation();
 
 -- Dedicated non-login role. Create a separate LOGIN role for Render and grant
