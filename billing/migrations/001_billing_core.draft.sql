@@ -375,6 +375,28 @@ CREATE TRIGGER settlement_items_immutable_after_approval
   BEFORE INSERT OR UPDATE OR DELETE ON billing.settlement_items
   FOR EACH ROW EXECUTE FUNCTION billing.guard_settlement_item_mutation();
 
+-- Once approved, settlement financial/approval data is immutable. The only
+-- permitted transition is approved -> paid, recording payout evidence.
+CREATE OR REPLACE FUNCTION billing.guard_settlement_parent_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $
+BEGIN
+  IF OLD.status IN ('approved', 'paid') THEN
+    IF OLD.status = 'approved'
+       AND NEW.status = 'paid'
+       AND NEW.paid_at IS NOT NULL
+       AND (to_jsonb(NEW) - ARRAY['status', 'paid_at', 'external_reference'])
+           = (to_jsonb(OLD) - ARRAY['status', 'paid_at', 'external_reference']) THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'Approved or paid settlement records are immutable except approved -> paid with payout evidence';
+  END IF;
+  RETURN NEW;
+END;
+$;
+CREATE TRIGGER settlement_parent_immutable_after_approval
+  BEFORE UPDATE ON billing.commission_settlements
+  FOR EACH ROW EXECUTE FUNCTION billing.guard_settlement_parent_mutation();
+
 -- Dedicated non-login role. Create a separate LOGIN role for Render and grant
 -- membership to this role out-of-band; never use the Neon owner connection.
 DO $$
