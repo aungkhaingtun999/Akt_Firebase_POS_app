@@ -9,8 +9,10 @@ test("draft migration has balanced PostgreSQL dollar-quoted bodies", () => {
   assert.ok(delimiters.length > 0);
   assert.equal(delimiters.length % 2, 0, "every $$ body opener must have a closer");
   assert.equal((migration.match(/CREATE OR REPLACE FUNCTION/g) || []).length, 7);
-  assert.equal(migration.split("LANGUAGE plpgsql AS $$").length - 1, 7);
-  assert.equal((migration.match(/\n\$\$;/g) || []).length, 8);
+  assert.equal(migration.split("LANGUAGE plpgsql AS $").length - 1, 6);
+  assert.equal(migration.split("LANGUAGE plpgsql AS $fn$").length - 1, 1);
+  assert.equal((migration.match(/\n\$\$;/g) || []).length, 7);
+  assert.equal((migration.match(/\n\$fn\$;/g) || []).length, 1);
   assert.match(migration, /DO \$\$[\s\S]*?\n\$\$;/);
 });
 
@@ -27,6 +29,7 @@ test("approved and paid settlement items are protected on insert, update and del
   assert.match(migration, /Approved or paid settlement items are immutable/);
   assert.match(migration, /BEFORE UPDATE ON billing\.commission_settlements/);
   assert.match(migration, /Approved or paid settlement records are immutable except approved -> paid with payout evidence/);
+  assert.match(migration, /guard_settlement_parent_mutation\(\)[\s\S]*?LANGUAGE plpgsql AS \$fn\$/);
   assert.ok(migration.includes("NEW.status = 'paid'") && migration.includes("NEW.paid_at IS NOT NULL"));
 });
 
