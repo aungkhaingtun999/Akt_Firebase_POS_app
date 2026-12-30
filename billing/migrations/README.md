@@ -3,7 +3,7 @@
 Target application environment: Staging only, after a separate explicit approval. Both disposable PostgreSQL 17 integration branches have been deleted after testing; no test branch remains active.
 
 ## Status
-- The migration was executed successfully against disposable PostgreSQL 17 child branches for integration testing only; both branches have been cleaned up.
+- Earlier schema revisions were executed successfully against disposable PostgreSQL 17 child branches for integration testing only; both branches have been cleaned up. The latest payment-allocation/refund/credit-note revision has not yet been executed against PostgreSQL.
 - The migration has NOT been applied to the Staging billing database, Production, Firebase, or the existing POS database.
 - No tenant, invoice, payment, POS sale, or customer financial records were copied or transformed.
 - Do not apply this draft to Staging until the schema/domain gaps in `DOMAIN_MAPPING.draft.md` are closed and a separate Staging execution approval is obtained.
@@ -23,11 +23,11 @@ Target application environment: Staging only, after a separate explicit approval
 4. Expected invalid invoice reconciliation, published-pricing mutation, approved/paid settlement mutation/deletion, and missing payout-reference cases were rejected.
 5. Read-only role catalog/privilege checks passed: NOLOGIN role, no unsafe role attributes, schema USAGE without CREATE, SELECT-only table grants, no sequence write grants, and zero role memberships.
 6. The database connection used for integration testing could not `SET ROLE billing_api_reader`; this was expected because the test connection was not a member. Actual Render LOGIN-role membership and startup verification remain untested.
-7. Updated 14-relation draft executed transactionally on the second disposable PostgreSQL 17 branch. Synthetic grace/churn lifecycle and uncollectible invoice fixtures passed; missing write-off metadata, missing terminal churn metadata, and duplicate lifecycle event IDs were rejected. Read-only privilege audit still reports schema USAGE without CREATE and zero writable relations.
+7. Earlier 14-relation draft executed transactionally on the second disposable PostgreSQL 17 branch. Synthetic grace/churn lifecycle and uncollectible invoice fixtures passed; missing write-off metadata, missing terminal churn metadata, and duplicate lifecycle event IDs were rejected. Read-only privilege audit still reports schema USAGE without CREATE and zero writable relations.
 
 ## Remaining gates before Staging
 1. Grace/churn lifecycle history and uncollectible write-off columns/events are now present in the draft; add transition authorization and database-level consistency tests before write-side use.
-2. Add SaaS refund/credit-note records and multi-invoice payment-allocation schema/reconciliation.
+2. SaaS payment allocation, refund allocation and credit-note schema are now present in the draft; execute a fresh disposable PostgreSQL integration test and validate all reconciliation/immutability cases before Staging.
 3. Implement and test a lossless validated adapter for all `PricingPlanVersion` fields, plus a trusted import path for already-published baseline seed versions.
 4. Define commission receivable/payable direction, accrual idempotency, refund/chargeback reversals, settlement eligibility, maker-checker authorization, and payout evidence.
 5. Validate mappings with synthetic Staging-shaped fixtures only; do not use real tenant/customer financial records.
@@ -36,4 +36,4 @@ Target application environment: Staging only, after a separate explicit approval
 8. Confirm retention, backup, and rollback strategy.
 
 ## Included tables
-Pricing plans/versions, tenant subscriptions and lifecycle events, usage records, invoices/lines and write-off metadata, payments, commission ledger/settlements, settlement items, webhook events, idempotency records, and audit events.
+Pricing plans/versions, tenant subscriptions and lifecycle events, usage records, invoices/lines and write-off metadata, payments and multi-invoice allocations, provider refunds and refund allocations, credit notes/lines, commission ledger/settlements, settlement items, webhook events, idempotency records, and audit events.
