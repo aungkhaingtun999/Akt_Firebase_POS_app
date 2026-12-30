@@ -236,8 +236,11 @@ export function fromPricingVersionRow(row) {
   }
   const expectedMonthly = validateFeeMap(version.monthlyFees, "monthlyFees");
   const expectedAnnual = validateFeeMap(version.annualFees, "annualFees");
-  if (JSON.stringify(row.pricing_config.feeMinor?.monthly) !== JSON.stringify(expectedMonthly)
-      || JSON.stringify(row.pricing_config.feeMinor?.annual) !== JSON.stringify(expectedAnnual)) {
+  const feeMapMatches = (actual, expected) => isRecord(actual)
+    && Object.keys(actual).length === CURRENCIES.length
+    && CURRENCIES.every((currency) => actual[currency] === expected[currency]);
+  if (!feeMapMatches(row.pricing_config.feeMinor?.monthly, expectedMonthly)
+      || !feeMapMatches(row.pricing_config.feeMinor?.annual, expectedAnnual)) {
     fail("indexed fee-minor snapshots do not match source currency fees");
   }
   return deepJsonCopy(version);
