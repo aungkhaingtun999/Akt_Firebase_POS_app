@@ -345,7 +345,7 @@ BEGIN
     WHERE pr.payment_id = p_payment_id
       AND (pr.tenant_id <> pay.tenant_id OR pr.currency <> pay.currency OR pr.provider <> pay.provider)
   ) THEN
-    RAISE EXCEPTION 'Refund tenant or currency mismatch';
+    RAISE EXCEPTION 'Refund tenant, provider or currency mismatch';
   END IF;
 
   SELECT COALESCE(SUM(amount_minor),0) INTO succeeded_refunds
