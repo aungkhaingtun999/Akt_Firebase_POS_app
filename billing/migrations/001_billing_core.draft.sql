@@ -542,7 +542,7 @@ CREATE TRIGGER credit_note_lines_immutable_after_issue
 
 -- Payment/refund/credit-note mutations are append-only after settlement.
 CREATE OR REPLACE FUNCTION billing.guard_payment_state_mutation()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP = 'DELETE' AND OLD.status = 'succeeded' THEN
     RAISE EXCEPTION 'Succeeded payments cannot be deleted';
@@ -556,13 +556,13 @@ BEGIN
   END IF;
   IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
 END;
-$;
+$$;
 CREATE TRIGGER payments_state_immutable
   BEFORE UPDATE OR DELETE ON billing.payments
   FOR EACH ROW EXECUTE FUNCTION billing.guard_payment_state_mutation();
 
 CREATE OR REPLACE FUNCTION billing.guard_refund_state_mutation()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP = 'DELETE' AND OLD.status = 'succeeded' THEN
     RAISE EXCEPTION 'Succeeded payment refunds cannot be deleted';
@@ -574,13 +574,13 @@ BEGIN
   END IF;
   IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
 END;
-$;
+$$;
 CREATE TRIGGER payment_refunds_state_immutable
   BEFORE UPDATE OR DELETE ON billing.payment_refunds
   FOR EACH ROW EXECUTE FUNCTION billing.guard_refund_state_mutation();
 
 CREATE OR REPLACE FUNCTION billing.guard_payment_allocation_mutation()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP <> 'INSERT' AND EXISTS (
     SELECT 1 FROM billing.payment_refund_allocations
@@ -590,13 +590,13 @@ BEGIN
   END IF;
   IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
 END;
-$;
+$$;
 CREATE TRIGGER payment_allocations_immutable_after_refund
   BEFORE UPDATE OR DELETE ON billing.payment_allocations
   FOR EACH ROW EXECUTE FUNCTION billing.guard_payment_allocation_mutation();
 
 CREATE OR REPLACE FUNCTION billing.guard_refund_allocation_mutation()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE target_refund_id uuid;
 BEGIN
   IF TG_OP <> 'INSERT' THEN
@@ -613,13 +613,13 @@ BEGIN
   END IF;
   IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
 END;
-$;
+$$;
 CREATE TRIGGER payment_refund_allocations_immutable_after_success
   BEFORE INSERT OR UPDATE OR DELETE ON billing.payment_refund_allocations
   FOR EACH ROW EXECUTE FUNCTION billing.guard_refund_allocation_mutation();
 
 CREATE OR REPLACE FUNCTION billing.check_invoice_billing_reconciliation_trigger()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE target_invoice_id uuid; target_credit_note_id uuid;
 BEGIN
   IF TG_TABLE_NAME IN ('invoices','invoice_lines','payment_allocations','credit_notes') THEN
@@ -655,7 +655,7 @@ BEGIN
   END IF;
   RETURN NULL;
 END;
-$;
+$$;
 CREATE CONSTRAINT TRIGGER payment_allocations_invoice_reconcile_at_commit
   AFTER INSERT OR UPDATE OR DELETE ON billing.payment_allocations
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
