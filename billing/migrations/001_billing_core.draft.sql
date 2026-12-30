@@ -149,7 +149,8 @@ CREATE TABLE IF NOT EXISTS billing.settlement_items (
   settlement_id uuid NOT NULL REFERENCES billing.commission_settlements(settlement_id),
   commission_id uuid NOT NULL REFERENCES billing.commission_ledger(commission_id),
   amount_minor bigint NOT NULL CHECK (amount_minor > 0),
-  PRIMARY KEY(settlement_id, commission_id)
+  PRIMARY KEY(settlement_id, commission_id),
+  UNIQUE(commission_id)
 );
 
 CREATE TABLE IF NOT EXISTS billing.webhook_events (
@@ -192,8 +193,172 @@ CREATE TABLE IF NOT EXISTS billing.audit_events (
 CREATE INDEX IF NOT EXISTS billing_audit_tenant_created_idx
   ON billing.audit_events(tenant_id, created_at DESC);
 
+
+-- Published pricing versions are immutable. Drafts may be edited; publishing
+-- requires a timestamp; a published version may only transition to retired.
+CREATE OR REPLACE FUNCTION billing.guard_pricing_version_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status <> 'draft' THEN
+      RAISE EXCEPTION 'Pricing versions must be created as draft';
+    END IF;
+    RETURN NEW;
+  ELSIF TG_OP = 'DELETE' THEN
+    IF OLD.status IN ('published', 'retired') THEN
+      RAISE EXCEPTION 'Published pricing versions cannot be deleted';
+    END IF;
+    RETURN OLD;
+  END IF;
+
+  IF OLD.status IN ('published', 'retired') THEN
+    IF OLD.status = 'published'
+       AND NEW.status = 'retired'
+       AND (to_jsonb(NEW) - 'status') = (to_jsonb(OLD) - 'status') THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'Published pricing versions are immutable';
+  END IF;
+  IF NEW.status = 'published' AND NEW.published_at IS NULL THEN
+    RAISE EXCEPTION 'Publishing requires published_at';
+  END IF;
+  RETURN NEW;
+END;
+$;
+CREATE TRIGGER pricing_versions_immutable
+  BEFORE INSERT OR UPDATE OR DELETE ON billing.pricing_versions
+  FOR EACH ROW EXECUTE FUNCTION billing.guard_pricing_version_mutation();
+
+-- Issued invoices must reconcile exactly to their line items at transaction
+-- commit: non-tax lines = subtotal, tax lines = tax, and total = subtotal+tax.
+CREATE OR REPLACE FUNCTION billing.assert_invoice_reconciled(p_invoice_id uuid)
+RETURNS void LANGUAGE plpgsql AS $
+DECLARE
+  inv record;
+  lines_subtotal bigint;
+  lines_tax bigint;
+BEGIN
+  SELECT status, subtotal_minor, tax_minor, total_minor
+    INTO inv FROM billing.invoices WHERE invoice_id = p_invoice_id;
+  IF NOT FOUND OR inv.status = 'draft' THEN RETURN; END IF;
+
+  SELECT
+    COALESCE(SUM(line_total_minor) FILTER (WHERE line_type <> 'tax'), 0),
+    COALESCE(SUM(line_total_minor) FILTER (WHERE line_type = 'tax'), 0)
+    INTO lines_subtotal, lines_tax
+    FROM billing.invoice_lines WHERE invoice_id = p_invoice_id;
+
+  IF inv.total_minor <> inv.subtotal_minor + inv.tax_minor
+     OR lines_subtotal <> inv.subtotal_minor
+     OR lines_tax <> inv.tax_minor THEN
+    RAISE EXCEPTION 'Invoice % does not reconcile to its line items', p_invoice_id;
+  END IF;
+END;
+$;
+
+CREATE OR REPLACE FUNCTION billing.check_invoice_reconciliation_trigger()
+RETURNS trigger LANGUAGE plpgsql AS $
+DECLARE target_invoice_id uuid;
+BEGIN
+  IF TG_OP = 'DELETE' THEN target_invoice_id := OLD.invoice_id;
+  ELSE target_invoice_id := NEW.invoice_id;
+  END IF;
+  PERFORM billing.assert_invoice_reconciled(target_invoice_id);
+  RETURN NULL;
+END;
+$;
+CREATE CONSTRAINT TRIGGER invoices_reconcile_at_commit
+  AFTER INSERT OR UPDATE ON billing.invoices
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_invoice_reconciliation_trigger();
+CREATE CONSTRAINT TRIGGER invoice_lines_reconcile_at_commit
+  AFTER INSERT OR UPDATE OR DELETE ON billing.invoice_lines
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_invoice_reconciliation_trigger();
+
+-- Approved/paid settlements must equal the sum of their reserved commission
+-- items. A commission can belong to at most one settlement.
+CREATE OR REPLACE FUNCTION billing.assert_settlement_reconciled(p_settlement_id uuid)
+RETURNS void LANGUAGE plpgsql AS $
+DECLARE
+  settlement record;
+  item_total bigint;
+BEGIN
+  SELECT amount_minor, status, approved_by, approved_at, paid_at
+    INTO settlement
+    FROM billing.commission_settlements
+    WHERE settlement_id = p_settlement_id;
+  IF NOT FOUND OR settlement.status NOT IN ('approved', 'paid') THEN RETURN; END IF;
+
+  SELECT COALESCE(SUM(amount_minor), 0) INTO item_total
+    FROM billing.settlement_items WHERE settlement_id = p_settlement_id;
+  IF item_total <> settlement.amount_minor THEN
+    RAISE EXCEPTION 'Settlement % does not reconcile to its items', p_settlement_id;
+  END IF;
+  IF settlement.status IN ('approved', 'paid')
+     AND (settlement.approved_by IS NULL OR settlement.approved_at IS NULL) THEN
+    RAISE EXCEPTION 'Approved settlement requires approver and approval timestamp';
+  END IF;
+  IF settlement.status = 'paid' AND settlement.paid_at IS NULL THEN
+    RAISE EXCEPTION 'Paid settlement requires paid_at';
+  END IF;
+END;
+$;
+
+CREATE OR REPLACE FUNCTION billing.check_settlement_reconciliation_trigger()
+RETURNS trigger LANGUAGE plpgsql AS $
+DECLARE target_settlement_id uuid;
+BEGIN
+  IF TG_OP = 'DELETE' THEN target_settlement_id := OLD.settlement_id;
+  ELSE target_settlement_id := NEW.settlement_id;
+  END IF;
+  PERFORM billing.assert_settlement_reconciled(target_settlement_id);
+  RETURN NULL;
+END;
+$;
+CREATE CONSTRAINT TRIGGER settlements_reconcile_at_commit
+  AFTER INSERT OR UPDATE ON billing.commission_settlements
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_settlement_reconciliation_trigger();
+CREATE CONSTRAINT TRIGGER settlement_items_reconcile_at_commit
+  AFTER INSERT OR UPDATE OR DELETE ON billing.settlement_items
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_settlement_reconciliation_trigger();
+
+CREATE OR REPLACE FUNCTION billing.guard_settlement_item_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $
+DECLARE current_status text;
+BEGIN
+  SELECT status INTO current_status
+    FROM billing.commission_settlements
+    WHERE settlement_id = CASE WHEN TG_OP = 'DELETE' THEN OLD.settlement_id ELSE NEW.settlement_id END;
+  IF current_status IN ('approved', 'paid') THEN
+    RAISE EXCEPTION 'Approved or paid settlement items are immutable';
+  END IF;
+  IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+END;
+$;
+CREATE TRIGGER settlement_items_immutable_after_approval
+  BEFORE UPDATE OR DELETE ON billing.settlement_items
+  FOR EACH ROW EXECUTE FUNCTION billing.guard_settlement_item_mutation();
+
+-- Dedicated non-login role. Create a separate LOGIN role for Render and grant
+-- membership to this role out-of-band; never use the Neon owner connection.
+DO $
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'billing_api_reader') THEN
+    EXECUTE 'CREATE ROLE billing_api_reader NOLOGIN';
+  END IF;
+END;
+$;
+ALTER ROLE billing_api_reader SET default_transaction_read_only = on;
+GRANT USAGE ON SCHEMA billing TO billing_api_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA billing TO billing_api_reader;
+ALTER DEFAULT PRIVILEGES IN SCHEMA billing
+  GRANT SELECT ON TABLES TO billing_api_reader;
+
+
 -- Defense in depth: no browser/client role is granted access by this migration.
--- Configure a dedicated least-privilege server role separately after review.
 REVOKE ALL ON SCHEMA billing FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA billing FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA billing FROM PUBLIC;
