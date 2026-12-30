@@ -26,7 +26,15 @@ if (apps.length && apps[0].options.projectId !== PROJECT_ID) throw new Error("Fi
 const app = apps[0] || initializeApp({ credential: firebaseCredential(), projectId: PROJECT_ID });
 const auth = getAuth(app);
 const db = getFirestore(app);
-const pool = new Pool({ connectionString: DATABASE_URL, max: 5, idleTimeoutMillis: 10000, connectionTimeoutMillis: 5000, ssl: { rejectUnauthorized: true } });
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  max: 5,
+  idleTimeoutMillis: 10000,
+  connectionTimeoutMillis: 5000,
+  ssl: { rejectUnauthorized: true },
+  // Defense in depth; the Neon login role must also have SELECT-only grants.
+  options: "-c default_transaction_read_only=on",
+});
 
 function send(res, status, data) {
   const body = JSON.stringify(data);
@@ -39,13 +47,30 @@ async function authenticate(req) {
   try { return await auth.verifyIdToken(header.slice(7), true); }
   catch { throw new ApiError(401, "Firebase ID token is invalid or revoked."); }
 }
+let databaseReadOnlyVerified = false;
+async function verifyDatabaseReadOnly() {
+  if (databaseReadOnlyVerified) return;
+  const result = await pool.query(`
+    SELECT current_user AS role_name,
+           current_setting('default_transaction_read_only') AS read_only,
+           has_table_privilege(current_user, 'billing.invoices', 'INSERT') AS can_insert
+  `);
+  const state = result.rows[0];
+  if (!state || state.read_only !== "on" || state.can_insert === true) {
+    throw new Error("Billing API database role is not restricted to read-only access.");
+  }
+  databaseReadOnlyVerified = true;
+}
+
 async function handle(req, res) {
   const url = new URL(req.url || "/", "http://localhost");
   if (req.method === "GET" && url.pathname === "/healthz") {
+    await verifyDatabaseReadOnly();
     await pool.query("SELECT 1");
-    return send(res, 200, { ok: true, service: "billing-api" });
+    return send(res, 200, { ok: true, service: "billing-api", databaseAccess: "read-only" });
   }
   if (req.method !== "GET") throw new ApiError(405, "Method not allowed.");
+  await verifyDatabaseReadOnly();
   const token = await authenticate(req);
 
   if (url.pathname === "/v1/billing/tenant/summary") {
@@ -53,7 +78,9 @@ async function handle(req, res) {
     const [subscription, invoices, usage] = await Promise.all([
       pool.query("SELECT subscription_id, plan_id, status, billing_cycle, currency, current_period_start, current_period_end, cancel_at_period_end FROM billing.tenant_subscriptions WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 1", [context.storeId]),
       pool.query("SELECT invoice_id, invoice_number, currency, total_minor, amount_paid_minor, status, due_at, issued_at FROM billing.invoices WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 20", [context.storeId]),
-      pool.query("SELECT COALESCE(SUM(transaction_count),0)::text AS transaction_count, COALESCE(SUM(sales_volume_minor),0)::text AS sales_volume_minor FROM billing.usage_records WHERE tenant_id = $1 AND period_start >= date_trunc('month', now())", [context.storeId]),
+      pool.query("SELECT COALESCE(SUM(transaction_count),0)::text AS transaction_count, COALESCE(SUM(sales_volume_minor),0)::text AS sales_volume_minor FROM billing.usage_records WHERE tenant_id = $1
+        AND period_start >= date_trunc('month', now())
+        AND period_start < date_trunc('month', now()) + interval '1 month'", [context.storeId]),
     ]);
     return send(res, 200, { subscription: subscription.rows[0] || null, invoices: invoices.rows, usage: usage.rows[0], tenantId: context.storeId });
   }
