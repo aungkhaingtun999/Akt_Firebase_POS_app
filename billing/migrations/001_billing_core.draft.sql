@@ -343,7 +343,7 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM billing.payment_refunds pr
     WHERE pr.payment_id = p_payment_id
-      AND (pr.tenant_id <> pay.tenant_id OR pr.currency <> pay.currency)
+      AND (pr.tenant_id <> pay.tenant_id OR pr.currency <> pay.currency OR pr.provider <> pay.provider)
   ) THEN
     RAISE EXCEPTION 'Refund tenant or currency mismatch';
   END IF;
