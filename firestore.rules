@@ -901,7 +901,7 @@ service cloud.firestore {
 
     function isValidApprovalRequest(data, storeId) {
       return data.keys().hasAll(['ownerId', 'tenantId', 'branchId', 'actionType', 'entityType', 'entityId', 'summary', 'payloadJson', 'reason', 'status', 'approvalMode', 'makerUserId', 'makerName', 'makerRole', 'idempotencyKey', 'createdAtMs', 'expiresAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'tenantId', 'branchId', 'actionType', 'entityType', 'entityId', 'entityRef', 'summary', 'payloadJson', 'reason', 'status', 'approvalMode', 'makerUserId', 'makerEmail', 'makerName', 'makerRole', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'idempotencyKey', 'createdAtMs', 'decidedAtMs', 'executedAtMs', 'expiresAtMs', 'executionError', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'tenantId', 'branchId', 'actionType', 'entityType', 'entityId', 'entityRef', 'summary', 'payloadJson', 'reason', 'status', 'approvalMode', 'makerUserId', 'makerEmail', 'makerName', 'makerRole', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'checkerNote', 'idempotencyKey', 'createdAtMs', 'decidedAtMs', 'executedAtMs', 'expiresAtMs', 'executionError', 'revision', 'lastModifiedAtMs', 'lastModifiedBy', 'modificationNote', 'revisionHistoryJson', 'createdAt', 'updatedAt'])
         && data.ownerId == storeId
         && data.tenantId == storeId
         && isValidId(data.branchId)
@@ -913,7 +913,7 @@ service cloud.firestore {
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
         && data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 60000
         && data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 400
-        && data.status in ['PENDING', 'APPROVED', 'REJECTED', 'EXPIRED', 'CANCELLED']
+        && data.status in ['PENDING', 'MODIFIED', 'APPROVED', 'REJECTED', 'EXPIRED', 'CANCELLED']
         && data.approvalMode in ['queue', 'pin']
         && data.makerUserId is string && data.makerUserId.size() >= 1 && data.makerUserId.size() <= 160
         && optStr(data, 'makerEmail', 120)
@@ -931,6 +931,11 @@ service cloud.firestore {
         && optNum(data, 'executedAtMs')
         && data.expiresAtMs is number && data.expiresAtMs > 0
         && optStr(data, 'executionError', 300)
+        && (!('revision' in data) || (data.revision is number && data.revision >= 0 && data.revision <= 1000))
+        && optNum(data, 'lastModifiedAtMs')
+        && optStr(data, 'lastModifiedBy', 120)
+        && optStr(data, 'modificationNote', 300)
+        && optStr(data, 'revisionHistoryJson', 16000)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1821,6 +1826,55 @@ service cloud.firestore {
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decidedAtMs', 'updatedAt'])
             )
           );
+        // Maker re-edit/resubmit is a separate narrowly-scoped update path.
+        // It cannot change request identity, tenant, maker, action, idempotency or checker fields.
+        allow update: if existing().ownerId == storeId
+          && isValidId(requestId)
+          && existing().status in ['PENDING', 'MODIFIED']
+          && incoming().status in ['MODIFIED', 'PENDING']
+          && existing().approvalMode == 'queue'
+          && incoming().approvalMode == 'queue'
+          && !isPlatformAdmin()
+          && isTenantSyncAuthorized(storeId)
+          && (
+            existing().makerUserId == request.auth.uid
+            || (hasAuthEmail() && ('makerEmail' in existing()) && existing().makerEmail == authEmailLower())
+          )
+          && incoming().ownerId == existing().ownerId
+          && incoming().tenantId == existing().tenantId
+          && incoming().branchId == existing().branchId
+          && incoming().actionType == existing().actionType
+          && incoming().entityType == existing().entityType
+          && incoming().entityId == existing().entityId
+          && incoming().makerUserId == existing().makerUserId
+          && incoming().makerEmail == existing().makerEmail
+          && incoming().makerName == existing().makerName
+          && incoming().makerRole == existing().makerRole
+          && incoming().idempotencyKey == existing().idempotencyKey
+          && incoming().createdAtMs == existing().createdAtMs
+          && incoming().createdAt == existing().createdAt
+          && incoming().expiresAtMs is number
+          && incoming().expiresAtMs >= existing().expiresAtMs
+          && incoming().summary is string && incoming().summary.size() >= 1 && incoming().summary.size() <= 300
+          && incoming().reason is string && incoming().reason.size() >= 5 && incoming().reason.size() <= 400
+          && incoming().payloadJson is string && incoming().payloadJson.size() >= 2 && incoming().payloadJson.size() <= 60000
+          && ('revision' in incoming())
+          && incoming().revision is number
+          && incoming().revision >= 1 && incoming().revision <= 1000
+          && (
+            (!('revision' in existing()) && incoming().revision == 1)
+            || (('revision' in existing()) && incoming().revision == existing().revision + 1)
+          )
+          && ('lastModifiedAtMs' in incoming())
+          && incoming().lastModifiedAtMs is number && incoming().lastModifiedAtMs > 0
+          && ('lastModifiedBy' in incoming())
+          && incoming().lastModifiedBy is string && incoming().lastModifiedBy.size() >= 1 && incoming().lastModifiedBy.size() <= 120
+          && ('modificationNote' in incoming())
+          && incoming().modificationNote is string && incoming().modificationNote.size() >= 5 && incoming().modificationNote.size() <= 300
+          && ('revisionHistoryJson' in incoming())
+          && incoming().revisionHistoryJson is string && incoming().revisionHistoryJson.size() >= 2 && incoming().revisionHistoryJson.size() <= 16000
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'summary', 'reason', 'payloadJson', 'expiresAtMs', 'revision', 'lastModifiedAtMs', 'lastModifiedBy', 'modificationNote', 'revisionHistoryJson', 'updatedAt']);
         allow delete: if isDocInTenant(storeId) && isValidId(requestId) && canPlatformAdminPurgeStore(storeId);
       }
 
