@@ -42,8 +42,8 @@ test("subscription schema preserves grace, cancellation and terminal churn histo
   assert.match(migration, /cancellation_effective_at timestamptz/);
   assert.match(migration, /cancellation_reason text/);
   assert.match(migration, /churned_at timestamptz/);
-  assert.match(migration, /CREATE TABLE IF NOT EXISTS billing\\.subscription_lifecycle_events/);
-  assert.match(migration, /UNIQUE\\(subscription_id, source_event_id\\)/);
+  assert.match(migration, /CREATE TABLE IF NOT EXISTS billing\.subscription_lifecycle_events/);
+  assert.match(migration, /UNIQUE\(subscription_id, source_event_id\)/);
   assert.match(migration, /'grace_started'.*'grace_ended'/s);
   assert.match(migration, /'cancellation_scheduled'.*'cancelled'.*'churned'/s);
 });
@@ -53,7 +53,7 @@ test("uncollectible invoices require an auditable write-off reason, time and act
   assert.match(migration, /write_off_reason text/);
   assert.match(migration, /written_off_at timestamptz/);
   assert.match(migration, /written_off_by text/);
-  assert.match(migration, /status = 'uncollectible'[\\s\\S]*?written_off_at IS NOT NULL/);
+  assert.match(migration, /status = 'uncollectible'[\s\S]*?written_off_at IS NOT NULL/);
   assert.match(migration, /status <> 'uncollectible'[\\s\\S]*?written_off_at IS NULL/);
 });
 
