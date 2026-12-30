@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS billing.tenant_subscriptions (
   CHECK (current_period_end > current_period_start),
   CHECK ((grace_started_at IS NULL AND grace_ends_at IS NULL) OR
          (grace_started_at IS NOT NULL AND grace_ends_at IS NOT NULL AND grace_ends_at >= grace_started_at)),
-  CHECK (churned_at IS NULL OR (status = 'churned' AND cancellation_effective_at IS NOT NULL)),
+  CHECK ((status = 'churned' AND churned_at IS NOT NULL AND cancellation_effective_at IS NOT NULL)
+      OR (status <> 'churned' AND churned_at IS NULL)),
   CHECK (cancellation_effective_at IS NULL OR cancellation_effective_at >= started_at)
 );
 CREATE INDEX IF NOT EXISTS tenant_subscriptions_tenant_status_idx
