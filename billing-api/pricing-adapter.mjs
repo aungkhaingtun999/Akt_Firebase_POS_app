@@ -161,7 +161,11 @@ function validateVersion(version) {
       && (!version.approvalRef?.trim() || version.approvedAtMs === null || !version.approvedBy?.trim())) {
     fail("approved-or-later versions require approval metadata");
   }
-  if (version.status === "scheduled" && version.scheduledPublishAtMs === null) {\n    fail("scheduled versions require scheduledPublishAtMs");\n  }\n  if (["published", "archived"].includes(version.status)\n      && (version.publishedAtMs === null || !version.publishedBy?.trim())) {
+  if (version.status === "scheduled" && version.scheduledPublishAtMs === null) {
+    fail("scheduled versions require scheduledPublishAtMs");
+  }
+  if (["published", "archived"].includes(version.status)
+      && (version.publishedAtMs === null || !version.publishedBy?.trim())) {
     fail("published versions require publishedAtMs");
   }
   return { monthlyMinor, annualMinor };
