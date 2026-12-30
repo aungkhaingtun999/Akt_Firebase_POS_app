@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS billing.pricing_versions (
   base_fee_minor bigint NOT NULL DEFAULT 0 CHECK (base_fee_minor >= 0),
   currency char(3) NOT NULL DEFAULT 'MMK',
   pricing_config jsonb NOT NULL DEFAULT '{}'::jsonb,
-  status text NOT NULL CHECK (status IN ('draft','published','retired')),
+  status text NOT NULL CHECK (status IN ('draft','impact_reviewed','approved','scheduled','published','archived')),
   created_by text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
   published_at timestamptz,
@@ -194,8 +194,8 @@ CREATE INDEX IF NOT EXISTS billing_audit_tenant_created_idx
   ON billing.audit_events(tenant_id, created_at DESC);
 
 
--- Published pricing versions are immutable. Drafts may be edited; publishing
--- requires a timestamp; a published version may only transition to retired.
+-- Pricing lifecycle mirrors the Staging domain: draft -> impact_reviewed ->
+-- approved -> scheduled -> published -> archived. Published versions are immutable.
 CREATE OR REPLACE FUNCTION billing.guard_pricing_version_mutation()
 RETURNS trigger LANGUAGE plpgsql AS $
 BEGIN
@@ -205,19 +205,28 @@ BEGIN
     END IF;
     RETURN NEW;
   ELSIF TG_OP = 'DELETE' THEN
-    IF OLD.status IN ('published', 'retired') THEN
+    IF OLD.status IN ('published', 'archived') THEN
       RAISE EXCEPTION 'Published pricing versions cannot be deleted';
     END IF;
     RETURN OLD;
   END IF;
 
-  IF OLD.status IN ('published', 'retired') THEN
+  IF OLD.status IN ('published', 'archived') THEN
     IF OLD.status = 'published'
-       AND NEW.status = 'retired'
+       AND NEW.status = 'archived'
        AND (to_jsonb(NEW) - 'status') = (to_jsonb(OLD) - 'status') THEN
       RETURN NEW;
     END IF;
     RAISE EXCEPTION 'Published pricing versions are immutable';
+  END IF;
+
+  IF NOT (
+    (OLD.status = 'draft' AND NEW.status IN ('draft', 'impact_reviewed')) OR
+    (OLD.status = 'impact_reviewed' AND NEW.status IN ('impact_reviewed', 'approved')) OR
+    (OLD.status = 'approved' AND NEW.status IN ('approved', 'scheduled', 'published')) OR
+    (OLD.status = 'scheduled' AND NEW.status IN ('scheduled', 'published'))
+  ) THEN
+    RAISE EXCEPTION 'Invalid pricing version lifecycle transition: % -> %', OLD.status, NEW.status;
   END IF;
   IF NEW.status = 'published' AND NEW.published_at IS NULL THEN
     RAISE EXCEPTION 'Publishing requires published_at';
