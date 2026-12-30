@@ -197,7 +197,7 @@ CREATE INDEX IF NOT EXISTS billing_audit_tenant_created_idx
 -- Pricing lifecycle mirrors the Staging domain: draft -> impact_reviewed ->
 -- approved -> scheduled -> published -> archived. Published versions are immutable.
 CREATE OR REPLACE FUNCTION billing.guard_pricing_version_mutation()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP = 'INSERT' THEN
     IF NEW.status <> 'draft' THEN
@@ -233,7 +233,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END;
-$;
+$$;
 CREATE TRIGGER pricing_versions_immutable
   BEFORE INSERT OR UPDATE OR DELETE ON billing.pricing_versions
   FOR EACH ROW EXECUTE FUNCTION billing.guard_pricing_version_mutation();
@@ -241,7 +241,7 @@ CREATE TRIGGER pricing_versions_immutable
 -- Issued invoices must reconcile exactly to their line items at transaction
 -- commit: non-tax lines = subtotal, tax lines = tax, and total = subtotal+tax.
 CREATE OR REPLACE FUNCTION billing.assert_invoice_reconciled(p_invoice_id uuid)
-RETURNS void LANGUAGE plpgsql AS $
+RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
   inv record;
   lines_subtotal bigint;
@@ -263,10 +263,10 @@ BEGIN
     RAISE EXCEPTION 'Invoice % does not reconcile to its line items', p_invoice_id;
   END IF;
 END;
-$;
+$$;
 
 CREATE OR REPLACE FUNCTION billing.check_invoice_reconciliation_trigger()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE target_invoice_id uuid;
 BEGIN
   IF TG_OP = 'DELETE' THEN target_invoice_id := OLD.invoice_id;
@@ -275,7 +275,7 @@ BEGIN
   PERFORM billing.assert_invoice_reconciled(target_invoice_id);
   RETURN NULL;
 END;
-$;
+$$;
 CREATE CONSTRAINT TRIGGER invoices_reconcile_at_commit
   AFTER INSERT OR UPDATE ON billing.invoices
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
@@ -288,7 +288,7 @@ CREATE CONSTRAINT TRIGGER invoice_lines_reconcile_at_commit
 -- Approved/paid settlements must equal the sum of their reserved commission
 -- items. A commission can belong to at most one settlement.
 CREATE OR REPLACE FUNCTION billing.assert_settlement_reconciled(p_settlement_id uuid)
-RETURNS void LANGUAGE plpgsql AS $
+RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
   settlement record;
   item_total bigint;
@@ -312,10 +312,10 @@ BEGIN
     RAISE EXCEPTION 'Paid settlement requires paid_at';
   END IF;
 END;
-$;
+$$;
 
 CREATE OR REPLACE FUNCTION billing.check_settlement_reconciliation_trigger()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE target_settlement_id uuid;
 BEGIN
   IF TG_OP = 'DELETE' THEN target_settlement_id := OLD.settlement_id;
@@ -324,7 +324,7 @@ BEGIN
   PERFORM billing.assert_settlement_reconciled(target_settlement_id);
   RETURN NULL;
 END;
-$;
+$$;
 CREATE CONSTRAINT TRIGGER settlements_reconcile_at_commit
   AFTER INSERT OR UPDATE ON billing.commission_settlements
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
@@ -335,7 +335,7 @@ CREATE CONSTRAINT TRIGGER settlement_items_reconcile_at_commit
   EXECUTE FUNCTION billing.check_settlement_reconciliation_trigger();
 
 CREATE OR REPLACE FUNCTION billing.guard_settlement_item_mutation()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE current_status text;
 BEGIN
   SELECT status INTO current_status
@@ -346,20 +346,20 @@ BEGIN
   END IF;
   IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
 END;
-$;
+$$;
 CREATE TRIGGER settlement_items_immutable_after_approval
   BEFORE UPDATE OR DELETE ON billing.settlement_items
   FOR EACH ROW EXECUTE FUNCTION billing.guard_settlement_item_mutation();
 
 -- Dedicated non-login role. Create a separate LOGIN role for Render and grant
 -- membership to this role out-of-band; never use the Neon owner connection.
-DO $
+DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'billing_api_reader') THEN
     EXECUTE 'CREATE ROLE billing_api_reader NOLOGIN';
   END IF;
 END;
-$;
+$$;
 ALTER ROLE billing_api_reader SET default_transaction_read_only = on;
 GRANT USAGE ON SCHEMA billing TO billing_api_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA billing TO billing_api_reader;
