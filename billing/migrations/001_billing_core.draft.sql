@@ -378,7 +378,7 @@ CREATE TRIGGER settlement_items_immutable_after_approval
 -- Once approved, settlement financial/approval data is immutable. The only
 -- permitted transition is approved -> paid, recording payout evidence.
 CREATE OR REPLACE FUNCTION billing.guard_settlement_parent_mutation()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $fn$
 BEGIN
   IF OLD.status IN ('approved', 'paid') THEN
     IF OLD.status = 'approved'
@@ -392,7 +392,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END;
-$;
+$fn$;
 CREATE TRIGGER settlement_parent_immutable_after_approval
   BEFORE UPDATE ON billing.commission_settlements
   FOR EACH ROW EXECUTE FUNCTION billing.guard_settlement_parent_mutation();
