@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ApiError, authorizePlatformOwner, authorizeTenant, requireVerifiedSession } from "./security.mjs";
+import { ApiError, authorizePlatformOwner, authorizeTenant, requireTenantBillingOwner, requireVerifiedSession } from "./security.mjs";
 
 function snapshot(data, exists = true) {
   return { exists, data: () => data };
@@ -67,6 +67,8 @@ test("Tenant 2FA is optional, but enabled Tenant 2FA must be server-verified", a
   const optionalDb = fakeDb(base);
   const context = await authorizeTenant({ token, storeId: "store-1", db: optionalDb, now });
   assert.equal(context.role, "tenant_owner");
+  assert.equal(requireTenantBillingOwner(context).role, "tenant_owner");
+  assert.throws(() => requireTenantBillingOwner({ role: "tenant_staff" }), (e) => e instanceof ApiError && e.status === 403);
 
   const enabledButUnverified = fakeDb({
     ...base,
