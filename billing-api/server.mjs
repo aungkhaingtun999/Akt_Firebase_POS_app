@@ -5,6 +5,7 @@ import { getFirestore } from "firebase-admin/firestore";
 import pg from "pg";
 import { ApiError, authorizePlatformOwner, authorizeTenant, requireTenantBillingOwner } from "./security.mjs";
 import { createRateLimiter } from "./rate-limit.mjs";
+import { assertReadOnlyDatabaseState } from "./db-guard.mjs";
 
 const { Pool } = pg;
 const PROJECT_ID = process.env.FIREBASE_PROJECT_ID;
@@ -56,12 +57,18 @@ async function verifyDatabaseReadOnly() {
   const result = await pool.query(`
     SELECT current_user AS role_name,
            current_setting('default_transaction_read_only') AS read_only,
-           has_table_privilege(current_user, 'billing.invoices', 'INSERT') AS can_insert
+           COUNT(c.oid)::integer AS billing_table_count,
+           COALESCE(SUM(CASE WHEN
+             has_table_privilege(current_user, c.oid, 'INSERT') OR
+             has_table_privilege(current_user, c.oid, 'UPDATE') OR
+             has_table_privilege(current_user, c.oid, 'DELETE') OR
+             has_table_privilege(current_user, c.oid, 'TRUNCATE')
+             THEN 1 ELSE 0 END), 0)::integer AS writable_table_count,
+           has_schema_privilege(current_user, 'billing', 'CREATE') AS can_create_in_schema
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'billing' AND c.relkind IN ('r', 'p')
   `);
-  const state = result.rows[0];
-  if (!state || state.read_only !== "on" || state.can_insert === true) {
-    throw new Error("Billing API database role is not restricted to read-only access.");
-  }
+  assertReadOnlyDatabaseState(result.rows[0]);
   databaseReadOnlyVerified = true;
 }
 
