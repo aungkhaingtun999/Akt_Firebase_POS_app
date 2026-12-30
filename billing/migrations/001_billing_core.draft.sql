@@ -339,6 +339,13 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'Payment allocation tenant or currency mismatch';
   END IF;
+  IF EXISTS (
+    SELECT 1 FROM billing.payment_refunds pr
+    WHERE pr.payment_id = p_payment_id
+      AND (pr.tenant_id <> pay.tenant_id OR pr.currency <> pay.currency)
+  ) THEN
+    RAISE EXCEPTION 'Refund tenant or currency mismatch';
+  END IF;
 
   SELECT COALESCE(SUM(amount_minor),0) INTO succeeded_refunds
     FROM billing.payment_refunds WHERE payment_id = p_payment_id AND status = 'succeeded';
@@ -377,39 +384,28 @@ END;
 $;
 
 CREATE OR REPLACE FUNCTION billing.check_payment_reconciliation_trigger()
-RETURNS trigger LANGUAGE plpgsql AS $
-DECLARE target_payment_id uuid;
+RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE old_payment_id uuid; new_payment_id uuid;
 BEGIN
-  IF TG_OP = 'DELETE' THEN
-    IF TG_TABLE_NAME = 'payment_allocations' THEN
-      SELECT payment_id INTO target_payment_id FROM billing.payment_allocations
-       WHERE allocation_id = OLD.allocation_id;
-    ELSE
-      target_payment_id := OLD.payment_id;
+  IF TG_TABLE_NAME = 'payment_refund_allocations' THEN
+    IF TG_OP <> 'INSERT' THEN
+      SELECT payment_id INTO old_payment_id FROM billing.payment_refunds WHERE refund_id = OLD.refund_id;
+      IF old_payment_id IS NOT NULL THEN PERFORM billing.assert_payment_reconciled(old_payment_id); END IF;
     END IF;
-  ELSIF TG_OP = 'UPDATE' THEN
-    IF TG_TABLE_NAME = 'payment_allocations' THEN
-      PERFORM billing.assert_payment_reconciled(OLD.payment_id);
-      PERFORM billing.assert_payment_reconciled(NEW.payment_id);
-      RETURN NULL;
+    IF TG_OP <> 'DELETE' THEN
+      SELECT payment_id INTO new_payment_id FROM billing.payment_refunds WHERE refund_id = NEW.refund_id;
+      IF new_payment_id IS NOT NULL THEN PERFORM billing.assert_payment_reconciled(new_payment_id); END IF;
     END IF;
-    PERFORM billing.assert_payment_reconciled(OLD.payment_id);
-    PERFORM billing.assert_payment_reconciled(NEW.payment_id);
-    RETURN NULL;
+  ELSIF TG_TABLE_NAME = 'payment_allocations' THEN
+    IF TG_OP <> 'INSERT' THEN PERFORM billing.assert_payment_reconciled(OLD.payment_id); END IF;
+    IF TG_OP <> 'DELETE' THEN PERFORM billing.assert_payment_reconciled(NEW.payment_id); END IF;
   ELSE
-    IF TG_TABLE_NAME = 'payment_allocations' THEN
-      target_payment_id := NEW.payment_id;
-    ELSE
-      target_payment_id := NEW.payment_id;
-    END IF;
-  END IF;
-  IF target_payment_id IS NOT NULL THEN
-    PERFORM billing.assert_payment_reconciled(target_payment_id);
+    IF TG_OP <> 'INSERT' THEN PERFORM billing.assert_payment_reconciled(OLD.payment_id); END IF;
+    IF TG_OP <> 'DELETE' THEN PERFORM billing.assert_payment_reconciled(NEW.payment_id); END IF;
   END IF;
   RETURN NULL;
 END;
-$;
-
+$$;
 CREATE CONSTRAINT TRIGGER payments_reconcile_at_commit
   AFTER INSERT OR UPDATE ON billing.payments
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
@@ -445,6 +441,23 @@ BEGIN
   IF line_subtotal <> cn.subtotal_minor OR line_tax <> cn.tax_minor
      OR cn.total_minor <> cn.subtotal_minor + cn.tax_minor THEN
     RAISE EXCEPTION 'Credit note % does not reconcile to its lines', p_credit_note_id;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM billing.credit_notes c
+    JOIN billing.invoices i ON i.invoice_id = c.invoice_id
+    WHERE c.credit_note_id = p_credit_note_id
+      AND (c.tenant_id <> i.tenant_id OR c.currency <> i.currency)
+  ) THEN
+    RAISE EXCEPTION 'Credit note tenant or currency mismatch';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM billing.credit_notes c
+    JOIN billing.payment_refunds pr ON pr.refund_id = c.source_refund_id
+    WHERE c.credit_note_id = p_credit_note_id
+      AND (pr.status <> 'succeeded' OR pr.tenant_id <> c.tenant_id
+           OR pr.currency <> c.currency OR c.total_minor > pr.amount_minor)
+  ) THEN
+    RAISE EXCEPTION 'Credit note source refund is not a matching successful refund';
   END IF;
 END;
 $;
