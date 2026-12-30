@@ -1781,7 +1781,7 @@ service cloud.firestore {
         // allowlists below; re-validating the large serialized payload here needlessly
         // exhausts Firestore's per-operation expression budget.
         allow update: if existing().ownerId == storeId && isValidId(requestId)
-          && existing().status == 'PENDING'
+          && existing().status in ['PENDING', 'MODIFIED']
           && !isPlatformAdmin()
           && isTenantSyncAuthorized(storeId)
           && incoming().updatedAt == request.time
