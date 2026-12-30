@@ -318,7 +318,7 @@ DECLARE
   succeeded_refunds bigint;
   refund_allocated bigint;
 BEGIN
-  SELECT tenant_id, amount_minor, currency, status INTO pay
+  SELECT tenant_id, provider, amount_minor, currency, status INTO pay
     FROM billing.payments WHERE payment_id = p_payment_id;
   IF NOT FOUND THEN RETURN; END IF;
 
