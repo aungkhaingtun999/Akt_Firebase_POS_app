@@ -75,7 +75,9 @@ The API adapter supports MMK exponent 0 and USD/THB/SGD exponent 2. SQL `*_minor
 
 ## 7. Migration blockers
 
-- Add explicit grace-period, churn, uncollectible, refund/credit-note and payment-allocation semantics.
+- Grace/churn: SQL draft now stores explicit grace start/end, cancellation requested/effective timestamps, reason, terminal churn timestamp, and idempotent subscription lifecycle events with policy snapshots. Validate lifecycle transition authorization and event/row consistency before write-side use.
+- Uncollectible: invoice status now includes `uncollectible` with required write-off reason, timestamp, and actor; it is not mapped to `void`.
+- Still required: SaaS refund/credit-note records and multi-invoice payment allocations with reconciliation.
 - Complete the pricing JSON adapter and trusted seed-import path.
 - Complete commission accrual/reversal/settlement state machine and its authorization model.
 - Validate all mapping rules with fixtures from Staging-shaped records before any database write.
