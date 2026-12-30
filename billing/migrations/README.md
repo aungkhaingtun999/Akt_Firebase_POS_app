@@ -16,11 +16,12 @@ Target isolated Neon branch: `akt-billing-dynamic-pricing-staging-20261230`
 - Published pricing versions and financial audit records must be treated as immutable by application policy and database privileges.
 
 ## Open design checks before execution
-1. Confirm tenant identity key and currency/minor-unit convention against the deployed app.
-2. Confirm pricing configuration JSON contract with `saasBilling.ts` and `dynamicPricing.ts`.
-3. Review the draft's append-only pricing trigger, deferred invoice/settlement reconciliation triggers, and one-settlement-per-commission constraint against all intended billing workflows.
-4. Create a dedicated LOGIN role for Render and grant it membership in `billing_api_reader`; never use a Neon owner connection string in the application. The API refuses startup/health checks unless its connection is read-only and cannot INSERT into billing invoices.
-5. Confirm retention, backup, and migration rollback strategy. Test the migration and triggers on a disposable database before applying to the isolated Staging branch.
+1. Confirm tenant identity key and currency/minor-unit convention against the deployed app. Existing SaaS billing calculations round MMK to whole Kyat, while dynamic pricing also supports USD, THB, and SGD to two decimals; the SQL `*_minor` adapter must convert by currency exponent.
+2. Map the complete `PricingPlanVersion` lifecycle (draft, impact_reviewed, approved, scheduled, published, archived), multi-currency fee maps, region overrides, feature flags, approval metadata, and seed versions into `pricing_config`. The SQL lifecycle guard now mirrors the status transitions, but seed/import behavior still needs an adapter.
+3. Map existing subscription, invoice, and commission settlement status vocabularies to SQL statuses. Main's `CommissionSettlementRecord` is not yet proven equivalent to the proposed commission settlement approval workflow.
+4. Review the draft's append-only pricing trigger, deferred invoice/settlement reconciliation triggers, and one-settlement-per-commission constraint against all intended billing workflows.
+5. Create a dedicated LOGIN role for Render and grant it membership in `billing_api_reader`; never use a Neon owner connection string in the application. The API refuses startup/health checks unless its connection is read-only and cannot INSERT into billing invoices.
+6. Confirm retention, backup, and migration rollback strategy. Test the migration and triggers on a disposable database before applying to the isolated Staging branch.
 
 ## Tables
 Pricing plans/versions, tenant subscriptions, usage records, invoices/lines, payments, commission ledger/settlements, settlement items, webhook events, idempotency records, and audit events.
