@@ -32,6 +32,8 @@ test("approved and paid settlement items are protected on insert, update and del
   assert.match(migration, /Approved or paid settlement records are immutable except approved -> paid with payout evidence/);
   assert.match(migration, /guard_settlement_parent_mutation\(\)[\s\S]*?LANGUAGE plpgsql AS \$fn\$/);
   assert.ok(migration.includes("NEW.status = 'paid'") && migration.includes("NEW.paid_at IS NOT NULL"));
+  assert.ok(migration.includes("NULLIF(btrim(NEW.external_reference), '') IS NOT NULL"),
+    "approved -> paid must include a non-empty payout reference");
 });
 
 test("migration remains transactional and explicitly grants only read access to API role", () => {
