@@ -2,11 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { assertReadOnlyDatabaseState } from "./db-guard.mjs";
 
+// The current draft migration creates exactly 13 billing relations.
 const safeState = () => ({
   read_only: "on",
-  billing_relation_count: 14,
+  billing_relation_count: 13,
   writable_relation_count: 0,
-  billing_sequence_count: 2,
+  billing_sequence_count: 0,
   billing_schema_usage: 1,
   can_create_in_schema: false,
   has_sequence_write_privilege: false,
@@ -21,8 +22,12 @@ test("accepts only a read-only, least-privilege role", () => {
   assert.equal(assertReadOnlyDatabaseState(safeState()), true);
 });
 
+test("accepts a schema with the current 13 relations and no sequences", () => {
+  assert.equal(assertReadOnlyDatabaseState(safeState()), true);
+});
+
 test("rejects write privileges across billing relations, including REFERENCES and TRIGGER", () => {
-  for (const writable_relation_count of [1, 14]) {
+  for (const writable_relation_count of [1, 13]) {
     assert.throws(() => assertReadOnlyDatabaseState({
       ...safeState(), writable_relation_count
     }), /least-privilege read-only access/);
