@@ -67,9 +67,6 @@ jobs:
       - name: Run Maker-Checker revision state-machine tests
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-maker-checker-revision-20261230'
         run: npx tsx --test tests/maker-checker-revision.test.ts
-      - name: Run Maker-Checker revision state-machine tests
-        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/staging-maker-checker-revision-20261230'
-        run: npx tsx --test tests/maker-checker-revision.test.ts
       - name: Build frontend with non-production Staging target
         env:
           VITE_FIREBASE_TARGET: staging
