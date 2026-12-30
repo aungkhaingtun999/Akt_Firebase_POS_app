@@ -517,6 +517,13 @@ export interface TenantLicense {
   maxUsers: number;
   expiresAtMs: number;
   syncEnabled?: boolean;
+  /** Optional SaaS billing usage snapshot fields; populated by the trusted billing service only. */
+  monthlyTxCount?: number;
+  monthlySalesVolumeMmk?: number;
+  commissionAccruedMmk?: number;
+  commissionPaidMmk?: number;
+  commissionOutstandingMmk?: number;
+  unpaidBalanceDueAtMs?: number;
   contactPhone?: string;
   note?: string;
   createdAt?: unknown;
