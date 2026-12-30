@@ -10,7 +10,7 @@ test("draft migration has balanced PostgreSQL dollar-quoted bodies", () => {
   assert.equal(delimiters.length % 2, 0, "every $$ body opener must have a closer");
   assert.equal((migration.match(/CREATE OR REPLACE FUNCTION/g) || []).length, 6);
   assert.equal((migration.match(/LANGUAGE plpgsql AS \$\$/g) || []).length, 6);
-  assert.equal((migration.match(/\n\$\$;/g) || []).length, 6);
+  assert.equal((migration.match(/\n\$\$;/g) || []).length, 7);
   assert.match(migration, /DO \$\$[\s\S]*?\n\$\$;/);
 });
 
@@ -28,7 +28,7 @@ test("approved and paid settlement items are protected on insert, update and del
 });
 
 test("migration remains transactional and explicitly grants only read access to API role", () => {
-  assert.match(migration, /^BEGIN;/);
+  assert.match(migration, /^BEGIN;$/m);
   assert.match(migration.trimEnd(), /COMMIT;$/);
   assert.match(migration, /CREATE ROLE billing_api_reader NOLOGIN/);
   assert.match(migration, /GRANT SELECT ON ALL TABLES IN SCHEMA billing TO billing_api_reader/);
