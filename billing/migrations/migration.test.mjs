@@ -8,8 +8,8 @@ test("draft migration has balanced PostgreSQL dollar-quoted bodies", () => {
   const delimiters = migration.match(/\$\$/g) || [];
   assert.ok(delimiters.length > 0);
   assert.equal(delimiters.length % 2, 0, "every $$ body opener must have a closer");
-  assert.equal((migration.match(/CREATE OR REPLACE FUNCTION/g) || []).length, 7);
-  assert.equal(migration.split("LANGUAGE plpgsql AS " + String.fromCharCode(36, 36)).length - 1, 6);
+  assert.equal((migration.match(/CREATE OR REPLACE FUNCTION/g) || []).length, 16);
+  assert.equal(migration.split("LANGUAGE plpgsql AS " + String.fromCharCode(36, 36)).length - 1, 15);
   assert.equal(migration.split("LANGUAGE plpgsql AS $fn$").length - 1, 1);
   assert.equal((migration.match(/\n\$\$;/g) || []).length, 7);
   assert.equal((migration.match(/\n\$fn\$;/g) || []).length, 1);
@@ -55,6 +55,35 @@ test("uncollectible invoices require an auditable write-off reason, time and act
   assert.match(migration, /written_off_by text/);
   assert.match(migration, /status = 'uncollectible'[\s\S]*?written_off_at IS NOT NULL/);
   assert.match(migration, /status <> 'uncollectible'[\s\S]*?written_off_at IS NULL/);
+});
+
+test("payments support multi-invoice allocations without binding to one invoice", () => {
+  assert.match(migration, /CREATE TABLE IF NOT EXISTS billing\.payment_allocations/);
+  assert.match(migration, /UNIQUE\(payment_id, invoice_id\)/);
+  assert.doesNotMatch(migration, /CREATE TABLE IF NOT EXISTS billing\.payments \([\s\S]*?invoice_id uuid NOT NULL/);
+  assert.match(migration, /Payment allocations exceed captured payment amount/);
+  assert.match(migration, /Payment allocation tenant or currency mismatch/);
+  assert.match(migration, /Only succeeded payments may be allocated/);
+});
+
+test("SaaS refunds are idempotent and allocated back to original payment allocations", () => {
+  assert.match(migration, /CREATE TABLE IF NOT EXISTS billing\.payment_refunds/);
+  assert.match(migration, /CREATE TABLE IF NOT EXISTS billing\.payment_refund_allocations/);
+  assert.match(migration, /idempotency_key text NOT NULL UNIQUE/);
+  assert.match(migration, /UNIQUE\(provider, provider_refund_id\)/);
+  assert.match(migration, /Refund allocations exceed an individual refund amount/);
+  assert.match(migration, /Refunds against an invoice allocation exceed its captured amount/);
+  assert.match(migration, /Succeeded payment refunds are immutable/);
+});
+
+test("credit notes reconcile to original SaaS invoices and become immutable after issue", () => {
+  assert.match(migration, /CREATE TABLE IF NOT EXISTS billing\.credit_notes/);
+  assert.match(migration, /CREATE TABLE IF NOT EXISTS billing\.credit_note_lines/);
+  assert.match(migration, /UNIQUE INDEX IF NOT EXISTS credit_notes_source_refund_once_idx/);
+  assert.match(migration, /Credit note source refund is not a matching successful refund/);
+  assert.match(migration, /Issued credit notes are immutable/);
+  assert.match(migration, /Credit note % does not reconcile to its lines/);
+  assert.match(migration, /Invoice % does not reconcile to lines, payment allocations and credit notes/);
 });
 
 test("migration remains transactional and explicitly grants only read access to API role", () => {
