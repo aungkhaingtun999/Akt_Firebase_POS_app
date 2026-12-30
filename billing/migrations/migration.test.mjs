@@ -54,7 +54,7 @@ test("uncollectible invoices require an auditable write-off reason, time and act
   assert.match(migration, /written_off_at timestamptz/);
   assert.match(migration, /written_off_by text/);
   assert.match(migration, /status = 'uncollectible'[\s\S]*?written_off_at IS NOT NULL/);
-  assert.match(migration, /status <> 'uncollectible'[\\s\\S]*?written_off_at IS NULL/);
+  assert.match(migration, /status <> 'uncollectible'[\s\S]*?written_off_at IS NULL/);
 });
 
 test("migration remains transactional and explicitly grants only read access to API role", () => {
