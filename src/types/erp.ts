@@ -591,6 +591,7 @@ export type ApprovalActionType =
 
 export type ApprovalStatus =
   | 'PENDING'
+  | 'MODIFIED'
   | 'APPROVED'
   | 'REJECTED'
   | 'EXPIRED'
@@ -671,6 +672,11 @@ export interface ApprovalRequest {
   executedAtMs?: number;
   expiresAtMs: number;
   executionError?: string;
+  revision?: number;
+  lastModifiedAtMs?: number;
+  lastModifiedBy?: string;
+  modificationNote?: string;
+  revisionHistoryJson?: string;
   createdAt?: { seconds: number; nanoseconds: number } | unknown;
   updatedAt?: unknown;
 }

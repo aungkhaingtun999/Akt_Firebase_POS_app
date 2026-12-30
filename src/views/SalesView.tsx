@@ -104,7 +104,7 @@ export function SalesView({
   const pendingVoidSaleIds = useMemo(() => {
     const s = new Set<string>();
     for (const r of approvalRequests) {
-      if (r.status === 'PENDING' && r.actionType === 'VOID') s.add(r.entityId);
+      if ((r.status === 'PENDING' || r.status === 'MODIFIED') && r.actionType === 'VOID') s.add(r.entityId);
     }
     return s;
   }, [approvalRequests]);

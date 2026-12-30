@@ -104,7 +104,9 @@ export function PurchasesView({
   const pendingPurchaseApprovals = useMemo(
     () =>
       approvalRequests.filter(
-        (r) => r.status === 'PENDING' && r.actionType === 'PURCHASE_RECEIVE',
+        (r) =>
+          (r.status === 'PENDING' || r.status === 'MODIFIED') &&
+          r.actionType === 'PURCHASE_RECEIVE',
       ),
     [approvalRequests],
   );

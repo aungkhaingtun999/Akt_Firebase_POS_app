@@ -1619,7 +1619,7 @@ export function PosView({
                 ? approvalRequests.find((r) => r.id === h.pendingApprovalId)
                 : undefined;
               const isApproved = linkedReq?.status === 'APPROVED';
-              const isPending = linkedReq?.status === 'PENDING';
+              const isPending = linkedReq?.status === 'PENDING' || linkedReq?.status === 'MODIFIED';
               return (
                 <button
                   key={h.id}
