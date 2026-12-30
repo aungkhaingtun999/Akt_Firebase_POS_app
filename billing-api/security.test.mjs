@@ -86,13 +86,28 @@ test("Tenant 2FA is optional, but enabled Tenant 2FA must be server-verified", a
   assert.equal((await authorizeTenant({ token, storeId: "store-1", db: verified, now })).storeId, "store-1");
 });
 
-test("Tenant membership cannot be substituted by a different Store ID", async () => {
+test("Tenant membership is bound to exact email and Store ownerId", async () => {
   const token = { uid: "staff-1", email: "staff@example.com", email_verified: true, auth_time: 456 };
-  const db = fakeDb({
+  const base = {
     "tenantLicenses/store-1": { status: "active", expiresAtMs: 9_000_000, ownerEmail: "owner@example.com" }
+  };
+  const valid = fakeDb({
+    ...base,
+    "stores/store-1/members/staff_example_com": {
+      email: "staff@example.com", ownerId: "store-1", status: "active", role: "cashier"
+    }
   });
-  await assert.rejects(
-    () => authorizeTenant({ token, storeId: "store-1", db, now: 1_000_000 }),
-    (e) => e instanceof ApiError && e.status === 403
-  );
+  assert.equal((await authorizeTenant({ token, storeId: "store-1", db: valid, now: 1_000_000 })).role, "tenant_staff");
+
+  for (const member of [
+    { email: "other@example.com", ownerId: "store-1", status: "active" },
+    { email: "staff@example.com", ownerId: "other-store", status: "active" },
+    { email: "staff@example.com", ownerId: "store-1", status: "suspended" }
+  ]) {
+    const db = fakeDb({ ...base, "stores/store-1/members/staff_example_com": member });
+    await assert.rejects(
+      () => authorizeTenant({ token, storeId: "store-1", db, now: 1_000_000 }),
+      (e) => e instanceof ApiError && e.status === 403
+    );
+  }
 });
