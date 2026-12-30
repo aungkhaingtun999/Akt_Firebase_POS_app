@@ -306,6 +306,206 @@ CREATE INDEX IF NOT EXISTS billing_audit_tenant_created_idx
   ON billing.audit_events(tenant_id, created_at DESC);
 
 
+-- Payment allocation invariants: only successful payments can be allocated;
+-- allocation currency/tenant must match both payment and invoice; total allocated
+-- cannot exceed captured payment. Successful refunds must be allocated back to
+-- the original invoice allocations and cannot exceed either refund or allocation.
+CREATE OR REPLACE FUNCTION billing.assert_payment_reconciled(p_payment_id uuid)
+RETURNS void LANGUAGE plpgsql AS $
+DECLARE
+  pay record;
+  allocated bigint;
+  succeeded_refunds bigint;
+  refund_allocated bigint;
+BEGIN
+  SELECT tenant_id, amount_minor, currency, status INTO pay
+    FROM billing.payments WHERE payment_id = p_payment_id;
+  IF NOT FOUND THEN RETURN; END IF;
+
+  SELECT COALESCE(SUM(pa.amount_minor),0) INTO allocated
+    FROM billing.payment_allocations pa WHERE pa.payment_id = p_payment_id;
+  IF allocated > 0 AND pay.status <> 'succeeded' THEN
+    RAISE EXCEPTION 'Only succeeded payments may be allocated';
+  END IF;
+  IF allocated > pay.amount_minor THEN
+    RAISE EXCEPTION 'Payment allocations exceed captured payment amount';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM billing.payment_allocations pa
+    JOIN billing.invoices i ON i.invoice_id = pa.invoice_id
+    WHERE pa.payment_id = p_payment_id
+      AND (pa.tenant_id <> pay.tenant_id OR i.tenant_id <> pay.tenant_id
+           OR pa.currency <> pay.currency OR i.currency <> pay.currency)
+  ) THEN
+    RAISE EXCEPTION 'Payment allocation tenant or currency mismatch';
+  END IF;
+
+  SELECT COALESCE(SUM(amount_minor),0) INTO succeeded_refunds
+    FROM billing.payment_refunds WHERE payment_id = p_payment_id AND status = 'succeeded';
+  IF succeeded_refunds > pay.amount_minor THEN
+    RAISE EXCEPTION 'Successful refunds exceed captured payment';
+  END IF;
+  SELECT COALESCE(SUM(pra.amount_minor),0) INTO refund_allocated
+    FROM billing.payment_refund_allocations pra
+    JOIN billing.payment_refunds pr ON pr.refund_id = pra.refund_id
+    WHERE pr.payment_id = p_payment_id AND pr.status = 'succeeded';
+  IF refund_allocated > succeeded_refunds THEN
+    RAISE EXCEPTION 'Refund allocations exceed successful refunds';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM billing.payment_refund_allocations pra
+    JOIN billing.payment_refunds pr ON pr.refund_id = pra.refund_id
+    JOIN billing.payment_allocations pa ON pa.allocation_id = pra.allocation_id
+    WHERE pr.payment_id = p_payment_id AND pr.status = 'succeeded'
+      AND (pa.payment_id <> p_payment_id OR pra.amount_minor > pa.amount_minor
+           OR pr.currency <> pay.currency)
+  ) THEN
+    RAISE EXCEPTION 'Refund allocation does not match original payment allocation';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM billing.payment_allocations pa
+    WHERE pa.payment_id = p_payment_id
+      AND (SELECT COALESCE(SUM(pra.amount_minor),0)
+           FROM billing.payment_refund_allocations pra
+           JOIN billing.payment_refunds pr ON pr.refund_id = pra.refund_id
+           WHERE pra.allocation_id = pa.allocation_id AND pr.status = 'succeeded')
+          > pa.amount_minor
+  ) THEN
+    RAISE EXCEPTION 'Refunds against an invoice allocation exceed its captured amount';
+  END IF;
+END;
+$;
+
+CREATE OR REPLACE FUNCTION billing.check_payment_reconciliation_trigger()
+RETURNS trigger LANGUAGE plpgsql AS $
+DECLARE target_payment_id uuid;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF TG_TABLE_NAME = 'payment_allocations' THEN
+      SELECT payment_id INTO target_payment_id FROM billing.payment_allocations
+       WHERE allocation_id = OLD.allocation_id;
+    ELSE
+      target_payment_id := OLD.payment_id;
+    END IF;
+  ELSIF TG_OP = 'UPDATE' THEN
+    IF TG_TABLE_NAME = 'payment_allocations' THEN
+      PERFORM billing.assert_payment_reconciled(OLD.payment_id);
+      PERFORM billing.assert_payment_reconciled(NEW.payment_id);
+      RETURN NULL;
+    END IF;
+    PERFORM billing.assert_payment_reconciled(OLD.payment_id);
+    PERFORM billing.assert_payment_reconciled(NEW.payment_id);
+    RETURN NULL;
+  ELSE
+    IF TG_TABLE_NAME = 'payment_allocations' THEN
+      target_payment_id := NEW.payment_id;
+    ELSE
+      target_payment_id := NEW.payment_id;
+    END IF;
+  END IF;
+  IF target_payment_id IS NOT NULL THEN
+    PERFORM billing.assert_payment_reconciled(target_payment_id);
+  END IF;
+  RETURN NULL;
+END;
+$;
+
+CREATE CONSTRAINT TRIGGER payments_reconcile_at_commit
+  AFTER INSERT OR UPDATE ON billing.payments
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_payment_reconciliation_trigger();
+CREATE CONSTRAINT TRIGGER payment_allocations_reconcile_at_commit
+  AFTER INSERT OR UPDATE OR DELETE ON billing.payment_allocations
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_payment_reconciliation_trigger();
+CREATE CONSTRAINT TRIGGER payment_refunds_reconcile_at_commit
+  AFTER INSERT OR UPDATE ON billing.payment_refunds
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_payment_reconciliation_trigger();
+CREATE CONSTRAINT TRIGGER payment_refund_allocations_reconcile_at_commit
+  AFTER INSERT OR UPDATE OR DELETE ON billing.payment_refund_allocations
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_payment_reconciliation_trigger();
+
+-- Credit notes are immutable after issue and must reconcile to their own lines.
+CREATE UNIQUE INDEX IF NOT EXISTS credit_notes_source_refund_once_idx
+  ON billing.credit_notes(source_refund_id) WHERE source_refund_id IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION billing.assert_credit_note_reconciled(p_credit_note_id uuid)
+RETURNS void LANGUAGE plpgsql AS $
+DECLARE cn record; line_subtotal bigint; line_tax bigint;
+BEGIN
+  SELECT status, subtotal_minor, tax_minor, total_minor, currency
+    INTO cn FROM billing.credit_notes WHERE credit_note_id = p_credit_note_id;
+  IF NOT FOUND OR cn.status = 'draft' THEN RETURN; END IF;
+  SELECT COALESCE(SUM(line_total_minor) FILTER (WHERE line_type <> 'tax'),0),
+         COALESCE(SUM(line_total_minor) FILTER (WHERE line_type = 'tax'),0)
+    INTO line_subtotal, line_tax
+    FROM billing.credit_note_lines WHERE credit_note_id = p_credit_note_id;
+  IF line_subtotal <> cn.subtotal_minor OR line_tax <> cn.tax_minor
+     OR cn.total_minor <> cn.subtotal_minor + cn.tax_minor THEN
+    RAISE EXCEPTION 'Credit note % does not reconcile to its lines', p_credit_note_id;
+  END IF;
+END;
+$;
+
+CREATE OR REPLACE FUNCTION billing.check_credit_note_reconciliation_trigger()
+RETURNS trigger LANGUAGE plpgsql AS $
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    PERFORM billing.assert_credit_note_reconciled(OLD.credit_note_id);
+  ELSIF TG_OP = 'UPDATE' THEN
+    PERFORM billing.assert_credit_note_reconciled(OLD.credit_note_id);
+    IF NEW.credit_note_id IS DISTINCT FROM OLD.credit_note_id THEN
+      PERFORM billing.assert_credit_note_reconciled(NEW.credit_note_id);
+    END IF;
+  ELSE
+    PERFORM billing.assert_credit_note_reconciled(NEW.credit_note_id);
+  END IF;
+  RETURN NULL;
+END;
+$;
+
+CREATE CONSTRAINT TRIGGER credit_notes_reconcile_at_commit
+  AFTER INSERT OR UPDATE ON billing.credit_notes
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_credit_note_reconciliation_trigger();
+CREATE CONSTRAINT TRIGGER credit_note_lines_reconcile_at_commit
+  AFTER INSERT OR UPDATE OR DELETE ON billing.credit_note_lines
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_credit_note_reconciliation_trigger();
+
+CREATE OR REPLACE FUNCTION billing.guard_credit_note_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $
+BEGIN
+  IF TG_OP = 'DELETE' AND OLD.status = 'issued' THEN
+    RAISE EXCEPTION 'Issued credit notes cannot be deleted';
+  ELSIF TG_OP = 'UPDATE' AND OLD.status = 'issued' THEN
+    RAISE EXCEPTION 'Issued credit notes are immutable';
+  END IF;
+  IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+END;
+$;
+CREATE TRIGGER credit_notes_immutable_after_issue
+  BEFORE UPDATE OR DELETE ON billing.credit_notes
+  FOR EACH ROW EXECUTE FUNCTION billing.guard_credit_note_mutation();
+
+CREATE OR REPLACE FUNCTION billing.guard_credit_note_line_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $
+DECLARE current_status text; target_id uuid;
+BEGIN
+  target_id := CASE WHEN TG_OP = 'DELETE' THEN OLD.credit_note_id ELSE NEW.credit_note_id END;
+  SELECT status INTO current_status FROM billing.credit_notes WHERE credit_note_id = target_id;
+  IF current_status = 'issued' THEN
+    RAISE EXCEPTION 'Issued credit note lines are immutable';
+  END IF;
+  IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+END;
+$;
+CREATE TRIGGER credit_note_lines_immutable_after_issue
+  BEFORE INSERT OR UPDATE OR DELETE ON billing.credit_note_lines
+  FOR EACH ROW EXECUTE FUNCTION billing.guard_credit_note_line_mutation();
+
 -- Pricing lifecycle mirrors the Staging domain: draft -> impact_reviewed ->
 -- approved -> scheduled -> published -> archived. Published versions are immutable.
 CREATE OR REPLACE FUNCTION billing.guard_pricing_version_mutation()
@@ -358,8 +558,10 @@ DECLARE
   inv record;
   lines_subtotal bigint;
   lines_tax bigint;
+  net_paid bigint;
+  issued_credit bigint;
 BEGIN
-  SELECT status, subtotal_minor, tax_minor, total_minor
+  SELECT status, subtotal_minor, tax_minor, total_minor, amount_paid_minor, currency
     INTO inv FROM billing.invoices WHERE invoice_id = p_invoice_id;
   IF NOT FOUND OR inv.status = 'draft' THEN RETURN; END IF;
 
@@ -369,10 +571,30 @@ BEGIN
     INTO lines_subtotal, lines_tax
     FROM billing.invoice_lines WHERE invoice_id = p_invoice_id;
 
+  SELECT
+    COALESCE(SUM(pa.amount_minor), 0) -
+    COALESCE((SELECT SUM(pra.amount_minor)
+              FROM billing.payment_refund_allocations pra
+              JOIN billing.payment_refunds pr ON pr.refund_id = pra.refund_id
+              JOIN billing.payment_allocations pa2 ON pa2.allocation_id = pra.allocation_id
+              JOIN billing.payments p2 ON p2.payment_id = pr.payment_id
+              WHERE pa2.invoice_id = p_invoice_id AND pr.status = 'succeeded'
+                AND p2.status = 'succeeded'), 0)
+    INTO net_paid
+    FROM billing.payment_allocations pa
+    JOIN billing.payments p ON p.payment_id = pa.payment_id
+    WHERE pa.invoice_id = p_invoice_id AND p.status = 'succeeded';
+
+  SELECT COALESCE(SUM(total_minor), 0) INTO issued_credit
+    FROM billing.credit_notes WHERE invoice_id = p_invoice_id AND status = 'issued';
+
   IF inv.total_minor <> inv.subtotal_minor + inv.tax_minor
      OR lines_subtotal <> inv.subtotal_minor
-     OR lines_tax <> inv.tax_minor THEN
-    RAISE EXCEPTION 'Invoice % does not reconcile to its line items', p_invoice_id;
+     OR lines_tax <> inv.tax_minor
+     OR inv.amount_paid_minor <> net_paid
+     OR issued_credit > inv.total_minor
+     OR inv.amount_paid_minor > inv.total_minor - issued_credit THEN
+    RAISE EXCEPTION 'Invoice % does not reconcile to lines, payment allocations and credit notes', p_invoice_id;
   END IF;
 END;
 $$;
