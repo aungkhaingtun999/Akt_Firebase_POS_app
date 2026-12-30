@@ -27,12 +27,12 @@ Target application environment: Staging only, after a separate explicit approval
 ## Remaining gates before Staging
 1. Grace/churn lifecycle history and uncollectible write-off columns/events are now present in the draft; add transition authorization and database-level consistency tests before write-side use.
 2. Add SaaS refund/credit-note records and multi-invoice payment-allocation schema/reconciliation.
-2. Implement and test a lossless validated adapter for all `PricingPlanVersion` fields, plus a trusted import path for already-published baseline seed versions.
-3. Define commission receivable/payable direction, accrual idempotency, refund/chargeback reversals, settlement eligibility, maker-checker authorization, and payout evidence.
-4. Validate mappings with synthetic Staging-shaped fixtures only; do not use real tenant/customer financial records.
-5. Create a dedicated Render LOGIN role, grant only the intended reader membership, and verify API startup against that exact connection.
-6. Replace per-process in-memory rate limiting with a shared gateway/Redis-backed limiter before public deployment.
-7. Confirm retention, backup, and rollback strategy.
+3. Implement and test a lossless validated adapter for all `PricingPlanVersion` fields, plus a trusted import path for already-published baseline seed versions.
+4. Define commission receivable/payable direction, accrual idempotency, refund/chargeback reversals, settlement eligibility, maker-checker authorization, and payout evidence.
+5. Validate mappings with synthetic Staging-shaped fixtures only; do not use real tenant/customer financial records.
+6. Create a dedicated Render LOGIN role, grant only the intended reader membership, and verify API startup against that exact connection.
+7. Replace per-process in-memory rate limiting with a shared gateway/Redis-backed limiter before public deployment.
+8. Confirm retention, backup, and rollback strategy.
 
 ## Included tables
-Pricing plans/versions, tenant subscriptions, usage records, invoices/lines, payments, commission ledger/settlements, settlement items, webhook events, idempotency records, and audit events.
+Pricing plans/versions, tenant subscriptions and lifecycle events, usage records, invoices/lines and write-off metadata, payments, commission ledger/settlements, settlement items, webhook events, idempotency records, and audit events.
