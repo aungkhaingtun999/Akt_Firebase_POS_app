@@ -1,9 +1,9 @@
 # Billing database migration — review draft only
 
-Target application environment: Staging only, after a separate explicit approval. Both disposable PostgreSQL 17 integration branches have been deleted after testing; no test branch remains active.
+Target application environment: Staging only, after a separate explicit approval. Earlier disposable PostgreSQL 17 integration branches have been deleted. A new disposable branch for the latest payment/refund/credit-note revision is currently retained pending cleanup approval.
 
 ## Status
-- Earlier schema revisions were executed successfully against disposable PostgreSQL 17 child branches for integration testing only; both branches have been cleaned up. The latest payment-allocation/refund/credit-note revision has not yet been executed against PostgreSQL.
+- Earlier schema revisions and the latest 19-relation/18-function revision were executed transactionally on isolated disposable PostgreSQL 17 branches only. The current test branch is retained pending cleanup approval.
 - The migration has NOT been applied to the Staging billing database, Production, Firebase, or the existing POS database.
 - No tenant, invoice, payment, POS sale, or customer financial records were copied or transformed.
 - Do not apply this draft to Staging until the schema/domain gaps in `DOMAIN_MAPPING.draft.md` are closed and a separate Staging execution approval is obtained.
@@ -23,17 +23,21 @@ Target application environment: Staging only, after a separate explicit approval
 4. Expected invalid invoice reconciliation, published-pricing mutation, approved/paid settlement mutation/deletion, and missing payout-reference cases were rejected.
 5. Read-only role catalog/privilege checks passed: NOLOGIN role, no unsafe role attributes, schema USAGE without CREATE, SELECT-only table grants, no sequence write grants, and zero role memberships.
 6. The database connection used for integration testing could not `SET ROLE billing_api_reader`; this was expected because the test connection was not a member. Actual Render LOGIN-role membership and startup verification remain untested.
-7. Earlier 14-relation draft executed transactionally on the second disposable PostgreSQL 17 branch. Synthetic grace/churn lifecycle and uncollectible invoice fixtures passed; missing write-off metadata, missing terminal churn metadata, and duplicate lifecycle event IDs were rejected. Read-only privilege audit still reports schema USAGE without CREATE and zero writable relations.
+7. Earlier 14-relation draft passed grace/churn and uncollectible integration fixtures. The current 19-relation/18-function revision also executed successfully. A synthetic MMK payment of 300 was allocated across two invoices (100 and 200); a partial refund of 50 was allocated back to the first invoice; a matching issued credit note of 50 reconciled successfully. Final net paid balances were 50 and 200 respectively. Expected failures rejected an allocation that exceeded the captured payment and a cross-currency allocation.
 
 ## Remaining gates before Staging
 1. Grace/churn lifecycle history and uncollectible write-off columns/events are now present in the draft; add transition authorization and database-level consistency tests before write-side use.
-2. SaaS payment allocation, refund allocation and credit-note schema are now present in the draft; execute a fresh disposable PostgreSQL integration test and validate all reconciliation/immutability cases before Staging.
+2. SaaS payment allocation, refund allocation and credit-note schema passed the current disposable PostgreSQL integration fixture; complete remaining edge-case tests and application/API integration before Staging.
 3. Implement and test a lossless validated adapter for all `PricingPlanVersion` fields, plus a trusted import path for already-published baseline seed versions.
 4. Define commission receivable/payable direction, accrual idempotency, refund/chargeback reversals, settlement eligibility, maker-checker authorization, and payout evidence.
 5. Validate mappings with synthetic Staging-shaped fixtures only; do not use real tenant/customer financial records.
 6. Create a dedicated Render LOGIN role, grant only the intended reader membership, and verify API startup against that exact connection.
 7. Replace per-process in-memory rate limiting with a shared gateway/Redis-backed limiter before public deployment.
 8. Confirm retention, backup, and rollback strategy.
+
+## Current draft size
+- 19 billing relations and 18 PL/pgSQL functions.
+- Current disposable integration branch: `billing-refund-allocation-itest-disposable-20261231` (`br-lingering-lab-bi7d8rk4`). It contains synthetic test fixtures only and is not Staging.
 
 ## Included tables
 Pricing plans/versions, tenant subscriptions and lifecycle events, usage records, invoices/lines and write-off metadata, payments and multi-invoice allocations, provider refunds and refund allocations, credit notes/lines, commission ledger/settlements, settlement items, webhook events, idempotency records, and audit events.
