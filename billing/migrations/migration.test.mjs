@@ -9,7 +9,7 @@ test("draft migration has balanced PostgreSQL dollar-quoted bodies", () => {
   assert.ok(delimiters.length > 0);
   assert.equal(delimiters.length % 2, 0, "every $$ body opener must have a closer");
   assert.equal((migration.match(/CREATE OR REPLACE FUNCTION/g) || []).length, 7);
-  assert.equal(migration.split("LANGUAGE plpgsql AS $").length - 1, 6);
+  assert.equal(migration.split("LANGUAGE plpgsql AS " + String.fromCharCode(36, 36)).length - 1, 6);
   assert.equal(migration.split("LANGUAGE plpgsql AS $fn$").length - 1, 1);
   assert.equal((migration.match(/\n\$\$;/g) || []).length, 7);
   assert.equal((migration.match(/\n\$fn\$;/g) || []).length, 1);
