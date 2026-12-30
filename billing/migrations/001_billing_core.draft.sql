@@ -269,10 +269,16 @@ CREATE OR REPLACE FUNCTION billing.check_invoice_reconciliation_trigger()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE target_invoice_id uuid;
 BEGIN
-  IF TG_OP = 'DELETE' THEN target_invoice_id := OLD.invoice_id;
-  ELSE target_invoice_id := NEW.invoice_id;
+  IF TG_OP = 'DELETE' THEN
+    PERFORM billing.assert_invoice_reconciled(OLD.invoice_id);
+  ELSIF TG_OP = 'UPDATE' THEN
+    PERFORM billing.assert_invoice_reconciled(OLD.invoice_id);
+    IF NEW.invoice_id IS DISTINCT FROM OLD.invoice_id THEN
+      PERFORM billing.assert_invoice_reconciled(NEW.invoice_id);
+    END IF;
+  ELSE
+    PERFORM billing.assert_invoice_reconciled(NEW.invoice_id);
   END IF;
-  PERFORM billing.assert_invoice_reconciled(target_invoice_id);
   RETURN NULL;
 END;
 $$;
@@ -318,10 +324,16 @@ CREATE OR REPLACE FUNCTION billing.check_settlement_reconciliation_trigger()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE target_settlement_id uuid;
 BEGIN
-  IF TG_OP = 'DELETE' THEN target_settlement_id := OLD.settlement_id;
-  ELSE target_settlement_id := NEW.settlement_id;
+  IF TG_OP = 'DELETE' THEN
+    PERFORM billing.assert_settlement_reconciled(OLD.settlement_id);
+  ELSIF TG_OP = 'UPDATE' THEN
+    PERFORM billing.assert_settlement_reconciled(OLD.settlement_id);
+    IF NEW.settlement_id IS DISTINCT FROM OLD.settlement_id THEN
+      PERFORM billing.assert_settlement_reconciled(NEW.settlement_id);
+    END IF;
+  ELSE
+    PERFORM billing.assert_settlement_reconciled(NEW.settlement_id);
   END IF;
-  PERFORM billing.assert_settlement_reconciled(target_settlement_id);
   RETURN NULL;
 END;
 $$;
@@ -338,17 +350,28 @@ CREATE OR REPLACE FUNCTION billing.guard_settlement_item_mutation()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE current_status text;
 BEGIN
-  SELECT status INTO current_status
-    FROM billing.commission_settlements
-    WHERE settlement_id = CASE WHEN TG_OP = 'DELETE' THEN OLD.settlement_id ELSE NEW.settlement_id END;
-  IF current_status IN ('approved', 'paid') THEN
-    RAISE EXCEPTION 'Approved or paid settlement items are immutable';
+  IF TG_OP IN ('UPDATE', 'DELETE') THEN
+    SELECT status INTO current_status
+      FROM billing.commission_settlements
+      WHERE settlement_id = OLD.settlement_id;
+    IF current_status IN ('approved', 'paid') THEN
+      RAISE EXCEPTION 'Approved or paid settlement items are immutable';
+    END IF;
   END IF;
+
+  IF TG_OP IN ('INSERT', 'UPDATE') THEN
+    SELECT status INTO current_status
+      FROM billing.commission_settlements
+      WHERE settlement_id = NEW.settlement_id;
+    IF current_status IN ('approved', 'paid') THEN
+      RAISE EXCEPTION 'Cannot add or move items into an approved or paid settlement';
+    END IF;
+  END IF;
+
   IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
 END;
-$$;
 CREATE TRIGGER settlement_items_immutable_after_approval
-  BEFORE UPDATE OR DELETE ON billing.settlement_items
+  BEFORE INSERT OR UPDATE OR DELETE ON billing.settlement_items
   FOR EACH ROW EXECUTE FUNCTION billing.guard_settlement_item_mutation();
 
 -- Dedicated non-login role. Create a separate LOGIN role for Render and grant
