@@ -311,7 +311,7 @@ CREATE INDEX IF NOT EXISTS billing_audit_tenant_created_idx
 -- cannot exceed captured payment. Successful refunds must be allocated back to
 -- the original invoice allocations and cannot exceed either refund or allocation.
 CREATE OR REPLACE FUNCTION billing.assert_payment_reconciled(p_payment_id uuid)
-RETURNS void LANGUAGE plpgsql AS $
+RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
   pay record;
   allocated bigint;
@@ -381,7 +381,7 @@ BEGIN
     RAISE EXCEPTION 'Refunds against an invoice allocation exceed its captured amount';
   END IF;
 END;
-$;
+$$;
 
 CREATE OR REPLACE FUNCTION billing.check_payment_reconciliation_trigger()
 RETURNS trigger LANGUAGE plpgsql AS $$
@@ -428,7 +428,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS credit_notes_source_refund_once_idx
   ON billing.credit_notes(source_refund_id) WHERE source_refund_id IS NOT NULL;
 
 CREATE OR REPLACE FUNCTION billing.assert_credit_note_reconciled(p_credit_note_id uuid)
-RETURNS void LANGUAGE plpgsql AS $
+RETURNS void LANGUAGE plpgsql AS $$
 DECLARE cn record; line_subtotal bigint; line_tax bigint;
 BEGIN
   SELECT status, subtotal_minor, tax_minor, total_minor, currency
@@ -460,10 +460,10 @@ BEGIN
     RAISE EXCEPTION 'Credit note source refund is not a matching successful refund';
   END IF;
 END;
-$;
+$$;
 
 CREATE OR REPLACE FUNCTION billing.check_credit_note_reconciliation_trigger()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
     PERFORM billing.assert_credit_note_reconciled(OLD.credit_note_id);
@@ -477,7 +477,7 @@ BEGIN
   END IF;
   RETURN NULL;
 END;
-$;
+$$;
 
 CREATE CONSTRAINT TRIGGER credit_notes_reconcile_at_commit
   AFTER INSERT OR UPDATE ON billing.credit_notes
@@ -489,7 +489,7 @@ CREATE CONSTRAINT TRIGGER credit_note_lines_reconcile_at_commit
   EXECUTE FUNCTION billing.check_credit_note_reconciliation_trigger();
 
 CREATE OR REPLACE FUNCTION billing.guard_credit_note_mutation()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP = 'DELETE' AND OLD.status = 'issued' THEN
     RAISE EXCEPTION 'Issued credit notes cannot be deleted';
@@ -498,13 +498,13 @@ BEGIN
   END IF;
   IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
 END;
-$;
+$$;
 CREATE TRIGGER credit_notes_immutable_after_issue
   BEFORE UPDATE OR DELETE ON billing.credit_notes
   FOR EACH ROW EXECUTE FUNCTION billing.guard_credit_note_mutation();
 
 CREATE OR REPLACE FUNCTION billing.guard_credit_note_line_mutation()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE current_status text; target_id uuid;
 BEGIN
   target_id := CASE WHEN TG_OP = 'DELETE' THEN OLD.credit_note_id ELSE NEW.credit_note_id END;
@@ -514,7 +514,7 @@ BEGIN
   END IF;
   IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
 END;
-$;
+$$;
 CREATE TRIGGER credit_note_lines_immutable_after_issue
   BEFORE INSERT OR UPDATE OR DELETE ON billing.credit_note_lines
   FOR EACH ROW EXECUTE FUNCTION billing.guard_credit_note_line_mutation();
