@@ -335,7 +335,8 @@ BEGIN
     JOIN billing.invoices i ON i.invoice_id = pa.invoice_id
     WHERE pa.payment_id = p_payment_id
       AND (pa.tenant_id <> pay.tenant_id OR i.tenant_id <> pay.tenant_id
-           OR pa.currency <> pay.currency OR i.currency <> pay.currency)
+           OR pa.currency <> pay.currency OR i.currency <> pay.currency
+           OR i.status NOT IN ('issued','partially_paid','paid','overdue'))
   ) THEN
     RAISE EXCEPTION 'Payment allocation tenant or currency mismatch';
   END IF;
@@ -464,7 +465,11 @@ BEGIN
     JOIN billing.payment_refunds pr ON pr.refund_id = c.source_refund_id
     WHERE c.credit_note_id = p_credit_note_id
       AND (pr.status <> 'succeeded' OR pr.tenant_id <> c.tenant_id
-           OR pr.currency <> c.currency OR c.total_minor > pr.amount_minor)
+           OR pr.currency <> c.currency OR c.total_minor > pr.amount_minor
+           OR NOT EXISTS (
+             SELECT 1 FROM billing.payment_allocations pa
+             WHERE pa.payment_id = pr.payment_id AND pa.invoice_id = c.invoice_id
+           ))
   ) THEN
     RAISE EXCEPTION 'Credit note source refund is not a matching successful refund';
   END IF;
@@ -516,10 +521,17 @@ CREATE OR REPLACE FUNCTION billing.guard_credit_note_line_mutation()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE current_status text; target_id uuid;
 BEGIN
-  target_id := CASE WHEN TG_OP = 'DELETE' THEN OLD.credit_note_id ELSE NEW.credit_note_id END;
-  SELECT status INTO current_status FROM billing.credit_notes WHERE credit_note_id = target_id;
-  IF current_status = 'issued' THEN
-    RAISE EXCEPTION 'Issued credit note lines are immutable';
+  IF TG_OP <> 'INSERT' THEN
+    SELECT status INTO current_status FROM billing.credit_notes WHERE credit_note_id = OLD.credit_note_id;
+    IF current_status = 'issued' THEN
+      RAISE EXCEPTION 'Issued credit note lines are immutable';
+    END IF;
+  END IF;
+  IF TG_OP <> 'DELETE' THEN
+    SELECT status INTO current_status FROM billing.credit_notes WHERE credit_note_id = NEW.credit_note_id;
+    IF current_status = 'issued' THEN
+      RAISE EXCEPTION 'Issued credit note lines are immutable';
+    END IF;
   END IF;
   IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
 END;
@@ -566,6 +578,45 @@ $;
 CREATE TRIGGER payment_refunds_state_immutable
   BEFORE UPDATE OR DELETE ON billing.payment_refunds
   FOR EACH ROW EXECUTE FUNCTION billing.guard_refund_state_mutation();
+
+CREATE OR REPLACE FUNCTION billing.guard_payment_allocation_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $
+BEGIN
+  IF TG_OP <> 'INSERT' AND EXISTS (
+    SELECT 1 FROM billing.payment_refund_allocations
+    WHERE allocation_id = OLD.allocation_id
+  ) THEN
+    RAISE EXCEPTION 'Payment allocations referenced by refunds are immutable';
+  END IF;
+  IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+END;
+$;
+CREATE TRIGGER payment_allocations_immutable_after_refund
+  BEFORE UPDATE OR DELETE ON billing.payment_allocations
+  FOR EACH ROW EXECUTE FUNCTION billing.guard_payment_allocation_mutation();
+
+CREATE OR REPLACE FUNCTION billing.guard_refund_allocation_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $
+DECLARE target_refund_id uuid;
+BEGIN
+  IF TG_OP <> 'INSERT' THEN
+    SELECT refund_id INTO target_refund_id FROM billing.payment_refunds WHERE refund_id = OLD.refund_id;
+    IF EXISTS (SELECT 1 FROM billing.payment_refunds WHERE refund_id = target_refund_id AND status = 'succeeded') THEN
+      RAISE EXCEPTION 'Allocations for succeeded refunds are immutable';
+    END IF;
+  END IF;
+  IF TG_OP <> 'DELETE' THEN
+    SELECT refund_id INTO target_refund_id FROM billing.payment_refunds WHERE refund_id = NEW.refund_id;
+    IF EXISTS (SELECT 1 FROM billing.payment_refunds WHERE refund_id = target_refund_id AND status = 'succeeded') THEN
+      RAISE EXCEPTION 'Allocations for succeeded refunds are immutable';
+    END IF;
+  END IF;
+  IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+END;
+$;
+CREATE TRIGGER payment_refund_allocations_immutable_after_success
+  BEFORE INSERT OR UPDATE OR DELETE ON billing.payment_refund_allocations
+  FOR EACH ROW EXECUTE FUNCTION billing.guard_refund_allocation_mutation();
 
 CREATE OR REPLACE FUNCTION billing.check_invoice_billing_reconciliation_trigger()
 RETURNS trigger LANGUAGE plpgsql AS $
