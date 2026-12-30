@@ -349,6 +349,33 @@ export function evaluatePurchaseReceiveApproval(
   };
 }
 
+export function evaluateStockTransferApproval(
+  policy: ApprovalThresholdConfig,
+  params: {
+    totalUnits: number;
+    totalValue: number;
+    sourceWarehouseName: string;
+    destinationWarehouseName: string;
+  },
+): PolicyEvaluationResult {
+  if (!policy.enabled) {
+    return {
+      requiresApproval: false,
+      actionType: 'STOCK_TRANSFER',
+      reasons: [],
+      severity: 'warning',
+    };
+  }
+  return {
+    requiresApproval: true,
+    actionType: 'STOCK_TRANSFER',
+    reasons: [
+      `Stock transfer of ${params.totalUnits} unit(s) (${Math.round(params.totalValue).toLocaleString()}) from ${params.sourceWarehouseName} to ${params.destinationWarehouseName} requires Maker-Checker approval before dispatch.`,
+    ],
+    severity: params.totalValue >= 500000 || params.totalUnits >= 50 ? 'critical' : 'warning',
+  };
+}
+
 export function evaluateCartApproval(
   policy: ApprovalThresholdConfig,
   params: {
@@ -661,6 +688,42 @@ export interface BulkRetailPricePayloadSnapshot {
   };
 }
 
+export interface StockTransferPayloadSnapshot {
+  kind: 'STOCK_TRANSFER';
+  transferId: string;
+  transferNo: string;
+  sourceWarehouseId: string;
+  sourceWarehouseName: string;
+  destinationWarehouseId: string;
+  destinationWarehouseName: string;
+  expectedVersion: number;
+  itemCount: number;
+  totalQty: number;
+  totalValue: number;
+  note?: string;
+  items: {
+    itemId: string;
+    productId: string;
+    sku: string;
+    productName: string;
+    qty: number;
+    unit: string;
+    batchNo?: string;
+    expiryDate?: string;
+    unitCostSnapshot: number;
+  }[];
+  original: {
+    status: 'pending_approval';
+    sourceWarehouseName: string;
+  };
+  requested: {
+    status: 'in_transit';
+    destinationWarehouseName: string;
+    totalQty: number;
+    totalValue: number;
+  };
+}
+
 export type ApprovalPayloadSnapshot =
   | VoidPayloadSnapshot
   | StockAdjustPayloadSnapshot
@@ -669,7 +732,8 @@ export type ApprovalPayloadSnapshot =
   | BulkRetailPricePayloadSnapshot
   | SupplierPaymentPayloadSnapshot
   | BatchImportPayloadSnapshot
-  | PurchaseReceivePayloadSnapshot;
+  | PurchaseReceivePayloadSnapshot
+  | StockTransferPayloadSnapshot;
 
 export function buildVoidPayloadSnapshot(sale: Sale, restock: boolean): VoidPayloadSnapshot {
   return {
@@ -1018,6 +1082,54 @@ export function buildApprovalDiffRows(
         label: 'Additional Products',
         before: `${payload.items.length - previewLimit} more item(s)`,
         after: 'Included in this single approval',
+        highlight: 'neutral',
+      });
+    }
+    return rows;
+  }
+
+  if (payload.kind === 'STOCK_TRANSFER') {
+    const rows: DiffRow[] = [
+      {
+        label: 'Transfer Route',
+        before: payload.sourceWarehouseName,
+        after: `→ ${payload.destinationWarehouseName}`,
+        highlight: 'warning',
+      },
+      {
+        label: 'Status Transition',
+        before: 'pending_approval',
+        after: 'in_transit (FIFO deduct)',
+        highlight: 'warning',
+      },
+      {
+        label: 'Total Units / Lines',
+        before: `${payload.itemCount} line(s)`,
+        after: `${payload.totalQty.toLocaleString()} unit(s)`,
+        highlight: 'neutral',
+      },
+      {
+        label: 'Estimated Cost Value',
+        before: formatMoney(0, currency),
+        after: formatMoney(payload.totalValue, currency),
+        highlight: 'neutral',
+      },
+    ];
+    for (const item of payload.items.slice(0, 8)) {
+      const batchTxt = item.batchNo ? ` · Batch ${item.batchNo}` : '';
+      const expTxt = item.expiryDate ? ` · Exp ${item.expiryDate}` : '';
+      rows.push({
+        label: `${item.productName} (${item.sku})`,
+        before: `${item.qty} ${item.unit}`,
+        after: `${formatMoney(item.unitCostSnapshot, currency)}/u${batchTxt}${expTxt}`,
+        highlight: 'neutral',
+      });
+    }
+    if (payload.items.length > 8) {
+      rows.push({
+        label: 'Additional Lines',
+        before: `${payload.items.length - 8} more item(s)`,
+        after: 'Included in transfer dispatch',
         highlight: 'neutral',
       });
     }

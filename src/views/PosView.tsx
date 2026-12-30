@@ -379,8 +379,8 @@ export function PosView({
   const stockMethod = store.stockMethod ?? 'FIFO';
   const alertDays = store.expiryAlertDays ?? 30;
   const expirySummary = useMemo(
-    () => summarizeExpiryAlerts(fifoLots, products, alertDays),
-    [fifoLots, products, alertDays],
+    () => summarizeExpiryAlerts(fifoLots, products, alertDays, activeWarehouse?.id),
+    [fifoLots, products, alertDays, activeWarehouse?.id],
   );
   const cartExpiryIssues = useMemo(() => {
     const expired: string[] = [];

@@ -85,6 +85,7 @@ export function InventoryView({
   const [showAdjust, setShowAdjust] = useState(false);
   const [productId, setProductId] = useState(products[0]?.id ?? '');
   const [warehouseId, setWarehouseId] = useState(warehouses[0]?.id ?? 'wh_main');
+  const [warehouseFilter, setWarehouseFilter] = useState<string>('all');
   const [direction, setDirection] = useState<'in' | 'out'>('in');
   const [category, setCategory] = useState<StockAdjustmentCategory>('recount');
   const [qty, setQty] = useState(1);
@@ -124,21 +125,29 @@ export function InventoryView({
     [approvalRequests],
   );
 
+  const scopedLots = useMemo(
+    () =>
+      warehouseFilter === 'all'
+        ? fifoLots
+        : fifoLots.filter((l) => l.warehouseId === warehouseFilter),
+    [fifoLots, warehouseFilter],
+  );
+
   const valuation = useMemo(() => {
-    const activeLots = fifoLots.filter((l) => l.qtyRemaining > 0);
+    const activeLots = scopedLots.filter((l) => l.qtyRemaining > 0);
     const totalValue = activeLots.reduce((acc, l) => acc + l.qtyRemaining * l.unitCost, 0);
     const totalUnits = activeLots.reduce((acc, l) => acc + l.qtyRemaining, 0);
     return { activeLots, totalValue, totalUnits };
-  }, [fifoLots]);
+  }, [scopedLots]);
 
   const expiryAlerts = useMemo(
-    () => summarizeExpiryAlerts(fifoLots, products, alertDays),
-    [fifoLots, products, alertDays],
+    () => summarizeExpiryAlerts(fifoLots, products, alertDays, warehouseFilter),
+    [fifoLots, products, alertDays, warehouseFilter],
   );
 
   const sortedLots = useMemo(
-    () => sortLotsByMethod(fifoLots, stockMethod),
-    [fifoLots, stockMethod],
+    () => sortLotsByMethod(scopedLots, stockMethod),
+    [scopedLots, stockMethod],
   );
 
   const stockMismatches = useMemo(() => {
@@ -464,9 +473,24 @@ export function InventoryView({
           >
             Recent Movements ({movements.length})
           </button>
-          <span className="ml-auto text-[11px] text-slate-500">
-            Dispatch order: <strong className="text-slate-800">{stockMethod}</strong>
-          </span>
+          <div className="ml-auto flex items-center gap-2">
+            <select
+              value={warehouseFilter}
+              onChange={(e) => setWarehouseFilter(e.target.value)}
+              aria-label="Filter inventory by warehouse"
+              className="px-2.5 py-1 text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-700"
+            >
+              <option value="all">All Warehouses</option>
+              {warehouses.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.code} · {w.name}
+                </option>
+              ))}
+            </select>
+            <span className="text-[11px] text-slate-500">
+              Dispatch order: <strong className="text-slate-800">{stockMethod}</strong>
+            </span>
+          </div>
         </div>
 
         {tab === 'ledger' ? (

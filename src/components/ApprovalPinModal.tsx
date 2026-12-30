@@ -59,6 +59,7 @@ const ACTION_LABELS: Record<ApprovalActionType, string> = {
   SUPPLIER_PAYMENT: 'Supplier Payment',
   BATCH_IMPORT: 'Batch Import',
   PURCHASE_RECEIVE: 'Purchase Receive / GRN',
+  STOCK_TRANSFER: 'Stock Transfer',
 };
 
 export function ApprovalPinModal({

@@ -24,6 +24,10 @@ import { TaxDiscountReportPanel } from '../components/TaxDiscountReportPanel';
 import { AccountingReconciliationPanel } from '../components/AccountingReconciliationPanel';
 import { summarizeExpiryAlerts } from '../lib/expiry';
 import {
+  buildWarehouseBalancesCsv,
+  computeWarehouseStockBalances,
+} from '../lib/stockTransfer';
+import {
   aggregateTaxDiscountReport,
   computeSaleLineDiscountTotal,
   formatTaxDisplayLabel,
@@ -73,6 +77,7 @@ import type {
   StoreSettings,
   Supplier,
   SupplierPayment,
+  Warehouse,
 } from '../types/erp';
 import {
   SUPPLIER_PAYMENT_METHOD_LABELS,
@@ -95,6 +100,7 @@ interface ReportsViewProps {
   journalEntries?: JournalEntry[];
   movements?: InventoryMovement[];
   cashDrawerTransactions?: CashDrawerTransaction[];
+  warehouses?: Warehouse[];
   canReverseEntries?: boolean;
 }
 
@@ -173,6 +179,7 @@ export function ReportsView({
   journalEntries = [],
   movements = [],
   cashDrawerTransactions = [],
+  warehouses = [],
   canReverseEntries = false,
 }: ReportsViewProps) {
   const [tab, setTab] = useState<ReportTab>('pnl');
@@ -187,6 +194,7 @@ export function ReportsView({
   const [invoiceModeFilter, setInvoiceModeFilter] = useState<'all' | 'retail' | 'wholesale'>('all');
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<string>('all');
   const [expenseCatFilter, setExpenseCatFilter] = useState('all');
+  const [inventoryWarehouseFilter, setInventoryWarehouseFilter] = useState('all');
 
   // Export builder & print payload
   const [exportModalOpen, setExportModalOpen] = useState(false);
@@ -655,15 +663,34 @@ export function ReportsView({
   }, [supplierPayments, dateBounds]);
 
   const expirySummary = useMemo(
-    () => summarizeExpiryAlerts(fifoLots, products, store.expiryAlertDays ?? 30),
-    [fifoLots, products, store.expiryAlertDays],
+    () =>
+      summarizeExpiryAlerts(
+        fifoLots,
+        products,
+        store.expiryAlertDays ?? 30,
+        inventoryWarehouseFilter,
+      ),
+    [fifoLots, products, store.expiryAlertDays, inventoryWarehouseFilter],
   );
 
   const inventoryMetrics = useMemo(() => {
-    const activeLots = fifoLots.filter((l) => l.qtyRemaining > 0);
+    const activeLots = fifoLots.filter(
+      (l) =>
+        l.qtyRemaining > 0 &&
+        (inventoryWarehouseFilter === 'all' || l.warehouseId === inventoryWarehouseFilter),
+    );
     const totalValuation = activeLots.reduce((acc, l) => acc + l.qtyRemaining * l.unitCost, 0);
-    const totalUnits = products.reduce((acc, p) => acc + p.stock, 0);
-    const potentialRetail = products.reduce((acc, p) => acc + p.stock * p.retailPrice, 0);
+    const totalUnits =
+      inventoryWarehouseFilter === 'all'
+        ? products.reduce((acc, p) => acc + p.stock, 0)
+        : activeLots.reduce((acc, l) => acc + l.qtyRemaining, 0);
+    const potentialRetail =
+      inventoryWarehouseFilter === 'all'
+        ? products.reduce((acc, p) => acc + p.stock * p.retailPrice, 0)
+        : activeLots.reduce((acc, l) => {
+            const p = productMap.get(l.productId);
+            return acc + l.qtyRemaining * (p?.retailPrice ?? 0);
+          }, 0);
     const reorderList = products
       .filter((p) => p.isActive && p.stock <= (p.minStock || store.lowStockThreshold))
       .sort((a, b) => a.stock - b.stock);
@@ -691,7 +718,7 @@ export function ReportsView({
       reorderList,
       valuationRows: Array.from(lotByProduct.values()).sort((a, b) => b.value - a.value),
     };
-  }, [fifoLots, products, store.lowStockThreshold, productMap]);
+  }, [fifoLots, products, store.lowStockThreshold, productMap, inventoryWarehouseFilter]);
 
   const shiftRows = useMemo(() => {
     return filteredShifts.map((sh) => {
@@ -2381,6 +2408,50 @@ export function ReportsView({
 
         {tab === 'inventory' && (
           <div className="space-y-5">
+            {warehouses.length > 0 && (
+              <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-medium text-slate-600">Warehouse View:</span>
+                  <select
+                    value={inventoryWarehouseFilter}
+                    onChange={(e) => setInventoryWarehouseFilter(e.target.value)}
+                    className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
+                  >
+                    <option value="all">All Warehouses</option>
+                    {warehouses.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.code} · {w.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const rows = computeWarehouseStockBalances(
+                      fifoLots,
+                      products,
+                      warehouses,
+                      inventoryWarehouseFilter,
+                    );
+                    const csv = buildWarehouseBalancesCsv(rows);
+                    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `warehouse-balances-${todayIsoDate()}.csv`;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export Warehouse Balances CSV
+                </button>
+              </div>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white border border-slate-200 rounded-xl p-5">
                 <div className="text-xs text-slate-500">FIFO Inventory Valuation</div>

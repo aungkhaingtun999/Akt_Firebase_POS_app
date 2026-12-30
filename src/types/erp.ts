@@ -21,7 +21,7 @@ export interface SplitPaymentPart {
 export type SaleStatus = 'completed' | 'partial_refund' | 'refunded' | 'voided';
 export type PurchasePaymentStatus = 'paid' | 'partial' | 'credit';
 export type PurchaseStatus = 'received' | 'cancelled';
-export type LotSourceType = 'opening' | 'purchase' | 'adjustment' | 'refund';
+export type LotSourceType = 'opening' | 'purchase' | 'adjustment' | 'refund' | 'transfer';
 export type StockMethod = 'FIFO' | 'FEFO';
 export type MovementType =
   | 'sale'
@@ -30,7 +30,9 @@ export type MovementType =
   | 'adjustment_out'
   | 'refund'
   | 'void_restock'
-  | 'opening';
+  | 'opening'
+  | 'transfer_out'
+  | 'transfer_in';
 
 export interface PaymentAccountConfig {
   accountName: string;
@@ -702,7 +704,8 @@ export type ApprovalActionType =
   | 'PRICE_OVERRIDE'
   | 'SUPPLIER_PAYMENT'
   | 'BATCH_IMPORT'
-  | 'PURCHASE_RECEIVE';
+  | 'PURCHASE_RECEIVE'
+  | 'STOCK_TRANSFER';
 
 export type ApprovalStatus =
   | 'PENDING'
@@ -721,7 +724,8 @@ export type ApprovalEntityType =
   | 'product'
   | 'supplier_payment'
   | 'batch_import'
-  | 'purchase';
+  | 'purchase'
+  | 'stock_transfer';
 
 export type StockAdjustmentCategory =
   | 'damage'
@@ -801,6 +805,7 @@ export type AppRoute =
   | 'sales'
   | 'products'
   | 'inventory'
+  | 'stock_transfers'
   | 'barcodes'
   | 'pricing'
   | 'purchases'
@@ -887,4 +892,105 @@ export type SessionLogoutReason =
   | 'session_revoked'
   | 'concurrent_blocked'
   | 'tab_duplicate';
+
+export type StockTransferStatus =
+  | 'draft'
+  | 'pending_approval'
+  | 'in_transit'
+  | 'partially_received'
+  | 'received'
+  | 'cancelled';
+
+export type StockTransferSyncState = 'synced' | 'pending' | 'conflict';
+
+export interface TransferLotAllocation {
+  lotId: string;
+  batchNo?: string;
+  mfgDate?: string;
+  expiryDate?: string;
+  unitCost: number;
+  qty: number;
+  receivedAtMs: number;
+}
+
+export interface StockTransferItem {
+  id: string;
+  ownerId: string;
+  transferId: string;
+  productId: string;
+  sku: string;
+  productName: string;
+  unit: string;
+  sourceLotId?: string;
+  batchNo?: string;
+  mfgDate?: string;
+  expiryDate?: string;
+  requestedQty: number;
+  dispatchedQty: number;
+  receivedQty: number;
+  damagedQty: number;
+  shortageQty: number;
+  unitCostSnapshot: number;
+  lineValueSnapshot: number;
+  discrepancyNote?: string;
+  lotAllocationsJson?: string;
+  createdAtMs: number;
+  updatedAtMs?: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface StockTransfer {
+  id: string;
+  ownerId: string;
+  transferNo: string;
+  sourceWarehouseId: string;
+  sourceWarehouseName: string;
+  destinationWarehouseId: string;
+  destinationWarehouseName: string;
+  status: StockTransferStatus;
+  itemCount: number;
+  totalRequestedQty: number;
+  totalDispatchedQty: number;
+  totalReceivedQty: number;
+  totalDamagedQty: number;
+  totalValueSnapshot: number;
+  note?: string;
+  discrepancySummary?: string;
+  approvalRequestId?: string;
+  makerUserId: string;
+  makerEmail?: string;
+  makerName: string;
+  makerRole?: EffectiveRole;
+  checkerUserId?: string;
+  checkerEmail?: string;
+  checkerName?: string;
+  checkerRole?: EffectiveRole;
+  adminOverride?: boolean;
+  overrideReason?: string;
+  dispatchedByEmail?: string;
+  dispatchedAtMs?: number;
+  receivedByEmail?: string;
+  receivedByName?: string;
+  receivedAtMs?: number;
+  cancelledByEmail?: string;
+  cancelReason?: string;
+  cancelledAtMs?: number;
+  version: number;
+  idempotencyKey: string;
+  syncState?: StockTransferSyncState;
+  lastSyncedAtMs?: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  createdAt?: { seconds: number; nanoseconds: number } | unknown;
+  updatedAt?: unknown;
+}
+
+export interface TransferReceiveLine {
+  itemId: string;
+  productId: string;
+  receivedQty: number;
+  damagedQty: number;
+  discrepancyNote?: string;
+}
 

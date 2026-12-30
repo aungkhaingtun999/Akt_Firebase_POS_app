@@ -2052,7 +2052,7 @@ async function diagnoseCheckoutPermission(params: {
     if (mp.ownerId !== storeId) notes.push(`mov${i}.ownerId-mismatch`);
     if (typeof mp.productId !== 'string' || !idRe.test(mp.productId)) notes.push(`mov${i}.pid-bad=${String(mp.productId)}`);
     if (typeof mp.warehouseId !== 'string' || !idRe.test(mp.warehouseId)) notes.push(`mov${i}.wh-bad=${String(mp.warehouseId)}`);
-    if (!['sale', 'purchase', 'adjustment_in', 'adjustment_out', 'refund', 'void_restock', 'opening'].includes(String(mp.type))) {
+    if (!['sale', 'purchase', 'adjustment_in', 'adjustment_out', 'refund', 'void_restock', 'opening', 'transfer_out', 'transfer_in'].includes(String(mp.type))) {
       notes.push(`mov${i}.type-bad=${String(mp.type)}`);
     }
     if (typeof mp.qtyChange !== 'number' || mp.qtyChange === 0 || !Number.isFinite(mp.qtyChange)) notes.push(`mov${i}.qtyChange=${String(mp.qtyChange)}`);
@@ -4838,7 +4838,7 @@ async function diagnoseRefundPermission(params: {
     if (typeof mp.productId !== 'string' || !idRe.test(mp.productId)) notes.push(`mov${i}.pid-bad`);
     if (typeof mp.warehouseId !== 'string' || !idRe.test(mp.warehouseId)) notes.push(`mov${i}.wh-bad`);
     if (typeof mp.productName !== 'string' || mp.productName.length < 1 || mp.productName.length > 140) notes.push(`mov${i}.name-bad`);
-    if (!['sale', 'purchase', 'adjustment_in', 'adjustment_out', 'refund', 'void_restock', 'opening'].includes(String(mp.type))) notes.push(`mov${i}.type-bad`);
+    if (!['sale', 'purchase', 'adjustment_in', 'adjustment_out', 'refund', 'void_restock', 'opening', 'transfer_out', 'transfer_in'].includes(String(mp.type))) notes.push(`mov${i}.type-bad`);
     if (typeof mp.qtyChange !== 'number' || mp.qtyChange === 0 || !Number.isFinite(mp.qtyChange)) notes.push(`mov${i}.qty-bad=${String(mp.qtyChange)}`);
     if (typeof mp.unitCost !== 'number' || mp.unitCost < 0 || !Number.isFinite(mp.unitCost)) notes.push(`mov${i}.uc-bad=${String(mp.unitCost)}`);
     for (const [f, maxLen] of [['refNo', 80], ['note', 200], ['actorEmail', 120], ['actorName', 120], ['idempotencyKey', 128]] as const) {

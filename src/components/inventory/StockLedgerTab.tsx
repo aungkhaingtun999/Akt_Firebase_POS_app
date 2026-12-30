@@ -40,6 +40,8 @@ const MOVEMENT_TYPE_OPTIONS: { value: 'all' | MovementType; label: string }[] = 
   { value: 'void_restock', label: 'Void Restock' },
   { value: 'adjustment_in', label: 'Adjustment In' },
   { value: 'adjustment_out', label: 'Adjustment Out' },
+  { value: 'transfer_out', label: 'Transfer Out' },
+  { value: 'transfer_in', label: 'Transfer In' },
 ];
 
 const MOVEMENT_BADGE: Record<MovementType, string> = {
@@ -50,6 +52,8 @@ const MOVEMENT_BADGE: Record<MovementType, string> = {
   void_restock: 'bg-indigo-50 text-indigo-800 border-indigo-200',
   adjustment_in: 'bg-emerald-50 text-emerald-800 border-emerald-200',
   adjustment_out: 'bg-red-50 text-red-800 border-red-200',
+  transfer_out: 'bg-sky-50 text-sky-800 border-sky-200',
+  transfer_in: 'bg-cyan-50 text-cyan-800 border-cyan-200',
 };
 
 function escapeCsvCell(value: string | number): string {

@@ -190,6 +190,7 @@ export function canAccessRoute(
     case 'products':
       return perms.products;
     case 'inventory':
+    case 'stock_transfers':
       return perms.inventory;
     case 'barcodes':
       return perms.products || perms.inventory;

@@ -594,7 +594,7 @@ service cloud.firestore {
         && data.ownerId == storeId
         && isValidId(data.productId)
         && isValidId(data.warehouseId)
-        && data.sourceType in ['opening', 'purchase', 'adjustment', 'refund']
+        && data.sourceType in ['opening', 'purchase', 'adjustment', 'refund', 'transfer']
         && optStr(data, 'sourceRef', 80)
         && optStr(data, 'batchNo', 64)
         && optStr(data, 'mfgDate', 16)
@@ -806,7 +806,7 @@ service cloud.firestore {
         && isValidId(data.productId)
         && data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 140
         && isValidId(data.warehouseId)
-        && data.type in ['sale', 'purchase', 'adjustment_in', 'adjustment_out', 'refund', 'void_restock', 'opening']
+        && data.type in ['sale', 'purchase', 'adjustment_in', 'adjustment_out', 'refund', 'void_restock', 'opening', 'transfer_out', 'transfer_in']
         && data.qtyChange is number && data.qtyChange != 0
         && data.unitCost is number && data.unitCost >= 0
         && optStr(data, 'refNo', 80)
@@ -988,8 +988,8 @@ service cloud.firestore {
         && data.ownerId == storeId
         && data.tenantId == storeId
         && isValidId(data.branchId)
-        && data.actionType in ['VOID', 'DISCOUNT', 'STOCK_ADJUSTMENT', 'PRICE_OVERRIDE', 'SUPPLIER_PAYMENT', 'BATCH_IMPORT', 'PURCHASE_RECEIVE']
-        && data.entityType in ['sale', 'cart', 'inventory', 'product', 'supplier_payment', 'batch_import', 'purchase']
+        && data.actionType in ['VOID', 'DISCOUNT', 'STOCK_ADJUSTMENT', 'PRICE_OVERRIDE', 'SUPPLIER_PAYMENT', 'BATCH_IMPORT', 'PURCHASE_RECEIVE', 'STOCK_TRANSFER']
+        && data.entityType in ['sale', 'cart', 'inventory', 'product', 'supplier_payment', 'batch_import', 'purchase', 'stock_transfer']
         && isValidId(data.entityId)
         && optStr(data, 'entityRef', 80)
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
@@ -1018,6 +1018,82 @@ service cloud.firestore {
         && optStr(data, 'lastModifiedBy', 120)
         && optStr(data, 'modificationNote', 300)
         && optStr(data, 'revisionHistoryJson', 16000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStockTransfer(data, storeId) {
+      return data.keys().hasAll(['ownerId', 'transferNo', 'sourceWarehouseId', 'sourceWarehouseName', 'destinationWarehouseId', 'destinationWarehouseName', 'status', 'itemCount', 'totalRequestedQty', 'totalDispatchedQty', 'totalReceivedQty', 'totalDamagedQty', 'totalValueSnapshot', 'makerUserId', 'makerName', 'version', 'idempotencyKey', 'createdAtMs', 'updatedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'transferNo', 'sourceWarehouseId', 'sourceWarehouseName', 'destinationWarehouseId', 'destinationWarehouseName', 'status', 'itemCount', 'totalRequestedQty', 'totalDispatchedQty', 'totalReceivedQty', 'totalDamagedQty', 'totalValueSnapshot', 'note', 'discrepancySummary', 'approvalRequestId', 'makerUserId', 'makerEmail', 'makerName', 'makerRole', 'checkerUserId', 'checkerEmail', 'checkerName', 'checkerRole', 'adminOverride', 'overrideReason', 'dispatchedByEmail', 'dispatchedAtMs', 'receivedByEmail', 'receivedByName', 'receivedAtMs', 'cancelledByEmail', 'cancelReason', 'cancelledAtMs', 'version', 'idempotencyKey', 'syncState', 'lastSyncedAtMs', 'createdAtMs', 'updatedAtMs', 'createdAt', 'updatedAt'])
+        && data.ownerId == storeId
+        && data.transferNo is string && data.transferNo.size() >= 3 && data.transferNo.size() <= 48
+        && isValidId(data.sourceWarehouseId)
+        && data.sourceWarehouseName is string && data.sourceWarehouseName.size() >= 1 && data.sourceWarehouseName.size() <= 120
+        && isValidId(data.destinationWarehouseId)
+        && data.destinationWarehouseName is string && data.destinationWarehouseName.size() >= 1 && data.destinationWarehouseName.size() <= 120
+        && data.sourceWarehouseId != data.destinationWarehouseId
+        && data.status in ['draft', 'pending_approval', 'in_transit', 'partially_received', 'received', 'cancelled']
+        && data.itemCount is number && data.itemCount >= 1 && data.itemCount <= 500
+        && data.totalRequestedQty is number && data.totalRequestedQty > 0 && data.totalRequestedQty <= 100000000
+        && data.totalDispatchedQty is number && data.totalDispatchedQty >= 0 && data.totalDispatchedQty <= 100000000
+        && data.totalReceivedQty is number && data.totalReceivedQty >= 0 && data.totalReceivedQty <= 100000000
+        && data.totalDamagedQty is number && data.totalDamagedQty >= 0 && data.totalDamagedQty <= 100000000
+        && data.totalValueSnapshot is number && data.totalValueSnapshot >= 0 && data.totalValueSnapshot <= 100000000000
+        && optStr(data, 'note', 400)
+        && optStr(data, 'discrepancySummary', 600)
+        && optStr(data, 'approvalRequestId', 128)
+        && data.makerUserId is string && data.makerUserId.size() >= 1 && data.makerUserId.size() <= 160
+        && optStr(data, 'makerEmail', 120)
+        && data.makerName is string && data.makerName.size() >= 1 && data.makerName.size() <= 120
+        && (!('makerRole' in data) || data.makerRole in ['owner', 'admin', 'manager', 'cashier', 'warehouse', 'viewer'])
+        && optStr(data, 'checkerUserId', 160)
+        && optStr(data, 'checkerEmail', 120)
+        && optStr(data, 'checkerName', 120)
+        && (!('checkerRole' in data) || data.checkerRole in ['owner', 'admin', 'manager', 'cashier', 'warehouse', 'viewer'])
+        && (!('adminOverride' in data) || data.adminOverride is bool)
+        && optStr(data, 'overrideReason', 300)
+        && optStr(data, 'dispatchedByEmail', 120)
+        && optNum(data, 'dispatchedAtMs')
+        && optStr(data, 'receivedByEmail', 120)
+        && optStr(data, 'receivedByName', 120)
+        && optNum(data, 'receivedAtMs')
+        && optStr(data, 'cancelledByEmail', 120)
+        && optStr(data, 'cancelReason', 300)
+        && optNum(data, 'cancelledAtMs')
+        && data.version is number && data.version >= 1 && data.version <= 100000
+        && data.idempotencyKey is string && data.idempotencyKey.size() >= 8 && data.idempotencyKey.size() <= 128
+        && (!('syncState' in data) || data.syncState in ['synced', 'pending', 'conflict'])
+        && optNum(data, 'lastSyncedAtMs')
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.updatedAtMs is number && data.updatedAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStockTransferItem(data, storeId) {
+      return data.keys().hasAll(['ownerId', 'transferId', 'productId', 'sku', 'productName', 'unit', 'requestedQty', 'dispatchedQty', 'receivedQty', 'damagedQty', 'shortageQty', 'unitCostSnapshot', 'lineValueSnapshot', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'transferId', 'productId', 'sku', 'productName', 'unit', 'sourceLotId', 'batchNo', 'mfgDate', 'expiryDate', 'requestedQty', 'dispatchedQty', 'receivedQty', 'damagedQty', 'shortageQty', 'unitCostSnapshot', 'lineValueSnapshot', 'discrepancyNote', 'lotAllocationsJson', 'createdAtMs', 'updatedAtMs', 'createdAt', 'updatedAt'])
+        && data.ownerId == storeId
+        && isValidId(data.transferId)
+        && isValidId(data.productId)
+        && data.sku is string && data.sku.size() <= 64
+        && data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 160
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 32
+        && optStr(data, 'sourceLotId', 128)
+        && optStr(data, 'batchNo', 64)
+        && optStr(data, 'mfgDate', 16)
+        && optStr(data, 'expiryDate', 16)
+        && data.requestedQty is number && data.requestedQty > 0 && data.requestedQty <= 100000000
+        && data.dispatchedQty is number && data.dispatchedQty >= 0 && data.dispatchedQty <= 100000000
+        && data.receivedQty is number && data.receivedQty >= 0 && data.receivedQty <= 100000000
+        && data.damagedQty is number && data.damagedQty >= 0 && data.damagedQty <= 100000000
+        && data.shortageQty is number && data.shortageQty >= 0 && data.shortageQty <= 100000000
+        && data.unitCostSnapshot is number && data.unitCostSnapshot >= 0 && data.unitCostSnapshot <= 1000000000
+        && data.lineValueSnapshot is number && data.lineValueSnapshot >= 0 && data.lineValueSnapshot <= 100000000000
+        && optStr(data, 'discrepancyNote', 400)
+        && optStr(data, 'lotAllocationsJson', 16000)
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && optNum(data, 'updatedAtMs')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1811,6 +1887,77 @@ service cloud.firestore {
           && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
         allow update: if false;
         allow delete: if isValidId(logId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Warehouse / Branch Stock Transfers (Maker-Checker, atomic FIFO, conflict-safe versioning)
+      match /stockTransfers/{transferId} {
+        allow get: if isValidId(transferId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(transferId)
+          && isValidStockTransfer(incoming(), storeId)
+          && incoming().status == 'draft'
+          && incoming().version == 1
+          && incoming().totalDispatchedQty == 0
+          && incoming().totalReceivedQty == 0
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
+        allow update: if isValidStockTransfer(incoming(), storeId)
+          && isValidId(transferId)
+          && isDocInTenant(storeId)
+          && !(existing().status in ['received', 'partially_received', 'cancelled'])
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().transferNo == existing().transferNo
+          && incoming().sourceWarehouseId == existing().sourceWarehouseId
+          && incoming().destinationWarehouseId == existing().destinationWarehouseId
+          && incoming().makerUserId == existing().makerUserId
+          && incoming().idempotencyKey == existing().idempotencyKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().version >= existing().version
+          && incoming().updatedAt == request.time
+          && !(existing().status in ['draft', 'pending_approval'] && incoming().status in ['received', 'partially_received'])
+          && (
+            !('checkerUserId' in incoming())
+            || incoming().checkerUserId != existing().makerUserId
+            || (incoming().get('adminOverride', false) == true && incoming().get('overrideReason', '').size() >= 5)
+          )
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
+        allow delete: if isValidId(transferId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
+      }
+
+      // Stock Transfer Line Items (batch/lot/expiry + unit_cost_snapshot)
+      match /stockTransferItems/{itemId} {
+        allow get: if isValidId(itemId) && isStoreMember(storeId) && isMissingOrInTenant(storeId);
+        allow list: if isStoreMember(storeId);
+        allow create: if isValidId(itemId)
+          && isValidStockTransferItem(incoming(), storeId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
+        allow update: if isValidStockTransferItem(incoming(), storeId)
+          && isValidId(itemId)
+          && isDocInTenant(storeId)
+          && incoming().ownerId == storeId
+          && incoming().ownerId == existing().ownerId
+          && incoming().transferId == existing().transferId
+          && incoming().productId == existing().productId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(licensePath(storeId))
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse']);
+        allow delete: if isValidId(itemId)
+          && isDocInTenant(storeId)
+          && (
+            canPlatformAdminPurgeStore(storeId)
+            || (
+              exists(licensePath(storeId))
+              && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse'])
+            )
+          );
       }
 
       // Refunds (immutable)

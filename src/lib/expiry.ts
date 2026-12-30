@@ -132,6 +132,7 @@ export interface ExpiryAlertItem {
   productId: string;
   productName: string;
   sku: string;
+  warehouseId?: string;
   batchNo?: string;
   expiryDate: string;
   qty: number;
@@ -155,7 +156,9 @@ export function summarizeExpiryAlerts(
   fifoLots: FifoLot[],
   products: Product[],
   alertDays = 30,
+  warehouseId?: string,
 ): ExpiryAlertSummary {
+  const filterWh = warehouseId && warehouseId !== 'all' ? warehouseId : undefined;
   const prodById = new Map(products.map((p) => [p.id, p]));
   const expiredItems: ExpiryAlertItem[] = [];
   const expiringSoonItems: ExpiryAlertItem[] = [];
@@ -178,6 +181,7 @@ export function summarizeExpiryAlerts(
   };
 
   for (const lot of fifoLots) {
+    if (filterWh && lot.warehouseId !== filterWh) continue;
     if (lot.qtyRemaining <= 0 || !isValidIsoDateString(lot.expiryDate)) continue;
     const status = getExpiryStatus(lot.expiryDate, alertDays);
     coveredProductIds.add(lot.productId);
@@ -189,6 +193,7 @@ export function summarizeExpiryAlerts(
       productId: lot.productId,
       productName: prod?.name ?? lot.sourceRef ?? lot.productId,
       sku: prod?.sku ?? '',
+      warehouseId: lot.warehouseId,
       batchNo: lot.batchNo || lot.sourceRef,
       expiryDate: lot.expiryDate!,
       qty: lot.qtyRemaining,
@@ -203,6 +208,8 @@ export function summarizeExpiryAlerts(
   }
 
   for (const prod of products) {
+    // When scoped to a specific warehouse, do not bleed unallocated product-level expiry alerts
+    if (filterWh) continue;
     if (!prod.isActive || prod.stock <= 0 || coveredProductIds.has(prod.id)) continue;
     if (!isValidIsoDateString(prod.expiryDate)) continue;
     const status = getExpiryStatus(prod.expiryDate, alertDays);

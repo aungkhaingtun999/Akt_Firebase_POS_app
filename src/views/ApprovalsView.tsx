@@ -77,6 +77,7 @@ const ACTION_BADGE: Record<ApprovalActionType, { label: string; cls: string }> =
   SUPPLIER_PAYMENT: { label: 'Supplier Pay', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
   BATCH_IMPORT: { label: 'Batch Import', cls: 'bg-sky-50 text-sky-800 border-sky-200' },
   PURCHASE_RECEIVE: { label: 'Receive GRN', cls: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
+  STOCK_TRANSFER: { label: 'Stock Transfer', cls: 'bg-cyan-50 text-cyan-800 border-cyan-200' },
 };
 
 const STATUS_BADGE: Record<ApprovalStatus, string> = {
@@ -136,6 +137,13 @@ function getStaleReason(
   if (payload.kind === 'PURCHASE_RECEIVE') {
     const sup = suppliers.find((s) => s.id === payload.supplierId);
     if (!sup) return `Supplier ${payload.supplierName} no longer exists.`;
+    const missingProd = payload.items.find((it) => !products.some((p) => p.id === it.productId));
+    if (missingProd) {
+      return `Product ${missingProd.sku} no longer exists.`;
+    }
+  }
+
+  if (payload.kind === 'STOCK_TRANSFER') {
     const missingProd = payload.items.find((it) => !products.some((p) => p.id === it.productId));
     if (missingProd) {
       return `Product ${missingProd.sku} no longer exists.`;
@@ -473,6 +481,7 @@ export function ApprovalsView({
             <option value="SUPPLIER_PAYMENT">Supplier Payment</option>
             <option value="BATCH_IMPORT">Batch Import</option>
             <option value="PURCHASE_RECEIVE">Purchase Receive (GRN)</option>
+            <option value="STOCK_TRANSFER">Stock Transfer</option>
           </select>
         )}
       </div>

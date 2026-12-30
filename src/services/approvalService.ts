@@ -53,6 +53,7 @@ import {
   type ProductImportRow,
 } from './erpAdvancedService';
 import { executeSupplierPaymentInTx } from './supplierApService';
+import { dispatchStockTransferInTx } from './stockTransferService';
 import type {
   ApprovalActionType,
   ApprovalActor,
@@ -522,6 +523,18 @@ export async function approveAndExecuteRequest(params: {
           noteClean,
           freshReq.makerName,
         );
+      } else if (parsed.kind === 'STOCK_TRANSFER') {
+        await dispatchStockTransferInTx(tx, {
+          storeId: store.id,
+          transferId: parsed.transferId,
+          expectedVersion: parsed.expectedVersion,
+          checker,
+          stockMethod,
+          nowMs,
+          note: noteClean || request.reason,
+          candidateLots: fifoLots,
+          itemIds: parsed.items.map((it) => it.itemId),
+        });
       }
       // Note: DISCOUNT & PRICE_OVERRIDE targeting a POS cart are marked APPROVED
       // so the cashier can immediately resume and complete the sale with approvalRequestId attached.
@@ -550,7 +563,8 @@ export async function approveAndExecuteRequest(params: {
         parsed.kind === 'SUPPLIER_PAYMENT' ||
         parsed.kind === 'BATCH_IMPORT' ||
         parsed.kind === 'PURCHASE_RECEIVE' ||
-        parsed.kind === 'BULK_RETAIL_PRICE'
+        parsed.kind === 'BULK_RETAIL_PRICE' ||
+        parsed.kind === 'STOCK_TRANSFER'
       ) {
         updatePayload.executedAtMs = nowMs;
       }

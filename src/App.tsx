@@ -18,6 +18,7 @@ import {
 } from 'firebase/firestore';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   BarChart3,
   Building2,
   Clock,
@@ -194,6 +195,7 @@ import type {
   SessionSecurityPolicy,
   Shift,
   SignupRequest,
+  StockTransfer,
   StoreInvite,
   StoreMember,
   StoreSettings,
@@ -224,6 +226,7 @@ import { SaasAdminView } from './views/SaasAdminView';
 import { SalesView } from './views/SalesView';
 import { SettingsView } from './views/SettingsView';
 import { ShiftsView } from './views/ShiftsView';
+import { StockTransfersView } from './views/StockTransfersView';
 import { UsersView } from './views/UsersView';
 
 function NexoraWorkspace() {
@@ -270,6 +273,7 @@ function NexoraWorkspace() {
   const [cashDrawerTransactions, setCashDrawerTransactions] = useState<CashDrawerTransaction[]>([]);
   const [journalEntries, setJournalEntries] = useState<JournalEntry[]>([]);
   const [approvalRequests, setApprovalRequests] = useState<ApprovalRequest[]>([]);
+  const [stockTransfers, setStockTransfers] = useState<StockTransfer[]>([]);
   const [cloudSyncConflicts, setCloudSyncConflicts] = useState<SyncConflict[]>([]);
   const [stockCacheTick, setStockCacheTick] = useState(0);
   const [conflictStoreTick, setConflictStoreTick] = useState(0);
@@ -775,6 +779,7 @@ function NexoraWorkspace() {
     setActiveOperator(null);
     setMembers([]);
     setApprovalRequests([]);
+    setStockTransfers([]);
     setCloudSyncConflicts([]);
     setSupplierPayments([]);
     setCashDrawerTransactions([]);
@@ -880,6 +885,7 @@ function NexoraWorkspace() {
       listen<SupplierPayment>('supplierPayments', setSupplierPayments, 200, 'createdAt');
       listen<CashDrawerTransaction>('cashDrawerTransactions', setCashDrawerTransactions, 250, 'createdAt');
       listen<ApprovalRequest>('approvalRequests', setApprovalRequests, 200, 'createdAt');
+      listen<StockTransfer>('stockTransfers', setStockTransfers, 200, 'createdAtMs');
       listen<SyncConflict>('syncConflicts', setCloudSyncConflicts, 150, 'createdAt');
 
       if (isManagerUpRole(role) || isPlatformAdmin) {
@@ -1799,6 +1805,7 @@ function NexoraWorkspace() {
       items: [
         { id: 'products', label: t(lang, 'nav.products'), icon: Package },
         { id: 'inventory', label: t(lang, 'nav.inventory'), icon: Layers },
+        { id: 'stock_transfers', label: t(lang, 'nav.stockTransfers'), icon: ArrowLeftRight },
         { id: 'barcodes', label: t(lang, 'nav.barcodes'), icon: ScanBarcode },
         { id: 'pricing', label: t(lang, 'nav.pricing'), icon: Tag },
         { id: 'purchases', label: t(lang, 'nav.purchases'), icon: ShoppingBag },
@@ -1849,6 +1856,7 @@ function NexoraWorkspace() {
     sales: t(lang, 'nav.sales'),
     products: t(lang, 'nav.products'),
     inventory: t(lang, 'nav.inventory'),
+    stock_transfers: t(lang, 'nav.stockTransfers'),
     barcodes: t(lang, 'nav.barcodes'),
     pricing: t(lang, 'nav.pricing'),
     purchases: t(lang, 'nav.purchases'),
@@ -1917,6 +1925,7 @@ function NexoraWorkspace() {
     setCategories([]);
     setProducts([]);
     setFifoLots([]);
+    setStockTransfers([]);
     setCustomers([]);
     setSuppliers([]);
     setMovements([]);
@@ -2406,6 +2415,19 @@ function NexoraWorkspace() {
               onOpenBarcodes={() => navigate('barcodes')}
             />
           )}
+          {route === 'stock_transfers' && effectivePermissions.inventory && (
+            <StockTransfersView
+              store={store}
+              warehouses={warehouses}
+              products={overlaidStock.products}
+              fifoLots={overlaidStock.fifoLots}
+              movements={movements}
+              stockTransfers={stockTransfers}
+              actor={currentMakerActor}
+              effectiveRole={effectiveRole}
+              onOpenApprovals={() => navigate('approvals')}
+            />
+          )}
           {route === 'barcodes' && (effectivePermissions.products || effectivePermissions.inventory) && (
             <BarcodesView
               store={store}
@@ -2487,6 +2509,7 @@ function NexoraWorkspace() {
               journalEntries={journalEntries}
               movements={movements}
               cashDrawerTransactions={cashDrawerTransactions}
+              warehouses={warehouses}
               canReverseEntries={isManagerUpRole(effectiveRole) || isPlatformAdmin}
             />
           )}
