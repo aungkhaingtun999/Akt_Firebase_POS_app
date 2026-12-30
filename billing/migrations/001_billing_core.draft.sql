@@ -360,6 +360,15 @@ BEGIN
     RAISE EXCEPTION 'Refund allocations exceed successful refunds';
   END IF;
   IF EXISTS (
+    SELECT 1 FROM billing.payment_refunds pr
+    WHERE pr.payment_id = p_payment_id AND pr.status = 'succeeded'
+      AND (SELECT COALESCE(SUM(pra.amount_minor),0)
+           FROM billing.payment_refund_allocations pra WHERE pra.refund_id = pr.refund_id)
+          > pr.amount_minor
+  ) THEN
+    RAISE EXCEPTION 'Refund allocations exceed an individual refund amount';
+  END IF;
+  IF EXISTS (
     SELECT 1 FROM billing.payment_refund_allocations pra
     JOIN billing.payment_refunds pr ON pr.refund_id = pra.refund_id
     JOIN billing.payment_allocations pa ON pa.allocation_id = pra.allocation_id
@@ -518,6 +527,100 @@ $$;
 CREATE TRIGGER credit_note_lines_immutable_after_issue
   BEFORE INSERT OR UPDATE OR DELETE ON billing.credit_note_lines
   FOR EACH ROW EXECUTE FUNCTION billing.guard_credit_note_line_mutation();
+
+-- Payment/refund/credit-note mutations are append-only after settlement.
+CREATE OR REPLACE FUNCTION billing.guard_payment_state_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $
+BEGIN
+  IF TG_OP = 'DELETE' AND OLD.status = 'succeeded' THEN
+    RAISE EXCEPTION 'Succeeded payments cannot be deleted';
+  ELSIF TG_OP = 'UPDATE' AND OLD.status = 'succeeded' THEN
+    IF (to_jsonb(NEW) - 'status') <> (to_jsonb(OLD) - 'status') OR NEW.status <> OLD.status THEN
+      RAISE EXCEPTION 'Succeeded payment financial identity is immutable';
+    END IF;
+  ELSIF TG_OP = 'UPDATE' AND OLD.status <> 'succeeded'
+        AND NEW.status NOT IN (OLD.status, 'succeeded', 'failed') THEN
+    RAISE EXCEPTION 'Invalid payment status transition';
+  END IF;
+  IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+END;
+$;
+CREATE TRIGGER payments_state_immutable
+  BEFORE UPDATE OR DELETE ON billing.payments
+  FOR EACH ROW EXECUTE FUNCTION billing.guard_payment_state_mutation();
+
+CREATE OR REPLACE FUNCTION billing.guard_refund_state_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $
+BEGIN
+  IF TG_OP = 'DELETE' AND OLD.status = 'succeeded' THEN
+    RAISE EXCEPTION 'Succeeded payment refunds cannot be deleted';
+  ELSIF TG_OP = 'UPDATE' AND OLD.status = 'succeeded' THEN
+    RAISE EXCEPTION 'Succeeded payment refunds are immutable';
+  ELSIF TG_OP = 'UPDATE' AND OLD.status <> 'succeeded'
+        AND NEW.status NOT IN (OLD.status, 'succeeded', 'failed') THEN
+    RAISE EXCEPTION 'Invalid payment refund status transition';
+  END IF;
+  IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+END;
+$;
+CREATE TRIGGER payment_refunds_state_immutable
+  BEFORE UPDATE OR DELETE ON billing.payment_refunds
+  FOR EACH ROW EXECUTE FUNCTION billing.guard_refund_state_mutation();
+
+CREATE OR REPLACE FUNCTION billing.check_invoice_billing_reconciliation_trigger()
+RETURNS trigger LANGUAGE plpgsql AS $
+DECLARE target_invoice_id uuid; target_credit_note_id uuid;
+BEGIN
+  IF TG_TABLE_NAME IN ('invoices','invoice_lines','payment_allocations','credit_notes') THEN
+    IF TG_OP <> 'INSERT' THEN
+      IF TG_TABLE_NAME = 'invoice_lines' THEN target_invoice_id := OLD.invoice_id;
+      ELSIF TG_TABLE_NAME = 'credit_notes' THEN target_invoice_id := OLD.invoice_id;
+      ELSE target_invoice_id := OLD.invoice_id;
+      END IF;
+      IF target_invoice_id IS NOT NULL THEN PERFORM billing.assert_invoice_reconciled(target_invoice_id); END IF;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+      target_invoice_id := NEW.invoice_id;
+      IF target_invoice_id IS NOT NULL THEN PERFORM billing.assert_invoice_reconciled(target_invoice_id); END IF;
+    END IF;
+  ELSIF TG_TABLE_NAME = 'payment_refund_allocations' THEN
+    IF TG_OP <> 'INSERT' THEN
+      SELECT invoice_id INTO target_invoice_id FROM billing.payment_allocations WHERE allocation_id = OLD.allocation_id;
+      IF target_invoice_id IS NOT NULL THEN PERFORM billing.assert_invoice_reconciled(target_invoice_id); END IF;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+      SELECT invoice_id INTO target_invoice_id FROM billing.payment_allocations WHERE allocation_id = NEW.allocation_id;
+      IF target_invoice_id IS NOT NULL THEN PERFORM billing.assert_invoice_reconciled(target_invoice_id); END IF;
+    END IF;
+  ELSIF TG_TABLE_NAME = 'credit_note_lines' THEN
+    IF TG_OP <> 'INSERT' THEN
+      SELECT invoice_id INTO target_invoice_id FROM billing.credit_notes WHERE credit_note_id = OLD.credit_note_id;
+      IF target_invoice_id IS NOT NULL THEN PERFORM billing.assert_invoice_reconciled(target_invoice_id); END IF;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+      SELECT invoice_id INTO target_invoice_id FROM billing.credit_notes WHERE credit_note_id = NEW.credit_note_id;
+      IF target_invoice_id IS NOT NULL THEN PERFORM billing.assert_invoice_reconciled(target_invoice_id); END IF;
+    END IF;
+  END IF;
+  RETURN NULL;
+END;
+$;
+CREATE CONSTRAINT TRIGGER payment_allocations_invoice_reconcile_at_commit
+  AFTER INSERT OR UPDATE OR DELETE ON billing.payment_allocations
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_invoice_billing_reconciliation_trigger();
+CREATE CONSTRAINT TRIGGER payment_refund_allocations_invoice_reconcile_at_commit
+  AFTER INSERT OR UPDATE OR DELETE ON billing.payment_refund_allocations
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_invoice_billing_reconciliation_trigger();
+CREATE CONSTRAINT TRIGGER credit_notes_invoice_reconcile_at_commit
+  AFTER INSERT OR UPDATE ON billing.credit_notes
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_invoice_billing_reconciliation_trigger();
+CREATE CONSTRAINT TRIGGER credit_note_lines_invoice_reconcile_at_commit
+  AFTER INSERT OR UPDATE OR DELETE ON billing.credit_note_lines
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  EXECUTE FUNCTION billing.check_invoice_billing_reconciliation_trigger();
 
 -- Pricing lifecycle mirrors the Staging domain: draft -> impact_reviewed ->
 -- approved -> scheduled -> published -> archived. Published versions are immutable.
