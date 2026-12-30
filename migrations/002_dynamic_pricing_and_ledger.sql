@@ -6,6 +6,8 @@
 -- ============================================================================
 
 BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
 
 -- 1. Immutable Pricing Plan Versions (Never overwrite historical versions; rollback = new version)
 CREATE TABLE IF NOT EXISTS pricing_plan_versions (
@@ -195,6 +197,7 @@ CREATE INDEX IF NOT EXISTS idx_sle_tenant_posted
 
 CREATE TABLE IF NOT EXISTS saas_ledger_lines (
   line_id        BIGSERIAL PRIMARY KEY,
+  tenant_id      TEXT NOT NULL,
   entry_id       TEXT NOT NULL REFERENCES saas_ledger_entries(entry_id),
   account_code   TEXT NOT NULL,
   account_name   TEXT NOT NULL,
@@ -204,6 +207,7 @@ CREATE TABLE IF NOT EXISTS saas_ledger_lines (
   CHECK ((debit > 0 AND credit = 0) OR (credit > 0 AND debit = 0))
 );
 
+CREATE INDEX IF NOT EXISTS idx_sll_tenant_entry ON saas_ledger_lines (tenant_id, entry_id);
 CREATE INDEX IF NOT EXISTS idx_sll_entry ON saas_ledger_lines (entry_id);
 CREATE INDEX IF NOT EXISTS idx_sll_account ON saas_ledger_lines (account_code);
 
@@ -328,13 +332,7 @@ CREATE POLICY sle_admin_insert ON saas_ledger_entries FOR INSERT
   WITH CHECK (current_setting('app.role', true) = 'platform_admin');
 
 CREATE POLICY sll_tenant_select ON saas_ledger_lines FOR SELECT
-  USING (
-    EXISTS (
-      SELECT 1 FROM saas_ledger_entries e
-       WHERE e.entry_id = saas_ledger_lines.entry_id
-         AND (e.tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.role', true) = 'platform_admin')
-    )
-  );
+  USING (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.role', true) = 'platform_admin');
 CREATE POLICY sll_admin_insert ON saas_ledger_lines FOR INSERT
   WITH CHECK (current_setting('app.role', true) = 'platform_admin');
 

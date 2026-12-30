@@ -7,10 +7,15 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
+  startAfter,
   where,
-  writeBatch,
+  type DocumentData,
+  type Query,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
 } from 'firebase/firestore';
 import { OperationType, db, handleFirestoreError } from '../lib/firebase';
 import {
@@ -49,25 +54,49 @@ export async function fetchAllTenantsMonthlyVolume(
   const result: Record<string, TenantSalesVolumeSnapshot> = {};
   const safePeriod = isValidBillingPeriod(periodKey) ? periodKey : getUtcMonthKey();
   const { startDate, endDate } = getMonthDateRange(safePeriod);
+  const PAGE_SIZE = 500;
+  const MAX_PAGES = 20; // safety ceiling: up to 10,000 sales per store per month
+  const CONCURRENCY = 6;
 
-  await Promise.all(
-    uniqueIds.map(async (storeId) => {
+  let cursorIdx = 0;
+  const workers = Array.from({ length: Math.min(CONCURRENCY, uniqueIds.length) }, async () => {
+    while (cursorIdx < uniqueIds.length) {
+      const storeId = uniqueIds[cursorIdx];
+      cursorIdx += 1;
       try {
-        const q = query(
-          collection(db, 'stores', storeId, 'sales'),
-          where('saleDate', '>=', startDate),
-          where('saleDate', '<=', endDate),
-          orderBy('saleDate', 'desc'),
-          limit(500),
-        );
-        const snap = await getDocs(q);
-        const sales = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as Sale);
+        const sales: Sale[] = [];
+        let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+        for (let page = 0; page < MAX_PAGES; page += 1) {
+          const q: Query<DocumentData> = lastDoc
+            ? query(
+                collection(db, 'stores', storeId, 'sales'),
+                where('saleDate', '>=', startDate),
+                where('saleDate', '<=', endDate),
+                orderBy('saleDate', 'desc'),
+                startAfter(lastDoc),
+                limit(PAGE_SIZE),
+              )
+            : query(
+                collection(db, 'stores', storeId, 'sales'),
+                where('saleDate', '>=', startDate),
+                where('saleDate', '<=', endDate),
+                orderBy('saleDate', 'desc'),
+                limit(PAGE_SIZE),
+              );
+          const snap: QuerySnapshot<DocumentData> = await getDocs(q);
+          for (const d of snap.docs) {
+            sales.push({ id: d.id, ...(d.data() as Record<string, unknown>) } as Sale);
+          }
+          if (snap.docs.length < PAGE_SIZE) break;
+          lastDoc = snap.docs[snap.docs.length - 1];
+        }
         result[storeId] = aggregateStoreSalesVolume(storeId, sales, safePeriod);
       } catch {
         // Keep store absent from live map rather than fabricating volume
       }
-    }),
-  );
+    }
+  });
+  await Promise.all(workers);
 
   return result;
 }
@@ -387,32 +416,46 @@ export async function persistCommissionSettlement(params: PersistCommissionSettl
   };
 
   try {
-    const batch = writeBatch(db);
-    batch.set(
-      doc(db, SETTLEMENTS_COL, settlement.settlementId),
-      serializeSettlement(settlement, isNew),
-      isNew ? {} : { merge: true },
-    );
-    batch.update(doc(db, LICENSES_COL, settlement.tenantId), {
-      monthlySalesVolumeMmk: Math.max(0, Math.round(licensePatch.monthlySalesVolumeMmk)),
-      monthlyTxCount: Math.max(0, Math.round(licensePatch.monthlyTxCount)),
-      commissionAccruedMmk: Math.max(0, Math.round(licensePatch.commissionAccruedMmk)),
-      commissionPaidMmk: Math.max(0, Math.round(licensePatch.commissionPaidMmk)),
-      commissionOutstandingMmk: Math.max(0, Math.round(licensePatch.commissionOutstandingMmk)),
-      lastCommissionPeriod: licensePatch.lastCommissionPeriod.slice(0, 16),
-      unpaidBalanceDueAtMs: licensePatch.unpaidBalanceDueAtMs,
-      updatedAt: serverTimestamp(),
+    const stlRef = doc(db, SETTLEMENTS_COL, settlement.settlementId);
+    const licRef = doc(db, LICENSES_COL, settlement.tenantId);
+    const auditRef = doc(db, AUDIT_COL, audit.id);
+
+    await runTransaction(db, async (tx) => {
+      const [stlSnap, licSnap] = await Promise.all([tx.get(stlRef), tx.get(licRef)]);
+      if (!licSnap.exists()) {
+        throw new Error(`Tenant license "${settlement.tenantId}" no longer exists.`);
+      }
+      if (stlSnap.exists()) {
+        const existingStatus = String((stlSnap.data() as Record<string, unknown>).status ?? '');
+        if (existingStatus === 'paid') {
+          throw new Error(
+            `Settlement "${settlement.settlementId}" is already paid and cannot be overwritten.`,
+          );
+        }
+      }
+
+      const creating = isNew && !stlSnap.exists();
+      tx.set(stlRef, serializeSettlement(settlement, creating), creating ? {} : { merge: true });
+      tx.update(licRef, {
+        monthlySalesVolumeMmk: Math.max(0, Math.round(licensePatch.monthlySalesVolumeMmk)),
+        monthlyTxCount: Math.max(0, Math.round(licensePatch.monthlyTxCount)),
+        commissionAccruedMmk: Math.max(0, Math.round(licensePatch.commissionAccruedMmk)),
+        commissionPaidMmk: Math.max(0, Math.round(licensePatch.commissionPaidMmk)),
+        commissionOutstandingMmk: Math.max(0, Math.round(licensePatch.commissionOutstandingMmk)),
+        lastCommissionPeriod: licensePatch.lastCommissionPeriod.slice(0, 16),
+        unpaidBalanceDueAtMs: licensePatch.unpaidBalanceDueAtMs,
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(auditRef, {
+        id: audit.id,
+        action: audit.action,
+        actor: audit.actor,
+        versionId: audit.versionId,
+        summary: audit.summary.slice(0, 400),
+        occurredAtMs: audit.occurredAtMs,
+        createdAt: serverTimestamp(),
+      });
     });
-    batch.set(doc(db, AUDIT_COL, audit.id), {
-      id: audit.id,
-      action: audit.action,
-      actor: audit.actor,
-      versionId: audit.versionId,
-      summary: audit.summary.slice(0, 400),
-      occurredAtMs: audit.occurredAtMs,
-      createdAt: serverTimestamp(),
-    });
-    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${SETTLEMENTS_COL}/${settlement.settlementId}`);
   }

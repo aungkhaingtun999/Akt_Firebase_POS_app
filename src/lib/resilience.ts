@@ -285,18 +285,29 @@ export class TokenBucketLimiter {
   constructor(
     private readonly capacity: number,
     private readonly refillPerSec: number,
+    private readonly maxBuckets = 500,
   ) {}
 
   consume(key: string, cost = 1): RateLimitResult {
     const now = Date.now();
     let bucket = this.buckets.get(key);
     if (!bucket) {
+      if (this.buckets.size >= this.maxBuckets) {
+        // Evict stale idle entry (Map iterates oldest-inserted first; delete+reinsert refreshes)
+        const oldestKey = this.buckets.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.buckets.delete(oldestKey);
+        }
+      }
       bucket = { tokens: this.capacity, updatedAt: now };
       this.buckets.set(key, bucket);
     } else {
       const elapsedSec = Math.max(0, (now - bucket.updatedAt) / 1000);
       bucket.tokens = Math.min(this.capacity, bucket.tokens + elapsedSec * this.refillPerSec);
       bucket.updatedAt = now;
+      // Refresh insertion order for lightweight LRU eviction
+      this.buckets.delete(key);
+      this.buckets.set(key, bucket);
     }
 
     if (bucket.tokens >= cost) {
@@ -326,6 +337,7 @@ export class CircuitBreaker {
   private state: CircuitState = 'closed';
   private consecutiveFailures = 0;
   private openedAtMs = 0;
+  private halfOpenProbeInFlight = false;
 
   constructor(
     private readonly failureThreshold = 5,
@@ -335,24 +347,37 @@ export class CircuitBreaker {
   getState(): CircuitState {
     if (this.state === 'open' && Date.now() - this.openedAtMs >= this.resetTimeoutMs) {
       this.state = 'half-open';
+      this.halfOpenProbeInFlight = false;
     }
     return this.state;
   }
 
   canExecute(): boolean {
     const s = this.getState();
-    return s === 'closed' || s === 'half-open';
+    if (s === 'closed') return true;
+    if (s === 'half-open' && !this.halfOpenProbeInFlight) {
+      // Allow a single recovery probe to prevent thundering-herd retries
+      this.halfOpenProbeInFlight = true;
+      return true;
+    }
+    return false;
   }
 
   recordSuccess(): void {
     this.consecutiveFailures = 0;
     this.state = 'closed';
     this.openedAtMs = 0;
+    this.halfOpenProbeInFlight = false;
   }
 
   recordFailure(err?: unknown): void {
     // Only transient backend errors should trip the circuit breaker (not validation/permission errors)
-    if (err !== undefined && !isTransientError(err)) return;
+    if (err !== undefined && !isTransientError(err)) {
+      if (this.state === 'half-open') {
+        this.halfOpenProbeInFlight = false;
+      }
+      return;
+    }
     this.consecutiveFailures += 1;
     if (this.state === 'half-open' || this.consecutiveFailures >= this.failureThreshold) {
       if (this.state !== 'open') {
@@ -360,6 +385,7 @@ export class CircuitBreaker {
       }
       this.state = 'open';
       this.openedAtMs = Date.now();
+      this.halfOpenProbeInFlight = false;
     }
   }
 
@@ -367,6 +393,7 @@ export class CircuitBreaker {
     this.state = 'closed';
     this.consecutiveFailures = 0;
     this.openedAtMs = 0;
+    this.halfOpenProbeInFlight = false;
   }
 }
 

@@ -2,11 +2,13 @@ import {
   collection,
   deleteDoc,
   doc,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
+import { syncManager } from '../lib/syncManager';
 import {
   OperationType,
   auth,
@@ -255,46 +257,109 @@ export async function closeShift(
   );
   const actual = Math.max(0, Math.round(actualCash));
   const variance = actual - expected;
+  const shiftRef = doc(subCol(storeId, 'shifts'), shift.id);
   try {
-    const batch = writeBatch(db);
-    batch.update(doc(subCol(storeId, 'shifts'), shift.id), {
-      status: 'closed',
-      cashSalesTotal: Math.max(0, Math.round(liveCashSales)),
-      payInTotal,
-      payOutSupplierCash,
-      payOutExpensesCash,
-      payOutOtherCash,
-      expectedCash: expected,
-      actualCash: actual,
-      variance,
-      closedAtMs: Date.now(),
-      note: note.trim().slice(0, 240),
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(
-      doc(subCol(storeId, 'auditLogs')),
-      makeAudit(
-        storeId,
-        'CLOSE_SHIFT',
-        'shift',
-        `Closed shift · Expected ${expected}, Counted ${actual}, Variance ${variance} (SupPayOut ${payOutSupplierCash})`,
-      ),
-    );
-    const varJe = buildShiftVarianceJournalEntry({
-      storeId,
-      shiftId: shift.id,
-      variance,
-      closeDate: todayIsoDate(),
-      note: note.trim() || 'Register close variance',
-      actorEmail: auth.currentUser?.email || undefined,
-    });
-    if (varJe) {
-      batch.set(doc(subCol(storeId, 'journalEntries'), toSafeDocId(`je_shift_var_${shift.id}`, 'je')), {
-        ...varJe,
-        createdAt: serverTimestamp(),
+    if (syncManager.isEffectivelyOnline()) {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(shiftRef);
+        if (!snap.exists()) {
+          throw new Error('Cash register shift no longer exists.');
+        }
+        const live = snap.data() as Partial<Shift>;
+        if (live.status !== 'open') {
+          throw new Error('Cash register shift is already closed.');
+        }
+        const liveOpen = Math.max(0, Math.round(Number(live.openingCash) || 0));
+        const livePayIn = Math.max(0, Math.round(drawerTotals?.payInTotal ?? Number(live.payInTotal) ?? 0));
+        const livePayOutSup = Math.max(0, Math.round(drawerTotals?.payOutSupplierCash ?? Number(live.payOutSupplierCash) ?? 0));
+        const livePayOutExp = Math.max(0, Math.round(drawerTotals?.payOutExpensesCash ?? Number(live.payOutExpensesCash) ?? 0));
+        const livePayOutOther = Math.max(0, Math.round(drawerTotals?.payOutOtherCash ?? Number(live.payOutOtherCash) ?? 0));
+        const liveCash = Math.max(0, Math.round(Math.max(liveCashSales, Number(live.cashSalesTotal) || 0)));
+        const liveExpected = Math.max(
+          0,
+          Math.round(liveOpen + liveCash + livePayIn - livePayOutSup - livePayOutExp - livePayOutOther),
+        );
+        const liveVariance = actual - liveExpected;
+
+        tx.update(shiftRef, {
+          status: 'closed',
+          cashSalesTotal: liveCash,
+          payInTotal: livePayIn,
+          payOutSupplierCash: livePayOutSup,
+          payOutExpensesCash: livePayOutExp,
+          payOutOtherCash: livePayOutOther,
+          expectedCash: liveExpected,
+          actualCash: actual,
+          variance: liveVariance,
+          closedAtMs: Date.now(),
+          note: note.trim().slice(0, 240),
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(
+          doc(subCol(storeId, 'auditLogs')),
+          makeAudit(
+            storeId,
+            'CLOSE_SHIFT',
+            'shift',
+            `Closed shift · Expected ${liveExpected}, Counted ${actual}, Variance ${liveVariance} (SupPayOut ${livePayOutSup})`,
+          ),
+        );
+        const varJe = buildShiftVarianceJournalEntry({
+          storeId,
+          shiftId: shift.id,
+          variance: liveVariance,
+          closeDate: todayIsoDate(),
+          note: note.trim() || 'Register close variance',
+          actorEmail: auth.currentUser?.email || undefined,
+        });
+        if (varJe) {
+          tx.set(doc(subCol(storeId, 'journalEntries'), toSafeDocId(`je_shift_var_${shift.id}`, 'je')), {
+            ...varJe,
+            createdAt: serverTimestamp(),
+          });
+        }
       });
+    } else {
+      const batch = writeBatch(db);
+      batch.update(shiftRef, {
+        status: 'closed',
+        cashSalesTotal: Math.max(0, Math.round(liveCashSales)),
+        payInTotal,
+        payOutSupplierCash,
+        payOutExpensesCash,
+        payOutOtherCash,
+        expectedCash: expected,
+        actualCash: actual,
+        variance,
+        closedAtMs: Date.now(),
+        note: note.trim().slice(0, 240),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(
+        doc(subCol(storeId, 'auditLogs')),
+        makeAudit(
+          storeId,
+          'CLOSE_SHIFT',
+          'shift',
+          `Closed shift · Expected ${expected}, Counted ${actual}, Variance ${variance} (SupPayOut ${payOutSupplierCash})`,
+        ),
+      );
+      const varJe = buildShiftVarianceJournalEntry({
+        storeId,
+        shiftId: shift.id,
+        variance,
+        closeDate: todayIsoDate(),
+        note: note.trim() || 'Register close variance',
+        actorEmail: auth.currentUser?.email || undefined,
+      });
+      if (varJe) {
+        batch.set(doc(subCol(storeId, 'journalEntries'), toSafeDocId(`je_shift_var_${shift.id}`, 'je')), {
+          ...varJe,
+          createdAt: serverTimestamp(),
+        });
+      }
+      await commitOfflineSafe(batch.commit(), `Close shift (${actual})`);
     }
-    await commitOfflineSafe(batch.commit(), `Close shift (${actual})`);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}/shifts/${shift.id}`);
   }
@@ -669,8 +734,9 @@ export async function restoreMasterBackup(
       copy.createdAt = serverTimestamp();
       copy.updatedAt = serverTimestamp();
       restored += 1;
-      // Add fresh unique suffix to avoid immutable createdAt collisions if doc already exists
-      const targetRef = doc(subCol(storeId, key), `${rawId}_r${Date.now().toString(36).slice(-4)}`);
+      // Add monotonic sequence + timestamp suffix to prevent same-ms ID collisions
+      const uniqueSuffix = `${Date.now().toString(36).slice(-4)}_${restored.toString(36)}`;
+      const targetRef = doc(subCol(storeId, key), `${rawId}_r${uniqueSuffix}`);
       ops.push((b) => b.set(targetRef, copy));
     }
   }

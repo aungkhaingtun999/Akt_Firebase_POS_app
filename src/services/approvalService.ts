@@ -663,6 +663,11 @@ async function loadPriorRefundsForVoid(storeId: string, saleId: string): Promise
     .filter((r) => r.ownerId === storeId && r.saleId === saleId);
 }
 
+function nextDocVersion(raw: unknown): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) + 1 : 2;
+}
+
 async function executeVoidInTx(
   tx: Parameters<Parameters<typeof runTransaction>[1]>[0],
   storeId: string,
@@ -730,9 +735,11 @@ async function executeVoidInTx(
     productRefs.forEach(({ item, ref }, idx) => {
       const pSnap = productSnaps[idx];
       if (pSnap.exists()) {
-        const currentStock = Number((pSnap.data() as Product).stock) || 0;
+        const pData = pSnap.data() as Product & { version?: unknown };
+        const currentStock = Number(pData.stock) || 0;
         tx.update(ref, {
           stock: currentStock + item.qty,
+          version: nextDocVersion(pData.version),
           updatedAt: serverTimestamp(),
         });
       }
@@ -783,6 +790,7 @@ async function executeVoidInTx(
       balance: Math.max(0, (Number(customerData.balance) || 0) - deductBalance),
       totalSpent: Math.max(0, (Number(customerData.totalSpent) || 0) - remaining),
       points: Math.max(0, (Number(customerData.points) || 0) - deductPoints),
+      version: nextDocVersion((customerData as Customer & { version?: unknown }).version),
       updatedAt: serverTimestamp(),
     });
   }
@@ -829,7 +837,7 @@ async function executeStockAdjustInTx(
   }
 
   // Read fresh FIFO/FEFO lots before writes when deducting
-  const lotsToUpdate: { ref: ReturnType<typeof doc>; nextRemaining: number }[] = [];
+  const lotsToUpdate: { ref: ReturnType<typeof doc>; nextRemaining: number; nextVersion: number }[] = [];
   if (snap.direction === 'out') {
     const candidates = sortLotsByMethod(
       fifoLots.filter((l) => l.productId === snap.productId && l.qtyRemaining > 0),
@@ -842,14 +850,21 @@ async function executeStockAdjustInTx(
     for (let i = 0; i < candidates.length && need > 0; i++) {
       const lSnap = freshLotSnaps[i];
       if (!lSnap.exists()) continue;
-      const liveRem = Number((lSnap.data() as FifoLot).qtyRemaining) || 0;
+      const lotData = lSnap.data() as FifoLot & { version?: unknown };
+      const liveRem = Number(lotData.qtyRemaining) || 0;
       if (liveRem <= 0) continue;
       const take = Math.min(liveRem, need);
       lotsToUpdate.push({
         ref: doc(subCol(storeId, 'fifoLots'), candidates[i].id),
         nextRemaining: Math.max(0, liveRem - take),
+        nextVersion: nextDocVersion(lotData.version),
       });
       need -= take;
+    }
+    if (need > 0) {
+      throw new Error(
+        `Stale state: Open FIFO lots cover only ${snap.qty - need}/${snap.qty} units of ${prod.name}. Please refresh inventory and resubmit.`,
+      );
     }
   }
 
@@ -858,6 +873,7 @@ async function executeStockAdjustInTx(
 
   tx.update(prodRef, {
     stock: nextStock,
+    version: nextDocVersion((prod as Product & { version?: unknown }).version),
     updatedAt: serverTimestamp(),
   });
 
@@ -885,6 +901,7 @@ async function executeStockAdjustInTx(
     for (const lu of lotsToUpdate) {
       tx.update(lu.ref, {
         qtyRemaining: lu.nextRemaining,
+        version: lu.nextVersion,
         updatedAt: serverTimestamp(),
       });
     }
@@ -986,6 +1003,7 @@ async function executePurchaseReceiveInTx(
     tx.update(ref, {
       stock: (Number(liveProd.stock) || 0) + qty,
       lastCost: unitCost,
+      version: nextDocVersion((liveProd as Product & { version?: unknown }).version),
       updatedAt: serverTimestamp(),
     });
 

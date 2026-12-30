@@ -1167,7 +1167,10 @@ export async function saveProduct(storeId: string, input: SaveProductInput): Pro
               if (!snap.exists()) {
                 throw new Error('Product no longer exists.');
               }
-              tx.update(ref, payload);
+              tx.update(ref, {
+                ...payload,
+                version: nextDocVersion(snap.data().version),
+              });
               tx.set(
                 doc(subCol(storeId, 'auditLogs')),
                 makeAuditPayload(storeId, 'UPDATE', 'product', `Updated product ${input.name}`, input.sku),
@@ -1322,19 +1325,49 @@ export async function saveCustomer(
 }
 
 export async function settleCustomerBalance(storeId: string, customer: Customer, paymentAmount: number) {
-  const pay = Math.max(0, Math.min(customer.balance, paymentAmount));
-  if (pay <= 0) return;
+  const requested = Math.max(0, Math.round(Number(paymentAmount) || 0));
+  if (requested <= 0) return;
+  assertTenantScope(storeId);
+  const custRef = doc(subCol(storeId, 'customers'), customer.id);
   try {
-    const batch = writeBatch(db);
-    batch.update(doc(subCol(storeId, 'customers'), customer.id), {
-      balance: Math.max(0, customer.balance - pay),
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(
-      doc(subCol(storeId, 'auditLogs')),
-      makeAuditPayload(storeId, 'PAYMENT', 'customer', `Received credit payment of ${pay} from ${customer.name}`, customer.name),
-    );
-    await commitOfflineSafe(batch.commit(), `Customer payment: ${customer.name}`);
+    if (syncManager.isEffectivelyOnline()) {
+      await retryWithBackoff(
+        () =>
+          runTransaction(db, async (tx) => {
+            const snap = await tx.get(custRef);
+            if (!snap.exists()) {
+              throw new Error(`Customer "${customer.name}" no longer exists.`);
+            }
+            const data = snap.data();
+            const liveBalance = Math.max(0, Number(data.balance) || 0);
+            const pay = Math.min(liveBalance, requested);
+            if (pay <= 0) return;
+            tx.update(custRef, {
+              balance: Math.max(0, liveBalance - pay),
+              version: nextDocVersion(data.version),
+              updatedAt: serverTimestamp(),
+            });
+            tx.set(
+              doc(subCol(storeId, 'auditLogs')),
+              makeAuditPayload(storeId, 'PAYMENT', 'customer', `Received credit payment of ${pay} from ${customer.name}`, customer.name),
+            );
+          }),
+        { maxAttempts: 3, baseDelayMs: 100, label: 'settleCustomerBalance' },
+      );
+    } else {
+      const pay = Math.min(Math.max(0, customer.balance), requested);
+      if (pay <= 0) return;
+      const batch = writeBatch(db);
+      batch.update(custRef, {
+        balance: Math.max(0, customer.balance - pay),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(
+        doc(subCol(storeId, 'auditLogs')),
+        makeAuditPayload(storeId, 'PAYMENT', 'customer', `Received credit payment of ${pay} from ${customer.name}`, customer.name),
+      );
+      await commitOfflineSafe(batch.commit(), `Customer payment: ${customer.name}`);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}/customers/${customer.id}`);
   }
@@ -1405,19 +1438,47 @@ export async function saveSupplier(
 }
 
 export async function settleSupplierBalance(storeId: string, supplier: Supplier, paymentAmount: number) {
-  const pay = Math.max(0, Math.min(supplier.balance, paymentAmount));
-  if (pay <= 0) return;
+  const requested = Math.max(0, Math.round(Number(paymentAmount) || 0));
+  if (requested <= 0) return;
+  assertTenantScope(storeId);
+  const supRef = doc(subCol(storeId, 'suppliers'), supplier.id);
   try {
-    const batch = writeBatch(db);
-    batch.update(doc(subCol(storeId, 'suppliers'), supplier.id), {
-      balance: Math.max(0, supplier.balance - pay),
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(
-      doc(subCol(storeId, 'auditLogs')),
-      makeAuditPayload(storeId, 'PAYMENT', 'supplier', `Paid supplier balance of ${pay} to ${supplier.name}`, supplier.name),
-    );
-    await commitOfflineSafe(batch.commit(), `Supplier payment: ${supplier.name}`);
+    if (syncManager.isEffectivelyOnline()) {
+      await retryWithBackoff(
+        () =>
+          runTransaction(db, async (tx) => {
+            const snap = await tx.get(supRef);
+            if (!snap.exists()) {
+              throw new Error(`Supplier "${supplier.name}" no longer exists.`);
+            }
+            const liveBalance = Math.max(0, Number(snap.data().balance) || 0);
+            const pay = Math.min(liveBalance, requested);
+            if (pay <= 0) return;
+            tx.update(supRef, {
+              balance: Math.max(0, liveBalance - pay),
+              updatedAt: serverTimestamp(),
+            });
+            tx.set(
+              doc(subCol(storeId, 'auditLogs')),
+              makeAuditPayload(storeId, 'PAYMENT', 'supplier', `Paid supplier balance of ${pay} to ${supplier.name}`, supplier.name),
+            );
+          }),
+        { maxAttempts: 3, baseDelayMs: 100, label: 'settleSupplierBalance' },
+      );
+    } else {
+      const pay = Math.min(Math.max(0, supplier.balance), requested);
+      if (pay <= 0) return;
+      const batch = writeBatch(db);
+      batch.update(supRef, {
+        balance: Math.max(0, supplier.balance - pay),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(
+        doc(subCol(storeId, 'auditLogs')),
+        makeAuditPayload(storeId, 'PAYMENT', 'supplier', `Paid supplier balance of ${pay} to ${supplier.name}`, supplier.name),
+      );
+      await commitOfflineSafe(batch.commit(), `Supplier payment: ${supplier.name}`);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}/suppliers/${supplier.id}`);
   }
@@ -3661,6 +3722,7 @@ export async function adjustStock(params: {
   mfgDate?: string;
   expiryDate?: string;
   note: string;
+  idempotencyKey?: string;
 }) {
   const {
     storeId,
@@ -3675,9 +3737,13 @@ export async function adjustStock(params: {
     mfgDate,
     expiryDate,
     note,
+    idempotencyKey,
   } = params;
   const amount = Math.max(1, Math.floor(qty));
   assertTenantScope(storeId);
+  const stableAdjKey = idempotencyKey?.trim()
+    ? idempotencyKey.trim().slice(0, 96)
+    : generateIdempotencyKey('adj');
   const productRef = doc(subCol(storeId, 'products'), product.id);
   const cleanExp = normalizeDateInput(expiryDate);
   const cleanMfg = normalizeDateInput(mfgDate);
@@ -3711,7 +3777,17 @@ export async function adjustStock(params: {
       await retryWithBackoff(
         () =>
           runTransaction(db, async (tx) => {
-            const pSnap = await tx.get(productRef);
+            const movRef = doc(
+              subCol(storeId, 'inventoryMovements'),
+              toSafeDocId(`mov_adj_${stableAdjKey}`, 'mov'),
+            );
+            const [pSnap, existingMov] = await Promise.all([
+              tx.get(productRef),
+              tx.get(movRef),
+            ]);
+            if (existingMov.exists()) {
+              return; // Idempotent replay: already applied
+            }
             if (!pSnap.exists()) {
               throw new Error(`Product ${product.name} no longer exists.`);
             }
@@ -3785,7 +3861,7 @@ export async function adjustStock(params: {
               });
             }
 
-            tx.set(doc(subCol(storeId, 'inventoryMovements')), {
+            tx.set(movRef, {
               ownerId: storeId,
               productId: product.id,
               productName: String(pData.name ?? product.name).slice(0, 140),
@@ -3798,7 +3874,7 @@ export async function adjustStock(params: {
               ...makeMovementMeta({
                 balanceAfter:
                   direction === 'in' ? liveStock + amount : Math.max(0, liveStock - amount),
-                idempotencyKey: `ADJ:${product.id}:${Date.now()}`,
+                idempotencyKey: `ADJ:${product.id}:${stableAdjKey}`,
               }),
               createdAt: serverTimestamp(),
             });
@@ -3814,7 +3890,6 @@ export async function adjustStock(params: {
               ),
             );
 
-            const adjTs = Date.now();
             const adjJe = buildStockAdjustmentJournalEntry({
               storeId,
               productId: product.id,
@@ -3825,11 +3900,11 @@ export async function adjustStock(params: {
               note: note.trim() || 'Manual adjustment',
               refNo: direction === 'in' ? 'ADJ-IN' : 'ADJ-OUT',
               entryDate: todayIsoDate(),
-              idempotencyKey: `${product.id}_${adjTs}`,
+              idempotencyKey: `${product.id}_${stableAdjKey}`,
               actorEmail: auth.currentUser?.email || undefined,
             });
             if (adjJe) {
-              tx.set(doc(subCol(storeId, 'journalEntries'), toSafeDocId(`je_adj_${product.id}_${adjTs}`, 'je')), {
+              tx.set(doc(subCol(storeId, 'journalEntries'), toSafeDocId(`je_adj_${product.id}_${stableAdjKey}`, 'je')), {
                 ...adjJe,
                 createdAt: serverTimestamp(),
               });

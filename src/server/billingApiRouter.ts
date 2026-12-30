@@ -83,7 +83,9 @@ async function getGooglePublicCerts(): Promise<Record<string, string>> {
   if (cachedCerts && cachedCerts.expiresAtMs > now) {
     return cachedCerts.certs;
   }
-  const resp = await fetch(FIREBASE_CERTS_URL);
+  const resp = await fetch(FIREBASE_CERTS_URL, {
+    signal: AbortSignal.timeout(8_000),
+  });
   if (!resp.ok) {
     throw new Error(`Unable to fetch Firebase public keys (${resp.status})`);
   }
@@ -204,21 +206,33 @@ async function fsListCollection(
   idToken: string,
   collectionPath: string,
   pageSize = 200,
+  maxPages = 20,
 ): Promise<Record<string, unknown>[]> {
-  const safeSize = Math.min(500, Math.max(1, pageSize));
-  const url = `${firestoreBaseUrl(cfg)}/${collectionPath}?pageSize=${safeSize}`;
-  const resp = await fetch(url, {
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
-  if (resp.status === 404) return [];
-  if (!resp.ok) {
-    throw new Error(`Firestore list failed (${resp.status}) on ${collectionPath}`);
+  const safeSize = Math.min(300, Math.max(1, pageSize));
+  const results: Record<string, unknown>[] = [];
+  let pageToken: string | undefined;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const qs = new URLSearchParams({ pageSize: String(safeSize) });
+    if (pageToken) qs.set('pageToken', pageToken);
+    const url = `${firestoreBaseUrl(cfg)}/${collectionPath}?${qs.toString()}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (resp.status === 404) break;
+    if (!resp.ok) {
+      throw new Error(`Firestore list failed (${resp.status}) on ${collectionPath}`);
+    }
+    const body = (await resp.json()) as { documents?: FsDoc[]; nextPageToken?: string };
+    for (const d of body.documents ?? []) {
+      const id = d.name.split('/').pop() || '';
+      results.push({ id, ...decodeFsFields(d.fields) });
+    }
+    if (!body.nextPageToken) break;
+    pageToken = body.nextPageToken;
   }
-  const body = (await resp.json()) as { documents?: FsDoc[] };
-  return (body.documents ?? []).map((d) => {
-    const id = d.name.split('/').pop() || '';
-    return { id, ...decodeFsFields(d.fields) };
-  });
+  return results;
 }
 
 async function fsGetDoc(
@@ -229,6 +243,7 @@ async function fsGetDoc(
   const url = `${firestoreBaseUrl(cfg)}/${docPath}`;
   const resp = await fetch(url, {
     headers: { Authorization: `Bearer ${idToken}` },
+    signal: AbortSignal.timeout(8_000),
   });
   if (resp.status === 404) return null;
   if (!resp.ok) {
@@ -352,23 +367,30 @@ export function createBillingApiRouter(): express.Router {
   };
 
   // Helper: fetch sales volume for stores within periodKey using caller's Bearer token
+  // Bounded worker pool avoids unbounded socket bursts as tenant count grows.
   async function loadStoreVolumes(
     idToken: string,
     storeIds: string[],
     periodKey: string,
   ): Promise<Record<string, TenantSalesVolumeSnapshot>> {
     const map: Record<string, TenantSalesVolumeSnapshot> = {};
-    await Promise.all(
-      storeIds.map(async (sid) => {
-        if (!isValidSafeId(sid)) return;
+    const unique = Array.from(new Set(storeIds.filter((sid) => isValidSafeId(sid))));
+    const CONCURRENCY = 6;
+    let cursor = 0;
+
+    const workers = Array.from({ length: Math.min(CONCURRENCY, unique.length) }, async () => {
+      while (cursor < unique.length) {
+        const sid = unique[cursor];
+        cursor += 1;
         try {
-          const docs = await fsListCollection(cfg, idToken, `stores/${sid}/sales`, 500);
+          const docs = await fsListCollection(cfg, idToken, `stores/${sid}/sales`, 300, 20);
           map[sid] = aggregateStoreSalesVolume(sid, docs as unknown as Sale[], periodKey);
         } catch {
           // Leave absent if store has no sales or caller lacks read scope
         }
-      }),
-    );
+      }
+    });
+    await Promise.all(workers);
     return map;
   }
 

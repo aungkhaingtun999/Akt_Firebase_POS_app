@@ -1,15 +1,16 @@
 import {
   collection,
   doc,
-  getDoc,
   limit,
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   writeBatch,
 } from 'firebase/firestore';
 import { OperationType, db, handleFirestoreError } from '../lib/firebase';
+import { chunkForBatch } from '../lib/resilience';
 import {
   toLegacyPlanConfig,
   type BillingDisplayCurrency,
@@ -243,60 +244,77 @@ export async function persistPublishWithSnapshots(params: {
   snapshots: SubscriptionPriceSnapshot[];
 }): Promise<void> {
   try {
-    let shouldArchiveRemote = false;
-    if (params.archivedVersionId) {
-      const archivedSnap = await getDoc(doc(db, VERSIONS_COL, params.archivedVersionId));
-      shouldArchiveRemote = archivedSnap.exists();
-    }
+    const pubRef = doc(db, VERSIONS_COL, params.published.versionId);
+    const archivedRef = params.archivedVersionId ? doc(db, VERSIONS_COL, params.archivedVersionId) : null;
+    const legacy = toLegacyPlanConfig(params.published);
 
-    const batch = writeBatch(db);
-    batch.update(doc(db, VERSIONS_COL, params.published.versionId), {
-      status: 'published',
-      approvalRef: params.published.approvalRef,
-      publishedAtMs: params.published.publishedAtMs,
-      publishedBy: params.published.publishedBy ?? null,
-      updatedAt: serverTimestamp(),
-    });
-    if (params.archivedVersionId && shouldArchiveRemote) {
-      batch.update(doc(db, VERSIONS_COL, params.archivedVersionId), {
-        status: 'archived',
+    // 1. Atomically promote version, archive prior published version, update catalog projection, and log audit
+    await runTransaction(db, async (tx) => {
+      const [pubSnap, archivedSnap] = await Promise.all([
+        tx.get(pubRef),
+        archivedRef ? tx.get(archivedRef) : Promise.resolve(null),
+      ]);
+      if (!pubSnap.exists()) {
+        throw new Error(`Pricing version "${params.published.versionId}" no longer exists.`);
+      }
+      const pubRemoteStatus = String((pubSnap.data() as Record<string, unknown>).status ?? '');
+      if (pubRemoteStatus === 'published' || pubRemoteStatus === 'archived') {
+        throw new Error(`Pricing version "${params.published.versionId}" is already ${pubRemoteStatus}.`);
+      }
+
+      tx.update(pubRef, {
+        status: 'published',
+        approvalRef: params.published.approvalRef,
+        publishedAtMs: params.published.publishedAtMs,
+        publishedBy: params.published.publishedBy ?? null,
         updatedAt: serverTimestamp(),
       });
-    }
-    const legacy = toLegacyPlanConfig(params.published);
-    batch.set(doc(db, 'saasPlans', legacy.id), {
-      id: legacy.id,
-      label: legacy.label,
-      labelMm: legacy.labelMm,
-      monthlyFeeMmk: legacy.monthlyFeeMmk,
-      maxProducts: legacy.maxProducts,
-      maxUsers: legacy.maxUsers,
-      durationDays: legacy.durationDays,
-      summary: legacy.summary,
-      updatedAt: serverTimestamp(),
-    });
-    for (const s of params.snapshots.slice(0, 200)) {
-      batch.set(doc(db, SNAPSHOTS_COL, s.snapshotId), {
-        snapshotId: s.snapshotId,
-        tenantId: s.tenantId,
-        tier: s.tier,
-        versionId: s.versionId,
-        versionNumber: s.versionNumber,
-        currency: s.currency,
-        cycle: s.cycle,
-        lockedFee: s.lockedFee,
-        lockedCommissionBps: s.lockedCommissionBps,
-        lockedFlatTxFee: s.lockedFlatTxFee,
-        policy: s.policy,
-        lockedAtMs: s.lockedAtMs,
-        renewalAtMs: s.renewalAtMs,
-        negotiatedContractRef: s.negotiatedContractRef ?? null,
-        grandfathered: Boolean(s.grandfathered),
-        createdAt: serverTimestamp(),
+      if (archivedRef && archivedSnap?.exists()) {
+        tx.update(archivedRef, {
+          status: 'archived',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      tx.set(doc(db, 'saasPlans', legacy.id), {
+        id: legacy.id,
+        label: legacy.label,
+        labelMm: legacy.labelMm,
+        monthlyFeeMmk: legacy.monthlyFeeMmk,
+        maxProducts: legacy.maxProducts,
+        maxUsers: legacy.maxUsers,
+        durationDays: legacy.durationDays,
+        summary: legacy.summary,
+        updatedAt: serverTimestamp(),
       });
+      tx.set(doc(db, AUDIT_COL, params.audit.id), serializeAudit(params.audit));
+    });
+
+    // 2. Write all per-tenant locked price snapshots in safe batches (no silent 200-tenant cap)
+    const snapshotChunks = chunkForBatch(params.snapshots, 400);
+    for (const chunk of snapshotChunks) {
+      const batch = writeBatch(db);
+      for (const s of chunk) {
+        batch.set(doc(db, SNAPSHOTS_COL, s.snapshotId), {
+          snapshotId: s.snapshotId,
+          tenantId: s.tenantId,
+          tier: s.tier,
+          versionId: s.versionId,
+          versionNumber: s.versionNumber,
+          currency: s.currency,
+          cycle: s.cycle,
+          lockedFee: s.lockedFee,
+          lockedCommissionBps: s.lockedCommissionBps,
+          lockedFlatTxFee: s.lockedFlatTxFee,
+          policy: s.policy,
+          lockedAtMs: s.lockedAtMs,
+          renewalAtMs: s.renewalAtMs,
+          negotiatedContractRef: s.negotiatedContractRef ?? null,
+          grandfathered: Boolean(s.grandfathered),
+          createdAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
     }
-    batch.set(doc(db, AUDIT_COL, params.audit.id), serializeAudit(params.audit));
-    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${VERSIONS_COL}/${params.published.versionId}`);
   }
@@ -313,19 +331,19 @@ export async function persistDeleteDraftVersion(
 ): Promise<void> {
   try {
     const versionRef = doc(db, VERSIONS_COL, versionId);
-    const snap = await getDoc(versionRef);
-    const batch = writeBatch(db);
-    if (snap.exists()) {
-      const remoteStatus = String((snap.data() as Record<string, unknown>).status ?? '');
-      if (remoteStatus !== 'draft' && remoteStatus !== 'impact_reviewed') {
-        throw new Error(
-          `Refusing to delete "${versionId}" because remote stage is "${remoteStatus}". Only draft or impact_reviewed versions can be discarded.`,
-        );
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(versionRef);
+      if (snap.exists()) {
+        const remoteStatus = String((snap.data() as Record<string, unknown>).status ?? '');
+        if (remoteStatus !== 'draft' && remoteStatus !== 'impact_reviewed') {
+          throw new Error(
+            `Refusing to delete "${versionId}" because remote stage is "${remoteStatus}". Only draft or impact_reviewed versions can be discarded.`,
+          );
+        }
+        tx.delete(versionRef);
       }
-      batch.delete(versionRef);
-    }
-    batch.set(doc(db, AUDIT_COL, audit.id), serializeAudit(audit));
-    await batch.commit();
+      tx.set(doc(db, AUDIT_COL, audit.id), serializeAudit(audit));
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `${VERSIONS_COL}/${versionId}`);
   }

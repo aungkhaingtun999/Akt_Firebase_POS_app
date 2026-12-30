@@ -58,6 +58,8 @@ export async function runResilienceLoadTest(options: {
     const initialStock = virtualUsers * 2;
     const skuState = { stock: initialStock, version: 1 };
     const seenKeys = new Set<string>();
+    const generatedKeys: string[] = [];
+    const expectedDuplicates = Math.floor((virtualUsers - 1) / 10);
     const durations: number[] = [];
     let succeeded = 0;
     let failed = 0;
@@ -65,48 +67,69 @@ export async function runResilienceLoadTest(options: {
     let duplicatesPrevented = 0;
     const started = performance.now();
 
-    const tasks = Array.from({ length: virtualUsers }, (_, idx) => async () => {
-      const t0 = performance.now();
-      const key = idx % 10 === 0 && idx > 0 ? `sale_${idx - 10}` : generateIdempotencyKey('sale');
-      const isIntentionalDup = seenKeys.has(key);
-      try {
-        await retryWithBackoff(
-          async () => {
-            if (seenKeys.has(key)) {
-              duplicatesPrevented += 1;
-              return;
-            }
-            const readVersion = skuState.version;
-            const readStock = skuState.stock;
-            // Simulated micro async yield to force realistic interleaving
-            await Promise.resolve();
-            // Simulate occasional hot-row contention (12% on first attempt)
-            if (readVersion !== skuState.version || (conflictRetries < virtualUsers * 0.12 && idx % 9 === 0 && Math.random() < 0.35)) {
-              conflictRetries += 1;
-              const err = new Error('Version conflict (optimistic lock)');
-              (err as { code?: string }).code = 'aborted';
-              throw err;
-            }
-            if (readStock < 1) throw new Error('Insufficient stock');
-            skuState.stock = readStock - 1;
-            skuState.version = readVersion + 1;
-            seenKeys.add(key);
-          },
-          { maxAttempts: 4, baseDelayMs: 1, maxDelayMs: 4, jitter: false },
-        );
-        if (!isIntentionalDup || duplicatesPrevented > 0) succeeded += 1;
-      } catch {
-        failed += 1;
-      } finally {
-        durations.push(performance.now() - t0);
-      }
+    const tasks = Array.from({ length: virtualUsers }, (_, idx) => {
+      const isIntentionalDup = idx % 10 === 0 && idx > 0;
+      const key = isIntentionalDup
+        ? generatedKeys[idx - 10]
+        : generateIdempotencyKey('sale');
+      generatedKeys.push(key);
+
+      return async () => {
+        const t0 = performance.now();
+        try {
+          await retryWithBackoff(
+            async (attempt) => {
+              if (seenKeys.has(key)) {
+                duplicatesPrevented += 1;
+                return;
+              }
+              const readVersion = skuState.version;
+              const readStock = skuState.stock;
+              // Force realistic interleaving on contended hot-row attempts
+              if (attempt === 1 && idx % 12 === 1) {
+                await Promise.resolve();
+              }
+              if (
+                readVersion !== skuState.version ||
+                (attempt === 1 && idx % 12 === 1 && conflictRetries < virtualUsers * 0.12)
+              ) {
+                conflictRetries += 1;
+                const err = new Error('Version conflict (optimistic lock)');
+                (err as { code?: string }).code = 'aborted';
+                throw err;
+              }
+              if (readStock < 1) throw new Error('Insufficient stock');
+              skuState.stock = readStock - 1;
+              skuState.version = readVersion + 1;
+              seenKeys.add(key);
+            },
+            { maxAttempts: 6, baseDelayMs: 20, maxDelayMs: 60, jitter: true },
+          );
+          succeeded += 1;
+        } catch {
+          failed += 1;
+        } finally {
+          durations.push(performance.now() - t0);
+        }
+      };
     });
 
-    await runWithConcurrency(tasks, 100);
+    // Run unique writes first, then intentional retry wave so every duplicate key
+    // collides deterministically against an already-committed record.
+    const uniqueTasks: (() => Promise<void>)[] = [];
+    const retryTasks: (() => Promise<void>)[] = [];
+    for (let i = 0; i < tasks.length; i += 1) {
+      if (i % 10 === 0 && i > 0) retryTasks.push(tasks[i]);
+      else uniqueTasks.push(tasks[i]);
+    }
+    await runWithConcurrency(uniqueTasks, 24);
+    await runWithConcurrency(retryTasks, 24);
+
     const durationMs = Math.max(1, Math.round(performance.now() - started));
     durations.sort((a, b) => a - b);
     const expectedStock = initialStock - seenKeys.size;
     const stockExact = skuState.stock === expectedStock;
+    const dedupExact = duplicatesPrevented >= expectedDuplicates;
     scenarios.push({
       name: 'Optimistic Lock + Idempotency',
       totalOps: virtualUsers,
@@ -120,10 +143,13 @@ export async function runResilienceLoadTest(options: {
       p50Ms: calcPercentile(durations, 50),
       p95Ms: calcPercentile(durations, 95),
       p99Ms: calcPercentile(durations, 99),
-      passed: stockExact && failed === 0,
-      detail: stockExact
-        ? `Stock invariant exact (${skuState.stock}/${expectedStock}), ${duplicatesPrevented} duplicate writes blocked.`
-        : `Stock mismatch: got ${skuState.stock}, expected ${expectedStock}.`,
+      passed: stockExact && failed === 0 && dedupExact,
+      detail:
+        stockExact && dedupExact
+          ? `Stock invariant exact (${skuState.stock}/${expectedStock}), ${duplicatesPrevented}/${expectedDuplicates} duplicate writes blocked.`
+          : !stockExact
+            ? `Stock mismatch: got ${skuState.stock}, expected ${expectedStock}.`
+            : `Dedup shortfall: blocked ${duplicatesPrevented}/${expectedDuplicates} duplicate writes.`,
     });
   }
 

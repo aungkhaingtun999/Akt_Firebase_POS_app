@@ -5,6 +5,10 @@
 --   Flow B: Merchant -> Customer (POS sales receipts, linked by merchant tx id)
 -- =============================================================================
 
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
+
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- Enum types
@@ -123,7 +127,8 @@ CREATE TABLE transaction_fee_ledger (
   net_payout_minor       BIGINT NOT NULL,
   settlement_batch_id    UUID,
   idempotency_key        TEXT NOT NULL UNIQUE,
-  created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, merchant_sale_id)
 );
 
 -- -----------------------------------------------------------------------------
@@ -231,6 +236,18 @@ CREATE INDEX idx_status_history_tenant_time
 CREATE INDEX idx_metrics_mrr_cursor
   ON tenant_metrics_daily (metric_date DESC, mrr_minor DESC, tenant_id DESC);
 
+CREATE INDEX idx_invoices_tenant_created
+  ON subscription_invoices (tenant_id, created_at DESC);
+
+CREATE INDEX idx_settlements_tenant_created
+  ON settlement_batches (tenant_id, created_at DESC);
+
+CREATE INDEX idx_webhook_events_tenant_processed
+  ON webhook_events (tenant_id, processed_at DESC);
+
+CREATE INDEX idx_subscriptions_tenant_period_end
+  ON subscriptions (tenant_id, current_period_end DESC);
+
 -- -----------------------------------------------------------------------------
 -- Row-Level Security (Strict Multi-Tenant + Platform Admin Isolation)
 -- Expected JWT/session claims set per request:
@@ -251,6 +268,8 @@ ALTER TABLE tenant_status_history ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tenant_status_history FORCE ROW LEVEL SECURITY;
 ALTER TABLE tenant_metrics_daily ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tenant_metrics_daily FORCE ROW LEVEL SECURITY;
+ALTER TABLE webhook_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webhook_events FORCE ROW LEVEL SECURITY;
 
 -- tenants
 CREATE POLICY tenants_select_policy ON tenants
@@ -323,3 +342,12 @@ CREATE POLICY metrics_tenant_iso ON tenant_metrics_daily
     current_setting('app.role', true) IN ('platform_admin', 'billing_worker')
     OR tenant_id = current_setting('app.tenant_id', true)
   );
+CREATE POLICY metrics_worker_write ON tenant_metrics_daily
+  FOR ALL USING (current_setting('app.role', true) IN ('platform_admin', 'billing_worker'))
+  WITH CHECK (current_setting('app.role', true) IN ('platform_admin', 'billing_worker'));
+
+CREATE POLICY webhook_events_admin_only ON webhook_events
+  FOR ALL USING (current_setting('app.role', true) IN ('platform_admin', 'billing_worker'))
+  WITH CHECK (current_setting('app.role', true) IN ('platform_admin', 'billing_worker'));
+
+COMMIT;

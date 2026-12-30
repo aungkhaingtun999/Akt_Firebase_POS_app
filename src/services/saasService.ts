@@ -10,6 +10,7 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -42,7 +43,7 @@ function licenseRef(storeId: string) {
 }
 
 function tenantEmailLockRef(email: string) {
-  return doc(db, 'tenantLicenseEmailLocks', tenantEmailLockId(email));
+  return doc(db, 'tenantEmails', tenantEmailLockId(email));
 }
 
 
@@ -251,33 +252,50 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       base.note = input.note.trim().slice(0, 240);
     }
 
-    const batch = writeBatch(db);
     if (input.isEdit) {
-      batch.update(ref, base);
+      await updateDoc(ref, base);
     } else {
       const ownerEmailLockId = tenantEmailLockId(normalizedEmail);
       if (!ownerEmailLockId) throw new Error('A valid owner email is required for a tenant lock.');
-      batch.set(ref, {
-        storeId: cleanStoreId,
-        ownerEmailLockId,
-        ...base,
-        createdAt: serverTimestamp(),
-      });
-      batch.set(tenantEmailLockRef(normalizedEmail), {
-        storeId: cleanStoreId,
-        ownerEmail: normalizedEmail,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const lockRef = tenantEmailLockRef(normalizedEmail);
+      await runTransaction(db, async (tx) => {
+        const [existingLicense, existingLock] = await Promise.all([
+          tx.get(ref),
+          tx.get(lockRef),
+        ]);
+        if (existingLock.exists()) {
+          throw new DuplicateTenantEmailError(normalizedEmail);
+        }
+        if (existingLicense.exists()) {
+          throw new Error(`Tenant store ID "${cleanStoreId}" already exists.`);
+        }
+        tx.set(ref, {
+          storeId: cleanStoreId,
+          ...base,
+          createdAt: serverTimestamp(),
+        });
+        tx.set(lockRef, {
+          storeId: cleanStoreId,
+          ownerEmail: normalizedEmail,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
       });
     }
-    await batch.commit();
   } catch (error) {
     if (error instanceof DuplicateTenantEmailError) throw error;
-    if (error instanceof Error && error.message.includes('cannot be changed in a normal license edit')) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('cannot be changed in a normal license edit') ||
+        error.message.includes('already exists'))
+    ) {
       throw error;
     }
-    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    if (msg.includes('permission') || msg.includes('already exists')) {
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+    if (!input.isEdit && code === 'already-exists') {
       throw new DuplicateTenantEmailError(normalizedEmail);
     }
     handleFirestoreError(
@@ -302,37 +320,50 @@ export interface RenewLicenseInput {
 export async function renewTenantLicense(input: RenewLicenseInput): Promise<number> {
   const { license, plan, planConfig, monthsAdded, amount, paymentMethod, paymentRef, note } = input;
   const cfg = planConfig ?? SAAS_PLANS[plan];
-  const baseStart = Math.max(Date.now(), license.expiresAtMs);
-  const newExpiresAtMs = baseStart + Math.max(1, monthsAdded) * (cfg.durationDays ?? 30) * DAY_MS;
+  const safeMonths = Math.max(1, Math.min(60, Math.round(monthsAdded)));
+  const addedMs = safeMonths * (cfg.durationDays ?? 30) * DAY_MS;
+  const payDocRef = doc(collection(db, 'tenantPayments'));
 
   try {
-    const batch = writeBatch(db);
-    batch.update(licenseRef(license.storeId), {
-      plan,
-      status: 'active',
-      monthlyFee: cfg.monthlyFeeMmk,
-      maxProducts: cfg.maxProducts,
-      maxUsers: cfg.maxUsers,
-      expiresAtMs: newExpiresAtMs,
-      updatedAt: serverTimestamp(),
-    });
-    const payPayload: Record<string, unknown> = {
-      storeId: license.storeId,
-      storeName: license.storeName.slice(0, 120),
-      ownerEmail: license.ownerEmail.slice(0, 120),
-      plan,
-      monthsAdded: Math.max(1, Math.min(60, Math.round(monthsAdded))),
-      amount: Math.max(0, Math.round(amount)),
-      paymentMethod,
-      newExpiresAtMs,
-      createdAt: serverTimestamp(),
-    };
-    if (paymentRef?.trim()) payPayload.paymentRef = paymentRef.trim().slice(0, 80);
-    if (note?.trim()) payPayload.note = note.trim().slice(0, 240);
+    const updatedExpiry = await runTransaction(db, async (tx) => {
+      const licRef = licenseRef(license.storeId);
+      const liveSnap = await tx.get(licRef);
+      if (!liveSnap.exists()) {
+        throw new Error(`Tenant license "${license.storeId}" no longer exists.`);
+      }
+      const liveData = liveSnap.data() as Partial<TenantLicense>;
+      const liveExpiry = Number(liveData.expiresAtMs) || 0;
+      const baseStart = Math.max(Date.now(), liveExpiry);
+      const newExpiresAtMs = baseStart + addedMs;
 
-    batch.set(doc(collection(db, 'tenantPayments')), payPayload);
-    await batch.commit();
-    return newExpiresAtMs;
+      tx.update(licRef, {
+        plan,
+        status: 'active',
+        monthlyFee: cfg.monthlyFeeMmk,
+        maxProducts: cfg.maxProducts,
+        maxUsers: cfg.maxUsers,
+        expiresAtMs: newExpiresAtMs,
+        updatedAt: serverTimestamp(),
+      });
+
+      const payPayload: Record<string, unknown> = {
+        storeId: license.storeId,
+        storeName: String(liveData.storeName || license.storeName).slice(0, 120),
+        ownerEmail: String(liveData.ownerEmail || license.ownerEmail).slice(0, 120),
+        plan,
+        monthsAdded: safeMonths,
+        amount: Math.max(0, Math.round(amount)),
+        paymentMethod,
+        newExpiresAtMs,
+        createdAt: serverTimestamp(),
+      };
+      if (paymentRef?.trim()) payPayload.paymentRef = paymentRef.trim().slice(0, 80);
+      if (note?.trim()) payPayload.note = note.trim().slice(0, 240);
+
+      tx.set(payDocRef, payPayload);
+      return newExpiresAtMs;
+    });
+    return updatedExpiry;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `tenantLicenses/${license.storeId}`);
   }
