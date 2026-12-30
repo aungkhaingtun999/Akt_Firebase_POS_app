@@ -1788,6 +1788,10 @@ service cloud.firestore {
           && (
             (
               incoming().status in ['APPROVED', 'REJECTED']
+              && (incoming().status == 'REJECTED' || existing().status == 'PENDING')
+              && incoming().payloadJson == existing().payloadJson
+              && incoming().reason == existing().reason
+              && incoming().summary == existing().summary
               && isManagerUp(storeId)
               && ('checkerUserId' in incoming())
               && incoming().checkerUserId is string
@@ -1847,7 +1851,7 @@ service cloud.firestore {
           && incoming().entityType == existing().entityType
           && incoming().entityId == existing().entityId
           && incoming().makerUserId == existing().makerUserId
-          && incoming().makerEmail == existing().makerEmail
+          && ((!('makerEmail' in existing()) && !('makerEmail' in incoming())) || (('makerEmail' in existing()) && ('makerEmail' in incoming()) && incoming().makerEmail == existing().makerEmail))
           && incoming().makerName == existing().makerName
           && incoming().makerRole == existing().makerRole
           && incoming().idempotencyKey == existing().idempotencyKey
