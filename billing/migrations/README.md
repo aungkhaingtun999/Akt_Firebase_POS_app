@@ -25,7 +25,8 @@ Target application environment: Staging only, after a separate explicit approval
 6. The database connection used for integration testing could not `SET ROLE billing_api_reader`; this was expected because the test connection was not a member. Actual Render LOGIN-role membership and startup verification remain untested.
 
 ## Remaining gates before Staging
-1. Complete grace/churn lifecycle history, uncollectible write-off, refund/credit-note, and multi-invoice payment-allocation schema and reconciliation.
+1. Grace/churn lifecycle history and uncollectible write-off columns/events are now present in the draft; add transition authorization and database-level consistency tests before write-side use.
+2. Add SaaS refund/credit-note records and multi-invoice payment-allocation schema/reconciliation.
 2. Implement and test a lossless validated adapter for all `PricingPlanVersion` fields, plus a trusted import path for already-published baseline seed versions.
 3. Define commission receivable/payable direction, accrual idempotency, refund/chargeback reversals, settlement eligibility, maker-checker authorization, and payout evidence.
 4. Validate mappings with synthetic Staging-shaped fixtures only; do not use real tenant/customer financial records.
