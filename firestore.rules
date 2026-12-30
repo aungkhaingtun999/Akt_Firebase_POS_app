@@ -1840,6 +1840,7 @@ service cloud.firestore {
           && incoming().approvalMode == 'queue'
           && !isPlatformAdmin()
           && isTenantSyncAuthorized(storeId)
+          && (!isStoreOwnerIdentity(storeId) || isOwnerTwoFactorSatisfied())
           && (
             existing().makerUserId == request.auth.uid
             || (hasAuthEmail() && ('makerEmail' in existing()) && existing().makerEmail == authEmailLower())
