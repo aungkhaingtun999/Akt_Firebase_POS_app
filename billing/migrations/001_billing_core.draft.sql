@@ -143,19 +143,91 @@ CREATE TABLE IF NOT EXISTS billing.invoice_lines (
   metadata jsonb NOT NULL DEFAULT '{}'::jsonb
 );
 
+-- Provider payments are independent of invoices. One captured payment may
+-- fund multiple invoice allocations; refunds remain linked to this payment.
 CREATE TABLE IF NOT EXISTS billing.payments (
   payment_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  invoice_id uuid NOT NULL REFERENCES billing.invoices(invoice_id),
   tenant_id text NOT NULL,
   provider text NOT NULL,
   provider_payment_id text,
   amount_minor bigint NOT NULL CHECK (amount_minor > 0),
   currency char(3) NOT NULL DEFAULT 'MMK',
-  status text NOT NULL CHECK (status IN ('pending','succeeded','failed','refunded','partially_refunded')),
+  status text NOT NULL CHECK (status IN ('pending','succeeded','failed')),
   idempotency_key text NOT NULL UNIQUE,
   created_at timestamptz NOT NULL DEFAULT now(),
   settled_at timestamptz,
   UNIQUE(provider, provider_payment_id)
+);
+
+CREATE TABLE IF NOT EXISTS billing.payment_allocations (
+  allocation_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  payment_id uuid NOT NULL REFERENCES billing.payments(payment_id),
+  invoice_id uuid NOT NULL REFERENCES billing.invoices(invoice_id),
+  tenant_id text NOT NULL,
+  amount_minor bigint NOT NULL CHECK (amount_minor > 0),
+  currency char(3) NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(payment_id, invoice_id)
+);
+CREATE INDEX IF NOT EXISTS payment_allocations_invoice_idx
+  ON billing.payment_allocations(invoice_id);
+
+CREATE TABLE IF NOT EXISTS billing.payment_refunds (
+  refund_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  payment_id uuid NOT NULL REFERENCES billing.payments(payment_id),
+  tenant_id text NOT NULL,
+  provider text NOT NULL,
+  provider_refund_id text,
+  amount_minor bigint NOT NULL CHECK (amount_minor > 0),
+  currency char(3) NOT NULL,
+  status text NOT NULL CHECK (status IN ('pending','succeeded','failed')),
+  reason text,
+  idempotency_key text NOT NULL UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  settled_at timestamptz,
+  UNIQUE(provider, provider_refund_id)
+);
+
+CREATE TABLE IF NOT EXISTS billing.payment_refund_allocations (
+  refund_allocation_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  refund_id uuid NOT NULL REFERENCES billing.payment_refunds(refund_id),
+  allocation_id uuid NOT NULL REFERENCES billing.payment_allocations(allocation_id),
+  amount_minor bigint NOT NULL CHECK (amount_minor > 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(refund_id, allocation_id)
+);
+
+CREATE TABLE IF NOT EXISTS billing.credit_notes (
+  credit_note_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  credit_note_number text NOT NULL UNIQUE,
+  invoice_id uuid NOT NULL REFERENCES billing.invoices(invoice_id),
+  tenant_id text NOT NULL,
+  currency char(3) NOT NULL,
+  subtotal_minor bigint NOT NULL CHECK (subtotal_minor >= 0),
+  tax_minor bigint NOT NULL DEFAULT 0 CHECK (tax_minor >= 0),
+  total_minor bigint NOT NULL CHECK (total_minor >= 0),
+  status text NOT NULL CHECK (status IN ('draft','issued','void')),
+  reason text NOT NULL,
+  source_refund_id uuid REFERENCES billing.payment_refunds(refund_id),
+  idempotency_key text NOT NULL UNIQUE,
+  issued_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (total_minor = subtotal_minor + tax_minor),
+  CHECK ((status = 'issued' AND issued_at IS NOT NULL) OR
+         (status <> 'issued' AND issued_at IS NULL))
+);
+CREATE INDEX IF NOT EXISTS credit_notes_invoice_idx
+  ON billing.credit_notes(invoice_id, status);
+
+CREATE TABLE IF NOT EXISTS billing.credit_note_lines (
+  credit_note_line_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  credit_note_id uuid NOT NULL REFERENCES billing.credit_notes(credit_note_id),
+  line_type text NOT NULL CHECK (line_type IN ('subscription','usage','commission','adjustment','tax')),
+  description text NOT NULL,
+  quantity numeric(18,4) NOT NULL DEFAULT 1 CHECK (quantity >= 0),
+  unit_amount_minor bigint NOT NULL CHECK (unit_amount_minor >= 0),
+  line_total_minor bigint NOT NULL CHECK (line_total_minor >= 0),
+  metadata jsonb NOT NULL DEFAULT '{}'::jsonb
 );
 
 CREATE TABLE IF NOT EXISTS billing.commission_ledger (
