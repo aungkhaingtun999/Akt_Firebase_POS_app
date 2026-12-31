@@ -126,7 +126,7 @@ import {
   isOwnerOrAdminRole,
   roleDefaultDiscountCap,
 } from './lib/rbac';
-import { isCacheAuthorizedForUser } from './lib/tenantEmail';
+import { isCacheAuthorizedForUser } from './lib/tenantEmail.ts';
 import {
   SAAS_PLANS,
   daysUntilExpiry,
