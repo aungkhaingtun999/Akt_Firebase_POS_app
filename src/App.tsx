@@ -1015,11 +1015,30 @@ function NexoraWorkspace() {
                 storeName: user?.displayName ? `${user.displayName} Store` : 'Akt_A_SS Store',
                 ownerEmail: userEmail,
               })) ??
-              (cachedWsForBootstrap &&
+              (!syncManager.isEffectivelyOnline() &&
+              cachedWsForBootstrap &&
               cachedWsForBootstrap.email.trim().toLowerCase() === userEmail.trim().toLowerCase()
                 ? cachedWsForBootstrap.license
                 : null);
           if (!active) return;
+          // A Google-authenticated identity is not, by itself, an authorized tenant.
+          // Never bootstrap a local-only POS workspace when no current or valid offline-cached
+          // tenant license can be established.
+          if (!lic) {
+            clearWorkspaceCache();
+            setAccessDeniedMsg(
+              lang === 'my'
+                ? 'ဤအကောင့်အတွက် အသက်ဝင်သော Tenant ခွင့်ပြုချက် မရှိပါ။ App Owner ထံ ဆက်သွယ်ပါ။'
+                : 'No active tenant authorization was found for this account. Contact the App Owner.',
+            );
+            setLogoutNotice(
+              'session_revoked',
+              'No active tenant authorization was found. Sign-in access to the POS workspace has been blocked.',
+            );
+            registerBeforeSignOutHook(null);
+            void logOut();
+            return;
+          }
           if (lic) {
             const bootAccess = verifyTenantAccess(lic, {
               userEmail,
