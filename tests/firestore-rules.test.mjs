@@ -1664,6 +1664,15 @@ test("tenant license deletion releases only its matching email lock and preserve
       createdAt: now,
       updatedAt: now
     });
+    await setDoc(doc(db, "signupRequests", emailKey), {
+      storeName: "Original Test Store",
+      ownerEmail: OWNER_EMAIL,
+      status: "approved",
+      assignedPlan: "starter",
+      assignedStoreId: storeId,
+      createdAt: now,
+      updatedAt: now
+    });
     await setDoc(doc(db, "stores", storeId), {
       ownerId: storeId,
       name: "Synthetic Deletion Test Store",
@@ -1685,9 +1694,18 @@ test("tenant license deletion releases only its matching email lock and preserve
     if (!licenseSnap.exists()) return;
     const lockRef = doc(db, "tenantEmails", emailKey);
     const lockSnap = await transaction.get(lockRef);
+    const signupRequestRef = doc(db, "signupRequests", emailKey);
+    const signupRequestSnap = await transaction.get(signupRequestRef);
     transaction.delete(licenseRef);
     if (lockSnap.exists() && lockSnap.data().storeId === storeId) {
       transaction.delete(lockRef);
+    }
+    if (
+      signupRequestSnap.exists() &&
+      signupRequestSnap.data().ownerEmail.toLowerCase() === OWNER_EMAIL &&
+      signupRequestSnap.data().assignedStoreId === storeId
+    ) {
+      transaction.delete(signupRequestRef);
     }
   });
 
@@ -1695,6 +1713,7 @@ test("tenant license deletion releases only its matching email lock and preserve
     const db = context.firestore();
     assert.equal((await getDoc(doc(db, "tenantLicenses", storeId))).exists(), false);
     assert.equal((await getDoc(doc(db, "tenantEmails", emailKey))).exists(), false);
+    assert.equal((await getDoc(doc(db, "signupRequests", emailKey))).exists(), false);
     assert.equal((await getDoc(doc(db, "stores", storeId))).exists(), true);
     assert.equal((await getDoc(doc(db, "stores", storeId, "sales", salesId))).exists(), true);
   });
