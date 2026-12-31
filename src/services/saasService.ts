@@ -528,6 +528,7 @@ export async function deleteTenantLicense(storeId: string, ownerEmail: string): 
         signupRequestSnap &&
         shouldDeleteTenantSignupRequest({
           requestExists: signupRequestSnap.exists(),
+          requestStatus: String(signupRequestSnap.data()?.status ?? ''),
           requestOwnerEmail: String(signupRequestSnap.data()?.ownerEmail ?? ''),
           requestAssignedStoreId: String(signupRequestSnap.data()?.assignedStoreId ?? ''),
           ownerEmail: normalizedEmail,
