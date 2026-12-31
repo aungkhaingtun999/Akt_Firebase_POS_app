@@ -511,6 +511,9 @@ export async function deleteTenantLicense(storeId: string, ownerEmail: string): 
         emailLockStoreId: emailLockSnap?.exists()
           ? String(emailLockSnap.data().storeId ?? '')
           : null,
+        emailLockOwnerEmail: emailLockSnap?.exists()
+          ? String(emailLockSnap.data().ownerEmail ?? '')
+          : null,
         licenseExists: true,
       });
       if (!decision.deleteLicense) return;
