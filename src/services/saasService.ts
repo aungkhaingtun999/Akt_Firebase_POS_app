@@ -26,7 +26,10 @@ import { syncManager } from '../lib/syncManager';
 import { SAAS_PLANS, SAAS_PLAN_ORDER, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
 import { assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail';
 import { canDeleteTenantRootAfterCleanup } from '../lib/tenantCleanup';
-import { getTenantLicenseDeletionDecision } from '../lib/tenantLicenseDeletion';
+import {
+  getTenantLicenseDeletionDecision,
+  shouldDeleteTenantSignupRequest,
+} from '../lib/tenantLicenseDeletion';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
   SignupRequest,
@@ -423,8 +426,14 @@ export async function deleteTenantLicense(storeId: string, ownerEmail: string): 
       const emailLockRef = normalizedEmail
         ? doc(db, 'tenantEmails', emailToLockKey(normalizedEmail))
         : null;
+      const signupRequestRef = normalizedEmail
+        ? doc(db, 'signupRequests', emailToLockKey(normalizedEmail))
+        : null;
       const emailLockSnap = emailLockRef
         ? await transaction.get(emailLockRef)
+        : null;
+      const signupRequestSnap = signupRequestRef
+        ? await transaction.get(signupRequestRef)
         : null;
       const decision = getTenantLicenseDeletionDecision({
         storeId: cleanStoreId,
@@ -439,6 +448,19 @@ export async function deleteTenantLicense(storeId: string, ownerEmail: string): 
       transaction.delete(licenseDocument);
       if (decision.deleteEmailLock && emailLockRef && emailLockSnap) {
         transaction.delete(emailLockRef);
+      }
+      if (
+        signupRequestRef &&
+        signupRequestSnap &&
+        shouldDeleteTenantSignupRequest({
+          requestExists: signupRequestSnap.exists(),
+          requestOwnerEmail: String(signupRequestSnap.data()?.ownerEmail ?? ''),
+          requestAssignedStoreId: String(signupRequestSnap.data()?.assignedStoreId ?? ''),
+          ownerEmail: normalizedEmail,
+          storeId: cleanStoreId,
+        })
+      ) {
+        transaction.delete(signupRequestRef);
       }
     });
   } catch (error) {
