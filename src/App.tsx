@@ -1037,6 +1037,16 @@ function NexoraWorkspace() {
             );
             return;
           }
+          if (!isPlatformAdmin && isLicenseBlocked(lic, userEmail)) {
+            setStoreLicense(lic);
+            syncManager.setSyncAuthorized(false, 'This subscription is not active. Contact the App Owner to activate a paid plan.');
+            setAccessDeniedMsg(
+              lic?.plan === 'trial' || lic?.status === 'trial'
+                ? 'Trial access has been discontinued. Contact the App Owner to activate a paid subscription.'
+                : 'This subscription is suspended or expired. Contact the App Owner to restore access.',
+            );
+            return;
+          }
           const syncAuth = isTenantSyncAuthorized(lic, userEmail);
           setStoreLicense(lic);
           syncManager.setSyncAuthorized(
@@ -1093,6 +1103,16 @@ function NexoraWorkspace() {
           setAccessDeniedMsg('The requested store workspace could not be found.');
           return;
         }
+        if (!isPlatformAdmin && isLicenseBlocked(lic, userEmail)) {
+          setStoreLicense(lic);
+          syncManager.setSyncAuthorized(false, 'This subscription is not active. Contact the App Owner to restore access.');
+          setAccessDeniedMsg(
+            lic?.plan === 'trial' || lic?.status === 'trial'
+              ? 'Trial access has been discontinued. Contact the App Owner to activate a paid subscription.'
+              : 'This subscription is suspended or expired. Contact the App Owner to restore access.',
+          );
+          return;
+        }
         setStoreLicense(lic);
         syncManager.setSyncAuthorized(
           isTenantSyncAuthorized(lic, userEmail),
@@ -1125,6 +1145,16 @@ function NexoraWorkspace() {
       } catch (err) {
         // Offline cold-boot fallback from localStorage workspace snapshot
         const cached = loadWorkspaceCache(uid, activeStoreId);
+        if (active && cached && isLicenseBlocked(cached.license, userEmail)) {
+          setStoreLicense(cached.license);
+          syncManager.setSyncAuthorized(false, 'This subscription is not active. Contact the App Owner to restore access.');
+          setAccessDeniedMsg(
+            cached.license?.plan === 'trial' || cached.license?.status === 'trial'
+              ? 'Trial access has been discontinued. Contact the App Owner to activate a paid subscription.'
+              : 'This subscription is suspended or expired. Contact the App Owner to restore access.',
+          );
+          return;
+        }
         if (active && cached) {
           setStoreLicense(cached.license);
           syncManager.setSyncAuthorized(
