@@ -10,6 +10,7 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -20,11 +21,16 @@ import {
   OperationType,
   db,
   handleFirestoreError,
-  initializeTenantTrialLicenseCallable,
 } from '../lib/firebase';
 import { syncManager } from '../lib/syncManager';
 import { SAAS_PLANS, SAAS_PLAN_ORDER, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
-import { tenantEmailLockId, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail';
+import { assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail';
+import { canDeleteTenantRootAfterCleanup } from '../lib/tenantCleanup';
+import {
+  getTenantLicenseDeletionDecision,
+  shouldDeleteTenantSignupRequest,
+  assertTenantStoreIdIsFresh,
+} from '../lib/tenantLicenseDeletion';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
   SignupRequest,
@@ -41,9 +47,6 @@ function licenseRef(storeId: string) {
   return doc(db, 'tenantLicenses', storeId);
 }
 
-function tenantEmailLockRef(email: string) {
-  return doc(db, 'tenantLicenseEmailLocks', tenantEmailLockId(email));
-}
 
 
 export function emailToLockKey(email: string): string {
@@ -73,31 +76,6 @@ export class DuplicateTenantEmailError extends Error {
   }
 }
 
-const SUBMITTED_SIGNUPS_KEY = 'akt_ass_submitted_signups_v1';
-
-function readSubmittedSignups(): string[] {
-  try {
-    const raw = localStorage.getItem(SUBMITTED_SIGNUPS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-function recordSubmittedSignup(email: string) {
-  try {
-    const normalized = email.trim().toLowerCase();
-    const list = readSubmittedSignups();
-    if (!list.includes(normalized)) {
-      localStorage.setItem(SUBMITTED_SIGNUPS_KEY, JSON.stringify([...list, normalized].slice(-50)));
-    }
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms`)), ms);
@@ -119,32 +97,25 @@ export async function ensureTenantTrialLicense(params: {
   storeName: string;
   ownerEmail: string;
 }): Promise<TenantLicense | null> {
-  const { storeId, storeName, ownerEmail } = params;
+  const { storeId, ownerEmail } = params;
   if (!storeId || !ownerEmail) return null;
   const normalizedEmail = ownerEmail.trim().toLowerCase().slice(0, 120);
   const ref = licenseRef(storeId);
   try {
-    // Preserve cached license access for already-enrolled tenants while offline.
-    let snap = null;
-    if (!syncManager.isEffectivelyOnline()) {
-      try {
-        snap = await withTimeout(getDocFromCache(ref), 2500);
-      } catch {
+    // Use cached license data only when the app is genuinely offline.
+    // An online server-read failure must fail closed rather than authorize stale cache.
+    const snap = !syncManager.isEffectivelyOnline()
+      ? await withTimeout(getDocFromCache(ref), 2500)
+      : await withTimeout(getDocFromServer(ref), 5000);
+    if (snap.exists()) {
+      const data = snap.data() as Omit<TenantLicense, 'id'>;
+      const licenseEmail = String(data.ownerEmail ?? '').trim().toLowerCase();
+      const licenseStoreId = String(data.storeId ?? '').trim();
+      if (snap.id !== storeId || licenseStoreId !== storeId || licenseEmail !== normalizedEmail) {
+        console.warn('Tenant license identity mismatch; refusing workspace authorization.');
         return null;
       }
-    } else {
-      try {
-        snap = await withTimeout(getDoc(ref), 5000);
-      } catch {
-        try {
-          snap = await withTimeout(getDocFromCache(ref), 2500);
-        } catch {
-          snap = null;
-        }
-      }
-    }
-    if (snap && snap.exists()) {
-      return { id: snap.id, ...(snap.data() as Omit<TenantLicense, 'id'>) };
+      return { id: snap.id, ...data };
     }
     if (isPlatformAdminEmail(normalizedEmail)) return null;
 
@@ -152,19 +123,9 @@ export async function ensureTenantTrialLicense(params: {
     const preApproved = await findPreApprovedLicenseByEmail(normalizedEmail);
     if (preApproved) return preApproved;
 
-    // A Trial can only be issued by the trusted, verified-Google Cloud Callable.
-    if (!syncManager.isEffectivelyOnline()) return null;
-    const result = await withTimeout(
-      initializeTenantTrialLicenseCallable(
-        storeName.trim().slice(0, 120) || 'Akt_A_SS Store',
-      ),
-      12000,
-    );
-    if (!result?.license || typeof result.license !== 'object') return null;
-    return {
-      id: storeId,
-      ...(result.license as Omit<TenantLicense, 'id'>),
-    };
+    // New Trial licenses are never self-provisioned at login. Only an App Owner-approved
+    // signup request may create a tenant license. Existing approved licenses remain usable.
+    return null;
   } catch (error) {
     console.warn('Could not load/init tenant license:', error);
     return null;
@@ -200,6 +161,9 @@ export interface SaveTenantLicenseInput {
   syncEnabled?: boolean;
   contactPhone?: string;
   note?: string;
+  approvalRequestId?: string;
+  approvalPlan?: SubscriptionPlan;
+  approvalNote?: string;
 }
 
 export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<void> {
@@ -207,24 +171,83 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
   const normalizedEmail = input.ownerEmail.trim().toLowerCase().slice(0, 120);
   const ref = licenseRef(cleanStoreId);
 
+  if (input.isEdit && input.approvalRequestId) {
+    throw new Error('A signup request can only be approved while creating its tenant license.');
+  }
+
+  // Bind an approval to the exact pending request. Do not allow a stale or
+  // mismatched request ID to approve one email while provisioning another.
+  if (input.approvalRequestId) {
+    if (!input.approvalPlan || input.approvalPlan !== input.plan) {
+      throw new Error('The approved signup plan does not match the tenant license plan.');
+    }
+    const approvalSnap = await getDocFromServer(
+      doc(db, 'signupRequests', input.approvalRequestId),
+    );
+    if (!approvalSnap.exists()) {
+      throw new Error('The signup request no longer exists. Refresh the request queue.');
+    }
+    const approval = approvalSnap.data();
+    if (approval.status !== 'pending') {
+      throw new Error('This signup request is no longer pending. Refresh the request queue.');
+    }
+    if (
+      String(approval.ownerEmail ?? '').trim().toLowerCase() !== normalizedEmail ||
+      String(approval.storeName ?? '').trim() !== input.storeName.trim()
+    ) {
+      throw new Error('The signup request does not match the tenant email and store name being approved.');
+    }
+  }
+
   if (input.isEdit) {
     // Owner identity changes require the separate reviewed recovery workflow.
     assertTenantOwnerEmailUnchanged(input.previousOwnerEmail ?? '', normalizedEmail);
   }
 
-  // Check known legacy and canonical licenses before attempting the atomic create.
-  try {
-    const dupQuery = query(
-      collection(db, 'tenantLicenses'),
-      where('ownerEmail', '==', normalizedEmail),
-      limit(5),
-    );
-    const dupSnap = await getDocs(dupQuery);
-    const conflicting = dupSnap.docs.find((d) => d.id !== cleanStoreId);
+  // Fail closed if duplicate checks cannot reach the server. Never create a license
+  // when email ownership cannot be verified.
+  if (!input.isEdit) {
+    const tenantEmailRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
+    const [legacyMatches, normalizedMatches, tenantEmailSnap] = await Promise.all([
+      getDocsFromServer(query(
+        collection(db, 'tenantLicenses'),
+        where('ownerEmail', '==', normalizedEmail),
+        limit(5),
+      )),
+      getDocsFromServer(query(
+        collection(db, 'tenantLicenses'),
+        where('ownerEmailNormalized', '==', normalizedEmail),
+        limit(5),
+      )),
+      getDocFromServer(tenantEmailRef),
+    ]);
+    const conflicting = [...legacyMatches.docs, ...normalizedMatches.docs]
+      .find((d) => d.id !== cleanStoreId);
     if (conflicting) throw new DuplicateTenantEmailError(normalizedEmail);
-  } catch (err) {
-    if (err instanceof DuplicateTenantEmailError) throw err;
-    console.warn('Could not verify duplicate tenant email via query:', err);
+    if (
+      (tenantEmailSnap.exists() && (
+        String(tenantEmailSnap.data().storeId ?? '') !== cleanStoreId ||
+        String(tenantEmailSnap.data().ownerEmail ?? '').trim().toLowerCase() !== normalizedEmail
+      ))
+    ) {
+      throw new DuplicateTenantEmailError(normalizedEmail);
+    }
+  }
+
+  // A new signup must receive a never-used Store ID. Retained data under an
+  // old Store ID must not become reachable by a re-registered email.
+  if (!input.isEdit) {
+    const [existingLicense, existingStoreRoot, retiredStoreId] = await Promise.all([
+      getDocFromServer(ref),
+      getDocFromServer(doc(db, 'stores', cleanStoreId)),
+      getDocFromServer(doc(db, 'retiredTenantStoreIds', cleanStoreId)),
+    ]);
+    assertTenantStoreIdIsFresh({
+      isEdit: false,
+      licenseExists: existingLicense.exists(),
+      storeRootExists: existingStoreRoot.exists(),
+      storeIdRetired: retiredStoreId.exists(),
+    });
   }
 
   try {
@@ -251,34 +274,113 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       base.note = input.note.trim().slice(0, 240);
     }
 
-    const batch = writeBatch(db);
     if (input.isEdit) {
+      const batch = writeBatch(db);
       batch.update(ref, base);
+      await batch.commit();
     } else {
-      const ownerEmailLockId = tenantEmailLockId(normalizedEmail);
-      if (!ownerEmailLockId) throw new Error('A valid owner email is required for a tenant lock.');
-      batch.set(ref, {
-        storeId: cleanStoreId,
-        ownerEmailLockId,
-        ...base,
-        createdAt: serverTimestamp(),
-      });
-      batch.set(tenantEmailLockRef(normalizedEmail), {
-        storeId: cleanStoreId,
-        ownerEmail: normalizedEmail,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      // Atomically validate the Store ID namespace and create the tenant.
+      // A preflight read alone is insufficient: concurrent approvals could
+      // otherwise both pass the check before either writes the license.
+      await runTransaction(db, async (transaction) => {
+        const storeRootRef = doc(db, 'stores', cleanStoreId);
+        const retiredStoreIdRef = doc(db, 'retiredTenantStoreIds', cleanStoreId);
+        const tenantEmailRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
+        const [licenseSnap, storeRootSnap, retiredStoreIdSnap, tenantEmailSnap] =
+          await Promise.all([
+            transaction.get(ref),
+            transaction.get(storeRootRef),
+            transaction.get(retiredStoreIdRef),
+            transaction.get(tenantEmailRef),
+          ]);
+
+        assertTenantStoreIdIsFresh({
+          isEdit: false,
+          licenseExists: licenseSnap.exists(),
+          storeRootExists: storeRootSnap.exists(),
+          storeIdRetired: retiredStoreIdSnap.exists(),
+        });
+
+        if (tenantEmailSnap.exists()) {
+          const mappedStoreId = String(tenantEmailSnap.data().storeId ?? '');
+          const mappedEmail = String(tenantEmailSnap.data().ownerEmail ?? '').trim().toLowerCase();
+          if (mappedStoreId !== cleanStoreId || mappedEmail !== normalizedEmail) {
+            throw new DuplicateTenantEmailError(normalizedEmail);
+          }
+        }
+
+        const approvalRef = input.approvalRequestId
+          ? doc(db, 'signupRequests', input.approvalRequestId)
+          : null;
+        const approvalSnap = approvalRef ? await transaction.get(approvalRef) : null;
+        if (approvalRef) {
+          if (!input.approvalPlan) {
+            throw new Error('An approved signup request must include its assigned plan.');
+          }
+          if (!approvalSnap?.exists() || approvalSnap.data().status !== 'pending') {
+            throw new Error('The signup request is no longer pending. Refresh the request queue.');
+          }
+          const approval = approvalSnap.data();
+          if (
+            String(approval.ownerEmail ?? '').trim().toLowerCase() !== normalizedEmail ||
+            String(approval.storeName ?? '').trim() !== input.storeName.trim()
+          ) {
+            throw new Error('The signup request does not match the tenant email and store name being approved.');
+          }
+        }
+
+        // All transaction reads are complete; writes begin only below.
+        transaction.set(ref, {
+          storeId: cleanStoreId,
+          ...base,
+          createdAt: serverTimestamp(),
+        });
+
+        if (!tenantEmailSnap.exists()) {
+          transaction.set(tenantEmailRef, {
+            storeId: cleanStoreId,
+            ownerEmail: normalizedEmail,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (approvalRef) {
+          transaction.update(approvalRef, {
+            status: 'approved',
+            assignedPlan: input.approvalPlan,
+            assignedStoreId: cleanStoreId,
+            note: (input.approvalNote ?? '').trim().slice(0, 240),
+            updatedAt: serverTimestamp(),
+          });
+        }
       });
     }
-    await batch.commit();
   } catch (error) {
     if (error instanceof DuplicateTenantEmailError) throw error;
     if (error instanceof Error && error.message.includes('cannot be changed in a normal license edit')) {
       throw error;
     }
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    if (msg.includes('permission') || msg.includes('already exists')) {
+    if (msg.includes('already-exists')) {
       throw new DuplicateTenantEmailError(normalizedEmail);
+    }
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+    if (code === 'permission-denied' || msg.includes('permission-denied')) {
+      try {
+        const mapping = await getDocFromServer(
+          doc(db, 'tenantEmails', emailToLockKey(normalizedEmail)),
+        );
+        if (mapping.exists() && String(mapping.data().storeId ?? '') !== cleanStoreId) {
+          throw new DuplicateTenantEmailError(normalizedEmail);
+        }
+      } catch (mappingError) {
+        if (mappingError instanceof DuplicateTenantEmailError) throw mappingError;
+        // Keep the original permission error; do not mislabel it as a duplicate.
+      }
     }
     handleFirestoreError(
       error,
@@ -372,13 +474,75 @@ export async function setTenantSyncEnabled(
   }
 }
 
-export async function deleteTenantLicense(storeId: string, _ownerEmail?: string): Promise<void> {
+export async function deleteTenantLicense(storeId: string, ownerEmail: string): Promise<void> {
+  const cleanStoreId = storeId.trim();
+  if (!cleanStoreId) throw new Error('A valid Store ID is required to delete a tenant license.');
   try {
-    // Email authorization locks are permanent; deleting a license must not free
-    // an owner email for a second tenant or permit an accidental re-enrollment.
-    await deleteDoc(licenseRef(storeId));
+    // Read and delete the license and matching email lock transactionally.
+    // Owner identity must be supplied by the caller; never infer it from the target record.
+    await runTransaction(db, async (transaction) => {
+      const licenseDocument = licenseRef(cleanStoreId);
+      const licenseSnap = await transaction.get(licenseDocument);
+      if (!licenseSnap.exists()) return;
+
+      const licenseData = licenseSnap.data();
+      const normalizedEmail = String(ownerEmail ?? '').trim().toLowerCase();
+      const emailLockRef = normalizedEmail
+        ? doc(db, 'tenantEmails', emailToLockKey(normalizedEmail))
+        : null;
+      const signupRequestRef = normalizedEmail
+        ? doc(db, 'signupRequests', emailToLockKey(normalizedEmail))
+        : null;
+      const emailLockSnap = emailLockRef
+        ? await transaction.get(emailLockRef)
+        : null;
+      const signupRequestSnap = signupRequestRef
+        ? await transaction.get(signupRequestRef)
+        : null;
+      const retiredStoreIdRef = doc(db, 'retiredTenantStoreIds', cleanStoreId);
+      const retiredStoreIdSnap = await transaction.get(retiredStoreIdRef);
+      if (retiredStoreIdSnap.exists()) {
+        throw new Error('This Store ID is already retired. Refusing tenant deletion/reuse.');
+      }
+      const decision = getTenantLicenseDeletionDecision({
+        storeId: cleanStoreId,
+        ownerEmail: normalizedEmail,
+        licenseOwnerEmail: String(licenseData.ownerEmail ?? ''),
+        emailLockStoreId: emailLockSnap?.exists()
+          ? String(emailLockSnap.data().storeId ?? '')
+          : null,
+        emailLockOwnerEmail: emailLockSnap?.exists()
+          ? String(emailLockSnap.data().ownerEmail ?? '')
+          : null,
+        licenseExists: true,
+      });
+      if (!decision.deleteLicense) return;
+      transaction.delete(licenseDocument);
+      transaction.set(retiredStoreIdRef, {
+        storeId: cleanStoreId,
+        ownerEmail: normalizedEmail,
+        retiredAt: serverTimestamp(),
+      });
+      if (decision.deleteEmailLock && emailLockRef && emailLockSnap) {
+        transaction.delete(emailLockRef);
+      }
+      if (
+        signupRequestRef &&
+        signupRequestSnap &&
+        shouldDeleteTenantSignupRequest({
+          requestExists: signupRequestSnap.exists(),
+          requestStatus: String(signupRequestSnap.data()?.status ?? ''),
+          requestOwnerEmail: String(signupRequestSnap.data()?.ownerEmail ?? ''),
+          requestAssignedStoreId: String(signupRequestSnap.data()?.assignedStoreId ?? ''),
+          ownerEmail: normalizedEmail,
+          storeId: cleanStoreId,
+        })
+      ) {
+        transaction.delete(signupRequestRef);
+      }
+    });
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${storeId}`);
+    handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${cleanStoreId}`);
   }
 }
 
@@ -454,11 +618,29 @@ export async function purgeTenantStoreData(
       }
     }
   } catch (err) {
-    // Non-fatal if there are no invites or invite read rule is scoped
+    // An unreadable invite collection is not proof that no invites exist.
+    // Treat every read/delete failure as an incomplete cleanup and retain the root.
     const msg = err instanceof Error ? err.message : 'invite cleanup error';
-    if (!msg.toLowerCase().includes('permission')) {
-      errors.push(`storeInvites: ${msg}`);
-    }
+    errors.push(`storeInvites: ${msg}`);
+  }
+
+  // Never remove the tenant root while any child collection or invite cleanup
+  // failed. Keeping the root makes the incomplete state visible and permits a
+  // safe retry instead of leaving an apparently deleted tenant with orphan data.
+  if (!canDeleteTenantRootAfterCleanup(errors)) {
+    onProgress?.({
+      current: totalSteps,
+      total: totalSteps,
+      label: 'Cleanup incomplete. Store root retained; resolve errors and retry.',
+      percent: 98,
+    });
+    return {
+      deletedDocs,
+      collectionsCleared,
+      invitesDeleted,
+      storeDocDeleted: false,
+      errors,
+    };
   }
 
   onProgress?.({
@@ -507,16 +689,25 @@ export async function findPreApprovedLicenseByEmail(
       where('ownerEmail', '==', email),
       limit(1),
     );
-    const snap =
-      typeof navigator !== 'undefined' && navigator.onLine
-        ? await withTimeout(
-            syncManager.runWithTemporaryNetwork(() => getDocsFromServer(q)),
-            6000,
-          ).catch(() => withTimeout(getDocs(q), 3000))
-        : await withTimeout(getDocs(q), 3000);
+    // Online authorization must be based on a server-confirmed license.
+    // Cache is consulted only while effectively offline; callers separately gate
+    // offline workspace use and sync authorization.
+    const snap = syncManager.isEffectivelyOnline()
+      ? await withTimeout(
+          syncManager.runWithTemporaryNetwork(() => getDocsFromServer(q)),
+          6000,
+        )
+      : await withTimeout(getDocs(q), 3000);
     if (snap.empty) return null;
     const d = snap.docs[0];
-    return { id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) };
+    const data = d.data() as Omit<TenantLicense, 'id'>;
+    const licenseEmail = String(data.ownerEmail ?? '').trim().toLowerCase();
+    const licenseStoreId = String(data.storeId ?? '').trim();
+    if (licenseEmail !== email || !licenseStoreId || d.id !== licenseStoreId) {
+      console.warn('Pre-approved tenant license identity mismatch; refusing authorization.');
+      return null;
+    }
+    return { id: d.id, ...data };
   } catch (error) {
     console.warn('Could not check pre-approved license:', error);
     return null;
@@ -559,7 +750,6 @@ export async function submitSignupRequest(
 
   try {
     await setDoc(ref, payload);
-    recordSubmittedSignup(ownerEmail);
     return ref.id;
   } catch (error) {
     const code =
@@ -567,16 +757,20 @@ export async function submitSignupRequest(
         ? String((error as { code?: unknown }).code)
         : '';
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    // Since public rules allow create (never update) on deterministic emailKey doc IDs,
-    // a permission-denied error on a valid payload indicates this email already requested access.
-    if (
-      code === 'permission-denied' ||
-      msg.includes('permission-denied') ||
-      msg.includes('missing or insufficient permissions') ||
-      readSubmittedSignups().includes(ownerEmail)
-    ) {
-      recordSubmittedSignup(ownerEmail);
+    // Public signup requests use deterministic email-key IDs and create-only rules.
+    // A repeated create can be denied as permission-denied, but that code can also
+    // signal a real rules/auth problem, so report it as ambiguous rather than duplicate.
+    // The client cannot read another request's PII because get/list remain App Owner-only.
+    if (code === 'already-exists' || msg.includes('already-exists')) {
       throw new DuplicateSignupRequestError();
+    }
+    if (code === 'permission-denied' || msg.includes('permission-denied')) {
+      // Firestore create-only rules also return permission-denied for an existing
+      // deterministic request document, but the same code can indicate a genuine
+      // rules/auth/payload problem. Do not mislabel every permission failure as duplicate.
+      throw new Error(
+        'Firestore rejected this sign-up request. It may already be submitted, or access is blocked by the current security rules. Please do not submit repeatedly; contact the App Owner to check the existing request. (လျှောက်လွှာတင်ပြီးသားဖြစ်နိုင်သလို လုံခြုံရေးခွင့်ပြုချက်ကြောင့်လည်း ဖြစ်နိုင်ပါသည်။ ထပ်ခါထပ်ခါ မတင်ဘဲ App Owner ထံ စစ်ဆေးပေးရန် ဆက်သွယ်ပါ။)',
+      );
     }
     handleFirestoreError(error, OperationType.CREATE, `signupRequests/${ref.id}`);
   }

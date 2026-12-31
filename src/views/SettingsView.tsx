@@ -34,10 +34,9 @@ import {
   getCurrentDeviceInfo,
 } from '../lib/sessionPolicy';
 import { formatRelativeSyncTime, syncManager } from '../lib/syncManager';
-import { generateRecoveryCodes } from '../lib/totp';
 import { toggleStoreLock, updateStoreAdminPin } from '../services/erpAdvancedService';
 import { saveWarehouse, updateStoreSettings } from '../services/erpService';
-import { disableOwnerTotp, updateRecoveryCodes } from '../services/ownerGovernanceService';
+import { disableOwnerTotp, regenerateOwnerRecoveryCodes } from '../services/ownerGovernanceService';
 import type {
   CurrencyCode,
   LanguageCode,
@@ -54,6 +53,7 @@ interface SettingsViewProps {
   store: StoreSettings;
   warehouses: Warehouse[];
   isStoreOwner?: boolean;
+  isPlatformAdmin?: boolean;
   ownerUid?: string;
   ownerSecurity?: OwnerSecurityConfig | null;
   platformSessionPolicy?: SessionSecurityPolicy;
@@ -82,6 +82,7 @@ export function SettingsView({
   store,
   warehouses,
   isStoreOwner = false,
+  isPlatformAdmin = false,
   ownerUid,
   ownerSecurity,
   platformSessionPolicy = DEFAULT_SESSION_POLICY,
@@ -117,6 +118,9 @@ export function SettingsView({
   const [address, setAddress] = useState(store.address ?? '');
   const [currency, setCurrency] = useState<CurrencyCode>(store.currency);
   const [taxRate, setTaxRate] = useState(store.taxRate);
+  const [taxMode, setTaxMode] = useState<'exclusive' | 'inclusive'>(store.taxMode ?? 'exclusive');
+  const [taxLabel, setTaxLabel] = useState(store.taxLabel ?? 'Commercial Tax');
+  const [taxRegistrationNo, setTaxRegistrationNo] = useState(store.taxRegistrationNo ?? '');
   const [lowStockThreshold, setLowStockThreshold] = useState(store.lowStockThreshold);
   const [stockMethod, setStockMethod] = useState<StockMethod>(store.stockMethod ?? 'FIFO');
   const [expiryAlertDays, setExpiryAlertDays] = useState<number>(store.expiryAlertDays ?? 30);
@@ -143,15 +147,26 @@ export function SettingsView({
     e.preventDefault();
     if (readOnly) return;
     const safeTax = Math.max(0, Math.min(50, Number(taxRate) || 0));
+    const cleanTaxLabel = taxLabel.trim().slice(0, 40) || 'Commercial Tax';
+    const cleanTaxReg = taxRegistrationNo.trim().slice(0, 64);
+    const prevTaxMode = store.taxMode ?? 'exclusive';
+    const prevTaxLabel = store.taxLabel ?? 'Commercial Tax';
+    const prevTaxReg = store.taxRegistrationNo ?? '';
     const financialChanged =
       currency !== store.currency ||
       safeTax !== store.taxRate ||
+      taxMode !== prevTaxMode ||
+      cleanTaxLabel !== prevTaxLabel ||
+      cleanTaxReg !== prevTaxReg ||
       JSON.stringify(paymentAccounts) !== JSON.stringify(store.paymentAccounts ?? {});
 
     if (financialChanged) {
       const diffs: string[] = [];
       if (currency !== store.currency) diffs.push(`currency=${store.currency}→${currency}`);
       if (safeTax !== store.taxRate) diffs.push(`tax=${store.taxRate}%→${safeTax}%`);
+      if (taxMode !== prevTaxMode) diffs.push(`taxMode=${prevTaxMode}→${taxMode}`);
+      if (cleanTaxLabel !== prevTaxLabel) diffs.push(`taxLabel=${prevTaxLabel}→${cleanTaxLabel}`);
+      if (cleanTaxReg !== prevTaxReg) diffs.push(`taxId=${prevTaxReg || 'none'}→${cleanTaxReg || 'none'}`);
       if (JSON.stringify(paymentAccounts) !== JSON.stringify(store.paymentAccounts ?? {})) {
         diffs.push('paymentQR=updated');
       }
@@ -179,6 +194,9 @@ export function SettingsView({
         address: address.trim(),
         currency,
         taxRate: safeTax,
+        taxMode,
+        taxLabel: cleanTaxLabel,
+        taxRegistrationNo: cleanTaxReg,
         lowStockThreshold: Math.max(0, Number(lowStockThreshold) || 0),
         stockMethod,
         expiryAlertDays: Math.max(1, Math.min(365, Math.round(Number(expiryAlertDays) || 30))),
@@ -270,11 +288,30 @@ export function SettingsView({
       confirmLabel: 'Regenerate Codes',
     });
     if (!check.confirmed) return;
-    const { plainCodes, hashedEntries } = await generateRecoveryCodes(8);
-    await updateRecoveryCodes({ ownerUid, recoveryCodeHashes: hashedEntries });
-    setNewRecoveryCodes(plainCodes);
-    setTwoFaMsg('New recovery codes generated. Copy and store them safely.');
-    onOwnerSecurityChanged?.({ ...ownerSecurity, recoveryCodeHashes: hashedEntries });
+    const code = window.prompt('Enter the current 6-digit authenticator code to regenerate recovery codes.');
+    if (!code?.trim()) return;
+    const result = await regenerateOwnerRecoveryCodes(code.trim());
+    if (!result.regenerated) {
+      setTwoFaMsg(
+        result.lockUntilMs > Date.now()
+          ? 'Too many attempts. Wait for the temporary lock to expire.'
+          : 'The authenticator code was invalid or already used. No recovery codes were changed.',
+      );
+      onOwnerSecurityChanged?.({
+        ...ownerSecurity,
+        failedAttempts: result.failedAttempts,
+        lockUntilMs: result.lockUntilMs,
+      });
+      return;
+    }
+    setNewRecoveryCodes(result.recoveryCodes);
+    setTwoFaMsg('New recovery codes generated by the server. Previous codes are now invalid. Copy and store them safely.');
+    onOwnerSecurityChanged?.({
+      ...ownerSecurity,
+      recoveryCodesRemaining: result.recoveryCodes.length,
+      failedAttempts: 0,
+      lockUntilMs: 0,
+    });
   };
 
   const handleDisable2FA = async () => {
@@ -292,14 +329,21 @@ export function SettingsView({
       confirmLabel: 'Disable 2FA',
     });
     if (!check.confirmed) return;
-    await disableOwnerTotp(ownerUid);
+    const code = window.prompt('Enter the current 6-digit authenticator code to disable Owner 2FA.');
+    if (!code?.trim()) return;
+    const disabled = await disableOwnerTotp(code.trim(), 'totp');
+    if (!disabled) {
+      setTwoFaMsg('The authenticator code was invalid or the account is temporarily locked. 2FA remains enabled.');
+      return;
+    }
     setNewRecoveryCodes(null);
-    setTwoFaMsg('Owner 2FA has been disabled.');
+    setTwoFaMsg('Owner 2FA has been disabled after server-side verification.');
     onOwnerSecurityChanged?.({
       ...ownerSecurity,
       totpEnabled: false,
-      totpSecret: '',
-      recoveryCodeHashes: [],
+      recoveryCodesRemaining: 0,
+      failedAttempts: 0,
+      lockUntilMs: 0,
     });
   };
 
@@ -377,6 +421,21 @@ export function SettingsView({
             <div>
               <label className="block text-slate-600 mb-1">Default Commercial Tax (%)</label>
               <input type="number" min={0} max={50} step="0.5" value={taxRate} onChange={(e) => setTaxRate(Number(e.target.value) || 0)} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
+            </div>
+            <div>
+              <label className="block text-slate-600 mb-1">Tax Calculation Mode</label>
+              <select value={taxMode} onChange={(e) => setTaxMode(e.target.value as 'exclusive' | 'inclusive')} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+                <option value="exclusive">Exclusive (Added on top of subtotal)</option>
+                <option value="inclusive">Inclusive (Extracted from shelf price)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-slate-600 mb-1">Tax Label (Receipt & Reports)</label>
+              <input maxLength={40} value={taxLabel} onChange={(e) => setTaxLabel(e.target.value)} placeholder="Commercial Tax" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg" />
+            </div>
+            <div>
+              <label className="block text-slate-600 mb-1">Tax Registration No / TIN</label>
+              <input maxLength={64} value={taxRegistrationNo} onChange={(e) => setTaxRegistrationNo(e.target.value)} placeholder="Optional Tax ID for compliance receipts" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono" />
             </div>
             <div>
               <label className="block text-slate-600 mb-1">Default Low Stock Alert Threshold</label>
@@ -681,7 +740,7 @@ export function SettingsView({
       </div>
 
       {/* Owner Two-Factor Authentication (2FA) */}
-      {isStoreOwner && ownerUid && (
+      {isPlatformAdmin && isStoreOwner && ownerUid && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-xs">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -744,7 +803,7 @@ export function SettingsView({
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <div className="text-[11px] text-slate-500">
               {ownerSecurity?.totpEnabled
-                ? `Unused recovery codes remaining: ${(ownerSecurity.recoveryCodeHashes ?? []).filter((r) => !r.used).length}`
+                ? `Unused recovery codes remaining: ${ownerSecurity.recoveryCodesRemaining ?? 0}`
                 : 'Enable 2FA to require a 6-digit code every time the owner logs in.'}
             </div>
             <div className="flex flex-wrap items-center gap-2">

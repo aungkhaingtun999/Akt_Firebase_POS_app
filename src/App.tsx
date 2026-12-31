@@ -4,12 +4,13 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { onAuthStateChanged, onIdTokenChanged, type User } from 'firebase/auth';
 import {
   collection,
   doc,
   getDoc,
   getDocFromCache,
+  getDocFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -52,6 +53,8 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { IdleWarningModal } from './components/IdleWarningModal';
 import { OperatorSwitchModal } from './components/OperatorSwitchModal';
 import { OwnerTwoFactorGate } from './components/OwnerTwoFactorGate';
+import { TenantTwoFactorGate } from './components/TenantTwoFactorGate';
+import { TenantTwoFactorSettings } from './components/TenantTwoFactorSettings';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ReceiptModal } from './components/ReceiptModal';
 import { SessionBlockedScreen } from './components/SessionBlockedScreen';
@@ -68,7 +71,7 @@ import {
 import {
   OperationType,
   auth,
-  clearTwoFactorSessionFlags,
+  completeGoogleRedirectSignIn,
   db,
   handleFirestoreError,
   isSigningOut,
@@ -100,6 +103,10 @@ import {
   type SecondaryLanConfig,
 } from './lib/lanSync';
 import type { IncomingPhoneScan } from './lib/phoneScanner';
+import { offlineStockCache } from './lib/offlineStockCache';
+import { offlineQueue } from './lib/offlineQueue';
+import { filterSameTenantDocs, isValidEntityId } from './lib/resilience';
+import { syncConflictsStore } from './lib/syncConflicts';
 import {
   clearWorkspaceCache,
   loadWorkspaceCache,
@@ -137,7 +144,8 @@ import {
   saveLocalTrialSample,
   seedSampleData,
 } from './services/erpService';
-import { fetchOwnerSecurity, sortOwnerLogsDesc } from './services/ownerGovernanceService';
+import { fetchOwnerSecurity, fetchOwnerTwoFactorSessionStatus, sortOwnerLogsDesc } from './services/ownerGovernanceService';
+import { getTenantTwoFactorStatus } from './services/tenantTwoFactorService';
 import {
   ensureTenantTrialLicense,
   fetchSignupRequestsFromServer,
@@ -184,6 +192,7 @@ import type {
   SubscriptionPlan,
   Supplier,
   SupplierPayment,
+  SyncConflict,
   TenantLicense,
   TenantPayment,
   UserSessionLock,
@@ -202,6 +211,7 @@ import { PricingView } from './views/PricingView';
 import { ProductsView } from './views/ProductsView';
 import { PurchasesView } from './views/PurchasesView';
 import { ReportsView } from './views/ReportsView';
+import type { ReadOnlyJournalEntry } from './lib/accounting-readonly';
 import { SaasAdminView } from './views/SaasAdminView';
 import { SalesView } from './views/SalesView';
 import { SettingsView } from './views/SettingsView';
@@ -210,6 +220,7 @@ import { UsersView } from './views/UsersView';
 
 function NexoraWorkspace() {
   const [authReady, setAuthReady] = useState(false);
+  const [redirectError, setRedirectError] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [ownStoreId, setOwnStoreId] = useState<string | null>(null);
   const [ownStoreReady, setOwnStoreReady] = useState(false);
@@ -239,6 +250,7 @@ function NexoraWorkspace() {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [sales, setSales] = useState<Sale[]>([]);
+  const [journalEntries, setJournalEntries] = useState<ReadOnlyJournalEntry[]>([]);
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [refunds, setRefunds] = useState<Refund[]>([]);
   const [movements, setMovements] = useState<InventoryMovement[]>([]);
@@ -249,6 +261,9 @@ function NexoraWorkspace() {
   const [supplierPayments, setSupplierPayments] = useState<SupplierPayment[]>([]);
   const [cashDrawerTransactions, setCashDrawerTransactions] = useState<CashDrawerTransaction[]>([]);
   const [approvalRequests, setApprovalRequests] = useState<ApprovalRequest[]>([]);
+  const [cloudSyncConflicts, setCloudSyncConflicts] = useState<SyncConflict[]>([]);
+  const [stockCacheTick, setStockCacheTick] = useState(0);
+  const [conflictStoreTick, setConflictStoreTick] = useState(0);
   const [members, setMembers] = useState<StoreMember[]>([]);
   const [storeLicense, setStoreLicense] = useState<TenantLicense | null>(null);
   const [licenseCheckTick, setLicenseCheckTick] = useState(0);
@@ -257,7 +272,19 @@ function NexoraWorkspace() {
   const [signupRequests, setSignupRequests] = useState<SignupRequest[]>([]);
   const [ownerSecurity, setOwnerSecurity] = useState<OwnerSecurityConfig | null>(null);
   const [ownerSecurityReady, setOwnerSecurityReady] = useState(false);
+  const [ownerSecurityError, setOwnerSecurityError] = useState<string | null>(null);
+  const [ownerSecurityRetryTick, setOwnerSecurityRetryTick] = useState(0);
+  const [platformAdminAuthorizationReady, setPlatformAdminAuthorizationReady] = useState(false);
+  const [platformAdminAuthorized, setPlatformAdminAuthorized] = useState(false);
+  const [platformAdminAuthorizationIssue, setPlatformAdminAuthorizationIssue] = useState<string | null>(null);
   const [twoFactorVerified, setTwoFactorVerified] = useState(false);
+  const [tenantTwoFactorReady, setTenantTwoFactorReady] = useState(false);
+  const [tenantTwoFactorStatusError, setTenantTwoFactorStatusError] = useState(false);
+  const [tenantTwoFactorRetryTick, setTenantTwoFactorRetryTick] = useState(0);
+  const [tenantTwoFactorEnabled, setTenantTwoFactorEnabled] = useState(false);
+  const [tenantTwoFactorVerified, setTenantTwoFactorVerified] = useState(false);
+  const [tenantTwoFactorExpiresAtMs, setTenantTwoFactorExpiresAtMs] = useState(0);
+  const [ownerTwoFactorExpiresAtMs, setOwnerTwoFactorExpiresAtMs] = useState(0);
   const [enroll2FAOpen, setEnroll2FAOpen] = useState(false);
   const [twoFaBannerDismissed, setTwoFaBannerDismissed] = useState(false);
   const [expiryBannerDismissed, setExpiryBannerDismissed] = useState(false);
@@ -292,9 +319,23 @@ function NexoraWorkspace() {
   const hostFlushingRef = useRef(false);
 
   useEffect(() => {
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+
     void testConnection();
-    const unsub = onAuthStateChanged(auth, (currentUser) => {
+
+    // Firebase redirect completion must settle before the auth observer is attached.
+    // Otherwise the observer can publish the transient null user and render Login
+    // while the redirect result is still being restored on mobile browsers.
+    const initializeAuth = async () => {
+      const { error } = await completeGoogleRedirectSignIn();
+      if (!active) return;
+      if (error) setRedirectError(error);
+
+      unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
+      setPlatformAdminAuthorizationReady(false);
+      setPlatformAdminAuthorized(false);
       setAuthReady(true);
       if (currentUser) {
         setOwnStoreReady(false);
@@ -324,19 +365,82 @@ function NexoraWorkspace() {
         setPlatformSessionPolicy(DEFAULT_SESSION_POLICY);
         setActiveUserSessions([]);
         registerBeforeSignOutHook(null);
-        clearTwoFactorSessionFlags();
         syncManager.setSyncAuthorized(true, null, { skipNetwork: true });
         syncManager.clearCollectionMeta();
         clearWorkspaceCache();
       }
-    });
-    return unsub;
+      });
+    };
+
+    void initializeAuth();
+
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
   }, []);
 
   // Discover invited stores when signed in
   const userEmail = user?.email ?? '';
   const uid = user?.uid ?? '';
-  const isPlatformAdmin = isPlatformAdminEmail(userEmail);
+  const isPlatformAdminEmailAccount = isPlatformAdminEmail(userEmail);
+  const isPlatformAdmin = isPlatformAdminEmailAccount;
+
+  // Only the existing Platform Owner candidate performs this server-side UID check.
+  // Tenant sign-in and offline-first tenant workflows do not depend on this read.
+  useEffect(() => {
+    if (!authReady || !uid) {
+      setPlatformAdminAuthorizationReady(false);
+      setPlatformAdminAuthorized(false);
+      return;
+    }
+    if (!isPlatformAdminEmailAccount) {
+      setPlatformAdminAuthorized(false);
+      setPlatformAdminAuthorizationReady(true);
+      return;
+    }
+
+    let active = true;
+    setPlatformAdminAuthorizationReady(false);
+    setPlatformAdminAuthorized(false);
+    setPlatformAdminAuthorizationIssue(null);
+    getDocFromServer(doc(db, 'platformAdminAuthorizations', uid))
+      .then((snapshot) => {
+        if (!active) return;
+        const data = snapshot.data();
+        if (!snapshot.exists()) {
+          setPlatformAdminAuthorizationIssue('authorization-document-missing');
+          setPlatformAdminAuthorized(false);
+          return;
+        }
+        const mismatchedFields = [
+          data?.ownerUid !== uid ? 'ownerUid' : null,
+          data?.role !== 'platform_owner' ? 'role' : null,
+          data?.active !== true ? 'active' : null,
+        ].filter((field): field is string => field !== null);
+        if (mismatchedFields.length > 0) {
+          setPlatformAdminAuthorizationIssue(`authorization-fields-mismatch:${mismatchedFields.join(',')}`);
+          setPlatformAdminAuthorized(false);
+          return;
+        }
+        setPlatformAdminAuthorized(true);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        const details = error && typeof error === 'object' ? error as { code?: unknown; message?: unknown } : {};
+        const code = typeof details.code === 'string' ? details.code : 'unknown';
+        console.error('Platform Owner authorization read failed:', { code });
+        setPlatformAdminAuthorizationIssue(`authorization-read-failed:${code}`);
+        setPlatformAdminAuthorized(false);
+      })
+      .finally(() => {
+        if (active) setPlatformAdminAuthorizationReady(true);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [authReady, uid, isPlatformAdminEmailAccount]);
   const isOwnerReadOnly = isPlatformAdmin;
   const isSyncAuthorized = isTenantSyncAuthorized(storeLicense, userEmail);
   const [checkingSyncAuth, setCheckingSyncAuth] = useState(false);
@@ -363,7 +467,8 @@ function NexoraWorkspace() {
           setStoreLicense(preApproved);
         }
         setOwnStoreId(resolvedId);
-        const urlStore = new URLSearchParams(window.location.search).get('store');
+        const rawUrlStore = new URLSearchParams(window.location.search).get('store');
+        const urlStore = rawUrlStore && isValidEntityId(rawUrlStore) ? rawUrlStore : null;
         setActiveStoreId((prev) => {
           if (urlStore && prev === urlStore) return prev;
           return resolvedId;
@@ -387,9 +492,13 @@ function NexoraWorkspace() {
     let active = true;
     fetchMyStoreInvites(userEmail).then((list) => {
       if (!active) return;
-      setInvites(list);
-      const urlStore = new URLSearchParams(window.location.search).get('store');
-      if (urlStore && list.some((inv) => inv.storeId === urlStore && inv.status === 'active')) {
+      const verifiedInvites = list.filter(
+        (inv) => isValidEntityId(inv.storeId) && inv.ownerId === inv.storeId,
+      );
+      setInvites(verifiedInvites);
+      const rawUrlStore = new URLSearchParams(window.location.search).get('store');
+      const urlStore = rawUrlStore && isValidEntityId(rawUrlStore) ? rawUrlStore : null;
+      if (urlStore && verifiedInvites.some((inv) => inv.storeId === urlStore && inv.status === 'active')) {
         setActiveStoreId(urlStore);
       }
     });
@@ -398,53 +507,173 @@ function NexoraWorkspace() {
     };
   }, [authReady, uid, userEmail]);
 
-  // Load Owner-only 2FA security configuration (in-memory verification per session)
+  // Owner 2FA is a Platform Owner feature. Tenant accounts must not call
+  // the optional Cloud Functions backend merely to enter their workspace.
+  // Firestore Rules continue to enforce owner-specific checks independently.
   useEffect(() => {
     if (!authReady || !uid) {
       setOwnerSecurity(null);
+      setOwnerSecurityError(null);
       setOwnerSecurityReady(false);
       setTwoFactorVerified(false);
+      setOwnerTwoFactorExpiresAtMs(0);
+      return;
+    }
+
+    if (!isPlatformAdmin) {
+      setOwnerSecurity(null);
+      setOwnerSecurityError(null);
+      setOwnerSecurityReady(true);
+      setTwoFactorVerified(true);
+      setOwnerTwoFactorExpiresAtMs(0);
+      return;
+    }
+
+    let active = true;
+    setOwnerSecurity(null);
+    setOwnerSecurityError(null);
+    setOwnerSecurityReady(false);
+    setTwoFactorVerified(false);
+
+    fetchOwnerSecurity(uid)
+      .then(async (cfg) => {
+        if (!active) return;
+        // Platform Owner access is never verified by a missing or disabled MFA config.
+        let verified = false;
+        let expiresAtMs = 0;
+        if (cfg?.totpEnabled && auth.currentUser?.uid === uid) {
+          // The server checks a private MFA proof bound to this Firebase auth_time.
+          const session = await fetchOwnerTwoFactorSessionStatus();
+          expiresAtMs = session.expiresAtMs;
+          verified = session.verified;
+        }
+        if (!active) return;
+        setOwnerSecurity(cfg);
+        setOwnerSecurityReady(true);
+        setOwnerTwoFactorExpiresAtMs(expiresAtMs);
+        setTwoFactorVerified(verified);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        console.error('Owner security verification could not be completed:', error);
+        setOwnerSecurity(null);
+        setOwnerSecurityError(
+          error instanceof Error ? error.message : 'Unable to verify owner security settings from Firebase.',
+        );
+        setOwnerSecurityReady(true);
+        setTwoFactorVerified(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [authReady, uid, isPlatformAdmin, ownerSecurityRetryTick]);
+
+  useEffect(() => {
+    if (!authReady || !uid || !isPlatformAdmin || !ownerSecurity?.totpEnabled) return;
+    return onIdTokenChanged(auth, async (user) => {
+      if (!user || user.uid !== uid) {
+        setTwoFactorVerified(false);
+        setOwnerTwoFactorExpiresAtMs(0);
+        return;
+      }
+      try {
+        const session = await fetchOwnerTwoFactorSessionStatus();
+        setOwnerTwoFactorExpiresAtMs(session.expiresAtMs);
+        setTwoFactorVerified(session.verified);
+      } catch (error) {
+        console.error('Could not verify Owner MFA token claims:', error);
+        setOwnerTwoFactorExpiresAtMs(0);
+        setTwoFactorVerified(false);
+      }
+    });
+  }, [authReady, uid, isPlatformAdmin, ownerSecurity?.totpEnabled]);
+
+  useEffect(() => {
+    if (!ownerSecurity?.totpEnabled || !twoFactorVerified || ownerTwoFactorExpiresAtMs <= 0) return;
+    const delay = Math.max(0, ownerTwoFactorExpiresAtMs - Date.now());
+    const timer = window.setTimeout(() => {
+      setTwoFactorVerified(false);
+      setOwnerTwoFactorExpiresAtMs(0);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [ownerSecurity?.totpEnabled, twoFactorVerified, ownerTwoFactorExpiresAtMs]);
+
+  // Tenant 2FA is a server-verified, per-tenant-user opt-in gate. Platform Owner MFA remains separate.
+  useEffect(() => {
+    if (!authReady || !uid || isPlatformAdmin || !activeStoreId || !ownerSecurityReady || !twoFactorVerified) {
+      setTenantTwoFactorReady(false);
+      setTenantTwoFactorStatusError(false);
+      setTenantTwoFactorEnabled(false);
+      setTenantTwoFactorVerified(false);
+      setTenantTwoFactorExpiresAtMs(0);
       return;
     }
     let active = true;
-    setOwnerSecurityReady(false);
-    const guardTimer = setTimeout(() => {
-      if (!active) return;
-      setOwnerSecurityReady(true);
-      setTwoFactorVerified(true);
-    }, 5500);
-    const sessionKey = `akt_ass_2fa_ok_${uid}`;
-    const hasSessionVerified = () => {
-      try {
-        return sessionStorage.getItem(sessionKey) === '1';
-      } catch {
-        return false;
-      }
-    };
-    fetchOwnerSecurity(uid)
-      .then((cfg) => {
+    setTenantTwoFactorReady(false);
+    setTenantTwoFactorStatusError(false);
+    setTenantTwoFactorVerified(false);
+    getTenantTwoFactorStatus(activeStoreId, uid)
+      .then((status) => {
         if (!active) return;
-        clearTimeout(guardTimer);
-        setOwnerSecurity(cfg);
-        setOwnerSecurityReady(true);
-        if (!cfg?.totpEnabled || hasSessionVerified()) {
-          setTwoFactorVerified(true);
-        } else {
-          setTwoFactorVerified(false);
-        }
+        setTenantTwoFactorEnabled(status.enabled);
+        setTenantTwoFactorVerified(!status.enabled || status.verified);
+        setTenantTwoFactorExpiresAtMs(status.expiresAtMs);
+        setTenantTwoFactorReady(true);
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (!active) return;
-        clearTimeout(guardTimer);
-        setOwnerSecurity(null);
-        setOwnerSecurityReady(true);
-        setTwoFactorVerified(true);
+        console.error('Tenant 2FA status verification failed:', error);
+        // A failed status lookup must never be interpreted as Tenant 2FA being enabled.
+        // Keep access fail-closed, but show a status error instead of a false TOTP challenge.
+        setTenantTwoFactorEnabled(false);
+        setTenantTwoFactorVerified(false);
+        setTenantTwoFactorExpiresAtMs(0);
+        setTenantTwoFactorStatusError(true);
+        setTenantTwoFactorReady(true);
       });
+    return () => { active = false; };
+  }, [authReady, uid, isPlatformAdmin, activeStoreId, ownerSecurityReady, twoFactorVerified, tenantTwoFactorRetryTick]);
+
+  // Re-check the server-verified Tenant 2FA session whenever Firebase changes the ID token.
+  useEffect(() => {
+    if (!authReady || !uid || isPlatformAdmin || !tenantTwoFactorEnabled || !activeStoreId) return;
+    let active = true;
+    let latestRequest = 0;
+    const unsubscribe = onIdTokenChanged(auth, async (currentUser) => {
+      const requestId = ++latestRequest;
+      if (!currentUser || currentUser.uid !== uid) {
+        setTenantTwoFactorVerified(false);
+        setTenantTwoFactorExpiresAtMs(0);
+        return;
+      }
+      try {
+        const status = await getTenantTwoFactorStatus(activeStoreId, uid);
+        if (!active || requestId !== latestRequest) return;
+        setTenantTwoFactorEnabled(status.enabled);
+        setTenantTwoFactorVerified(status.enabled ? status.verified : true);
+        setTenantTwoFactorExpiresAtMs(status.expiresAtMs);
+      } catch (error) {
+        if (!active || requestId !== latestRequest) return;
+        console.error('Could not re-verify Tenant 2FA after ID token change:', error);
+        setTenantTwoFactorVerified(false);
+        setTenantTwoFactorExpiresAtMs(0);
+      }
+    });
     return () => {
       active = false;
-      clearTimeout(guardTimer);
+      unsubscribe();
     };
-  }, [authReady, uid]);
+  }, [authReady, uid, isPlatformAdmin, tenantTwoFactorEnabled, activeStoreId]);
+
+  useEffect(() => {
+    if (!tenantTwoFactorEnabled || !tenantTwoFactorVerified || tenantTwoFactorExpiresAtMs <= 0) return;
+    const timer = window.setTimeout(() => {
+      setTenantTwoFactorVerified(false);
+      setTenantTwoFactorExpiresAtMs(0);
+    }, Math.max(0, tenantTwoFactorExpiresAtMs - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [tenantTwoFactorEnabled, tenantTwoFactorVerified, tenantTwoFactorExpiresAtMs]);
 
   // Immutable Owner Change Governance Logs (client-sorted to avoid composite index)
   useEffect(() => {
@@ -506,7 +735,7 @@ function NexoraWorkspace() {
 
   // Platform Landlord Admin real-time tenant, request & payment feeds (only after 2FA passes)
   useEffect(() => {
-    if (!authReady || !uid || !isPlatformAdmin || !ownerSecurityReady || !twoFactorVerified) {
+    if (!authReady || !uid || !isPlatformAdmin || !platformAdminAuthorizationReady || !platformAdminAuthorized || !ownerSecurityReady || !twoFactorVerified) {
       setAllLicenses([]);
       setAllPayments([]);
       setSignupRequests([]);
@@ -514,7 +743,7 @@ function NexoraWorkspace() {
     }
     const uLic = trackFirestoreListener(
       onSnapshot(
-        query(collection(db, 'tenantLicenses'), limit(300)),
+        collection(db, 'tenantLicenses'),
         (snap) => {
           setAllLicenses(
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) })),
@@ -587,7 +816,7 @@ function NexoraWorkspace() {
 
   // Enforce Single Active Session Lock BEFORE attaching heavy store listeners
   useEffect(() => {
-    if (!authReady || !uid || !ownStoreReady || !activeStoreId || !ownerSecurityReady || !twoFactorVerified) {
+    if (!authReady || !uid || !ownStoreReady || !activeStoreId || !ownerSecurityReady || !twoFactorVerified || (!isPlatformAdmin && (!tenantTwoFactorReady || !tenantTwoFactorVerified))) {
       setSessionCheckState('idle');
       setActiveSession(null);
       setBlockingSession(null);
@@ -663,7 +892,7 @@ function NexoraWorkspace() {
       active = false;
       tabChannel?.close();
     };
-  }, [authReady, uid, userEmail, ownStoreReady, activeStoreId, ownerSecurityReady, twoFactorVerified, sessionRetryTick]);
+  }, [authReady, uid, userEmail, ownStoreReady, activeStoreId, ownerSecurityReady, twoFactorVerified, tenantTwoFactorReady, tenantTwoFactorVerified, sessionRetryTick]);
 
   // Listen for remote takeover / lock reset on the active user's session lock doc
   useEffect(() => {
@@ -694,6 +923,7 @@ function NexoraWorkspace() {
       !activeStoreId ||
       !ownerSecurityReady ||
       !twoFactorVerified ||
+      (!isPlatformAdmin && (!tenantTwoFactorReady || !tenantTwoFactorVerified)) ||
       sessionCheckState !== 'allowed'
     ) {
       setStore(null);
@@ -710,6 +940,7 @@ function NexoraWorkspace() {
     setSupplierPayments([]);
     setCashDrawerTransactions([]);
     setExpenses([]);
+    setJournalEntries([]);
     setAuditLogs([]);
 
     const attachListeners = (storeId: string, role: EffectiveRole) => {
@@ -734,7 +965,11 @@ function NexoraWorkspace() {
                 snap.metadata.hasPendingWrites,
                 snap.metadata.fromCache,
               );
-              setter(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<T, 'id'>) }) as T));
+              const mapped = snap.docs.map((d) => ({
+                id: d.id,
+                ...d.data(),
+              })) as Array<{ id: string; ownerId?: unknown }>;
+              setter(filterSameTenantDocs(storeId, mapped) as unknown as T[]);
             },
             (error) => {
               if (isSigningOut() || !auth.currentUser) return;
@@ -752,6 +987,9 @@ function NexoraWorkspace() {
       listen<Customer>('customers', setCustomers, 200);
       listen<Supplier>('suppliers', setSuppliers, 200);
       listen<Sale>('sales', setSales, 200, 'createdAt');
+      if (isManagerUpRole(role) && !isPlatformAdmin) {
+        listen<ReadOnlyJournalEntry>('journalEntries', setJournalEntries, 500, 'entryDate');
+      }
       listen<Purchase>('purchases', setPurchases, 150, 'createdAt');
       listen<Refund>('refunds', setRefunds, 150, 'createdAt');
       listen<InventoryMovement>('inventoryMovements', setMovements, 200, 'createdAt');
@@ -760,6 +998,7 @@ function NexoraWorkspace() {
       listen<SupplierPayment>('supplierPayments', setSupplierPayments, 200, 'createdAt');
       listen<CashDrawerTransaction>('cashDrawerTransactions', setCashDrawerTransactions, 250, 'createdAt');
       listen<ApprovalRequest>('approvalRequests', setApprovalRequests, 200, 'createdAt');
+      listen<SyncConflict>('syncConflicts', setCloudSyncConflicts, 150, 'createdAt');
 
       if (isManagerUpRole(role) || isPlatformAdmin) {
         listen<Expense>('expenses', setExpenses, 200);
@@ -775,6 +1014,7 @@ function NexoraWorkspace() {
         const myStoreId = ownStoreId || uid;
         if (activeStoreId === myStoreId) {
           // Check license first so ensureStoreExists knows whether subcollection writes are authorized
+          const cachedWorkspace = loadWorkspaceCache(uid, activeStoreId);
           const lic = isPlatformAdmin
             ? null
             : (await findPreApprovedLicenseByEmail(userEmail)) ??
@@ -782,8 +1022,19 @@ function NexoraWorkspace() {
                 storeId: activeStoreId,
                 storeName: user?.displayName ? `${user.displayName} Store` : 'Akt_A_SS Store',
                 ownerEmail: userEmail,
-              }));
+              })) ??
+              (!syncManager.isEffectivelyOnline() && cachedWorkspace?.license?.ownerEmail?.trim().toLowerCase() === userEmail
+                ? cachedWorkspace.license
+                : null);
           if (!active) return;
+          if (!isPlatformAdmin && !lic) {
+            setStoreLicense(null);
+            syncManager.setSyncAuthorized(false, 'Tenant approval is required. Contact the App Owner.');
+            setAccessDeniedMsg(
+              'This Google account is not linked to an approved tenant license yet. Submit a sign-up request or contact the App Owner.',
+            );
+            return;
+          }
           const syncAuth = isTenantSyncAuthorized(lic, userEmail);
           setStoreLicense(lic);
           syncManager.setSyncAuthorized(
@@ -819,7 +1070,7 @@ function NexoraWorkspace() {
         // Joining an invited store workspace
         const memberRec = await fetchMyMemberRecord(activeStoreId, userEmail);
         if (!active) return;
-        if (!memberRec || memberRec.status !== 'active') {
+        if (!memberRec || memberRec.status !== 'active' || memberRec.ownerId !== activeStoreId) {
           setAccessDeniedMsg(
             memberRec?.status === 'suspended'
               ? 'Your access to this store has been suspended by the store administrator.'
@@ -846,6 +1097,10 @@ function NexoraWorkspace() {
           'Cloud sync is pending App Owner authorization. Working in local-only mode.',
         );
         const loadedStore = { id: snap.id, ...(snap.data() as Omit<StoreSettings, 'id'>) };
+        if (loadedStore.ownerId !== activeStoreId) {
+          setAccessDeniedMsg('Store tenant ownership verification failed.');
+          return;
+        }
         setAccountRole(memberRec.role);
         setAccountMember(memberRec);
         setStore(loadedStore);
@@ -985,7 +1240,7 @@ function NexoraWorkspace() {
   );
   const totalExpiryAlertCount = expiryAlerts.expiredCount + expiryAlerts.expiringSoonCount;
   const pendingApprovalCount = useMemo(
-    () => approvalRequests.filter((r) => r.status === 'PENDING').length,
+    () => approvalRequests.filter((r) => r.status === 'PENDING' || r.status === 'MODIFIED').length,
     [approvalRequests],
   );
 
@@ -1164,6 +1419,42 @@ function NexoraWorkspace() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lanMode, secondaryLanConfig?.hostUrl, secondaryLanConfig?.pairingToken, secondaryLanConfig?.terminalId]);
 
+  useEffect(() => {
+    const unsubStock = offlineStockCache.subscribe(() => setStockCacheTick((n) => n + 1));
+    const unsubConflicts = syncConflictsStore.subscribe(() => setConflictStoreTick((n) => n + 1));
+    return () => {
+      unsubStock();
+      unsubConflicts();
+    };
+  }, []);
+
+  useEffect(() => {
+    const safeStoreId = activeStoreId && isValidEntityId(activeStoreId) ? activeStoreId : null;
+    offlineQueue.setActiveStore(safeStoreId);
+    if (safeStoreId) void offlineQueue.flush();
+  }, [activeStoreId]);
+
+  useEffect(() => {
+    setCloudSyncConflicts([]);
+  }, [activeStoreId]);
+
+  useEffect(() => {
+    if (!activeStoreId || products.length === 0) return;
+    // Do not seed one tenant's stock snapshot under another tenant during a store switch.
+    if (products.some((product) => product.ownerId !== activeStoreId)) return;
+    offlineStockCache.saveServerSnapshot(activeStoreId, products, fifoLots);
+  }, [activeStoreId, products, fifoLots]);
+
+  const overlaidStock = useMemo(
+    () => offlineStockCache.applyOverlay(activeStoreId || '', products, fifoLots),
+    [activeStoreId, products, fifoLots, stockCacheTick],
+  );
+
+  const mergedSyncConflicts = useMemo(
+    () => syncConflictsStore.mergeCloudAndLocalConflicts(activeStoreId || '', cloudSyncConflicts),
+    [activeStoreId, cloudSyncConflicts, conflictStoreTick],
+  );
+
   const effectivePosCategories =
     lanMode === 'secondary' && secondaryHostCatalog?.categories?.length
       ? secondaryHostCatalog.categories
@@ -1175,7 +1466,7 @@ function NexoraWorkspace() {
   const effectivePosProducts =
     lanMode === 'secondary' && secondaryHostCatalog?.products?.length
       ? secondaryHostCatalog.products
-      : products;
+      : overlaidStock.products;
   const effectivePosCustomers =
     lanMode === 'secondary' && secondaryHostCatalog?.customers?.length
       ? secondaryHostCatalog.customers
@@ -1183,7 +1474,7 @@ function NexoraWorkspace() {
   const effectivePosFifoLots =
     lanMode === 'secondary' && secondaryHostCatalog?.fifoLots?.length
       ? secondaryHostCatalog.fifoLots
-      : fifoLots;
+      : overlaidStock.fifoLots;
 
   const idleGuard = useIdleSessionGuard({
     enabled: Boolean(user && store && sessionCheckState === 'allowed'),
@@ -1327,13 +1618,107 @@ function NexoraWorkspace() {
   }
 
   if (!user) {
-    return <AuthGate />;
+    return <AuthGate redirectError={redirectError} />;
+  }
+
+  if (!platformAdminAuthorizationReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
+        <div className="text-sm text-slate-500">Checking Platform Owner authorization...</div>
+      </div>
+    );
+  }
+
+  if (isPlatformAdminEmailAccount && platformAdminAuthorizationReady && !platformAdminAuthorized) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
+        <div className="w-full max-w-xl rounded-2xl border border-amber-200 bg-white p-8 shadow-sm">
+          <h1 className="text-xl font-semibold text-slate-900">
+            {lang === 'my' ? 'Platform Owner ခွင့်ပြုချက် မရှိပါ' : 'Platform Owner authorization required'}
+          </h1>
+          <p className="mt-3 text-slate-600">
+            {lang === 'my'
+              ? 'Staging Platform Owner ခွင့်ပြုချက်ကို အတည်မပြုနိုင်ပါ။ အောက်ပါ အမျိုးအစားကို Support အတွက် အသုံးပြုပါ။'
+              : 'Staging Platform Owner authorization could not be verified. Use the diagnostic category below for support.'}
+          </p>
+          <p className="mt-2 rounded-lg bg-slate-50 p-3 font-mono text-xs text-slate-700" role="status">
+            {platformAdminAuthorizationIssue ?? 'authorization-status-unavailable'}
+          </p>
+          <button
+            type="button"
+            className="mt-6 rounded-lg border border-slate-300 px-5 py-3 font-medium text-slate-700 hover:bg-slate-50"
+            onClick={() => void logOut()}
+          >
+            {lang === 'my' ? 'Sign out' : 'Sign out'}
+          </button>
+        </div>
+      </div>
+    );
   }
 
   if (!ownerSecurityReady) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
         <div className="text-sm text-slate-500">Checking security verification...</div>
+      </div>
+    );
+  }
+
+  // A failed server read is not equivalent to a missing 2FA document.
+  // Keep the workspace locked until the security configuration is verified.
+  if (ownerSecurityError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
+        <div className="w-full max-w-xl rounded-2xl border border-amber-200 bg-white p-8 shadow-sm">
+          <h1 className="text-xl font-semibold text-slate-900">Security verification unavailable</h1>
+          <p className="mt-3 text-slate-600">
+            Firebase could not verify the Owner security settings from the server. Access remains locked
+            until verification succeeds. Check the Staging connection and retry.
+          </p>
+          <p className="mt-2 break-words text-xs text-slate-500">{ownerSecurityError}</p>
+          <div className="mt-6 flex flex-wrap gap-3">
+            <button
+              type="button"
+              className="rounded-lg bg-slate-900 px-5 py-3 font-medium text-white hover:bg-slate-800"
+              onClick={() => setOwnerSecurityRetryTick((value) => value + 1)}
+            >
+              Retry security check
+            </button>
+            <button
+              type="button"
+              className="rounded-lg border border-slate-300 px-5 py-3 font-medium text-slate-700 hover:bg-slate-50"
+              onClick={() => void logOut()}
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Platform Owner access remains locked until mandatory MFA is enrolled.
+  // Enrollment is intentionally unavailable until a trusted backend exists.
+  if (isPlatformAdmin && !ownerSecurity?.totpEnabled) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
+        <div className="w-full max-w-xl rounded-2xl border border-amber-200 bg-white p-8 shadow-sm">
+          <h1 className="text-xl font-semibold text-slate-900">
+            {lang === 'my' ? 'Platform Owner 2FA လိုအပ်ပါသည်' : 'Platform Owner MFA required'}
+          </h1>
+          <p className="mt-3 text-slate-600">
+            {lang === 'my'
+              ? 'Platform Admin လုပ်ဆောင်ချက်များကို အသုံးပြုရန် မဖြစ်မနေ 2FA ဖွင့်ထားရပါမည်။ လုံခြုံသော MFA backend မရရှိသေးသဖြင့် enrollment ကို ယာယီပိတ်ထားပြီး access ကို lock လုပ်ထားပါသည်။'
+              : 'Platform Admin actions require mandatory 2FA. Enrollment is paused until a trusted MFA backend is available, so privileged access remains locked.'}
+          </p>
+          <button
+            type="button"
+            className="mt-6 rounded-lg border border-slate-300 px-5 py-3 font-medium text-slate-700 hover:bg-slate-50"
+            onClick={() => void logOut()}
+          >
+            {lang === 'my' ? 'Sign out' : 'Sign out'}
+          </button>
+        </div>
       </div>
     );
   }
@@ -1347,14 +1732,57 @@ function NexoraWorkspace() {
         ownerEmail={userEmail}
         securityConfig={ownerSecurity}
         lang={lang}
-        onVerified={(updated) => {
+        onVerified={(updated, expiresAtMs) => {
           if (updated) setOwnerSecurity(updated);
-          try {
-            sessionStorage.setItem(`akt_ass_2fa_ok_${uid}`, '1');
-          } catch {
-            // ignore
-          }
-          setTwoFactorVerified(true);
+          setOwnerTwoFactorExpiresAtMs(expiresAtMs ?? 0);
+          setTwoFactorVerified(Boolean(expiresAtMs && expiresAtMs > Date.now()));
+        }}
+        onSignOut={() => void logOut()}
+      />
+    );
+  }
+
+  if (!isPlatformAdmin && activeStoreId && tenantTwoFactorStatusError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] px-4">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm space-y-4">
+          <div className="text-xs font-semibold uppercase tracking-wide text-teal-700">Tenant Security</div>
+          <h1 className="text-xl font-semibold text-slate-900">
+            {lang === 'my' ? 'လုံခြုံရေးအခြေအနေကို စစ်ဆေးမရပါ' : 'Security status unavailable'}
+          </h1>
+          <p className="text-sm text-slate-600">
+            {lang === 'my'
+              ? 'Server မှ Tenant 2FA အခြေအနေကို အတည်မပြုနိုင်ပါ။ 2FA ဖွင့်ထားသည်ဟု မယူဆပါ။ ပြန်လည်ဝင်ရောက်ကြည့်ပါ။'
+              : 'The server could not verify this account’s 2FA status. This does not mean 2FA is enabled. Retry or sign in again.'}
+          </p>
+          <button type="button" onClick={() => setTenantTwoFactorRetryTick((tick) => tick + 1)} className="w-full rounded-lg bg-teal-700 px-4 py-3 font-semibold text-white hover:bg-teal-800">
+            {lang === 'my' ? 'ပြန်စစ်မည်' : 'Retry'}
+          </button>
+          <button type="button" onClick={() => void logOut()} className="w-full rounded-lg border border-slate-300 px-4 py-3 font-medium text-slate-700 hover:bg-slate-50">
+            {lang === 'my' ? 'ထွက်မည်' : 'Sign out'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isPlatformAdmin && activeStoreId && !tenantTwoFactorReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA]">
+        <div className="text-sm text-slate-500">Checking Tenant security settings...</div>
+      </div>
+    );
+  }
+
+  if (!isPlatformAdmin && tenantTwoFactorEnabled && !tenantTwoFactorVerified && activeStoreId) {
+    return (
+      <TenantTwoFactorGate
+        storeId={activeStoreId}
+        uid={uid}
+        lang={lang}
+        onVerified={(expiresAtMs) => {
+          setTenantTwoFactorExpiresAtMs(expiresAtMs);
+          setTenantTwoFactorVerified(Boolean(expiresAtMs && expiresAtMs > Date.now()));
         }}
         onSignOut={() => void logOut()}
       />
@@ -1369,14 +1797,10 @@ function NexoraWorkspace() {
         ownerEmail={userEmail}
         securityConfig={ownerSecurity}
         lang={lang}
-        onVerified={(updated) => {
+        onVerified={(updated, expiresAtMs) => {
           if (updated) setOwnerSecurity(updated);
-          try {
-            sessionStorage.setItem(`akt_ass_2fa_ok_${uid}`, '1');
-          } catch {
-            // ignore
-          }
-          setTwoFactorVerified(true);
+          setOwnerTwoFactorExpiresAtMs(expiresAtMs ?? 0);
+          setTwoFactorVerified(Boolean(expiresAtMs && expiresAtMs > Date.now()));
           setEnroll2FAOpen(false);
         }}
         onCancelEnroll={() => setEnroll2FAOpen(false)}
@@ -1908,23 +2332,16 @@ function NexoraWorkspace() {
                   {lang === 'my' ? 'လုံခြုံရေး အကြံပြုချက်:' : 'Security Recommendation:'}
                 </span>{' '}
                 {lang === 'my'
-                  ? 'App Owner အကောင့်အတွက် 2FA (Authenticator App) ကို မဖွင့်ရသေးပါ။ ဝင်ရောက်မှုတိုင်းကို ကာကွယ်ရန် ယခုဖွင့်ပါ။'
-                  : 'Protect your Platform Owner account by enabling Two-Factor Authentication (TOTP).'}
+                  ? 'Billing မဖွင့်နိုင်သေးသဖြင့် Owner 2FA အသစ်ဖွင့်ခြင်းကို ယာယီရပ်ထားပါသည်။ လုံခြုံရေးစစ်ဆေးမှုကို မကျော်လွှားပါ။'
+                  : 'Owner 2FA enrollment is temporarily paused until a trusted backend is available. Security checks remain fail-closed.'}
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setEnroll2FAOpen(true)}
-                  className="px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
-                >
-                  {lang === 'my' ? '2FA ဖွင့်မည်' : 'Enable 2FA Now'}
-                </button>
                 <button
                   type="button"
                   onClick={() => setTwoFaBannerDismissed(true)}
                   className="px-2 py-1.5 text-xs text-amber-800 hover:underline cursor-pointer"
                 >
-                  {lang === 'my' ? 'နောက်မှ' : 'Dismiss'}
+                  {lang === 'my' ? 'ပိတ်မည်' : 'Dismiss'}
                 </button>
               </div>
             </div>
@@ -1981,7 +2398,13 @@ function NexoraWorkspace() {
             </div>
           )}
           {route === 'dashboard' && (
-            <DashboardView
+            <>
+              {!isPlatformAdmin && store && uid && (
+                <div className="mb-5">
+                  <TenantTwoFactorSettings storeId={store.id} uid={uid} />
+                </div>
+              )}
+              <DashboardView
               store={store}
               products={products}
               sales={sales}
@@ -1993,7 +2416,8 @@ function NexoraWorkspace() {
               onSelectSale={(sale) => setReceiptSale(sale)}
               onSeedSample={handleSeedSample}
               onClearLocalSample={handleClearLocalSample}
-            />
+              />
+            </>
           )}
           {route === 'pos' && effectivePermissions.pos && (
             <PosView
@@ -2034,7 +2458,12 @@ function NexoraWorkspace() {
               store={store}
               sales={sales}
               refunds={refunds}
-              products={products}
+              products={overlaidStock.products}
+              fifoLots={overlaidStock.fifoLots}
+              warehouses={warehouses}
+              syncConflicts={mergedSyncConflicts}
+              canResolveConflicts={isManagerUpRole(effectiveRole) && !isOwnerReadOnly}
+              actorEmail={user?.email || undefined}
               approvalRequests={approvalRequests}
               members={members}
               maker={currentMakerActor}
@@ -2063,7 +2492,7 @@ function NexoraWorkspace() {
           {route === 'products' && effectivePermissions.products && (
             <ProductsView
               store={store}
-              products={products}
+              products={overlaidStock.products}
               categories={categories}
               warehouses={warehouses}
               lang={lang}
@@ -2079,9 +2508,9 @@ function NexoraWorkspace() {
           {route === 'inventory' && effectivePermissions.inventory && (
             <InventoryView
               store={store}
-              products={products}
+              products={overlaidStock.products}
               warehouses={warehouses}
-              fifoLots={fifoLots}
+              fifoLots={overlaidStock.fifoLots}
               movements={movements}
               auditLogs={auditLogs}
               approvalRequests={approvalRequests}
@@ -2105,6 +2534,8 @@ function NexoraWorkspace() {
               rules={pricingRules}
               categories={categories}
               products={products}
+              branchId={warehouses.find((warehouse) => warehouse.isDefault)?.id ?? warehouses[0]?.id ?? 'wh_main'}
+              maker={currentMakerActor}
             />
           )}
           {route === 'purchases' && effectivePermissions.purchases && (
@@ -2164,6 +2595,7 @@ function NexoraWorkspace() {
               supplierPayments={supplierPayments}
               shifts={shifts}
               refunds={refunds}
+              journalEntries={journalEntries}
             />
           )}
           {route === 'import_backup' && effectivePermissions.importBackup && (
@@ -2227,6 +2659,7 @@ function NexoraWorkspace() {
               store={store}
               warehouses={warehouses}
               isStoreOwner={accountRole === 'owner'}
+              isPlatformAdmin={isPlatformAdmin}
               ownerUid={uid}
               ownerSecurity={ownerSecurity}
               platformSessionPolicy={platformSessionPolicy}
@@ -2246,8 +2679,9 @@ function NexoraWorkspace() {
               onRequestEnroll2FA={() => setEnroll2FAOpen(true)}
               onOwnerSecurityChanged={(next) => {
                 setOwnerSecurity(next);
-                if (next && !next.totpEnabled) {
-                  setTwoFactorVerified(true);
+                if (isPlatformAdmin && !next?.totpEnabled) {
+                  setTwoFactorVerified(false);
+                  setOwnerTwoFactorExpiresAtMs(0);
                 }
               }}
               onCheckSyncAuthorization={handleCheckSyncAuthorization}

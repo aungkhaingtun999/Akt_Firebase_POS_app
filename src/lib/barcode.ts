@@ -54,12 +54,52 @@ export function resolveProductBarcode(product: Partial<Product> & { id?: string 
   return `NX-${fallback || 'ITEM'}`;
 }
 
+export const MIN_LABEL_WIDTH_MM = 20;
+export const MAX_LABEL_WIDTH_MM = 200;
+export const MIN_LABEL_HEIGHT_MM = 15;
+export const MAX_LABEL_HEIGHT_MM = 200;
+/** 12 px/mm ≈ 305 DPI (matches 50×30mm → 600×360px and 40×25mm → 480×300px) */
+export const LABEL_MM_TO_PX = 12;
+
+export function clampLabelSizeMm(
+  widthMm: number,
+  heightMm: number,
+): { widthMm: number; heightMm: number } {
+  const safeW = Number.isFinite(widthMm) ? Math.round(widthMm * 10) / 10 : 50;
+  const safeH = Number.isFinite(heightMm) ? Math.round(heightMm * 10) / 10 : 30;
+  return {
+    widthMm: Math.max(MIN_LABEL_WIDTH_MM, Math.min(MAX_LABEL_WIDTH_MM, safeW)),
+    heightMm: Math.max(MIN_LABEL_HEIGHT_MM, Math.min(MAX_LABEL_HEIGHT_MM, safeH)),
+  };
+}
+
+export function labelMmToCanvasPx(
+  widthMm: number,
+  heightMm: number,
+): { widthPx: number; heightPx: number; widthMm: number; heightMm: number } {
+  const clamped = clampLabelSizeMm(widthMm, heightMm);
+  // Cap the longest canvas edge without imposing a second minimum that distorts portrait labels.
+  const rawW = clamped.widthMm * LABEL_MM_TO_PX;
+  const rawH = clamped.heightMm * LABEL_MM_TO_PX;
+  const maxDim = 1800;
+  const scale = Math.min(1, maxDim / Math.max(rawW, rawH));
+  return {
+    widthPx: Math.max(1, Math.round(rawW * scale)),
+    heightPx: Math.max(1, Math.round(rawH * scale)),
+    widthMm: clamped.widthMm,
+    heightMm: clamped.heightMm,
+  };
+}
+
 export interface BarcodeLabelRenderInput {
   code: string;
   productName: string;
   productNameMm?: string;
   categoryName: string;
   sku?: string;
+  /** Formatted retail selling price string (e.g. "14,500 Ks") */
+  priceLabel?: string;
+  includePrice?: boolean;
   includeMyanmarName?: boolean;
   /** Width / height in pixels at high DPI (e.g., 600x360 for 50x30mm) */
   width?: number;
@@ -109,7 +149,7 @@ function drawCode128Canvas(
         margin: 0,
       });
       const modules = Math.max(1, probe.width);
-      const barWidth = Math.max(1, Math.min(4, Math.floor(maxBarW / modules)));
+      const barWidth = Math.max(1, Math.min(5, Math.floor(maxBarW / modules)));
 
       const barCanvas = document.createElement('canvas');
       encoder(barCanvas, candidate, {
@@ -132,16 +172,18 @@ function drawCode128Canvas(
 
 /**
  * Renders a crisp high-DPI printable barcode label PNG.
- * Strictly includes: Category, Product Name (+ optional Myanmar name), CODE128 Barcode, and Code/SKU.
- * Strictly omits any price information.
+ * Includes: Category, Product Name (+ optional Myanmar name), optional Retail Price, CODE128 Barcode, and Code/SKU.
+ * Automatically adapts typography and layout for standard and custom Width × Height dimensions.
  */
 export function renderBarcodeLabelDataUrl(input: BarcodeLabelRenderInput): string {
-  const W = input.width ?? 600;
-  const H = input.height ?? 360;
-  const padX = Math.round(W * 0.046);
-  const topPad = Math.round(H * 0.039);
-  const bottomPad = Math.round(H * 0.033);
-  const maxTextW = W - padX * 2;
+  const W = Math.max(200, Math.round(input.width ?? 600));
+  const H = Math.max(150, Math.round(input.height ?? 360));
+  // Reference height prevents fonts from overflowing horizontally on narrow/tall labels
+  const refH = Math.min(H, Math.round(W * 0.72));
+  const padX = Math.max(10, Math.round(W * 0.046));
+  const topPad = Math.max(8, Math.round(H * 0.036));
+  const bottomPad = Math.max(8, Math.round(H * 0.032));
+  const maxTextW = Math.max(80, W - padX * 2);
 
   const canvas = document.createElement('canvas');
   canvas.width = W;
@@ -158,12 +200,12 @@ export function renderBarcodeLabelDataUrl(input: BarcodeLabelRenderInput): strin
   ctx.lineWidth = 2;
   ctx.strokeRect(1, 1, W - 2, H - 2);
 
-  // 1. Category Name (prominent header with thin bottom rule for thermal & screen clarity)
+  // 1. Category Name (header with thin bottom rule for thermal & screen clarity)
   const catText = (input.categoryName || 'General').trim();
   const hasMyanmarCat = /[\u1000-\u109F]/.test(catText);
   const catDisplay = hasMyanmarCat ? catText : catText.toUpperCase();
-  const catFontPx = Math.round(H * 0.056);
-  const catY = topPad + Math.round(catFontPx * 0.8);
+  const catFontPx = Math.max(10, Math.round(refH * 0.052));
+  const catY = topPad + Math.round(catFontPx * 0.78);
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -171,7 +213,7 @@ export function renderBarcodeLabelDataUrl(input: BarcodeLabelRenderInput): strin
   ctx.font = `700 ${catFontPx}px "DM Sans", "Noto Sans Myanmar", sans-serif`;
   ctx.fillText(truncateText(ctx, catDisplay, maxTextW), W / 2, catY);
 
-  const ruleY = catY + Math.round(catFontPx * 0.86);
+  const ruleY = catY + Math.round(catFontPx * 0.82);
   ctx.strokeStyle = '#CCFBF1';
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -180,8 +222,8 @@ export function renderBarcodeLabelDataUrl(input: BarcodeLabelRenderInput): strin
   ctx.stroke();
 
   // 2. Product Name (English / primary)
-  const nameFontPx = Math.round(H * 0.072);
-  let y = ruleY + Math.round(nameFontPx * 0.86);
+  const nameFontPx = Math.max(12, Math.round(refH * 0.068));
+  let y = ruleY + Math.round(nameFontPx * 0.84);
   ctx.fillStyle = '#0F172A';
   ctx.font = `700 ${nameFontPx}px "Plus Jakarta Sans", "Noto Sans Myanmar", sans-serif`;
   ctx.fillText(
@@ -193,32 +235,48 @@ export function renderBarcodeLabelDataUrl(input: BarcodeLabelRenderInput): strin
   // 3. Optional Myanmar Name (extra vertical clearance for Myanmar ascenders/descenders)
   const showMm = Boolean(input.includeMyanmarName && input.productNameMm?.trim());
   if (showMm) {
-    const mmFontPx = Math.round(H * 0.058);
-    y += Math.round(H * 0.083);
+    const mmFontPx = Math.max(10, Math.round(refH * 0.054));
+    y += Math.round(refH * 0.078);
     ctx.fillStyle = '#334155';
     ctx.font = `500 ${mmFontPx}px "Noto Sans Myanmar", "DM Sans", sans-serif`;
     ctx.fillText(truncateText(ctx, input.productNameMm!.trim(), maxTextW), W / 2, y);
   }
 
-  // 4. Compute footer & barcode vertical space cleanly with zero overlap
+  // 4. Optional Retail / Selling Price
+  const cleanPrice = String(input.priceLabel ?? '').trim();
+  const wantsPrice = Boolean(input.includePrice && cleanPrice);
+  const isVeryWideShort = H / W < 0.42;
+  const priceUnderName = wantsPrice && !isVeryWideShort;
+  const priceInFooter = wantsPrice && isVeryWideShort;
+
+  if (priceUnderName) {
+    const priceFontPx = Math.max(14, Math.round(refH * 0.082));
+    y += Math.round(refH * (showMm ? 0.092 : 0.088));
+    ctx.fillStyle = '#0F172A';
+    ctx.font = `700 ${priceFontPx}px "JetBrains Mono", "Plus Jakarta Sans", ui-monospace, monospace`;
+    ctx.fillText(truncateText(ctx, cleanPrice, maxTextW), W / 2, y);
+  }
+
+  // 5. Compute footer & barcode vertical space cleanly with zero overlap
   const cleanSku = String(input.sku ?? '').trim();
   const safeCodeInput = sanitizeCode128(input.code) || 'NX-ITEM';
   const showSku = Boolean(
     cleanSku && cleanSku.toUpperCase() !== safeCodeInput.toUpperCase(),
   );
-  const codeFontPx = Math.round(H * 0.058);
-  const skuFontPx = Math.round(H * 0.042);
-  const footerBlockH = showSku
-    ? Math.round(codeFontPx + skuFontPx + H * 0.05)
-    : Math.round(codeFontPx + H * 0.032);
+  const codeFontPx = Math.max(10, Math.round(refH * 0.054));
+  const skuFontPx = Math.max(9, Math.round(refH * 0.042));
+  const hasSecondFooterLine = showSku || priceInFooter;
+  const footerBlockH = hasSecondFooterLine
+    ? Math.round(codeFontPx + skuFontPx + refH * 0.046)
+    : Math.round(codeFontPx + refH * 0.03);
 
-  const barcodeTop = y + Math.round(H * (showMm ? 0.068 : 0.072));
+  const barcodeTop = y + Math.round(refH * (priceUnderName ? 0.068 : showMm ? 0.064 : 0.068));
   const barcodeBottom = H - bottomPad - footerBlockH;
-  const availBarH = Math.max(64, barcodeBottom - barcodeTop);
+  const availBarH = Math.max(40, barcodeBottom - barcodeTop);
 
-  // 5. Render razor-sharp CODE128 bars with quiet zone on both sides
-  const quietPx = Math.max(12, Math.round(W * 0.04));
-  const maxBarW = Math.max(120, maxTextW - quietPx * 2);
+  // 6. Render razor-sharp CODE128 bars with quiet zone on both sides
+  const quietPx = Math.max(10, Math.round(W * 0.04));
+  const maxBarW = Math.max(100, maxTextW - quietPx * 2);
   const { canvas: barCanvas, usedCode } = drawCode128Canvas(
     safeCodeInput,
     maxBarW,
@@ -233,20 +291,24 @@ export function renderBarcodeLabelDataUrl(input: BarcodeLabelRenderInput): strin
   ctx.drawImage(barCanvas, drawX, barcodeTop, drawW, availBarH);
   ctx.restore();
 
-  // 6. Barcode value + optional SKU (strictly NO PRICE)
-  const codeY = barcodeTop + availBarH + Math.round(codeFontPx * 0.92);
+  // 7. Barcode value + optional SKU (plus price when on very wide/short custom label)
+  const codeY = barcodeTop + availBarH + Math.round(codeFontPx * 0.9);
   ctx.fillStyle = '#0F172A';
   ctx.font = `600 ${codeFontPx}px "JetBrains Mono", ui-monospace, monospace`;
   ctx.fillText(truncateText(ctx, usedCode, maxTextW), W / 2, codeY);
 
-  if (showSku && cleanSku.toUpperCase() !== usedCode.toUpperCase()) {
+  const showDistinctSku = showSku && cleanSku.toUpperCase() !== usedCode.toUpperCase();
+  if (showDistinctSku || priceInFooter) {
     const skuY = Math.min(
       H - bottomPad - Math.round(skuFontPx * 0.45),
-      codeY + Math.round(skuFontPx + H * 0.02),
+      codeY + Math.round(skuFontPx + refH * 0.018),
     );
-    ctx.fillStyle = '#64748B';
-    ctx.font = `500 ${skuFontPx}px "JetBrains Mono", ui-monospace, monospace`;
-    ctx.fillText(truncateText(ctx, `SKU: ${cleanSku}`, maxTextW), W / 2, skuY);
+    const parts: string[] = [];
+    if (showDistinctSku) parts.push(`SKU: ${cleanSku}`);
+    if (priceInFooter) parts.push(cleanPrice);
+    ctx.fillStyle = priceInFooter ? '#0F172A' : '#64748B';
+    ctx.font = `${priceInFooter ? '700' : '500'} ${skuFontPx}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.fillText(truncateText(ctx, parts.join('  ·  '), maxTextW), W / 2, skuY);
   }
 
   return canvas.toDataURL('image/png');

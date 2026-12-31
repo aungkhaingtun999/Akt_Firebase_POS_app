@@ -577,6 +577,19 @@ export interface BatchImportPayloadSnapshot {
   };
 }
 
+export const MAX_BULK_RETAIL_PRICE_ITEMS = 100;
+
+export interface BulkRetailPricePayloadSnapshot {
+  kind: 'BULK_RETAIL_PRICE';
+  items: {
+    productId: string;
+    sku: string;
+    name: string;
+    expectedRetailPrice: number;
+    nextRetailPrice: number;
+  }[];
+}
+
 export interface PurchaseReceivePayloadSnapshot {
   kind: 'PURCHASE_RECEIVE';
   supplierId: string;
@@ -624,7 +637,8 @@ export type ApprovalPayloadSnapshot =
   | PriceOverridePayloadSnapshot
   | SupplierPaymentPayloadSnapshot
   | BatchImportPayloadSnapshot
-  | PurchaseReceivePayloadSnapshot;
+  | PurchaseReceivePayloadSnapshot
+  | BulkRetailPricePayloadSnapshot;
 
 export function buildVoidPayloadSnapshot(sale: Sale, restock: boolean): VoidPayloadSnapshot {
   return {
@@ -699,10 +713,31 @@ export function buildStockAdjustPayloadSnapshot(params: {
   };
 }
 
+export function isValidBulkRetailPricePayload(
+  payload: unknown,
+): payload is BulkRetailPricePayloadSnapshot {
+  if (!payload || typeof payload !== 'object') return false;
+  const candidate = payload as Partial<BulkRetailPricePayloadSnapshot>;
+  if (candidate.kind !== 'BULK_RETAIL_PRICE' || !Array.isArray(candidate.items)) return false;
+  if (candidate.items.length < 1 || candidate.items.length > MAX_BULK_RETAIL_PRICE_ITEMS) return false;
+  const seen = new Set<string>();
+  return candidate.items.every((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const row = item as BulkRetailPricePayloadSnapshot['items'][number];
+    if (typeof row.productId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(row.productId)) return false;
+    if (seen.has(row.productId)) return false;
+    seen.add(row.productId);
+    if (typeof row.sku !== 'string' || row.sku.length > 80 || typeof row.name !== 'string' || row.name.length > 120) return false;
+    return Number.isFinite(row.expectedRetailPrice) && row.expectedRetailPrice >= 0 && row.expectedRetailPrice <= 1000000000
+      && Number.isFinite(row.nextRetailPrice) && row.nextRetailPrice >= 0 && row.nextRetailPrice <= 1000000000;
+  });
+}
+
 export function parseApprovalPayload(payloadJson: string): ApprovalPayloadSnapshot | null {
   try {
     const parsed = JSON.parse(payloadJson) as ApprovalPayloadSnapshot;
     if (!parsed || typeof parsed !== 'object' || !('kind' in parsed)) return null;
+    if ((parsed as { kind?: unknown }).kind === 'BULK_RETAIL_PRICE' && !isValidBulkRetailPricePayload(parsed)) return null;
     return parsed;
   } catch {
     return null;
@@ -878,6 +913,16 @@ export function buildApprovalDiffRows(
     return rows;
   }
 
+  if (payload.kind === 'BULK_RETAIL_PRICE') {
+    const changed = payload.items.filter((item) => item.expectedRetailPrice !== item.nextRetailPrice);
+    return changed.map((item) => ({
+      label: `${item.sku} · ${item.name}`.slice(0, 160),
+      before: formatMoney(item.expectedRetailPrice, currency),
+      after: formatMoney(item.nextRetailPrice, currency),
+      highlight: 'warning' as const,
+    }));
+  }
+
   if (payload.kind === 'PURCHASE_RECEIVE') {
     const methodLabel =
       payload.paidAmount > 0
@@ -944,3 +989,142 @@ export function buildApprovalDiffRows(
   });
   return rows;
 }
+
+// ---------------------------------------------------------------------------
+// Maker Re-Edit & Resubmit State Machine (PENDING <-> MODIFIED -> TERMINAL)
+// ---------------------------------------------------------------------------
+
+export const MAX_APPROVAL_REVISIONS = 10;
+export const MAX_REVISION_HISTORY_JSON_LEN = 16000;
+
+export type ApprovalTransitionAction =
+  | 'SAVE_DRAFT'
+  | 'RESUBMIT'
+  | 'APPROVE'
+  | 'REJECT'
+  | 'CANCEL'
+  | 'EXPIRE';
+
+export interface ApprovalRevisionEntry {
+  revision: number;
+  action: 'SAVE_DRAFT' | 'RESUBMIT';
+  fromStatus: 'PENDING' | 'MODIFIED';
+  toStatus: 'PENDING' | 'MODIFIED';
+  modifiedAtMs: number;
+  modifiedBy: string;
+  modificationNote: string;
+  previousSummary: string;
+  nextSummary: string;
+  previousReason: string;
+  nextReason: string;
+}
+
+export function isOpenApprovalStatus(
+  status: ApprovalRequest['status'],
+): status is 'PENDING' | 'MODIFIED' {
+  return status === 'PENDING' || status === 'MODIFIED';
+}
+
+export function isTerminalApprovalStatus(status: ApprovalRequest['status']): boolean {
+  return (
+    status === 'APPROVED' ||
+    status === 'REJECTED' ||
+    status === 'EXPIRED' ||
+    status === 'CANCELLED'
+  );
+}
+
+/**
+ * Pure finite state machine enforcing:
+ * - Only PENDING or MODIFIED requests can be edited/resubmitted by the maker.
+ * - Checker approval is strictly allowed ONLY from PENDING (never from a MODIFIED draft).
+ * - Terminal states (APPROVED, REJECTED, EXPIRED, CANCELLED) are permanently immutable.
+ */
+export function resolveApprovalStatusTransition(
+  current: ApprovalRequest['status'],
+  action: ApprovalTransitionAction,
+): { ok: true; nextStatus: ApprovalRequest['status'] } | { ok: false; error: string } {
+  if (isTerminalApprovalStatus(current)) {
+    return {
+      ok: false,
+      error: `Request is already ${current} and cannot be modified.`,
+    };
+  }
+
+  switch (action) {
+    case 'SAVE_DRAFT':
+      return { ok: true, nextStatus: 'MODIFIED' };
+    case 'RESUBMIT':
+      return { ok: true, nextStatus: 'PENDING' };
+    case 'APPROVE':
+      if (current === 'MODIFIED') {
+        return {
+          ok: false,
+          error:
+            'Request is currently being modified by the maker. Wait until the maker resubmits it for review.',
+        };
+      }
+      return { ok: true, nextStatus: 'APPROVED' };
+    case 'REJECT':
+      return { ok: true, nextStatus: 'REJECTED' };
+    case 'CANCEL':
+      return { ok: true, nextStatus: 'CANCELLED' };
+    case 'EXPIRE':
+      return { ok: true, nextStatus: 'EXPIRED' };
+  }
+}
+
+export function canMakerModifyRequest(
+  req: Pick<ApprovalRequest, 'status' | 'approvalMode' | 'makerUserId'>,
+  actorUserId: string,
+): boolean {
+  if (!isOpenApprovalStatus(req.status)) return false;
+  if (req.approvalMode !== 'queue') return false;
+  return isSelfApproval(req.makerUserId, actorUserId);
+}
+
+export function parseRevisionHistory(raw?: string): ApprovalRevisionEntry[] {
+  if (!raw || typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is ApprovalRevisionEntry =>
+        Boolean(entry) &&
+        typeof entry === 'object' &&
+        typeof entry.revision === 'number' &&
+        typeof entry.modifiedAtMs === 'number' &&
+        typeof entry.modifiedBy === 'string' &&
+        typeof entry.modificationNote === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function appendRevisionHistory(
+  existingJson: string | undefined,
+  entry: ApprovalRevisionEntry,
+): string {
+  const sanitized: ApprovalRevisionEntry = {
+    revision: Math.max(1, Math.floor(entry.revision)),
+    action: entry.action,
+    fromStatus: entry.fromStatus,
+    toStatus: entry.toStatus,
+    modifiedAtMs: entry.modifiedAtMs,
+    modifiedBy: entry.modifiedBy.trim().slice(0, 120),
+    modificationNote: entry.modificationNote.trim().slice(0, 300),
+    previousSummary: entry.previousSummary.trim().slice(0, 200),
+    nextSummary: entry.nextSummary.trim().slice(0, 200),
+    previousReason: entry.previousReason.trim().slice(0, 240),
+    nextReason: entry.nextReason.trim().slice(0, 240),
+  };
+  let list = [...parseRevisionHistory(existingJson), sanitized].slice(-MAX_APPROVAL_REVISIONS);
+  let encoded = JSON.stringify(list);
+  while (encoded.length > MAX_REVISION_HISTORY_JSON_LEN && list.length > 1) {
+    list = list.slice(1);
+    encoded = JSON.stringify(list);
+  }
+  return encoded;
+}
+

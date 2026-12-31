@@ -64,7 +64,18 @@ export function ReportExportModal({
   const selectAll = () => setSelected(new Set(sections.map((s) => s.key)));
   const selectCore = () =>
     setSelected(
-      new Set<ReportSectionKey>(['pnl', 'retail_wholesale', 'daily', 'products', 'payments', 'expenses']),
+      new Set<ReportSectionKey>([
+        'pnl',
+        'tax_discount',
+        'period_comparison',
+        'retail_wholesale',
+        'daily',
+        'products',
+        'sales_by_category',
+        'sales_by_cashier',
+        'payments',
+        'expenses',
+      ]),
     );
   const selectNone = () => setSelected(new Set());
 

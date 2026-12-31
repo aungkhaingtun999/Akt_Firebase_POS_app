@@ -4,19 +4,25 @@ import {
   Ban,
   CheckCircle2,
   Clock,
+  History,
   Info,
   KeyRound,
+  PencilLine,
   Save,
   ShieldCheck,
   SlidersHorizontal,
   XCircle,
 } from 'lucide-react';
+import { EditApprovalRequestModal } from '../components/EditApprovalRequestModal';
 import {
   DEFAULT_APPROVAL_POLICY,
   buildApprovalDiffRows,
   canActAsCheckerRole,
+  canMakerModifyRequest,
+  isOpenApprovalStatus,
   isSelfApproval,
   parseApprovalPayload,
+  parseRevisionHistory,
   resolveApprovalPolicy,
 } from '../lib/approvalPolicy';
 import { formatTimestamp } from '../lib/format';
@@ -71,10 +77,12 @@ const ACTION_BADGE: Record<ApprovalActionType, { label: string; cls: string }> =
   SUPPLIER_PAYMENT: { label: 'Supplier Pay', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
   BATCH_IMPORT: { label: 'Batch Import', cls: 'bg-sky-50 text-sky-800 border-sky-200' },
   PURCHASE_RECEIVE: { label: 'Receive GRN', cls: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
+  BULK_RETAIL_PRICE: { label: 'Bulk Pricing', cls: 'bg-fuchsia-50 text-fuchsia-800 border-fuchsia-200' },
 };
 
 const STATUS_BADGE: Record<ApprovalStatus, string> = {
   PENDING: 'bg-amber-50 text-amber-800 border-amber-200',
+  MODIFIED: 'bg-indigo-50 text-indigo-800 border-indigo-200',
   APPROVED: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   REJECTED: 'bg-red-50 text-red-700 border-red-200',
   EXPIRED: 'bg-slate-100 text-slate-600 border-slate-200',
@@ -87,7 +95,7 @@ function getStaleReason(
   products: Product[],
   suppliers: Supplier[],
 ): string | null {
-  if (req.status !== 'PENDING') return null;
+  if (!isOpenApprovalStatus(req.status)) return null;
   const payload = parseApprovalPayload(req.payloadJson);
   if (!payload) return 'Invalid payload snapshot.';
 
@@ -104,6 +112,14 @@ function getStaleReason(
     ) {
       return 'Receipt changed after submission. Cancel and resubmit.';
     }
+  }
+
+  if (payload.kind === 'BULK_RETAIL_PRICE') {
+    const stale = payload.items.find((item) => {
+      const product = products.find((candidate) => candidate.id === item.productId);
+      return !product || product.ownerId !== req.ownerId || product.retailPrice !== item.expectedRetailPrice;
+    });
+    if (stale) return `Product ${stale.sku} changed or is unavailable. Cancel and resubmit the batch.`;
   }
 
   if (payload.kind === 'STOCK_ADJUSTMENT') {
@@ -168,6 +184,8 @@ export function ApprovalsView({
   const [actionFilter, setActionFilter] = useState<'all' | ApprovalActionType>('all');
   const [checkerNotes, setCheckerNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [editingRequest, setEditingRequest] = useState<ApprovalRequest | null>(null);
+  const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
 
   // Policy Editor State
@@ -189,16 +207,16 @@ export function ApprovalsView({
   const pendingList = useMemo(
     () =>
       requests
-        .filter((r) => r.status === 'PENDING')
+        .filter((r) => isOpenApprovalStatus(r.status))
         .filter((r) => actionFilter === 'all' || r.actionType === actionFilter)
-        .sort((a, b) => b.createdAtMs - a.createdAtMs),
+        .sort((a, b) => (b.lastModifiedAtMs ?? b.createdAtMs) - (a.lastModifiedAtMs ?? a.createdAtMs)),
     [requests, actionFilter],
   );
 
   const historyList = useMemo(
     () =>
       requests
-        .filter((r) => r.status !== 'PENDING')
+        .filter((r) => !isOpenApprovalStatus(r.status))
         .filter((r) => actionFilter === 'all' || r.actionType === actionFilter)
         .sort((a, b) => (b.decidedAtMs ?? b.createdAtMs) - (a.decidedAtMs ?? a.createdAtMs)),
     [requests, actionFilter],
@@ -413,7 +431,7 @@ export function ApprovalsView({
             }`}
           >
             <Clock className="w-3.5 h-3.5" />
-            <span>Pending Queue ({requests.filter((r) => r.status === 'PENDING').length})</span>
+            <span>Pending Queue ({requests.filter((r) => isOpenApprovalStatus(r.status)).length})</span>
           </button>
           <button
             onClick={() => setTab('history')}
@@ -424,7 +442,7 @@ export function ApprovalsView({
             }`}
           >
             <CheckCircle2 className="w-3.5 h-3.5" />
-            <span>History ({requests.filter((r) => r.status !== 'PENDING').length})</span>
+            <span>History ({requests.filter((r) => !isOpenApprovalStatus(r.status)).length})</span>
           </button>
           <button
             onClick={() => setTab('policy')}
@@ -491,8 +509,12 @@ export function ApprovalsView({
               const expiry = formatExpiryCountdown(req.expiresAtMs);
               const staleReason = getStaleReason(req, sales, products, suppliers);
               const isSelf = isSelfApproval(req.makerUserId, currentActor.userId);
+              const isOpen = isOpenApprovalStatus(req.status);
+              const canEdit = canMakerModifyRequest(req, currentActor.userId) && !readOnly;
+              const revHistory = parseRevisionHistory(req.revisionHistoryJson);
+              const showHistory = Boolean(expandedHistoryIds[req.id]);
               const canCancel =
-                req.status === 'PENDING' &&
+                isOpen &&
                 !readOnly &&
                 (isSelf || canActAsCheckerRole(currentRole));
               const busy = busyId === req.id;
@@ -514,6 +536,12 @@ export function ApprovalsView({
                       >
                         {req.status}
                       </span>
+                      {(req.revision ?? 0) > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
+                          <History className="w-2.5 h-2.5" />
+                          {req.status === 'PENDING' ? `Resubmitted · Rev #${req.revision}` : `Draft · Rev #${req.revision}`}
+                        </span>
+                      )}
                       {req.approvalMode === 'pin' && (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono font-semibold bg-slate-900 text-white rounded">
                           <KeyRound className="w-2.5 h-2.5" />
@@ -526,7 +554,7 @@ export function ApprovalsView({
                     </div>
                     <div className="flex items-center gap-3 text-[11px] text-slate-500 shrink-0">
                       <span className="font-mono">{whName(req.branchId)}</span>
-                      {req.status === 'PENDING' ? (
+                      {isOpen ? (
                         <span
                           className={`font-mono font-medium ${
                             expiry.expired ? 'text-red-700' : 'text-amber-700'
@@ -627,7 +655,51 @@ export function ApprovalsView({
                         </div>
                       )}
 
-                      {req.status === 'PENDING' && (
+                      {revHistory.length > 0 && (
+                        <div className="border border-indigo-200 rounded-lg overflow-hidden bg-indigo-50/30">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedHistoryIds((prev) => ({ ...prev, [req.id]: !prev[req.id] }))
+                            }
+                            className="w-full px-3 py-1.5 flex items-center justify-between text-[11px] font-semibold text-indigo-800 hover:bg-indigo-50 cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-1.5">
+                              <History className="w-3.5 h-3.5" />
+                              <span>Revision History ({revHistory.length})</span>
+                            </span>
+                            <span className="font-normal text-[10px]">
+                              {showHistory ? 'Hide' : 'Show'}
+                            </span>
+                          </button>
+                          {showHistory && (
+                            <div className="px-3 py-2 border-t border-indigo-200 divide-y divide-indigo-100 space-y-1.5 text-[11px]">
+                              {[...revHistory].reverse().map((h) => (
+                                <div key={h.revision} className="pt-1.5 first:pt-0 space-y-0.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-mono font-semibold text-indigo-900">
+                                      Rev #{h.revision} · {h.fromStatus} → {h.toStatus}
+                                    </span>
+                                    <span className="font-mono text-[10px] text-slate-500">
+                                      {formatTimestamp(h.modifiedAtMs)}
+                                    </span>
+                                  </div>
+                                  <div className="text-slate-700">{h.modificationNote}</div>
+                                  <div className="text-[10px] text-slate-500">By {h.modifiedBy}</div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {req.status === 'MODIFIED' && (
+                        <div className="p-2.5 bg-indigo-50 border border-indigo-200 rounded-lg text-[11px] text-indigo-900">
+                          <strong>Modification Draft:</strong> Checker approval is paused while the maker revises this request. Click <strong>Edit &amp; Resubmit</strong> when ready to send it back to <strong>PENDING</strong>.
+                        </div>
+                      )}
+
+                      {isOpen && (
                         <div className="space-y-2 pt-1">
                           {isChecker && !isSelf && !expiry.expired && (
                             <input
@@ -642,7 +714,7 @@ export function ApprovalsView({
                           )}
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="text-[11px] text-slate-500">
-                              {isSelf && req.status === 'PENDING' ? (
+                              {isSelf && isOpen ? (
                                 <span className="text-amber-700 font-medium">
                                   Separation of Duties: Another Manager/Owner must decide this.
                                 </span>
@@ -659,6 +731,17 @@ export function ApprovalsView({
                                   className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
                                 >
                                   Mark Expired
+                                </button>
+                              )}
+                              {canEdit && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => setEditingRequest(req)}
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg cursor-pointer"
+                                >
+                                  <PencilLine className="w-3.5 h-3.5" />
+                                  <span>{req.status === 'MODIFIED' ? 'Continue / Resubmit' : 'Edit & Resubmit'}</span>
                                 </button>
                               )}
                               {canCancel && (
@@ -685,7 +768,12 @@ export function ApprovalsView({
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={busy || expiry.expired || Boolean(staleReason)}
+                                    disabled={
+                                      busy ||
+                                      req.status !== 'PENDING' ||
+                                      expiry.expired ||
+                                      Boolean(staleReason)
+                                    }
                                     onClick={() => void handleApprove(req)}
                                     className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg disabled:opacity-50 cursor-pointer"
                                   >
@@ -1012,6 +1100,24 @@ export function ApprovalsView({
             </div>
           </div>
         </form>
+      )}
+      {editingRequest && (
+        <EditApprovalRequestModal
+          store={store}
+          request={editingRequest}
+          actor={currentActor}
+          onSaved={({ status, revision }) => {
+            setEditingRequest(null);
+            setFeedback({
+              type: 'ok',
+              msg:
+                status === 'PENDING'
+                  ? `Request updated & resubmitted to Checker queue (Rev #${revision}).`
+                  : `Draft modification saved (MODIFIED · Rev #${revision}). Checker approval is paused until you resubmit.`,
+            });
+          }}
+          onClose={() => setEditingRequest(null)}
+        />
       )}
     </div>
   );

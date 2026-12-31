@@ -1,6 +1,7 @@
 import { isValidIsoDateString, sortLotsByMethod } from './expiry';
+import { roundCurrencyAmount } from './discount-tax';
 import { todayIsoDate } from './format';
-import type { FifoLot, Product, SaleItem, StockMethod } from '../types/erp';
+import type { CurrencyCode, FifoLot, Product, SaleItem, StockMethod } from '../types/erp';
 
 export interface CheckoutAllocationLine {
   product: Product;
@@ -15,6 +16,7 @@ export function buildSaleArtifactsFromLotMap(params: {
   stockMethod: StockMethod;
   warehouseId?: string;
   allowEstimatedCogs?: boolean;
+  currency?: CurrencyCode;
   todayIso?: string;
 }) {
   let subtotal = 0;
@@ -85,9 +87,50 @@ export function buildSaleArtifactsFromLotMap(params: {
       discount,
       lineTotal: lineGross,
       unitCogs,
-      lineCogs: Math.round(lineCogs),
+      lineCogs: roundCurrencyAmount(lineCogs, params.currency),
     });
   }
 
   return { subtotal, totalCogs, saleItems, changedLots };
+}
+
+/**
+ * Rejects malformed monetary totals before a sale is persisted.
+ * Keeps validation in the stock-allocation domain so checkout and tests share
+ * the same non-negative and discount-boundary invariants.
+ */
+export function assertValidSaleTotals(totals: {
+  subtotal: number;
+  discountAmount: number;
+  taxAmount: number;
+  total: number;
+  totalCogs: number;
+  taxableAmount?: number;
+  lineDiscountTotal?: number;
+  taxMode?: 'exclusive' | 'inclusive';
+}): void {
+  const values = [
+    ['subtotal', totals.subtotal],
+    ['discountAmount', totals.discountAmount],
+    ['taxAmount', totals.taxAmount],
+    ['total', totals.total],
+    ['totalCogs', totals.totalCogs],
+  ] as const;
+  for (const [label, value] of values) {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Error(`Invalid sale ${label}: ${String(value)}.`);
+    }
+  }
+  if (totals.taxableAmount !== undefined && (!Number.isFinite(totals.taxableAmount) || totals.taxableAmount < 0)) {
+    throw new Error(`Invalid sale taxableAmount: ${String(totals.taxableAmount)}.`);
+  }
+  if (totals.lineDiscountTotal !== undefined && (!Number.isFinite(totals.lineDiscountTotal) || totals.lineDiscountTotal < 0)) {
+    throw new Error(`Invalid sale lineDiscountTotal: ${String(totals.lineDiscountTotal)}.`);
+  }
+  if (totals.discountAmount > totals.subtotal) {
+    throw new Error('Sale discount cannot exceed subtotal.');
+  }
+  if (totals.taxMode === 'inclusive' && totals.taxAmount > totals.total) {
+    throw new Error('Tax-inclusive tax amount cannot exceed sale total.');
+  }
 }

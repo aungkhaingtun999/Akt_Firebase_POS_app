@@ -17,12 +17,15 @@ import {
 import { verifySecret } from '../lib/crypto';
 import {
   MAX_APPROVAL_PAYLOAD_LEN,
+  appendRevisionHistory,
   canActAsCheckerRole,
   generateApprovalIdempotencyKey,
   isSelfApproval,
   parseApprovalPayload,
   resolveApprovalPolicy,
+  resolveApprovalStatusTransition,
   type BatchImportPayloadSnapshot,
+  type BulkRetailPricePayloadSnapshot,
   type PurchaseReceivePayloadSnapshot,
   type StockAdjustPayloadSnapshot,
   type VoidPayloadSnapshot,
@@ -257,6 +260,58 @@ export async function createApprovalRequest(
   }
 }
 
+export async function submitBulkRetailPriceApproval(params: {
+  store: StoreSettings;
+  branchId: string;
+  maker: ApprovalActor;
+  items: { product: Product; nextRetailPrice: number }[];
+  reason: string;
+}): Promise<ApprovalRequest> {
+  if (!Array.isArray(params.items) || params.items.length < 1 || params.items.length > 100) {
+    throw new Error('Select between 1 and 100 products for one approval request.');
+  }
+  const seen = new Set<string>();
+  const snapshot: BulkRetailPricePayloadSnapshot = {
+    kind: 'BULK_RETAIL_PRICE',
+    items: params.items.map(({ product, nextRetailPrice }) => {
+      if (!product || product.ownerId !== params.store.id) {
+        throw new Error('Bulk pricing can only include products owned by the active store.');
+      }
+      if (seen.has(product.id)) throw new Error('Bulk pricing contains a duplicate product.');
+      seen.add(product.id);
+      if (!Number.isFinite(product.retailPrice) || product.retailPrice < 0
+        || !Number.isFinite(nextRetailPrice) || nextRetailPrice < 0 || nextRetailPrice > 1000000000) {
+        throw new Error(`Invalid retail price for ${product.sku || product.id}.`);
+      }
+      return {
+        productId: product.id,
+        sku: String(product.sku || '').slice(0, 80),
+        name: String(product.name || '').slice(0, 120),
+        expectedRetailPrice: product.retailPrice,
+        nextRetailPrice,
+      };
+    }),
+  };
+  if (!snapshot.items.some((item) => item.expectedRetailPrice !== item.nextRetailPrice)) {
+    throw new Error('The pricing preview contains no price changes.');
+  }
+  const payloadJson = JSON.stringify(snapshot);
+  if (payloadJson.length > MAX_APPROVAL_PAYLOAD_LEN) {
+    throw new Error('This pricing batch is too large. Reduce the selection and submit smaller batches.');
+  }
+  return createApprovalRequest({
+    store: params.store,
+    branchId: params.branchId,
+    actionType: 'BULK_RETAIL_PRICE',
+    entityType: 'bulk_retail_price',
+    entityId: `bulk_price_${Date.now().toString(36)}`,
+    summary: `Update retail prices for ${snapshot.items.length} product(s)`,
+    payloadJson,
+    reason: params.reason,
+    maker: params.maker,
+  });
+}
+
 export async function recordInlinePinApproval(params: {
   store: StoreSettings;
   branchId: string;
@@ -401,8 +456,22 @@ export async function approveAndExecuteRequest(params: {
         throw new Error('Approval request no longer exists.');
       }
       const freshReq = freshReqSnap.data() as ApprovalRequest;
-      if (freshReq.status !== 'PENDING') {
-        throw new Error(`Request is already ${freshReq.status} (double-approval blocked).`);
+      if (freshReq.payloadJson !== request.payloadJson || freshReq.actionType !== request.actionType || freshReq.entityType !== request.entityType) {
+        throw new Error('Approval request payload or action changed. Refresh and review the request again.');
+      }
+      if (parsed.kind === 'BULK_RETAIL_PRICE' && (freshReq.actionType !== 'BULK_RETAIL_PRICE' || freshReq.entityType !== 'bulk_retail_price')) {
+        throw new Error('Bulk retail pricing approval metadata does not match its payload.');
+      }
+      const approvalTransition = resolveApprovalStatusTransition(freshReq.status, 'APPROVE');
+      if (!approvalTransition.ok) {
+        throw new Error(approvalTransition.error);
+      }
+      const expectedRev = request.revision ?? 0;
+      const liveRev = freshReq.revision ?? 0;
+      if (liveRev !== expectedRev) {
+        throw new Error(
+          `This request was modified and resubmitted by the maker (Rev #${liveRev}). Please review the updated details before approving.`,
+        );
       }
       if (freshReq.expiresAtMs && freshReq.expiresAtMs <= nowMs) {
         throw new Error('This approval request has expired. Please resubmit.');
@@ -445,6 +514,8 @@ export async function approveAndExecuteRequest(params: {
           expectedBalance: parsed.expectedBalance,
           expectedCreditBalance: parsed.expectedCreditBalance,
         });
+      } else if (parsed.kind === 'BULK_RETAIL_PRICE') {
+        await executeBulkRetailPriceInTx(tx, store.id, parsed);
       } else if (parsed.kind === 'PURCHASE_RECEIVE') {
         await executePurchaseReceiveInTx(
           tx,
@@ -482,7 +553,8 @@ export async function approveAndExecuteRequest(params: {
         parsed.kind === 'STOCK_ADJUSTMENT' ||
         parsed.kind === 'SUPPLIER_PAYMENT' ||
         parsed.kind === 'BATCH_IMPORT' ||
-        parsed.kind === 'PURCHASE_RECEIVE'
+        parsed.kind === 'PURCHASE_RECEIVE' ||
+        parsed.kind === 'BULK_RETAIL_PRICE'
       ) {
         updatePayload.executedAtMs = nowMs;
       }
@@ -523,6 +595,9 @@ export async function approveAndExecuteRequest(params: {
       msg.includes('no longer exists') ||
       msg.includes('already ') ||
       msg.includes('summary-only') ||
+      msg.includes('Cross-tenant product') ||
+      msg.includes('Stale retail price') ||
+      msg.includes('Bulk retail pricing') ||
       msg.includes('No open cash register shift')
     ) {
       throw error;
@@ -572,6 +647,61 @@ async function executeBatchImportPayload(
     snap.rows as unknown as { name: string; contactName?: string; phone?: string; address?: string }[],
     ctx.suppliers,
   );
+}
+
+async function executeBulkRetailPriceInTx(
+  tx: Parameters<Parameters<typeof runTransaction>[1]>[0],
+  storeId: string,
+  snap: BulkRetailPricePayloadSnapshot,
+) {
+  // Read and validate every target before the first write. Any stale or cross-tenant
+  // product aborts the whole transaction; no chunked/partial execution is permitted.
+  if (!Array.isArray(snap.items) || snap.items.length < 1 || snap.items.length > 100) {
+    throw new Error('Bulk retail pricing batch must contain between 1 and 100 products.');
+  }
+  const seen = new Set<string>();
+  const targets = snap.items.map((item) => {
+    if (!item || typeof item.productId !== 'string' || seen.has(item.productId)) {
+      throw new Error('Bulk retail pricing contains an invalid or duplicate product ID.');
+    }
+    seen.add(item.productId);
+    if (!Number.isFinite(item.expectedRetailPrice) || item.expectedRetailPrice < 0 || item.expectedRetailPrice > 1000000000
+      || !Number.isFinite(item.nextRetailPrice) || item.nextRetailPrice < 0 || item.nextRetailPrice > 1000000000) {
+      throw new Error('Bulk retail pricing contains an invalid price value.');
+    }
+    return { item, ref: doc(subCol(storeId, 'products'), item.productId) };
+  });
+
+  const snapshots = await Promise.all(targets.map(({ ref }) => tx.get(ref))).catch((error: unknown) => {
+    const code = error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+    if (code.includes('permission-denied')) {
+      throw new Error('Cross-tenant product or inaccessible product read rejected.');
+    }
+    throw error;
+  });
+  const updates: { ref: ReturnType<typeof doc>; nextPrice: number; nextVersion: number }[] = [];
+  for (let i = 0; i < targets.length; i += 1) {
+    const { item, ref } = targets[i];
+    const productSnap = snapshots[i];
+    if (!productSnap.exists()) throw new Error(`Product ${item.sku || item.productId} no longer exists.`);
+    const live = productSnap.data();
+    if (live.ownerId !== storeId) throw new Error('Cross-tenant product update rejected.');
+    if (typeof live.retailPrice !== 'number' || live.retailPrice !== item.expectedRetailPrice) {
+      throw new Error(`Stale retail price for ${item.sku || item.productId}. Cancel and resubmit the pricing batch.`);
+    }
+    const currentVersion = typeof live.version === 'number' && Number.isFinite(live.version) ? live.version : 0;
+    updates.push({ ref, nextPrice: item.nextRetailPrice, nextVersion: currentVersion + 1 });
+  }
+
+  for (const update of updates) {
+    tx.update(update.ref, {
+      retailPrice: update.nextPrice,
+      version: update.nextVersion,
+      updatedAt: serverTimestamp(),
+    });
+  }
 }
 
 async function executeVoidInTx(
@@ -1228,6 +1358,153 @@ export async function executeInlinePinVoid(params: {
   });
 
   return reqRef.id;
+}
+
+export interface ModifyApprovalRequestInput {
+  store: StoreSettings;
+  request: ApprovalRequest;
+  actor: ApprovalActor;
+  summary: string;
+  reason: string;
+  payloadJson: string;
+  modificationNote: string;
+  action: 'SAVE_DRAFT' | 'RESUBMIT';
+}
+
+export async function modifyAndResubmitApprovalRequest(
+  input: ModifyApprovalRequestInput,
+): Promise<{
+  status: 'PENDING' | 'MODIFIED';
+  revision: number;
+  lastModifiedAtMs: number;
+  expiresAtMs: number;
+  revisionHistoryJson: string;
+}> {
+  const { store, request, actor } = input;
+  if (request.approvalMode !== 'queue') {
+    throw new Error('PIN override approvals are immutable and cannot be modified.');
+  }
+  if (!isSelfApproval(request.makerUserId, actor.userId)) {
+    throw new Error('Only the original maker who submitted this request can modify and resubmit it.');
+  }
+
+  const cleanSummary = input.summary.trim().slice(0, 300);
+  const cleanReason = input.reason.trim().slice(0, 400);
+  const cleanModNote = input.modificationNote.trim().slice(0, 300);
+  if (cleanSummary.length < 1) {
+    throw new Error('Request summary cannot be empty.');
+  }
+  if (cleanReason.length < 5) {
+    throw new Error('Please enter a reason (at least 5 characters).');
+  }
+  if (cleanModNote.length < 5) {
+    throw new Error('Please briefly explain what you changed (at least 5 characters).');
+  }
+  if (input.payloadJson.length > MAX_APPROVAL_PAYLOAD_LEN) {
+    throw new Error(
+      `Approval request payload is too large (max ${Math.round(MAX_APPROVAL_PAYLOAD_LEN / 1000)} KB).`,
+    );
+  }
+  const parsedNext = parseApprovalPayload(input.payloadJson);
+  if (!parsedNext) {
+    throw new Error('Updated request payload is invalid.');
+  }
+
+  const reqRef = doc(subCol(store.id, 'approvalRequests'), request.id);
+  const auditRef = doc(subCol(store.id, 'auditLogs'));
+  const policy = resolveApprovalPolicy(store.approvalPolicy, request.branchId);
+  const nowMs = Date.now();
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const freshSnap = await tx.get(reqRef);
+      if (!freshSnap.exists()) {
+        throw new Error('Approval request no longer exists.');
+      }
+      const fresh = freshSnap.data() as ApprovalRequest;
+
+      // Prevent modification once approved, rejected, expired, or cancelled
+      const transition = resolveApprovalStatusTransition(fresh.status, input.action);
+      if (!transition.ok) {
+        throw new Error(transition.error);
+      }
+      if (fresh.approvalMode !== 'queue') {
+        throw new Error('PIN override approvals are immutable and cannot be modified.');
+      }
+      if (!isSelfApproval(fresh.makerUserId, actor.userId)) {
+        throw new Error('Only the original maker can modify this request.');
+      }
+
+      // Optimistic revision lock against concurrent edits in another tab/device
+      const expectedRev = request.revision ?? 0;
+      const liveRev = fresh.revision ?? 0;
+      if (liveRev !== expectedRev) {
+        throw new Error(
+          `This request was already updated to Rev #${liveRev} in another session. Please refresh before saving.`,
+        );
+      }
+
+      const nextStatus = transition.nextStatus as 'PENDING' | 'MODIFIED';
+      const nextRevision = liveRev + 1;
+      const nextExpiresAtMs =
+        input.action === 'RESUBMIT'
+          ? Math.max(fresh.expiresAtMs, nowMs + policy.requestTtlHours * 3600 * 1000)
+          : fresh.expiresAtMs;
+      const nextHistoryJson = appendRevisionHistory(fresh.revisionHistoryJson, {
+        revision: nextRevision,
+        action: input.action,
+        fromStatus: fresh.status as 'PENDING' | 'MODIFIED',
+        toStatus: nextStatus,
+        modifiedAtMs: nowMs,
+        modifiedBy: actor.name.slice(0, 120),
+        modificationNote: cleanModNote,
+        previousSummary: fresh.summary,
+        nextSummary: cleanSummary,
+        previousReason: fresh.reason,
+        nextReason: cleanReason,
+      });
+
+      tx.update(reqRef, {
+        status: nextStatus,
+        summary: cleanSummary,
+        reason: cleanReason,
+        payloadJson: input.payloadJson,
+        expiresAtMs: nextExpiresAtMs,
+        revision: nextRevision,
+        lastModifiedAtMs: nowMs,
+        lastModifiedBy: actor.name.slice(0, 120),
+        modificationNote: cleanModNote,
+        revisionHistoryJson: nextHistoryJson,
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.set(
+        auditRef,
+        makeAudit(
+          store.id,
+          input.action === 'RESUBMIT' ? 'APPROVAL_RESUBMIT' : 'APPROVAL_MODIFY',
+          'approval',
+          `[${fresh.actionType}] Rev #${nextRevision} (${fresh.status} -> ${nextStatus}) by ${actor.name}: ${cleanModNote.slice(0, 120)}`,
+          fresh.entityRef || request.id.slice(0, 12),
+          actor.email,
+        ),
+      );
+
+      return {
+        status: nextStatus,
+        revision: nextRevision,
+        lastModifiedAtMs: nowMs,
+        expiresAtMs: nextExpiresAtMs,
+        revisionHistoryJson: nextHistoryJson,
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `stores/${store.id}/approvalRequests/${request.id}`,
+    );
+  }
 }
 
 export async function rejectApprovalRequest(params: {

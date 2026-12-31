@@ -64,8 +64,14 @@ function operation(idempotencyKey) {
   };
 }
 
-test('enqueue fails closed and rolls back memory when local storage write fails', () => {
+function makeTestQueue() {
   const queue = new DurableOfflineQueue();
+  queue.setActiveStore('offline_queue_test_store');
+  return queue;
+}
+
+test('enqueue fails closed and rolls back memory when local storage write fails', () => {
+  const queue = makeTestQueue();
   failWrites = true;
   assert.throws(() => queue.enqueue(operation('storage-failure')), /cannot be safely queued|QuotaExceededError/i);
   assert.equal(queue.getStats().total, 0);
@@ -81,7 +87,7 @@ test('failed persistence restores an evicted dead-letter item instead of losing 
     status: index === 0 ? 'dead_letter' : 'pending',
   }));
   values.set(STORAGE_KEY, JSON.stringify(full));
-  const queue = new DurableOfflineQueue();
+  const queue = makeTestQueue();
 
   failWrites = true;
   assert.throws(() => queue.enqueue(operation('new-sale')), /cannot be safely queued|QuotaExceededError/i);
@@ -95,10 +101,10 @@ test('failed persistence restores an evicted dead-letter item instead of losing 
 
 test('queued sale survives queue reconstruction as a browser-restart persistence check', () => {
   values.clear();
-  const firstInstance = new DurableOfflineQueue();
+  const firstInstance = makeTestQueue();
   firstInstance.enqueue(operation('restart-sale'));
 
-  const restoredInstance = new DurableOfflineQueue();
+  const restoredInstance = makeTestQueue();
   assert.equal(restoredInstance.getStats().pending, 1);
   assert.equal(restoredInstance.getAll()[0].idempotencyKey, 'restart-sale');
   assert.deepEqual(restoredInstance.getAll()[0].payload, { idempotencyKey: 'restart-sale', total: 100 });
@@ -107,7 +113,7 @@ test('queued sale survives queue reconstruction as a browser-restart persistence
 test('offline queue does not replay while offline and replays once after reconnect', async () => {
   values.clear();
   await syncManager.setManualOffline(true);
-  const queue = new DurableOfflineQueue();
+  const queue = makeTestQueue();
   queue.enqueue(operation('reconnect-sale'));
   let replayCount = 0;
   queue.registerHandler('test_sale', async () => {
@@ -126,9 +132,43 @@ test('offline queue does not replay while offline and replays once after reconne
   assert.equal(queue.getStats().total, 0);
 });
 
-test('duplicate idempotency key is not inserted twice', () => {
+test('offline queue scopes enqueue, statistics and replay to the active tenant', async () => {
   values.clear();
   const queue = new DurableOfflineQueue();
+  queue.setActiveStore(null);
+  queue.enqueue(operation('tenant-a-sale'));
+  queue.enqueue({
+    ...operation('tenant-b-sale'),
+    storeId: 'offline_queue_other_store',
+  });
+
+  const replayed = [];
+  queue.registerHandler('test_sale', async (op) => {
+    replayed.push(op.storeId);
+  });
+  queue.setActiveStore('offline_queue_test_store');
+  assert.throws(
+    () => queue.enqueue({ ...operation('cross-tenant-enqueue'), storeId: 'offline_queue_other_store' }),
+    /cross-tenant/i,
+  );
+  assert.equal(queue.getStoreStats('offline_queue_test_store').total, 1);
+  assert.equal(queue.getStoreStats('offline_queue_other_store').total, 1);
+
+  const firstFlush = await queue.flush();
+  assert.equal(firstFlush.replayed, 1);
+  assert.deepEqual(replayed, ['offline_queue_test_store']);
+  assert.equal(queue.getStoreStats('offline_queue_other_store').total, 1);
+
+  queue.setActiveStore('offline_queue_other_store');
+  const secondFlush = await queue.flush();
+  assert.equal(secondFlush.replayed, 1);
+  assert.deepEqual(replayed, ['offline_queue_test_store', 'offline_queue_other_store']);
+  assert.equal(queue.getStats().total, 0);
+});
+
+test('duplicate idempotency key is not inserted twice', () => {
+  values.clear();
+  const queue = makeTestQueue();
   const first = queue.enqueue(operation('duplicate-sale'));
   const second = queue.enqueue(operation('duplicate-sale'));
 
@@ -140,7 +180,7 @@ test('duplicate idempotency key is not inserted twice', () => {
 test('transient replay failure stays pending with backoff and can succeed on a later retry', async () => {
   values.clear();
   await syncManager.setManualOffline(true);
-  const queue = new DurableOfflineQueue();
+  const queue = makeTestQueue();
   queue.enqueue(operation('transient-retry-sale'));
   let calls = 0;
   let recover = false;
@@ -174,7 +214,7 @@ test('transient replay failure stays pending with backoff and can succeed on a l
 test('permanent replay failure becomes dead letter and can be manually retried', async () => {
   values.clear();
   await syncManager.setManualOffline(true);
-  const queue = new DurableOfflineQueue();
+  const queue = makeTestQueue();
   queue.enqueue(operation('dead-letter-sale'));
   let rejectPermanently = true;
 

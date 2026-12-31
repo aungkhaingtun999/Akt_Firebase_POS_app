@@ -10,18 +10,13 @@ import {
 } from 'lucide-react';
 import {
   buildOtpAuthUri,
-  findMatchingRecoveryCodeIndex,
   formatTotpSecretForDisplay,
-  generateRecoveryCodes,
-  generateTotpSecret,
-  verifyTotpCode,
-  type RecoveryCodeEntry,
 } from '../lib/totp';
 import {
-  consumeRecoveryCode,
-  enableOwnerTotp,
-  recordTwoFactorFailure,
-  resetTwoFactorFailures,
+  beginOwnerTotpEnrollment,
+  beginOwnerTotpRekey,
+  confirmOwnerTotpEnrollment,
+  verifyOwnerTotp,
 } from '../services/ownerGovernanceService';
 import type { LanguageCode, OwnerSecurityConfig } from '../types/erp';
 
@@ -31,7 +26,7 @@ interface OwnerTwoFactorGateProps {
   ownerEmail: string;
   securityConfig: OwnerSecurityConfig | null;
   lang?: LanguageCode;
-  onVerified: (updated?: OwnerSecurityConfig) => void;
+  onVerified: (updated?: OwnerSecurityConfig, expiresAtMs?: number) => void;
   onCancelEnroll?: () => void;
   onSignOut: () => void;
 }
@@ -59,26 +54,34 @@ export function OwnerTwoFactorGate({
 
   // Enrollment mode state
   const [setupSecret, setSetupSecret] = useState('');
+  const [rekeyCodeInput, setRekeyCodeInput] = useState('');
   const [plainCodes, setPlainCodes] = useState<string[]>([]);
-  const [hashedCodes, setHashedCodes] = useState<RecoveryCodeEntry[]>([]);
   const [savedConfirmed, setSavedConfirmed] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
   const [copiedCodes, setCopiedCodes] = useState(false);
 
   useEffect(() => {
-    if (mode !== 'enroll') return;
+    if (mode !== 'enroll' || securityConfig?.totpEnabled) return;
     let active = true;
-    const secret = generateTotpSecret();
-    setSetupSecret(secret);
-    void generateRecoveryCodes(8).then(({ plainCodes: p, hashedEntries }) => {
-      if (!active) return;
-      setPlainCodes(p);
-      setHashedCodes(hashedEntries);
-    });
+    setBusy(true);
+    setError('');
+    void beginOwnerTotpEnrollment()
+      .then((setup) => {
+        if (!active) return;
+        setSetupSecret(setup.totpSecret);
+        setPlainCodes(setup.recoveryCodes);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : 'Could not start secure 2FA enrollment.');
+      })
+      .finally(() => {
+        if (active) setBusy(false);
+      });
     return () => {
       active = false;
     };
-  }, [mode]);
+  }, [mode, securityConfig?.totpEnabled]);
 
   useEffect(() => {
     if (lockUntilMs <= Date.now()) return;
@@ -99,57 +102,62 @@ export function OwnerTwoFactorGate({
     setBusy(true);
     setError('');
     try {
-      if (useRecovery) {
-        const entries = securityConfig.recoveryCodeHashes ?? [];
-        const matchedIdx = await findMatchingRecoveryCodeIndex(codeInput, entries);
-        if (matchedIdx === -1) {
-          const next = await recordTwoFactorFailure(ownerUid, failedAttempts);
-          setFailedAttempts(next.failedAttempts);
-          if (next.lockUntilMs > 0) setLockUntilMs(next.lockUntilMs);
-          setError(
-            isMy
-              ? 'Recovery Code မှားယွင်းနေပါသည် (သို့မဟုတ် အသုံးပြုပြီးသား ဖြစ်နေပါသည်)။'
-              : 'Invalid or already used recovery code.',
-          );
-          return;
-        }
-        const nextEntries = await consumeRecoveryCode(ownerUid, entries, matchedIdx);
-        onVerified({
-          ...securityConfig,
-          recoveryCodeHashes: nextEntries,
-          failedAttempts: 0,
-          lockUntilMs: 0,
-        });
-        return;
-      }
-
-      const ok = await verifyTotpCode(securityConfig.totpSecret ?? '', codeInput);
-      if (!ok) {
-        const next = await recordTwoFactorFailure(ownerUid, failedAttempts);
-        setFailedAttempts(next.failedAttempts);
-        if (next.lockUntilMs > 0) setLockUntilMs(next.lockUntilMs);
+      const result = await verifyOwnerTotp(codeInput, useRecovery ? 'recovery' : 'totp');
+      setFailedAttempts(result.failedAttempts);
+      setLockUntilMs(result.lockUntilMs);
+      if (!result.verified || !result.expiresAtMs) {
         setError(
-          next.lockUntilMs > 0
+          result.lockUntilMs > Date.now()
             ? isMy
-              ? 'အကြိမ်ကြိမ် မှားယွင်းသောကြောင့် ၆၀ စက္ကန့် ယာယီပိတ်ထားပါသည်။'
-              : '5 invalid attempts — verification temporarily locked for 60 seconds.'
-            : isMy
-              ? '6-digit Authenticator code မှားယွင်းနေပါသည်။ ထပ်မံကြိုးစားပါ။'
-              : 'Invalid 6-digit authenticator code. Check your phone clock and try again.',
+              ? 'အကြိမ်ကြိမ် မှားယွင်းသောကြောင့် ယာယီပိတ်ထားပါသည်။'
+              : `Too many attempts. Try again in ${Math.ceil((result.lockUntilMs - Date.now()) / 1000)} seconds.`
+            : useRecovery
+              ? isMy
+                ? 'Recovery Code မှားယွင်းနေပါသည် (သို့မဟုတ် အသုံးပြုပြီးသား ဖြစ်နေပါသည်)။'
+                : 'Invalid or already used recovery code.'
+              : isMy
+                ? '6-digit Authenticator code မှားယွင်းနေပါသည်။ ထပ်မံကြိုးစားပါ။'
+                : 'Invalid or previously used authenticator code. Try the current code.',
         );
         return;
       }
-
-      if ((securityConfig.failedAttempts ?? 0) > 0 || (securityConfig.lockUntilMs ?? 0) > 0 || failedAttempts > 0 || lockUntilMs > 0) {
-        void resetTwoFactorFailures(ownerUid);
-      }
-      onVerified({ ...securityConfig, failedAttempts: 0, lockUntilMs: 0 });
+      onVerified({ ...securityConfig, failedAttempts: 0, lockUntilMs: 0 }, result.expiresAtMs);
     } catch (err) {
       setError(
         err instanceof Error
           ? `Verification failed: ${err.message}`
           : 'Could not verify code right now. Please try again or use a recovery code.',
       );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBeginRekey = async () => {
+    if (!rekeyCodeInput.trim()) {
+      setError(isMy ? 'လက်ရှိ Authenticator Code ထည့်ပါ။' : 'Enter your current authenticator code first.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const result = await beginOwnerTotpRekey(rekeyCodeInput.trim());
+      setFailedAttempts(result.failedAttempts);
+      setLockUntilMs(result.lockUntilMs);
+      if (!result.started || !result.totpSecret || !result.recoveryCodes || result.recoveryCodes.length !== 8) {
+        setError(
+          result.lockUntilMs > Date.now()
+            ? 'Too many attempts. Wait for the temporary lock to expire.'
+            : 'Current authenticator code was invalid or already used. Existing 2FA remains active.',
+        );
+        return;
+      }
+      setSetupSecret(result.totpSecret);
+      setPlainCodes(result.recoveryCodes);
+      setSavedConfirmed(false);
+      setCodeInput('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not authorize authenticator re-key.');
     } finally {
       setBusy(false);
     }
@@ -165,28 +173,47 @@ export function OwnerTwoFactorGate({
       );
       return;
     }
+    if (!setupSecret || plainCodes.length !== 8) {
+      setError('Secure enrollment setup is incomplete. Please restart enrollment.');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
-      const ok = await verifyTotpCode(setupSecret, codeInput);
-      if (!ok) {
+      const result = await confirmOwnerTotpEnrollment(codeInput);
+      setFailedAttempts(result.failedAttempts);
+      setLockUntilMs(result.lockUntilMs);
+      if (!result.verified || !result.expiresAtMs) {
         setError(
-          isMy
-            ? 'Authenticator app မှ ပြသသည့် 6-digit code မှားယွင်းနေပါသည်။'
-            : 'That 6-digit code did not match. Scan the QR code again and verify the current code.',
+          result.lockUntilMs > Date.now()
+            ? `Too many attempts. Try again in ${Math.ceil((result.lockUntilMs - Date.now()) / 1000)} seconds.`
+            : isMy
+              ? 'Authenticator code မှားယွင်းနေပါသည်။ ထပ်မံစစ်ဆေးပါ။'
+              : 'That 6-digit code did not match. Scan the QR code again and verify the current code.',
         );
         return;
       }
-      const updated = await enableOwnerTotp({
+      onVerified({
+        id: ownerUid,
         ownerUid,
         email: ownerEmail,
-        totpSecret: setupSecret,
-        recoveryCodeHashes: hashedCodes,
-        isExistingDoc: Boolean(securityConfig),
-      });
-      onVerified(updated);
-    } catch {
-      setError('Could not activate 2FA right now. Please retry.');
+        totpEnabled: true,
+        failedAttempts: 0,
+        lockUntilMs: 0,
+      }, result.expiresAtMs);
+    } catch (err: unknown) {
+      // Firebase callable errors are not always preserved as native Error
+      // instances by every browser/runtime. Surface only the safe error code
+      // and message so backend failures can be diagnosed without exposing
+      // enrollment secrets, OTPs, or recovery codes.
+      const details = typeof err === 'object' && err !== null
+        ? err as { code?: unknown; message?: unknown }
+        : {};
+      const code = typeof details.code === 'string' ? details.code : '';
+      const message = typeof details.message === 'string' ? details.message : '';
+      console.error('Owner 2FA activation failed', { code, message });
+      const diagnostic = [code, message].filter(Boolean).join(': ');
+      setError(diagnostic || 'Could not activate 2FA. Please retry after checking the connection.');
     } finally {
       setBusy(false);
     }
@@ -236,6 +263,31 @@ export function OwnerTwoFactorGate({
           </div>
 
           <form onSubmit={(e) => void handleActivateEnroll(e)} className="p-6 space-y-5">
+            {securityConfig?.totpEnabled && !setupSecret && (
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+                <div className="font-semibold text-slate-900">
+                  {isMy ? 'Authenticator အသစ်ပြောင်းရန် လက်ရှိ Code ဖြင့် အတည်ပြုပါ' : 'Verify your current authenticator before re-keying'}
+                </div>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  value={rekeyCodeInput}
+                  onChange={(event) => setRekeyCodeInput(event.target.value.replace(/\D/g, '').slice(0, 6))}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono tracking-widest"
+                  placeholder="000000"
+                />
+                <button
+                  type="button"
+                  disabled={busy || rekeyCodeInput.length !== 6}
+                  onClick={() => void handleBeginRekey()}
+                  className="rounded-lg bg-slate-900 px-4 py-2 font-medium text-white disabled:opacity-50"
+                >
+                  {busy ? 'Verifying...' : 'Verify and create new setup'}
+                </button>
+              </div>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-[164px_1fr] gap-5 items-start">
               <div className="p-3 bg-white border border-slate-200 rounded-lg flex flex-col items-center">
                 {uri ? (
@@ -348,7 +400,7 @@ export function OwnerTwoFactorGate({
               )}
               <button
                 type="submit"
-                disabled={busy || codeInput.length !== 6}
+                disabled={busy || !setupSecret || plainCodes.length !== 8 || codeInput.length !== 6}
                 className="px-5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
               >
                 {busy ? 'Activating...' : isMy ? '2FA အသက်သွင်းမည်' : 'Verify & Activate 2FA'}
@@ -374,7 +426,7 @@ export function OwnerTwoFactorGate({
             {useRecovery
               ? isMy
                 ? 'အရေးပေါ် Recovery Code တစ်ခု ရိုက်ထည့်ပါ'
-                : 'Enter one of your unused 8-character recovery codes'
+                : 'Enter one of your unused 16-character recovery codes'
               : isMy
                 ? `${ownerEmail} အတွက် Authenticator app မှ 6-digit code ကို ရိုက်ထည့်ပါ`
                 : `Enter the 6-digit code from your authenticator app for ${ownerEmail}`}
@@ -393,7 +445,7 @@ export function OwnerTwoFactorGate({
             autoFocus
             value={codeInput}
             inputMode={useRecovery ? 'text' : 'numeric'}
-            maxLength={useRecovery ? 12 : 6}
+            maxLength={useRecovery ? 19 : 6}
             disabled={lockRemainingSec > 0 || busy}
             onChange={(e) =>
               setCodeInput(
@@ -402,7 +454,7 @@ export function OwnerTwoFactorGate({
                   : e.target.value.replace(/\D/g, '').slice(0, 6),
               )
             }
-            placeholder={useRecovery ? 'XXXX-XXXX' : '000000'}
+            placeholder={useRecovery ? 'XXXX-XXXX-XXXX-XXXX' : '000000'}
             className="w-full px-4 py-3 text-center text-lg font-mono tracking-[0.28em] bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700"
           />
 

@@ -117,7 +117,9 @@ export function InventoryView({
   const pendingAdjustCount = useMemo(
     () =>
       approvalRequests.filter(
-        (r) => r.status === 'PENDING' && r.actionType === 'STOCK_ADJUSTMENT',
+        (r) =>
+          (r.status === 'PENDING' || r.status === 'MODIFIED') &&
+          r.actionType === 'STOCK_ADJUSTMENT',
       ).length,
     [approvalRequests],
   );
