@@ -251,6 +251,21 @@ test('deleted tenant email can be re-registered only under a fresh Store ID with
 
   await deleteTenantLicense(oldStoreId, ownerEmail);
 
+  const approvalRequestId = emailKey;
+  await adminDb.doc(`signupRequests/${approvalRequestId}`).set({
+    ownerEmail,
+    storeName: 'New Synthetic Tenant',
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  assert.equal(
+    (await adminDb.doc(`tenantLicenses/${newStoreId}`).get()).exists,
+    false,
+    'A pending signup request must not create a tenant license before App Owner approval.',
+  );
+
   await saveTenantLicense({
     isEdit: false,
     storeId: newStoreId,
@@ -263,17 +278,20 @@ test('deleted tenant email can be re-registered only under a fresh Store ID with
     maxUsers: 3,
     expiresAtMs: Date.now() + 30 * 86400000,
     syncEnabled: false,
+    approvalRequestId,
+    approvalPlan: 'starter',
+    approvalNote: 'Approved in synthetic emulator integration test.',
   });
 
-  const [oldLicense, oldLock, oldTombstone, oldRoot, oldSale, newLicense, newLock] =
+  const [oldLicense, oldTombstone, oldRoot, oldSale, newLicense, newLock, approvalRequest] =
     await Promise.all([
       adminDb.doc(`tenantLicenses/${oldStoreId}`).get(),
-      adminDb.doc(`tenantEmails/${emailKey}`).get(),
       adminDb.doc(`retiredTenantStoreIds/${oldStoreId}`).get(),
       adminDb.doc(`stores/${oldStoreId}`).get(),
       adminDb.doc(`stores/${oldStoreId}/sales/retained_synthetic_sale`).get(),
       adminDb.doc(`tenantLicenses/${newStoreId}`).get(),
       adminDb.doc(`tenantEmails/${emailKey}`).get(),
+      adminDb.doc(`signupRequests/${approvalRequestId}`).get(),
     ]);
 
   assert.equal(oldLicense.exists, false, 'Old license authorization must remain revoked.');
@@ -287,5 +305,8 @@ test('deleted tenant email can be re-registered only under a fresh Store ID with
   assert.equal(newLock.exists, true);
   assert.equal(newLock.data()?.storeId, newStoreId);
   assert.equal(newLock.data()?.ownerEmail, ownerEmail);
+  assert.equal(approvalRequest.exists, true);
+  assert.equal(approvalRequest.data()?.status, 'approved');
+  assert.equal(approvalRequest.data()?.assignedStoreId, newStoreId);
   assert.notEqual(newStoreId, oldStoreId);
 });
