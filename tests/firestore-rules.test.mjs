@@ -837,3 +837,112 @@ test("POS checkout atomically updates sale, stock, FIFO, customer, movement and 
   const auditDb = adminDb();
   assert.equal((await getDocs(collection(auditDb, "stores", POS_SHOP_ID, "auditLogs"))).size, 1);
 });
+
+
+test("Platform Admin can create immutable retired Store ID tombstones only for the matching ID", async () => {
+  const db = adminDb();
+  const storeId = "main_retired_rules_store";
+  const tombstone = doc(db, "retiredTenantStoreIds", storeId);
+  await assertSucceeds(setDoc(tombstone, {
+    storeId,
+    ownerEmail: OWNER_EMAIL,
+    retiredAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(tombstone, { ownerEmail: "changed@example.com" }));
+  await assertFails(deleteDoc(tombstone));
+  await assertFails(setDoc(doc(db, "retiredTenantStoreIds", "main_bad_id_store"), {
+    storeId: "different_store",
+    ownerEmail: OWNER_EMAIL,
+    retiredAt: serverTimestamp()
+  }));
+});
+
+test("non-admin tenant cannot read, list, or create retired Store ID tombstones", async () => {
+  const db = env.authenticatedContext("ordinary-tenant-user", {
+    email: "tenant-user@example.com",
+    email_verified: true
+  }).firestore();
+  await assertFails(getDoc(doc(db, "retiredTenantStoreIds", "private_retired_store")));
+  await assertFails(getDocs(collection(db, "retiredTenantStoreIds")));
+  await assertFails(setDoc(doc(db, "retiredTenantStoreIds", "forged_retired_store"), {
+    storeId: "forged_retired_store",
+    ownerEmail: OWNER_EMAIL,
+    retiredAt: serverTimestamp()
+  }));
+});
+
+test("tenant delete releases only its matching email lock and approved signup request while preserving business data", async () => {
+  const db = adminDb();
+  const storeId = "main_delete_test_store";
+  const email = "owner@example.com";
+  const emailKey = "owner_example_com";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const seed = context.firestore();
+    const now = Timestamp.now();
+    await setDoc(doc(seed, "tenantLicenses", storeId), { ...license(storeId), ownerEmail: email });
+    await setDoc(doc(seed, "tenantEmails", emailKey), {
+      ownerEmail: email, storeId, createdAt: now, updatedAt: now
+    });
+    await setDoc(doc(seed, "signupRequests", emailKey), {
+      storeName: "Synthetic Main Delete Test", ownerEmail: email, status: "approved",
+      assignedPlan: "starter", assignedStoreId: storeId, createdAt: now, updatedAt: now
+    });
+    await setDoc(doc(seed, "stores", storeId), { ownerId: storeId, name: "Synthetic retained store" });
+    await setDoc(doc(seed, "stores", storeId, "sales", "synthetic_sale_keep"), {
+      ownerId: storeId, invoiceNo: "TEST-DELETE-KEEP", total: 100, createdAt: now
+    });
+  });
+  await runTransaction(db, async (tx) => {
+    const licenseRef = doc(db, "tenantLicenses", storeId);
+    const lockRef = doc(db, "tenantEmails", emailKey);
+    const requestRef = doc(db, "signupRequests", emailKey);
+    const tombstoneRef = doc(db, "retiredTenantStoreIds", storeId);
+    const [licenseSnap, lockSnap, requestSnap, tombstoneSnap] = await Promise.all([
+      tx.get(licenseRef), tx.get(lockRef), tx.get(requestRef), tx.get(tombstoneRef)
+    ]);
+    assert.equal(licenseSnap.exists(), true);
+    assert.equal(tombstoneSnap.exists(), false);
+    assert.equal(lockSnap.data().storeId, storeId);
+    assert.equal(requestSnap.data().status, "approved");
+    tx.delete(licenseRef);
+    tx.delete(lockRef);
+    tx.delete(requestRef);
+    tx.set(tombstoneRef, { storeId, ownerEmail: email, retiredAt: serverTimestamp() });
+  });
+  assert.equal((await getDoc(doc(db, "tenantLicenses", storeId))).exists(), false);
+  assert.equal((await getDoc(doc(db, "tenantEmails", emailKey))).exists(), false);
+  assert.equal((await getDoc(doc(db, "signupRequests", emailKey))).exists(), false);
+  assert.equal((await getDoc(doc(db, "retiredTenantStoreIds", storeId))).exists(), true);
+  await env.withSecurityRulesDisabled(async (context) => {
+    const seed = context.firestore();
+    assert.equal((await getDoc(doc(seed, "stores", storeId))).exists(), true);
+    assert.equal((await getDoc(doc(seed, "stores", storeId, "sales", "synthetic_sale_keep"))).exists(), true);
+  });
+});
+
+test("deleting an old tenant preserves an email lock mapped to a different Store ID", async () => {
+  const db = adminDb();
+  const oldStoreId = "main_old_store";
+  const newStoreId = "main_new_store";
+  const emailKey = "owner_example_com";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const seed = context.firestore();
+    await setDoc(doc(seed, "tenantLicenses", oldStoreId), license(oldStoreId));
+    await setDoc(doc(seed, "tenantEmails", emailKey), {
+      ownerEmail: OWNER_EMAIL, storeId: newStoreId,
+      createdAt: Timestamp.now(), updatedAt: Timestamp.now()
+    });
+  });
+  await runTransaction(db, async (tx) => {
+    const licRef = doc(db, "tenantLicenses", oldStoreId);
+    const lockRef = doc(db, "tenantEmails", emailKey);
+    const [lic, lock] = await Promise.all([tx.get(licRef), tx.get(lockRef)]);
+    assert.equal(lic.exists(), true);
+    tx.delete(licRef);
+    if (lock.exists() && lock.data().storeId === oldStoreId) tx.delete(lockRef);
+  });
+  assert.equal((await getDoc(doc(db, "tenantLicenses", oldStoreId))).exists(), false);
+  const lock = await getDoc(doc(db, "tenantEmails", emailKey));
+  assert.equal(lock.exists(), true);
+  assert.equal(lock.data().storeId, newStoreId);
+});
