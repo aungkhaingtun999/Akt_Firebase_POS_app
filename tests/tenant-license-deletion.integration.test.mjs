@@ -83,12 +83,23 @@ before(async () => {
     updatedAt: now,
   });
 
-  const serviceFirebase = await import('../src/lib/firebase.ts');
-  assert.equal(serviceFirebase.db, db, 'Test must exercise the exact Firestore singleton used by production code.');
-  assert.equal(serviceFirebase.auth, auth, 'Test must exercise the exact Auth singleton used by production code.');
-  const service = await import('../src/services/saasService.ts');
-  deleteTenantLicense = service.deleteTenantLicense;
-  emailToLockKey = service.emailToLockKey;
+  // The production Firebase module imports firebase-applet-config.json directly.
+  // Temporarily point that file at the isolated demo project so its singleton uses
+  // the same emulator project as this test; restore the checked-in config immediately.
+  const configPath = 'firebase-applet-config.json';
+  const originalConfig = fs.readFileSync(configPath, 'utf8');
+  const emulatorConfig = { ...JSON.parse(originalConfig), projectId: PROJECT_ID };
+  try {
+    fs.writeFileSync(configPath, JSON.stringify(emulatorConfig, null, 2));
+    const serviceFirebase = await import('../src/lib/firebase.ts');
+    assert.equal(serviceFirebase.db, db, 'Test must exercise the exact Firestore singleton used by production code.');
+    assert.equal(serviceFirebase.auth, auth, 'Test must exercise the exact Auth singleton used by production code.');
+    const service = await import('../src/services/saasService.ts');
+    deleteTenantLicense = service.deleteTenantLicense;
+    emailToLockKey = service.emailToLockKey;
+  } finally {
+    fs.writeFileSync(configPath, originalConfig);
+  }
 });
 
 after(async () => {
