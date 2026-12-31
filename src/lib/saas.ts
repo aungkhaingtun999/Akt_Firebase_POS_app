@@ -136,7 +136,6 @@ export function getEffectiveLicenseStatus(
   nowMs: number = Date.now(),
 ): SubscriptionStatus {
   if (!license) return 'active';
-  if (license.status === 'deleted') return 'deleted';
   if (license.status === 'suspended') return 'suspended';
   // Trial access is retired immediately, including existing Trial licenses.
   if (license.plan === 'trial' || license.status === 'trial') return 'expired';
@@ -154,7 +153,7 @@ export function isLicenseBlocked(
   if (isPlatformAdminEmail(userEmail)) return false;
   if (!license) return false;
   const eff = getEffectiveLicenseStatus(license);
-  return eff === 'deleted' || eff === 'suspended' || eff === 'expired';
+  return eff === 'suspended' || eff === 'expired';
 }
 
 export function isTenantSyncAuthorized(
