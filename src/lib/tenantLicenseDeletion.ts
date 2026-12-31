@@ -62,6 +62,7 @@ export interface TenantStoreIdFreshnessInput {
   isEdit: boolean;
   licenseExists: boolean;
   storeRootExists: boolean;
+  storeIdRetired: boolean;
 }
 
 /**
@@ -73,7 +74,7 @@ export function assertTenantStoreIdIsFresh(
   input: TenantStoreIdFreshnessInput,
 ): void {
   if (input.isEdit) return;
-  if (input.licenseExists || input.storeRootExists) {
+  if (input.licenseExists || input.storeRootExists || input.storeIdRetired) {
     throw new Error(
       'This Store ID has already been used. Create the new tenant with a fresh Store ID.',
     );
