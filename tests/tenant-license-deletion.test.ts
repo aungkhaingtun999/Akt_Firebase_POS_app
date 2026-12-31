@@ -45,6 +45,7 @@ test('fails closed when owner email does not match the license', () => {
     ownerEmail: 'wrong@example.com',
     licenseOwnerEmail: 'owner@example.com',
     emailLockStoreId: 'store-a',
+    emailLockOwnerEmail: 'owner@example.com',
     licenseExists: true,
   }), /Owner email does not match/);
 });
