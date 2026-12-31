@@ -45,4 +45,4 @@ jobs:
         run: npx firebase emulators:exec --only firestore --project demo-nexora-email-lock --config firebase.rules-test.json "node --test tests/firestore-rules.test.mjs"
       - name: Run tenant deletion service integration tests against local emulators
         if: always()
-        run: npx firebase emulators:exec --only firestore,auth --project gen-lang-client-0297552690 --config firebase.tenant-delete-test.json "npx tsx --test tests/tenant-license-deletion.integration.test.mjs"
+        run: npx firebase emulators:exec --only firestore,auth --project demo-tenant-delete-test --config firebase.tenant-delete-test.json "npx tsx --test tests/tenant-license-deletion.integration.test.mjs"
