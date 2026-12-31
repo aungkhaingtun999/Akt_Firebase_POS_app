@@ -103,13 +103,13 @@ test("denies canonical lock creation when a legacy email lock belongs to another
 });
 
 
-test("verified store owner can create a Trial license within configured limits", async () => {
+test("verified store owner cannot create a Trial license directly; trusted callable is required", async () => {
   const ownerDb = env.authenticatedContext("new-trial-owner-uid", {
     email: OWNER_EMAIL,
     email_verified: true
   }).firestore();
 
-  await assertSucceeds(setDoc(doc(ownerDb, "tenantLicenses", "new-trial-owner-uid"), {
+  await assertFails(setDoc(doc(ownerDb, "tenantLicenses", "new-trial-owner-uid"), {
     storeId: "new-trial-owner-uid",
     ownerEmail: OWNER_EMAIL,
     storeName: "Client Created Trial",
