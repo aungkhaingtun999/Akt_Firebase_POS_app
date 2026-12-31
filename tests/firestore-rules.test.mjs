@@ -615,6 +615,7 @@ test("paid tenant keeps store read access during the seven-day subscription grac
     await setDoc(doc(db, "stores", SHOP_ID), { ownerId: SHOP_ID, name: "Grace Period Shop" });
   });
   await assertSucceeds(getDoc(doc(ownerDb(), "stores", SHOP_ID)));
+  await assertSucceeds(getDoc(doc(ownerDb(), "stores", SHOP_ID, "sales", "sale_history_001")));
 });
 
 test("paid tenant is denied after the seven-day subscription grace period", async () => {
@@ -630,6 +631,7 @@ test("paid tenant is denied after the seven-day subscription grace period", asyn
     await setDoc(doc(db, "stores", SHOP_ID), { ownerId: SHOP_ID, name: "Expired Shop" });
   });
   await assertFails(getDoc(doc(ownerDb(), "stores", SHOP_ID)));
+  await assertFails(getDoc(doc(ownerDb(), "stores", SHOP_ID, "sales", "sale_history_001")));
 });
 
 test("verified non-owner cannot read another tenant store or transaction history", async () => {
