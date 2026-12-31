@@ -743,7 +743,7 @@ function NexoraWorkspace() {
     }
     const uLic = trackFirestoreListener(
       onSnapshot(
-        query(collection(db, 'tenantLicenses'), limit(300)),
+        collection(db, 'tenantLicenses'),
         (snap) => {
           setAllLicenses(
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TenantLicense, 'id'>) })),
