@@ -736,6 +736,11 @@ test("existing active cashier member keeps read access to store transaction reco
   const memberId = "cashier_example_com";
   await env.withSecurityRulesDisabled(async (context) => {
     const db = context.firestore();
+    await setDoc(doc(db, "tenantLicenses", storeId), {
+      ...license(storeId),
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
     await setDoc(doc(db, "stores", storeId), { ownerId: storeId, name: "Existing Starter Shop" });
     await setDoc(doc(db, "stores", storeId, "members", memberId), {
       ownerId: storeId,
