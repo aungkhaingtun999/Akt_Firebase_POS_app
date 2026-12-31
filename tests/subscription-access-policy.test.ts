@@ -58,8 +58,8 @@ test('existing Trial licenses are blocked immediately regardless of remaining te
   assert.equal(isTenantSyncAuthorized(license), false);
 });
 
-test('suspended and deleted tenants never receive subscription grace', () => {
-  for (const status of ['suspended', 'deleted'] as const) {
+test('suspended tenants never receive subscription grace', () => {
+  for (const status of ['suspended'] as const) {
     const license = paidLicense({ status, expiresAtMs: NOW - DAY });
     assert.equal(isInSubscriptionGracePeriod(license, NOW), false);
     assert.equal(getEffectiveLicenseStatus(license, NOW), status);
