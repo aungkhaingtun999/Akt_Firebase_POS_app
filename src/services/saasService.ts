@@ -237,14 +237,16 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
   // A new signup must receive a never-used Store ID. Retained data under an
   // old Store ID must not become reachable by a re-registered email.
   if (!input.isEdit) {
-    const [existingLicense, existingStoreRoot] = await Promise.all([
+    const [existingLicense, existingStoreRoot, retiredStoreId] = await Promise.all([
       getDocFromServer(ref),
       getDocFromServer(doc(db, 'stores', cleanStoreId)),
+      getDocFromServer(doc(db, 'retiredTenantStoreIds', cleanStoreId)),
     ]);
     assertTenantStoreIdIsFresh({
       isEdit: false,
       licenseExists: existingLicense.exists(),
       storeRootExists: existingStoreRoot.exists(),
+      storeIdRetired: retiredStoreId.exists(),
     });
   }
 
@@ -450,6 +452,11 @@ export async function deleteTenantLicense(storeId: string, ownerEmail: string): 
       const signupRequestSnap = signupRequestRef
         ? await transaction.get(signupRequestRef)
         : null;
+      const retiredStoreIdRef = doc(db, 'retiredTenantStoreIds', cleanStoreId);
+      const retiredStoreIdSnap = await transaction.get(retiredStoreIdRef);
+      if (retiredStoreIdSnap.exists()) {
+        throw new Error('This Store ID is already retired. Refusing tenant deletion/reuse.');
+      }
       const decision = getTenantLicenseDeletionDecision({
         storeId: cleanStoreId,
         ownerEmail: normalizedEmail,
@@ -461,6 +468,11 @@ export async function deleteTenantLicense(storeId: string, ownerEmail: string): 
       });
       if (!decision.deleteLicense) return;
       transaction.delete(licenseDocument);
+      transaction.set(retiredStoreIdRef, {
+        storeId: cleanStoreId,
+        ownerEmail: normalizedEmail,
+        retiredAt: serverTimestamp(),
+      });
       if (decision.deleteEmailLock && emailLockRef && emailLockSnap) {
         transaction.delete(emailLockRef);
       }
