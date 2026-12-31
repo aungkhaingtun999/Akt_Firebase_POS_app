@@ -420,8 +420,10 @@ export async function deleteTenantLicense(storeId: string, ownerEmail: string): 
 
       const licenseData = licenseSnap.data();
       const normalizedEmail = String(ownerEmail ?? '').trim().toLowerCase();
-      const emailLockRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
-      const emailLockSnap = normalizedEmail
+      const emailLockRef = normalizedEmail
+        ? doc(db, 'tenantEmails', emailToLockKey(normalizedEmail))
+        : null;
+      const emailLockSnap = emailLockRef
         ? await transaction.get(emailLockRef)
         : null;
       const decision = getTenantLicenseDeletionDecision({
@@ -435,7 +437,7 @@ export async function deleteTenantLicense(storeId: string, ownerEmail: string): 
       });
       if (!decision.deleteLicense) return;
       transaction.delete(licenseDocument);
-      if (decision.deleteEmailLock && emailLockSnap) {
+      if (decision.deleteEmailLock && emailLockRef && emailLockSnap) {
         transaction.delete(emailLockRef);
       }
     });
