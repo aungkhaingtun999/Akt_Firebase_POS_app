@@ -619,7 +619,7 @@ export function SaasAdminView({
     const check = await confirmAction({
       severity: 'critical',
       title: `Delete License Record: ${lic.storeName}`,
-      description: 'Permanently removes this tenant license record. Payment receipts remain archived, but plan limits and expiry rules will be cleared.',
+      description: 'Permanently removes this tenant license and releases this owner email for a future signup. The old Store ID is permanently retired and can never be reused. Existing tenant business data and archived payment receipts are retained; this action does not purge store data.',
       target: `${lic.storeName} (${lic.storeId})`,
       action: 'SAAS_DELETE_LICENSE',
       entity: 'tenantLicense',
@@ -630,7 +630,7 @@ export function SaasAdminView({
     if (!check.confirmed) return;
     try {
       await deleteTenantLicense(lic.storeId, lic.ownerEmail);
-      setFeedback(`Removed license record for ${lic.storeName}.`);
+      setFeedback(`Removed license for ${lic.storeName}; owner email released and Store ID permanently retired. Existing business data was retained.`);
     } catch {
       setErrorMsg('Could not remove license record.');
     }

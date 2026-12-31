@@ -1063,6 +1063,21 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
+    // Permanent Store ID tombstones prevent a deleted tenant namespace from ever being reused.
+    // Retained business data must never become reachable by a later tenant.
+    match /retiredTenantStoreIds/{storeId} {
+      allow get, list: if isValidId(storeId) && isPlatformAdmin();
+      allow create: if isValidId(storeId)
+        && isPlatformAdmin()
+        && incoming().keys().hasOnly(['storeId', 'ownerEmail', 'retiredAt'])
+        && incoming().storeId == storeId
+        && incoming().ownerEmail is string
+        && incoming().ownerEmail.size() >= 3
+        && incoming().ownerEmail.size() <= 120
+        && incoming().retiredAt == request.time;
+      allow update, delete: if false;
+    }
+
     // Public Store Sign-Up Requests (strict write-only create; PII readable & managed ONLY by Platform Admin)
     match /signupRequests/{requestId} {
       allow get: if isValidId(requestId) && isPlatformAdmin();

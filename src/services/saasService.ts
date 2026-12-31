@@ -10,6 +10,7 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -25,6 +26,11 @@ import { syncManager } from '../lib/syncManager';
 import { SAAS_PLANS, SAAS_PLAN_ORDER, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
 import { assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail';
 import { canDeleteTenantRootAfterCleanup } from '../lib/tenantCleanup';
+import {
+  getTenantLicenseDeletionDecision,
+  shouldDeleteTenantSignupRequest,
+  assertTenantStoreIdIsFresh,
+} from '../lib/tenantLicenseDeletion';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
   SignupRequest,
@@ -228,6 +234,22 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     }
   }
 
+  // A new signup must receive a never-used Store ID. Retained data under an
+  // old Store ID must not become reachable by a re-registered email.
+  if (!input.isEdit) {
+    const [existingLicense, existingStoreRoot, retiredStoreId] = await Promise.all([
+      getDocFromServer(ref),
+      getDocFromServer(doc(db, 'stores', cleanStoreId)),
+      getDocFromServer(doc(db, 'retiredTenantStoreIds', cleanStoreId)),
+    ]);
+    assertTenantStoreIdIsFresh({
+      isEdit: false,
+      licenseExists: existingLicense.exists(),
+      storeRootExists: existingStoreRoot.exists(),
+      storeIdRetired: retiredStoreId.exists(),
+    });
+  }
+
   try {
     const base: Record<string, unknown> = {
       ownerEmail: normalizedEmail,
@@ -252,41 +274,88 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       base.note = input.note.trim().slice(0, 240);
     }
 
-    const batch = writeBatch(db);
     if (input.isEdit) {
+      const batch = writeBatch(db);
       batch.update(ref, base);
+      await batch.commit();
     } else {
-      batch.set(ref, {
-        storeId: cleanStoreId,
-        ...base,
-        createdAt: serverTimestamp(),
-      });
-      const tenantEmailRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
-      // Preserve an existing correct legacy mapping (rules intentionally disallow updates).
-      // Create the mapping only when absent; a conflicting mapping was rejected above.
-      const existingTenantEmail = await getDocFromServer(tenantEmailRef);
-      if (!existingTenantEmail.exists()) {
-        batch.set(tenantEmailRef, {
-          storeId: cleanStoreId,
-          ownerEmail: normalizedEmail,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+      // Atomically validate the Store ID namespace and create the tenant.
+      // A preflight read alone is insufficient: concurrent approvals could
+      // otherwise both pass the check before either writes the license.
+      await runTransaction(db, async (transaction) => {
+        const storeRootRef = doc(db, 'stores', cleanStoreId);
+        const retiredStoreIdRef = doc(db, 'retiredTenantStoreIds', cleanStoreId);
+        const tenantEmailRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
+        const [licenseSnap, storeRootSnap, retiredStoreIdSnap, tenantEmailSnap] =
+          await Promise.all([
+            transaction.get(ref),
+            transaction.get(storeRootRef),
+            transaction.get(retiredStoreIdRef),
+            transaction.get(tenantEmailRef),
+          ]);
+
+        assertTenantStoreIdIsFresh({
+          isEdit: false,
+          licenseExists: licenseSnap.exists(),
+          storeRootExists: storeRootSnap.exists(),
+          storeIdRetired: retiredStoreIdSnap.exists(),
         });
-      }
-      if (input.approvalRequestId) {
-        if (!input.approvalPlan) {
-          throw new Error('An approved signup request must include its assigned plan.');
+
+        if (tenantEmailSnap.exists()) {
+          const mappedStoreId = String(tenantEmailSnap.data().storeId ?? '');
+          const mappedEmail = String(tenantEmailSnap.data().ownerEmail ?? '').trim().toLowerCase();
+          if (mappedStoreId !== cleanStoreId || mappedEmail !== normalizedEmail) {
+            throw new DuplicateTenantEmailError(normalizedEmail);
+          }
         }
-        batch.update(doc(db, 'signupRequests', input.approvalRequestId), {
-          status: 'approved',
-          assignedPlan: input.approvalPlan,
-          assignedStoreId: cleanStoreId,
-          note: (input.approvalNote ?? '').trim().slice(0, 240),
-          updatedAt: serverTimestamp(),
+
+        const approvalRef = input.approvalRequestId
+          ? doc(db, 'signupRequests', input.approvalRequestId)
+          : null;
+        const approvalSnap = approvalRef ? await transaction.get(approvalRef) : null;
+        if (approvalRef) {
+          if (!input.approvalPlan) {
+            throw new Error('An approved signup request must include its assigned plan.');
+          }
+          if (!approvalSnap?.exists() || approvalSnap.data().status !== 'pending') {
+            throw new Error('The signup request is no longer pending. Refresh the request queue.');
+          }
+          const approval = approvalSnap.data();
+          if (
+            String(approval.ownerEmail ?? '').trim().toLowerCase() !== normalizedEmail ||
+            String(approval.storeName ?? '').trim() !== input.storeName.trim()
+          ) {
+            throw new Error('The signup request does not match the tenant email and store name being approved.');
+          }
+        }
+
+        // All transaction reads are complete; writes begin only below.
+        transaction.set(ref, {
+          storeId: cleanStoreId,
+          ...base,
+          createdAt: serverTimestamp(),
         });
-      }
+
+        if (!tenantEmailSnap.exists()) {
+          transaction.set(tenantEmailRef, {
+            storeId: cleanStoreId,
+            ownerEmail: normalizedEmail,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (approvalRef) {
+          transaction.update(approvalRef, {
+            status: 'approved',
+            assignedPlan: input.approvalPlan,
+            assignedStoreId: cleanStoreId,
+            note: (input.approvalNote ?? '').trim().slice(0, 240),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
     }
-    await batch.commit();
   } catch (error) {
     if (error instanceof DuplicateTenantEmailError) throw error;
     if (error instanceof Error && error.message.includes('cannot be changed in a normal license edit')) {
@@ -405,13 +474,72 @@ export async function setTenantSyncEnabled(
   }
 }
 
-export async function deleteTenantLicense(storeId: string, _ownerEmail?: string): Promise<void> {
+export async function deleteTenantLicense(storeId: string, ownerEmail: string): Promise<void> {
+  const cleanStoreId = storeId.trim();
+  if (!cleanStoreId) throw new Error('A valid Store ID is required to delete a tenant license.');
   try {
-    // Email authorization locks are permanent; deleting a license must not free
-    // an owner email for a second tenant or permit an accidental re-enrollment.
-    await deleteDoc(licenseRef(storeId));
+    // Read and delete the license and matching email lock transactionally.
+    // Owner identity must be supplied by the caller; never infer it from the target record.
+    await runTransaction(db, async (transaction) => {
+      const licenseDocument = licenseRef(cleanStoreId);
+      const licenseSnap = await transaction.get(licenseDocument);
+      if (!licenseSnap.exists()) return;
+
+      const licenseData = licenseSnap.data();
+      const normalizedEmail = String(ownerEmail ?? '').trim().toLowerCase();
+      const emailLockRef = normalizedEmail
+        ? doc(db, 'tenantEmails', emailToLockKey(normalizedEmail))
+        : null;
+      const signupRequestRef = normalizedEmail
+        ? doc(db, 'signupRequests', emailToLockKey(normalizedEmail))
+        : null;
+      const emailLockSnap = emailLockRef
+        ? await transaction.get(emailLockRef)
+        : null;
+      const signupRequestSnap = signupRequestRef
+        ? await transaction.get(signupRequestRef)
+        : null;
+      const retiredStoreIdRef = doc(db, 'retiredTenantStoreIds', cleanStoreId);
+      const retiredStoreIdSnap = await transaction.get(retiredStoreIdRef);
+      if (retiredStoreIdSnap.exists()) {
+        throw new Error('This Store ID is already retired. Refusing tenant deletion/reuse.');
+      }
+      const decision = getTenantLicenseDeletionDecision({
+        storeId: cleanStoreId,
+        ownerEmail: normalizedEmail,
+        licenseOwnerEmail: String(licenseData.ownerEmail ?? ''),
+        emailLockStoreId: emailLockSnap?.exists()
+          ? String(emailLockSnap.data().storeId ?? '')
+          : null,
+        licenseExists: true,
+      });
+      if (!decision.deleteLicense) return;
+      transaction.delete(licenseDocument);
+      transaction.set(retiredStoreIdRef, {
+        storeId: cleanStoreId,
+        ownerEmail: normalizedEmail,
+        retiredAt: serverTimestamp(),
+      });
+      if (decision.deleteEmailLock && emailLockRef && emailLockSnap) {
+        transaction.delete(emailLockRef);
+      }
+      if (
+        signupRequestRef &&
+        signupRequestSnap &&
+        shouldDeleteTenantSignupRequest({
+          requestExists: signupRequestSnap.exists(),
+          requestStatus: String(signupRequestSnap.data()?.status ?? ''),
+          requestOwnerEmail: String(signupRequestSnap.data()?.ownerEmail ?? ''),
+          requestAssignedStoreId: String(signupRequestSnap.data()?.assignedStoreId ?? ''),
+          ownerEmail: normalizedEmail,
+          storeId: cleanStoreId,
+        })
+      ) {
+        transaction.delete(signupRequestRef);
+      }
+    });
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${storeId}`);
+    handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${cleanStoreId}`);
   }
 }
 
