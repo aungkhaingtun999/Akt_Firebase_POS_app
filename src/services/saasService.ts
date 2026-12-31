@@ -309,6 +309,27 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
           }
         }
 
+        const approvalRef = input.approvalRequestId
+          ? doc(db, 'signupRequests', input.approvalRequestId)
+          : null;
+        const approvalSnap = approvalRef ? await transaction.get(approvalRef) : null;
+        if (approvalRef) {
+          if (!input.approvalPlan) {
+            throw new Error('An approved signup request must include its assigned plan.');
+          }
+          if (!approvalSnap?.exists() || approvalSnap.data().status !== 'pending') {
+            throw new Error('The signup request is no longer pending. Refresh the request queue.');
+          }
+          const approval = approvalSnap.data();
+          if (
+            String(approval.ownerEmail ?? '').trim().toLowerCase() !== normalizedEmail ||
+            String(approval.storeName ?? '').trim() !== input.storeName.trim()
+          ) {
+            throw new Error('The signup request does not match the tenant email and store name being approved.');
+          }
+        }
+
+        // All transaction reads are complete; writes begin only below.
         transaction.set(ref, {
           storeId: cleanStoreId,
           ...base,
@@ -324,22 +345,7 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
           });
         }
 
-        if (input.approvalRequestId) {
-          if (!input.approvalPlan) {
-            throw new Error('An approved signup request must include its assigned plan.');
-          }
-          const approvalRef = doc(db, 'signupRequests', input.approvalRequestId);
-          const approvalSnap = await transaction.get(approvalRef);
-          if (!approvalSnap.exists() || approvalSnap.data().status !== 'pending') {
-            throw new Error('The signup request is no longer pending. Refresh the request queue.');
-          }
-          const approval = approvalSnap.data();
-          if (
-            String(approval.ownerEmail ?? '').trim().toLowerCase() !== normalizedEmail ||
-            String(approval.storeName ?? '').trim() !== input.storeName.trim()
-          ) {
-            throw new Error('The signup request does not match the tenant email and store name being approved.');
-          }
+        if (approvalRef) {
           transaction.update(approvalRef, {
             status: 'approved',
             assignedPlan: input.approvalPlan,
