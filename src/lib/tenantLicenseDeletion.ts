@@ -35,3 +35,24 @@ export function getTenantLicenseDeletionDecision(
     deleteEmailLock: input.emailLockStoreId === storeId,
   };
 }
+
+export interface TenantSignupRequestCleanupInput {
+  requestExists: boolean;
+  requestOwnerEmail: string;
+  requestAssignedStoreId: string;
+  ownerEmail: string;
+  storeId: string;
+}
+
+/** Remove only the completed signup request that belongs to this exact tenant. */
+export function shouldDeleteTenantSignupRequest(
+  input: TenantSignupRequestCleanupInput,
+): boolean {
+  if (!input.requestExists) return false;
+  return (
+    input.requestOwnerEmail.trim().toLowerCase() === input.ownerEmail.trim().toLowerCase() &&
+    Boolean(input.ownerEmail.trim()) &&
+    input.requestAssignedStoreId.trim() === input.storeId.trim() &&
+    Boolean(input.storeId.trim())
+  );
+}
