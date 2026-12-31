@@ -672,10 +672,24 @@ test("cashier cannot increase product or FIFO lot stock", async () => {
     updatedAt: serverTimestamp()
   }));
 
+  // Cashier checkout-style stock deductions remain allowed.
+  const deduction = writeBatch(cashier);
+  deduction.update(doc(cashier, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID), {
+    stock: 0,
+    version: 3,
+    updatedAt: serverTimestamp()
+  });
+  deduction.update(doc(cashier, "stores", POS_SHOP_ID, "fifoLots", "pos_lot_001"), {
+    qtyRemaining: 0,
+    version: 3,
+    updatedAt: serverTimestamp()
+  });
+  await assertSucceeds(deduction.commit());
+
   const product = (await getDoc(doc(admin, "stores", POS_SHOP_ID, "products", POS_PRODUCT_ID))).data();
   const lot = (await getDoc(doc(admin, "stores", POS_SHOP_ID, "fifoLots", "pos_lot_001"))).data();
-  assert.equal(product.stock, 1);
-  assert.equal(lot.qtyRemaining, 1);
+  assert.equal(product.stock, 0);
+  assert.equal(lot.qtyRemaining, 0);
 });
 
 test("manager can increase stock through the authorized product and FIFO lot paths", async () => {
