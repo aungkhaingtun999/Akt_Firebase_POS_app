@@ -23,13 +23,13 @@ Target application environment: Staging only, after a separate explicit approval
 4. Expected invalid invoice reconciliation, published-pricing mutation, approved/paid settlement mutation/deletion, and missing payout-reference cases were rejected.
 5. Current read-only role catalog/privilege checks passed for the 19-relation draft: `billing_api_reader` is NOLOGIN, has no unsafe role attributes, has schema USAGE without CREATE, has SELECT-only table grants, zero writable relations, zero sequences, and `default_transaction_read_only=on` in its role settings.
 6. The disposable branch's parent already contained a membership row from `akt_mm_staging_owner` to `billing_api_reader` with `admin_option=true`, `inherit_option=false`, and `set_option=false`; the migration does not create this membership. The current connection could not `SET ROLE billing_api_reader`. Do not use this inherited membership as the Render login design; review/remove it through a separately approved environment change if it exists in the intended target. Actual dedicated Render LOGIN-role membership and startup verification remain untested.
-7. Earlier 14-relation draft passed grace/churn and uncollectible integration fixtures. The current 19-relation/18-function revision also executed successfully. A synthetic MMK payment of 300 was allocated across two invoices (100 and 200); a partial refund of 50 was allocated back to the first invoice; a matching issued credit note of 50 reconciled successfully. Final net paid balances were 50 and 200 respectively. Expected failures rejected an allocation that exceeded the captured payment and a cross-currency allocation.
+7. Earlier 14-relation draft passed grace/churn and uncollectible integration fixtures. The current 19-relation/18-function revision also executed successfully. A synthetic MMK payment of 300 was allocated across two invoices (100 and 200); a partial refund of 50 was allocated back to the first invoice; a matching issued credit note of 50 reconciled successfully. Final net paid balances were 50 and 200 respectively. Expected failures rejected payment over-allocation, cumulative successful refunds exceeding the captured payment, refund allocations exceeding the original allocation or refund amount, cross-currency allocation, mismatched refund provider, duplicate credit note for one refund, and mutation of an issued credit note.
 
 ## Remaining gates before Staging
 1. Grace/churn lifecycle history and uncollectible write-off columns/events are now present in the draft; add transition authorization and database-level consistency tests before write-side use.
 2. SaaS payment allocation, refund allocation and credit-note schema passed the current disposable PostgreSQL integration fixture; complete remaining edge-case tests and application/API integration before Staging.
-3. Lossless `PricingPlanVersion` adapter and unit tests are implemented in `billing-api/pricing-adapter.mjs`; verify CI and add a narrowly scoped trusted import path for already-published baseline seed versions without weakening the normal lifecycle.
-4. Define commission receivable/payable direction, accrual idempotency, refund/chargeback reversals, settlement eligibility, maker-checker authorization, and payout evidence.
+3. Lossless `PricingPlanVersion` adapter and unit tests are implemented in `billing-api/pricing-adapter.mjs`; Staging Branch Validation passed on commit `1644d964`, including the Billing API test step. A subsequent provider-identity migration test was added and awaits CI on the newest head. Add a narrowly scoped trusted import path for already-published baseline seed versions without weakening the normal lifecycle.
+4. Separate platform commission revenue/receivable from merchant net settlement payable. Verified Staging code deducts commission/flat fees and refunds from gross to calculate merchant net payout; the SQL settlement table semantics still need an explicit accounting design, reversal linkage, idempotency, maker-checker authorization, and payout evidence.
 5. Validate mappings with synthetic Staging-shaped fixtures only; do not use real tenant/customer financial records.
 6. Create a dedicated Render LOGIN role, grant only the intended reader membership, and verify API startup against that exact connection.
 7. Replace per-process in-memory rate limiting with a shared gateway/Redis-backed limiter before public deployment.
@@ -37,10 +37,11 @@ Target application environment: Staging only, after a separate explicit approval
 
 ## Pricing adapter
 - `billing-api/pricing-adapter.mjs` preserves the full `PricingPlanVersion` source object in versioned JSONB and cross-checks indexed columns and four-currency minor-unit snapshots.
-- `billing-api/pricing-adapter.test.mjs` covers round-trip preservation, missing currencies, precision, unknown fields, duplicate regions, missing approvals, indexed-column drift, and draft state handling. CI confirmation is pending.
+- `billing-api/pricing-adapter.test.mjs` covers round-trip preservation, missing currencies, precision, unknown fields, duplicate regions, missing approvals, indexed-column drift, and draft state handling. The full Staging Branch Validation test step passed on commit `1644d964`; the latest small migration-test addition is awaiting its own CI run.
 
 ## Current draft size
 - 19 billing relations and 18 PL/pgSQL functions.
+- Verified Staging Branch Validation and Firestore Rules Emulator Tests both passed on commit `1644d964`; latest commit has a new focused refund-provider regression assertion and must be rechecked.
 - Current disposable integration branch: `billing-refund-allocation-itest-disposable-20261231` (`br-lingering-lab-bi7d8rk4`). It contains synthetic test fixtures only and is not Staging.
 
 ## Included tables
