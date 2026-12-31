@@ -3,6 +3,7 @@ export interface TenantLicenseDeletionInput {
   ownerEmail: string;
   licenseOwnerEmail: string;
   emailLockStoreId: string | null;
+  emailLockOwnerEmail: string | null;
   licenseExists: boolean;
 }
 
@@ -32,7 +33,9 @@ export function getTenantLicenseDeletionDecision(
 
   return {
     deleteLicense: true,
-    deleteEmailLock: input.emailLockStoreId === storeId,
+    deleteEmailLock:
+      input.emailLockStoreId?.trim() === storeId &&
+      input.emailLockOwnerEmail?.trim().toLowerCase() === ownerEmail,
   };
 }
 
