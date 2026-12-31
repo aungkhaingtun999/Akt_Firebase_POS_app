@@ -59,7 +59,10 @@ service cloud.firestore {
       let lockPath = /databases/$(database)/documents/tenantEmails/$(emailKey);
       return existsAfter(lockPath)
         && getAfter(lockPath).data.ownerEmail.lower() == lic.ownerEmail.lower()
-        && getAfter(lockPath).data.storeId == lic.storeId;
+        && getAfter(lockPath).data.storeId == lic.storeId
+        // A pre-existing lock already pointing at this Store ID is not an
+        // atomic lock allocation. New registrations must create or move it.
+        && (!exists(lockPath) || get(lockPath).data.storeId != lic.storeId);
     }
 
     function trialPlanPath() {
