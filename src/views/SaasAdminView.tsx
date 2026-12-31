@@ -46,6 +46,8 @@ import {
   daysUntilExpiry,
   formatDateShort,
   getEffectiveLicenseStatus,
+  isInSubscriptionGracePeriod,
+  daysRemainingInSubscriptionGracePeriod,
   type SaasPlanConfig,
 } from '../lib/saas';
 import {
@@ -1183,13 +1185,15 @@ export function SaasAdminView({
                 {filteredLicenses.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="px-4 py-12 text-center text-slate-400">
-                      No rented tenant stores match the current filter. When a new business owner signs in with Google, they automatically get a 14-day local trial and appear here for your approval.
+                      No tenant stores match the current filter. New sign-ups require App Owner approval and a paid subscription plan.
                     </td>
                   </tr>
                 ) : (
                   filteredLicenses.map((lic) => {
                     const eff = getEffectiveLicenseStatus(lic);
                     const days = daysUntilExpiry(lic.expiresAtMs);
+                    const inGrace = isInSubscriptionGracePeriod(lic);
+                    const graceDays = daysRemainingInSubscriptionGracePeriod(lic);
                     const isSyncOn = lic.syncEnabled === true;
                     const isTrialTenant = lic.plan === 'trial' || lic.status === 'trial';
                     return (
@@ -1221,20 +1225,22 @@ export function SaasAdminView({
                                   : 'text-slate-400'
                             }`}
                           >
-                            {days <= 0 ? 'Expired' : `${days} days left`}
+                            {inGrace ? `Grace: ${graceDays} days left` : days <= 0 ? 'Expired' : `${days} days left`}
                           </div>
                         </td>
                         <td className="px-4 py-3 capitalize font-medium">
                           <span
                             className={
-                              eff === 'active'
-                                ? 'text-teal-700'
+                              inGrace
+                                ? 'text-amber-700'
+                                : eff === 'active'
+                                  ? 'text-teal-700'
                                 : eff === 'trial'
                                   ? 'text-slate-700'
                                   : 'text-red-600'
                             }
                           >
-                            {eff}
+                            {inGrace ? 'Grace' : isTrialTenant ? 'Trial · blocked' : eff}
                           </span>
                         </td>
                         <td className="px-4 py-3">
