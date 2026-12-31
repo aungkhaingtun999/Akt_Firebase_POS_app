@@ -579,7 +579,7 @@ for (const plan of ["business", "enterprise"]) {
   });
 }
 
-test("verified Trial owner can read existing store while Trial is valid", async () => {
+test("existing Trial owner is denied immediately even when Trial expiry is in the future", async () => {
   const storeId = "existing_trial_shop";
   await env.withSecurityRulesDisabled(async (context) => {
     const db = context.firestore();
@@ -592,14 +592,44 @@ test("verified Trial owner can read existing store while Trial is valid", async 
       monthlyFee: 0,
       maxProducts: 200,
       maxUsers: 3,
-      expiresAtMs: Date.now() + 86400000,
-      syncEnabled: false,
+      expiresAtMs: Date.now() + 30 * 86400000,
+      syncEnabled: true,
       createdAt: new Date(),
       updatedAt: new Date()
     });
     await setDoc(doc(db, "stores", storeId), { ownerId: storeId, name: "Existing Trial Shop" });
   });
-  await assertSucceeds(getDoc(doc(ownerDb(), "stores", storeId)));
+  await assertFails(getDoc(doc(ownerDb(), "stores", storeId)));
+});
+
+test("paid tenant keeps store read access during the seven-day subscription grace period", async () => {
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    const now = Timestamp.now();
+    await setDoc(doc(db, "tenantLicenses", SHOP_ID), {
+      ...license(SHOP_ID),
+      expiresAtMs: Date.now() - 2 * 86400000,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", SHOP_ID), { ownerId: SHOP_ID, name: "Grace Period Shop" });
+  });
+  await assertSucceeds(getDoc(doc(ownerDb(), "stores", SHOP_ID)));
+});
+
+test("paid tenant is denied after the seven-day subscription grace period", async () => {
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    const now = Timestamp.now();
+    await setDoc(doc(db, "tenantLicenses", SHOP_ID), {
+      ...license(SHOP_ID),
+      expiresAtMs: Date.now() - 8 * 86400000,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", SHOP_ID), { ownerId: SHOP_ID, name: "Expired Shop" });
+  });
+  await assertFails(getDoc(doc(ownerDb(), "stores", SHOP_ID)));
 });
 
 test("verified non-owner cannot read another tenant store or transaction history", async () => {
