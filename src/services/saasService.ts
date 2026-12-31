@@ -454,7 +454,8 @@ export async function deleteTenantLicense(
     const liveSnap = await getDocFromServer(licRef);
     const prevData = liveSnap.exists() ? (liveSnap.data() as Partial<TenantLicense>) : {};
     if (!liveSnap.exists()) {
-      throw new Error(`Tenant license "${cleanStoreId}" no longer exists.`);
+      // A stale UI action must never release an email lock without its license.
+      return { membersSuspended: 0, invitesDeleted: 0, sessionsRevoked: 0 };
     }
     const prevStatus = String(prevData.status || 'unknown');
     const prevPlan = String(prevData.plan || 'unknown');
