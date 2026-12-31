@@ -625,8 +625,27 @@ test("paid tenant keeps store read access during the seven-day subscription grac
     });
     await setDoc(doc(db, "stores", SHOP_ID), { ownerId: SHOP_ID, name: "Grace Period Shop" });
   });
-  await assertSucceeds(getDoc(doc(ownerDb(), "stores", SHOP_ID)));
-  await assertSucceeds(getDoc(doc(ownerDb(), "stores", SHOP_ID, "sales", "sale_history_001")));
+  const db = ownerDb();
+  await assertSucceeds(getDoc(doc(db, "stores", SHOP_ID)));
+  await assertSucceeds(setDoc(doc(db, "stores", SHOP_ID, "sales", "grace_sale_001"), {
+    ownerId: SHOP_ID,
+    invoiceNo: "GRACE-001",
+    warehouseId: "main",
+    pricingTier: "retail",
+    items: [{ productId: "test-product", name: "Test Item", qty: 1, price: 100, total: 100 }],
+    subtotal: 100,
+    discountAmount: 0,
+    taxAmount: 0,
+    total: 100,
+    totalCogs: 50,
+    grossProfit: 50,
+    refundedAmount: 0,
+    paymentMethod: "cash",
+    status: "completed",
+    saleDate: "2026-12-31",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
 });
 
 test("paid tenant is denied after the seven-day subscription grace period", async () => {
@@ -641,8 +660,27 @@ test("paid tenant is denied after the seven-day subscription grace period", asyn
     });
     await setDoc(doc(db, "stores", SHOP_ID), { ownerId: SHOP_ID, name: "Expired Shop" });
   });
-  await assertFails(getDoc(doc(ownerDb(), "stores", SHOP_ID)));
-  await assertFails(getDoc(doc(ownerDb(), "stores", SHOP_ID, "sales", "sale_history_001")));
+  const db = ownerDb();
+  await assertFails(getDoc(doc(db, "stores", SHOP_ID)));
+  await assertFails(setDoc(doc(db, "stores", SHOP_ID, "sales", "grace_sale_blocked"), {
+    ownerId: SHOP_ID,
+    invoiceNo: "GRACE-BLOCKED",
+    warehouseId: "main",
+    pricingTier: "retail",
+    items: [{ productId: "test-product", name: "Test Item", qty: 1, price: 100, total: 100 }],
+    subtotal: 100,
+    discountAmount: 0,
+    taxAmount: 0,
+    total: 100,
+    totalCogs: 50,
+    grossProfit: 50,
+    refundedAmount: 0,
+    paymentMethod: "cash",
+    status: "completed",
+    saleDate: "2026-12-31",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
 });
 
 test("verified non-owner cannot read another tenant store or transaction history", async () => {
