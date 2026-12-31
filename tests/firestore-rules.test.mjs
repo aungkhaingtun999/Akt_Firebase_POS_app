@@ -730,6 +730,37 @@ test("verified non-owner cannot read another tenant store or transaction history
   await assertFails(getDoc(doc(otherDb, "stores", storeId, "sales", "sale_existing_001")));
 });
 
+test("cashier access fails closed when the tenant license is missing", async () => {
+  const storeId = "missing_license_cashier_shop";
+  const memberEmail = "cashier@example.com";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "stores", storeId), { ownerId: storeId, name: "Missing License Shop" });
+    await setDoc(doc(db, "stores", storeId, "members", "cashier_example_com"), {
+      ownerId: storeId,
+      email: memberEmail,
+      displayName: "Cashier",
+      role: "cashier",
+      status: "active",
+      permissions: {},
+      maxDiscountPct: 0,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
+    await setDoc(doc(db, "stores", storeId, "sales", "sale_without_license"), {
+      ownerId: storeId,
+      invoiceNo: "NO-LICENSE",
+      total: 100
+    });
+  });
+
+  const db = env.authenticatedContext("missing-license-cashier-uid", {
+    email: memberEmail,
+    email_verified: true
+  }).firestore();
+  await assertFails(getDoc(doc(db, "stores", storeId, "sales", "sale_without_license")));
+});
+
 test("existing active cashier member keeps read access to store transaction records", async () => {
   const storeId = "existing_starter_shop";
   const memberEmail = "cashier@example.com";
