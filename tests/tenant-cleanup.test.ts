@@ -118,6 +118,7 @@ test('requires a never-used Store ID when provisioning a new tenant', () => {
       isEdit: false,
       licenseExists: false,
       storeRootExists: true,
+      storeIdRetired: false,
     }),
     /Store ID has already been used/,
   );
@@ -126,6 +127,7 @@ test('requires a never-used Store ID when provisioning a new tenant', () => {
       isEdit: false,
       licenseExists: true,
       storeRootExists: false,
+      storeIdRetired: false,
     }),
     /Store ID has already been used/,
   );
@@ -136,5 +138,19 @@ test('allows normal edits to retain the existing tenant Store ID', () => {
     isEdit: true,
     licenseExists: true,
     storeRootExists: true,
+    storeIdRetired: true,
   }));
+});
+
+
+test('rejects a retired Store ID even if its old store root was purged', () => {
+  assert.throws(
+    () => assertTenantStoreIdIsFresh({
+      isEdit: false,
+      licenseExists: false,
+      storeRootExists: false,
+      storeIdRetired: true,
+    }),
+    /Store ID has already been used/,
+  );
 });
