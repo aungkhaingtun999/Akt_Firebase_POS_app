@@ -697,6 +697,10 @@ export async function deleteTenantLicense(
     const liveSnap = await getDocFromServer(licRef);
     const prevData = liveSnap.exists() ? (liveSnap.data() as Partial<TenantLicense>) : {};
     const prevStatus = String(prevData.status || 'unknown');
+    // Fail closed before reading or mutating any tenant authorization records.
+    if (liveSnap.exists() && targetEmail && normalizeTenantEmail(String(prevData.ownerEmail || '')) !== normalizeTenantEmail(targetEmail)) {
+      throw new Error('Owner email does not match the tenant license. No tenant records were changed.');
+    }
     const prevPlan = String(prevData.plan || 'unknown');
     const effectiveOwnerEmail = (targetEmail || String(prevData.ownerEmail || '')).trim().toLowerCase();
 
