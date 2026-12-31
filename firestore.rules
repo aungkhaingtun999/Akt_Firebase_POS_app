@@ -210,9 +210,12 @@ service cloud.firestore {
     function isStoreMember(storeId) {
       return isPlatformAdmin()
         || (
-          isStoreOwnerIdentity(storeId)
-            ? isOwnerTwoFactorSatisfied()
-            : (!isPlatformAdminIdentity() && isActiveMember(storeId))
+          isTenantOperational(storeId)
+          && (
+            isStoreOwnerIdentity(storeId)
+              ? isOwnerTwoFactorSatisfied()
+              : (!isPlatformAdminIdentity() && isActiveMember(storeId))
+          )
         );
     }
 
