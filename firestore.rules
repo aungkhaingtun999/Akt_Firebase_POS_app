@@ -138,6 +138,12 @@ service cloud.firestore {
       return get(memberPath(storeId)).data.role;
     }
 
+    function isActiveCashier(storeId) {
+      return exists(memberPath(storeId))
+        && get(memberPath(storeId)).data.status == 'active'
+        && memberRole(storeId) == 'cashier';
+    }
+
     function isStoreWriter(storeId) {
       return isStoreOwner(storeId) && !isPlatformAdmin();
     }
@@ -1729,6 +1735,7 @@ service cloud.firestore {
           && (
             (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt'])
               && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000
+              && (!isActiveCashier(storeId) || incoming().stock <= existing().stock)
               && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier']))
             || (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt'])
               && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000
@@ -1764,6 +1771,7 @@ service cloud.firestore {
           && incoming().qtyRemaining is number
           && incoming().qtyRemaining >= 0
           && incoming().qtyRemaining <= 100000000
+          && (!isActiveCashier(storeId) || incoming().qtyRemaining <= existing().qtyRemaining)
           && incoming().diff(existing()).affectedKeys().hasOnly(['qtyRemaining', 'version', 'updatedAt'])
           && exists(licensePath(storeId))
           && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier']);
