@@ -36,7 +36,7 @@ import {
   selectAuthoritativeLicenseForEmail,
   tenantEmailLockId,
   type TenantEmailLockRecord,
-} from '../lib/tenantEmail';
+} from '../lib/tenantEmail.ts';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
   SignupRequest,
