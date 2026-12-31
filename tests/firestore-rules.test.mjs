@@ -971,8 +971,11 @@ test("client cannot hard-delete a tenant license or permanent email lock", async
   });
 });
 
-test("tenant email lock cannot be deleted or reassigned by a client during re-registration", async () => {
-  const db = adminDb();
+test("tenant email lock cannot be deleted or reassigned by a tenant client during re-registration", async () => {
+  const db = env.authenticatedContext("ordinary-tenant-client", {
+    email: OWNER_EMAIL,
+    email_verified: true
+  }).firestore();
   const oldStoreId = "main_old_store";
   const newStoreId = "main_new_store";
   const emailKey = "owner_example_com";
