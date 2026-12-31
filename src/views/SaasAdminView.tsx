@@ -994,7 +994,7 @@ export function SaasAdminView({
         reason: reasonClean,
       });
       setFeedback(
-        `Soft-disabled & revoked ${lic.storeName} (${res.membersSuspended} member(s) suspended, ${res.invitesDeleted} invite(s) deleted, ${res.sessionsRevoked} session(s) revoked). Audit log recorded.`,
+        `Deleted license for ${lic.storeName}; owner email released and Store ID permanently retired. ${res.membersSuspended} member(s) suspended, ${res.invitesDeleted} invite(s) deleted, ${res.sessionsRevoked} session(s) revoked. Business data retained; audit log recorded.`,
       );
       setDeleteTargetLicense(null);
       setDeleteConfirmInput('');
@@ -3143,7 +3143,7 @@ export function SaasAdminView({
                       Delete &amp; Revoke Tenant Store
                     </h3>
                     <p className="text-[11px] text-rose-800 mt-0.5">
-                      Soft-disables <span className="font-semibold">{deleteTargetLicense.storeName}</span>, disables cloud sync, suspends all members, removes invites, revokes active sessions immediately, and records an immutable audit log.
+                      Removes this tenant license and releases its owner email for a future signup, permanently retires the old Store ID, disables cloud sync, suspends members, removes invites, revokes active sessions, and records an immutable audit log. Existing tenant business data and payment receipts are retained; this does not purge store data.
                     </p>
                   </div>
                 </div>

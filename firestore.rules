@@ -134,6 +134,14 @@ service cloud.firestore {
       return get(memberPath(storeId)).data.role;
     }
 
+    function isActiveCashier(storeId) {
+      return isActiveMember(storeId) && memberRole(storeId) == 'cashier';
+    }
+
+    function tenantEmailPath(ownerEmail) {
+      return /databases/$(database)/documents/tenantEmails/$(ownerEmail.lower().replace('[^a-z0-9]', '_'));
+    }
+
     function isStoreWriter(storeId) {
       return isStoreOwner(storeId) && !isPlatformAdmin();
     }
@@ -1258,7 +1266,10 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
-          isPlatformAdmin()
+          (isPlatformAdmin()
+            && existsAfter(tenantEmailPath(incoming().ownerEmail))
+            && getAfter(tenantEmailPath(incoming().ownerEmail)).data.ownerEmail == incoming().ownerEmail
+            && getAfter(tenantEmailPath(incoming().ownerEmail)).data.storeId == storeId)
           || (
             isStoreOwner(storeId)
             && incoming().plan == 'trial'
@@ -1272,6 +1283,7 @@ service cloud.firestore {
         && isValidId(storeId)
         && isPlatformAdmin()
         && incoming().storeId == existing().storeId
+        && incoming().ownerEmail == existing().ownerEmail
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'plan', 'status', 'monthlyFee', 'maxProducts', 'maxUsers', 'expiresAtMs', 'syncEnabled', 'contactPhone', 'note', 'monthlySalesVolumeMmk', 'monthlyTxCount', 'commissionAccruedMmk', 'commissionPaidMmk', 'commissionOutstandingMmk', 'lastCommissionPeriod', 'unpaidBalanceDueAtMs', 'deletedAtMs', 'deletedByEmail', 'deleteReason', 'revokedAtMs', 'updatedAt']);
@@ -1296,7 +1308,29 @@ service cloud.firestore {
           )
         );
       allow update: if false;
-      allow delete: if isValidId(emailKey) && isPlatformAdmin();
+      // Admin may release the lock only after the exact tenant license has
+      // already been soft-disabled by the first phase of tenant deletion.
+      allow delete: if isValidId(emailKey)
+        && isPlatformAdmin()
+        && exists(/databases/$(database)/documents/tenantLicenses/$(existing().storeId))
+        && get(/databases/$(database)/documents/tenantLicenses/$(existing().storeId)).data.status == 'deleted'
+        && get(/databases/$(database)/documents/tenantLicenses/$(existing().storeId)).data.ownerEmail == existing().ownerEmail;
+    }
+
+    // Permanent Store ID tombstones prevent deleted tenant namespaces from being reused.
+    // Retained business data must never become reachable by a later tenant.
+    match /retiredTenantStoreIds/{storeId} {
+      allow get, list: if isValidId(storeId) && isPlatformAdmin();
+      allow create: if isValidId(storeId)
+        && isPlatformAdmin()
+        && incoming().keys().hasAll(['storeId', 'ownerEmail', 'retiredAt'])
+        && incoming().keys().hasOnly(['storeId', 'ownerEmail', 'retiredAt'])
+        && incoming().storeId == storeId
+        && incoming().ownerEmail is string
+        && incoming().ownerEmail.size() >= 3
+        && incoming().ownerEmail.size() <= 120
+        && incoming().retiredAt == request.time;
+      allow update, delete: if false;
     }
 
     // Immutable SaaS Rental Payment Ledger
@@ -1683,7 +1717,8 @@ service cloud.firestore {
           && (
             (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt'])
               && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000
-              && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier']))
+              && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier'])
+              && (!isActiveCashier(storeId) || incoming().stock <= existing().stock))
             || (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt'])
               && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000
               && incoming().lastCost is number && incoming().lastCost >= 0 && incoming().lastCost <= 1000000000
@@ -1720,7 +1755,8 @@ service cloud.firestore {
           && incoming().qtyRemaining <= 100000000
           && incoming().diff(existing()).affectedKeys().hasOnly(['qtyRemaining', 'version', 'updatedAt'])
           && exists(licensePath(storeId))
-          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier']);
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier'])
+          && (!isActiveCashier(storeId) || incoming().qtyRemaining <= existing().qtyRemaining);
         allow delete: if isValidId(lotId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
 
