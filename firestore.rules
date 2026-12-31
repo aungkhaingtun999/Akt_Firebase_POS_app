@@ -1265,20 +1265,10 @@ service cloud.firestore {
         && isValidTenantLicense(incoming(), storeId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (
-          (isPlatformAdmin()
-            && existsAfter(tenantEmailPath(incoming().ownerEmail))
-            && getAfter(tenantEmailPath(incoming().ownerEmail)).data.ownerEmail == incoming().ownerEmail
-            && getAfter(tenantEmailPath(incoming().ownerEmail)).data.storeId == storeId)
-          || (
-            isStoreOwner(storeId)
-            && incoming().plan == 'trial'
-            && incoming().status == 'trial'
-            && incoming().monthlyFee == 0
-            && (!('syncEnabled' in incoming()) || incoming().syncEnabled == false)
-            && isWithinTrialLimits(incoming())
-          )
-        );
+        && isPlatformAdmin()
+        && existsAfter(tenantEmailPath(incoming().ownerEmail))
+        && getAfter(tenantEmailPath(incoming().ownerEmail)).data.ownerEmail == incoming().ownerEmail
+        && getAfter(tenantEmailPath(incoming().ownerEmail)).data.storeId == storeId;
       allow update: if isValidTenantLicense(incoming(), storeId)
         && isValidId(storeId)
         && isPlatformAdmin()
