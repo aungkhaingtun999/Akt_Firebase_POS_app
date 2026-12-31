@@ -115,7 +115,7 @@ import {
   updateSignupRequestStatus,
   type StoredTenantEmailLock,
 } from '../services/saasService';
-import { generatePermanentStoreId } from '../lib/tenantEmail';
+import { generatePermanentStoreId } from '../lib/tenantEmail.ts';
 import { adminReleaseUserSession } from '../services/sessionService';
 import { DEFAULT_SESSION_POLICY } from '../lib/sessionPolicy';
 import type {
