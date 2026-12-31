@@ -10,7 +10,7 @@ import {
 import type { TenantLicense } from '../src/types/erp';
 
 const DAY = 86_400_000;
-const NOW = Date.UTC(2026, 11, 31, 12, 0, 0);
+const NOW = Date.now();
 
 function paidLicense(overrides: Partial<TenantLicense> = {}): TenantLicense {
   return {
