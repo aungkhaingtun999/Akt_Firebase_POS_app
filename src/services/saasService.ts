@@ -167,6 +167,9 @@ export interface SaveTenantLicenseInput {
 }
 
 export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<void> {
+  if (input.plan === 'trial' || input.status === 'trial') {
+    throw new Error('Trial subscriptions are discontinued. Assign a paid plan to activate this tenant.');
+  }
   const cleanStoreId = input.storeId.trim();
   const normalizedEmail = input.ownerEmail.trim().toLowerCase().slice(0, 120);
   const ref = licenseRef(cleanStoreId);
@@ -403,6 +406,7 @@ export interface RenewLicenseInput {
 
 export async function renewTenantLicense(input: RenewLicenseInput): Promise<number> {
   const { license, plan, planConfig, monthsAdded, amount, paymentMethod, paymentRef, note } = input;
+  if (plan === 'trial') throw new Error('Trial subscriptions are discontinued. Choose a paid plan to renew access.');
   const cfg = planConfig ?? SAAS_PLANS[plan];
   const baseStart = Math.max(Date.now(), license.expiresAtMs);
   const newExpiresAtMs = baseStart + Math.max(1, monthsAdded) * (cfg.durationDays ?? 30) * DAY_MS;

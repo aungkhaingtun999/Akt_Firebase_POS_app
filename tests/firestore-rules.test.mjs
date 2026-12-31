@@ -232,9 +232,20 @@ test("concurrent App Owner license approvals for one email create exactly one te
   );
 });
 
-test("Platform Admin can create a valid tenant license without obsolete lock fields", async () => {
+test("Platform Admin can create a valid paid tenant license without obsolete lock fields", async () => {
   const db = adminDb();
   await assertSucceeds(setDoc(doc(db, "tenantLicenses", "shop_one"), license("shop_one")));
+});
+
+test("Platform Admin cannot create a new Trial license", async () => {
+  const db = adminDb();
+  await assertFails(setDoc(doc(db, "tenantLicenses", "shop_trial_disabled"), {
+    ...license("shop_trial_disabled"),
+    plan: "trial",
+    status: "trial",
+    monthlyFee: 0,
+    syncEnabled: false
+  }));
 });
 
 test("verified owner cannot self-create a Trial license; App Owner approval is required", async () => {
@@ -579,7 +590,7 @@ for (const plan of ["business", "enterprise"]) {
   });
 }
 
-test("verified Trial owner can read existing store while Trial is valid", async () => {
+test("existing Trial owner is denied immediately even when Trial expiry is in the future", async () => {
   const storeId = "existing_trial_shop";
   await env.withSecurityRulesDisabled(async (context) => {
     const db = context.firestore();
@@ -592,14 +603,101 @@ test("verified Trial owner can read existing store while Trial is valid", async 
       monthlyFee: 0,
       maxProducts: 200,
       maxUsers: 3,
-      expiresAtMs: Date.now() + 86400000,
-      syncEnabled: false,
+      expiresAtMs: Date.now() + 30 * 86400000,
+      syncEnabled: true,
       createdAt: new Date(),
       updatedAt: new Date()
     });
     await setDoc(doc(db, "stores", storeId), { ownerId: storeId, name: "Existing Trial Shop" });
   });
-  await assertSucceeds(getDoc(doc(ownerDb(), "stores", storeId)));
+  const db = ownerDb();
+  await assertFails(setDoc(doc(db, "stores", storeId, "sales", "trial_sale_blocked"), {
+    ownerId: storeId,
+    invoiceNo: "TRIAL-BLOCKED",
+    warehouseId: "main",
+    pricingTier: "retail",
+    items: [{ productId: "test-product", name: "Test Item", qty: 1, price: 100, total: 100 }],
+    subtotal: 100,
+    discountAmount: 0,
+    taxAmount: 0,
+    total: 100,
+    totalCogs: 50,
+    grossProfit: 50,
+    refundedAmount: 0,
+    paymentMethod: "cash",
+    status: "completed",
+    saleDate: "2026-12-31",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("paid tenant can create POS sales during the seven-day subscription grace period", async () => {
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    const now = Timestamp.now();
+    await setDoc(doc(db, "tenantLicenses", SHOP_ID), {
+      ...license(SHOP_ID),
+      expiresAtMs: Date.now() - 2 * 86400000,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", SHOP_ID), { ownerId: SHOP_ID, name: "Grace Period Shop" });
+  });
+  const db = ownerDb();
+  await assertSucceeds(setDoc(doc(db, "stores", SHOP_ID, "sales", "grace_sale_001"), {
+    ownerId: SHOP_ID,
+    invoiceNo: "GRACE-001",
+    warehouseId: "main",
+    pricingTier: "retail",
+    items: [{ productId: "test-product", name: "Test Item", qty: 1, price: 100, total: 100 }],
+    subtotal: 100,
+    discountAmount: 0,
+    taxAmount: 0,
+    total: 100,
+    totalCogs: 50,
+    grossProfit: 50,
+    refundedAmount: 0,
+    paymentMethod: "cash",
+    status: "completed",
+    saleDate: "2026-12-31",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("paid tenant is denied after the seven-day subscription grace period", async () => {
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    const now = Timestamp.now();
+    await setDoc(doc(db, "tenantLicenses", SHOP_ID), {
+      ...license(SHOP_ID),
+      expiresAtMs: Date.now() - 8 * 86400000,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", SHOP_ID), { ownerId: SHOP_ID, name: "Expired Shop" });
+  });
+  const db = ownerDb();
+  await assertFails(setDoc(doc(db, "stores", SHOP_ID, "sales", "grace_sale_blocked"), {
+    ownerId: SHOP_ID,
+    invoiceNo: "GRACE-BLOCKED",
+    warehouseId: "main",
+    pricingTier: "retail",
+    items: [{ productId: "test-product", name: "Test Item", qty: 1, price: 100, total: 100 }],
+    subtotal: 100,
+    discountAmount: 0,
+    taxAmount: 0,
+    total: 100,
+    totalCogs: 50,
+    grossProfit: 50,
+    refundedAmount: 0,
+    paymentMethod: "cash",
+    status: "completed",
+    saleDate: "2026-12-31",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
 });
 
 test("verified non-owner cannot read another tenant store or transaction history", async () => {
@@ -632,12 +730,48 @@ test("verified non-owner cannot read another tenant store or transaction history
   await assertFails(getDoc(doc(otherDb, "stores", storeId, "sales", "sale_existing_001")));
 });
 
+test("cashier access fails closed when the tenant license is missing", async () => {
+  const storeId = "missing_license_cashier_shop";
+  const memberEmail = "cashier@example.com";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "stores", storeId), { ownerId: storeId, name: "Missing License Shop" });
+    await setDoc(doc(db, "stores", storeId, "members", "cashier_example_com"), {
+      ownerId: storeId,
+      email: memberEmail,
+      displayName: "Cashier",
+      role: "cashier",
+      status: "active",
+      permissions: {},
+      maxDiscountPct: 0,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
+    await setDoc(doc(db, "stores", storeId, "sales", "sale_without_license"), {
+      ownerId: storeId,
+      invoiceNo: "NO-LICENSE",
+      total: 100
+    });
+  });
+
+  const db = env.authenticatedContext("missing-license-cashier-uid", {
+    email: memberEmail,
+    email_verified: true
+  }).firestore();
+  await assertFails(getDoc(doc(db, "stores", storeId, "sales", "sale_without_license")));
+});
+
 test("existing active cashier member keeps read access to store transaction records", async () => {
   const storeId = "existing_starter_shop";
   const memberEmail = "cashier@example.com";
   const memberId = "cashier_example_com";
   await env.withSecurityRulesDisabled(async (context) => {
     const db = context.firestore();
+    await setDoc(doc(db, "tenantLicenses", storeId), {
+      ...license(storeId),
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
     await setDoc(doc(db, "stores", storeId), { ownerId: storeId, name: "Existing Starter Shop" });
     await setDoc(doc(db, "stores", storeId, "members", memberId), {
       ownerId: storeId,

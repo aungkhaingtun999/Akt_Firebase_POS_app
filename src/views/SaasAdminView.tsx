@@ -46,6 +46,8 @@ import {
   daysUntilExpiry,
   formatDateShort,
   getEffectiveLicenseStatus,
+  isInSubscriptionGracePeriod,
+  daysRemainingInSubscriptionGracePeriod,
   type SaasPlanConfig,
 } from '../lib/saas';
 import {
@@ -137,7 +139,7 @@ export function SaasAdminView({
 }: SaasAdminViewProps) {
   const confirmAction = useCriticalAction();
   const activePlans = planConfigs ?? SAAS_PLANS;
-  const activePlanList = SAAS_PLAN_ORDER.map((id) => activePlans[id]);
+  const activePlanList = SAAS_PLAN_ORDER.filter((id) => id !== 'trial').map((id) => activePlans[id]);
   const [tab, setTab] = useState<'tenants' | 'requests' | 'payments' | 'plans' | 'session_policy' | 'resilience'>('tenants');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | SubscriptionStatus | 'sync_allowed' | 'sync_locked'>('all');
@@ -311,7 +313,7 @@ export function SaasAdminView({
     setFormOpen(true);
   };
 
-  const openApproveRequestModal = (req: SignupRequest, presetPlan: SubscriptionPlan = 'trial') => {
+  const openApproveRequestModal = (req: SignupRequest, presetPlan: SubscriptionPlan = 'starter') => {
     const existing = existingLicenseByEmail.get(req.ownerEmail.trim().toLowerCase());
     if (existing) {
       setErrorMsg(
@@ -327,11 +329,11 @@ export function SaasAdminView({
     setStoreName(req.storeName);
     setContactPhone(req.contactPhone ?? '');
     setPlan(presetPlan);
-    setStatus(presetPlan === 'trial' ? 'trial' : 'active');
+    setStatus('active');
     setMonthlyFee(String(activePlans[presetPlan].monthlyFeeMmk));
     setMaxProducts(String(activePlans[presetPlan].maxProducts));
     setMaxUsers(String(activePlans[presetPlan].maxUsers));
-    const days = activePlans[presetPlan].durationDays ?? (presetPlan === 'trial' ? 14 : 30);
+    const days = activePlans[presetPlan].durationDays ?? 30;
     setExpiryDate(msToDateInput(Date.now() + days * 86400000));
     setSyncEnabled(false);
     setNote('');
@@ -435,8 +437,8 @@ export function SaasAdminView({
     setMaxProducts(String(activePlans[next].maxProducts));
     setMaxUsers(String(activePlans[next].maxUsers));
     if (!editing) {
-      setStatus(next === 'trial' ? 'trial' : 'active');
-      const days = activePlans[next].durationDays ?? (next === 'trial' ? 14 : 30);
+      setStatus('active');
+      const days = activePlans[next].durationDays ?? 30;
       setExpiryDate(msToDateInput(Date.now() + days * 86400000));
     }
   };
@@ -1183,13 +1185,15 @@ export function SaasAdminView({
                 {filteredLicenses.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="px-4 py-12 text-center text-slate-400">
-                      No rented tenant stores match the current filter. When a new business owner signs in with Google, they automatically get a 14-day local trial and appear here for your approval.
+                      No tenant stores match the current filter. New sign-ups require App Owner approval and a paid subscription plan.
                     </td>
                   </tr>
                 ) : (
                   filteredLicenses.map((lic) => {
                     const eff = getEffectiveLicenseStatus(lic);
                     const days = daysUntilExpiry(lic.expiresAtMs);
+                    const inGrace = isInSubscriptionGracePeriod(lic);
+                    const graceDays = daysRemainingInSubscriptionGracePeriod(lic);
                     const isSyncOn = lic.syncEnabled === true;
                     const isTrialTenant = lic.plan === 'trial' || lic.status === 'trial';
                     return (
@@ -1221,20 +1225,22 @@ export function SaasAdminView({
                                   : 'text-slate-400'
                             }`}
                           >
-                            {days <= 0 ? 'Expired' : `${days} days left`}
+                            {inGrace ? `Grace: ${graceDays} days left` : days <= 0 ? 'Expired' : `${days} days left`}
                           </div>
                         </td>
                         <td className="px-4 py-3 capitalize font-medium">
                           <span
                             className={
-                              eff === 'active'
-                                ? 'text-teal-700'
+                              inGrace
+                                ? 'text-amber-700'
+                                : eff === 'active'
+                                  ? 'text-teal-700'
                                 : eff === 'trial'
                                   ? 'text-slate-700'
                                   : 'text-red-600'
                             }
                           >
-                            {eff}
+                            {inGrace ? 'Grace' : isTrialTenant ? 'Trial · blocked' : eff}
                           </span>
                         </td>
                         <td className="px-4 py-3">
@@ -1440,7 +1446,7 @@ export function SaasAdminView({
                                 type="button"
                                 disabled={Boolean(existingLic)}
                                 title={existingLic ? 'Email already has a tenant store' : 'Assign subscription plan'}
-                                onClick={() => openApproveRequestModal(req, 'trial')}
+                                onClick={() => openApproveRequestModal(req, 'starter')}
                                 className="px-2.5 py-1 text-[11px] font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 disabled:cursor-not-allowed rounded cursor-pointer whitespace-nowrap"
                               >
                                 Assign Plan
@@ -1558,7 +1564,7 @@ export function SaasAdminView({
         <div className="space-y-4">
           <div className="bg-white border border-slate-200 rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="text-slate-600">
-              Customize plan names, monthly rental fees, SKU/staff limits, and cycle duration (days). Changes apply immediately across new trials, approvals, renewals, and lock screens.
+              Customize paid plan names, monthly rental fees, SKU/staff limits, and cycle duration (days). Trial access is discontinued; existing Trial licenses remain visible for audit but cannot access POS.
             </div>
             <button
               type="button"
@@ -1763,7 +1769,6 @@ export function SaasAdminView({
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
                 >
                   <option value="active">Active</option>
-                  <option value="trial">Trial</option>
                   <option value="suspended">Suspended</option>
                   <option value="expired">Expired</option>
                 </select>

@@ -104,14 +104,45 @@ export function mergeSaasPlans(
   return result;
 }
 
+export const SUBSCRIPTION_GRACE_PERIOD_DAYS = 7;
+export const SUBSCRIPTION_GRACE_PERIOD_MS = SUBSCRIPTION_GRACE_PERIOD_DAYS * 86400000;
+
 export function daysUntilExpiry(expiresAtMs: number): number {
   return Math.ceil((expiresAtMs - Date.now()) / 86400000);
 }
 
-export function getEffectiveLicenseStatus(license: TenantLicense | null): SubscriptionStatus {
+export function isInSubscriptionGracePeriod(
+  license: TenantLicense | null,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!license || license.plan === 'trial' || license.status !== 'active') return false;
+  const expiry = Number(license.expiresAtMs);
+  return Number.isFinite(expiry)
+    && expiry > 0
+    && nowMs >= expiry
+    && nowMs < expiry + SUBSCRIPTION_GRACE_PERIOD_MS;
+}
+
+export function daysRemainingInSubscriptionGracePeriod(
+  license: TenantLicense | null,
+  nowMs: number = Date.now(),
+): number {
+  if (!isInSubscriptionGracePeriod(license, nowMs) || !license) return 0;
+  return Math.max(0, Math.ceil((Number(license.expiresAtMs) + SUBSCRIPTION_GRACE_PERIOD_MS - nowMs) / 86400000));
+}
+
+export function getEffectiveLicenseStatus(
+  license: TenantLicense | null,
+  nowMs: number = Date.now(),
+): SubscriptionStatus {
   if (!license) return 'active';
   if (license.status === 'suspended') return 'suspended';
-  if (license.expiresAtMs <= Date.now()) return 'expired';
+  // Trial access is retired immediately, including existing Trial licenses.
+  if (license.plan === 'trial' || license.status === 'trial') return 'expired';
+  const expiry = Number(license.expiresAtMs);
+  if (!Number.isFinite(expiry) || expiry <= 0) return 'expired';
+  if (license.status === 'expired') return 'expired';
+  if (nowMs >= expiry + SUBSCRIPTION_GRACE_PERIOD_MS) return 'expired';
   return license.status;
 }
 
@@ -120,7 +151,9 @@ export function isLicenseBlocked(
   userEmail?: string | null,
 ): boolean {
   if (isPlatformAdminEmail(userEmail)) return false;
-  if (!license) return false;
+  // A missing tenant license is never an authorization grant. Platform Admin
+  // bypass is handled above; ordinary tenant sessions fail closed.
+  if (!license) return true;
   const eff = getEffectiveLicenseStatus(license);
   return eff === 'suspended' || eff === 'expired';
 }
@@ -130,9 +163,9 @@ export function isTenantSyncAuthorized(
   userEmail?: string | null,
 ): boolean {
   if (isPlatformAdminEmail(userEmail)) return true;
-  if (!license) return false;
+  if (!license || license.plan === 'trial' || license.status !== 'active') return false;
   const eff = getEffectiveLicenseStatus(license);
-  return license.syncEnabled === true && (eff === 'trial' || eff === 'active');
+  return license.syncEnabled === true && eff === 'active';
 }
 
 export function formatDateShort(ms: number): string {

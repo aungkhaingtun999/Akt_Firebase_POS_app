@@ -130,6 +130,8 @@ import {
 import {
   SAAS_PLANS,
   daysUntilExpiry,
+  daysRemainingInSubscriptionGracePeriod,
+  isInSubscriptionGracePeriod,
   isLicenseBlocked,
   isPlatformAdminEmail,
   isTenantSyncAuthorized,
@@ -1035,6 +1037,16 @@ function NexoraWorkspace() {
             );
             return;
           }
+          if (!isPlatformAdmin && isLicenseBlocked(lic, userEmail)) {
+            setStoreLicense(lic);
+            syncManager.setSyncAuthorized(false, 'This subscription is not active. Contact the App Owner to activate a paid plan.');
+            setAccessDeniedMsg(
+              lic?.plan === 'trial' || lic?.status === 'trial'
+                ? 'Trial access has been discontinued. Contact the App Owner to activate a paid subscription.'
+                : 'This subscription is suspended or expired. Contact the App Owner to restore access.',
+            );
+            return;
+          }
           const syncAuth = isTenantSyncAuthorized(lic, userEmail);
           setStoreLicense(lic);
           syncManager.setSyncAuthorized(
@@ -1091,6 +1103,16 @@ function NexoraWorkspace() {
           setAccessDeniedMsg('The requested store workspace could not be found.');
           return;
         }
+        if (!isPlatformAdmin && isLicenseBlocked(lic, userEmail)) {
+          setStoreLicense(lic);
+          syncManager.setSyncAuthorized(false, 'This subscription is not active. Contact the App Owner to restore access.');
+          setAccessDeniedMsg(
+            lic?.plan === 'trial' || lic?.status === 'trial'
+              ? 'Trial access has been discontinued. Contact the App Owner to activate a paid subscription.'
+              : 'This subscription is suspended or expired. Contact the App Owner to restore access.',
+          );
+          return;
+        }
         setStoreLicense(lic);
         syncManager.setSyncAuthorized(
           isTenantSyncAuthorized(lic, userEmail),
@@ -1123,6 +1145,19 @@ function NexoraWorkspace() {
       } catch (err) {
         // Offline cold-boot fallback from localStorage workspace snapshot
         const cached = loadWorkspaceCache(uid, activeStoreId);
+        if (active && cached && isLicenseBlocked(cached.license, userEmail)) {
+          setStoreLicense(cached.license);
+          syncManager.setSyncAuthorized(false, 'This subscription is not active. Contact the App Owner to restore access.');
+          clearWorkspaceCache();
+          setAccessDeniedMsg(
+            !cached.license
+              ? 'No active tenant authorization was found. Sign-in access to the POS workspace has been blocked.'
+              : cached.license.plan === 'trial' || cached.license.status === 'trial'
+                ? 'Trial access has been discontinued. Contact the App Owner to activate a paid subscription.'
+                : 'This subscription is suspended or expired. Contact the App Owner to restore access.',
+          );
+          return;
+        }
         if (active && cached) {
           setStoreLicense(cached.license);
           syncManager.setSyncAuthorized(
@@ -2145,11 +2180,27 @@ function NexoraWorkspace() {
 
       <div className="p-3 border-t border-slate-200 space-y-2 shrink-0">
         {storeLicense && (
-          <div className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[10px] text-slate-600 flex items-center justify-between">
+          <div className={`px-2.5 py-1.5 border rounded-lg text-[10px] flex items-center justify-between ${
+            isInSubscriptionGracePeriod(storeLicense)
+              ? 'bg-amber-50 border-amber-200 text-amber-900'
+              : 'bg-slate-50 border-slate-200 text-slate-600'
+          }`}>
             <span>{planConfigs[storeLicense.plan]?.label}</span>
-            <span className="font-mono text-teal-700">
-              {daysUntilExpiry(storeLicense.expiresAtMs)}d left
+            <span className="font-mono">
+              {isInSubscriptionGracePeriod(storeLicense)
+                ? `Grace: ${daysRemainingInSubscriptionGracePeriod(storeLicense)}d left`
+                : `${daysUntilExpiry(storeLicense.expiresAtMs)}d left`}
             </span>
+          </div>
+        )}
+        {storeLicense && storeLicense.plan !== 'trial' && storeLicense.status === 'active' && daysUntilExpiry(storeLicense.expiresAtMs) <= 7 && daysUntilExpiry(storeLicense.expiresAtMs) >= 0 && (
+          <div role="status" className="mx-2.5 px-2.5 py-2 rounded-lg border border-amber-200 bg-amber-50 text-[10px] text-amber-900">
+            Subscription expires in {daysUntilExpiry(storeLicense.expiresAtMs)} day(s). Renew before expiry to avoid service interruption.
+          </div>
+        )}
+        {isInSubscriptionGracePeriod(storeLicense) && (
+          <div role="alert" className="mx-2.5 px-2.5 py-2 rounded-lg border border-amber-300 bg-amber-50 text-[10px] text-amber-900">
+            Subscription expired. You have {daysRemainingInSubscriptionGracePeriod(storeLicense)} day(s) left in the grace period. Renew now to keep POS and cloud sync active.
           </div>
         )}
         <div className="px-2.5">

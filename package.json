@@ -14,7 +14,7 @@
     "test:refund": "tsx --test tests/refund-safety.test.ts",
     "test:security": "tsx --test tests/owner-security-fail-closed.test.ts",
     "test:pricing": "tsx --test tests/barcode-labels.test.ts tests/bulk-pricing-engine.test.ts tests/bulk-retail-price-approval.test.ts",
-    "test:saas-billing": "tsx --test tests/saas-billing-core.test.ts tests/dynamic-pricing-core.test.ts"
+    "test:saas-billing": "tsx --test tests/saas-billing-core.test.ts tests/dynamic-pricing-core.test.ts tests/subscription-access-policy.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
