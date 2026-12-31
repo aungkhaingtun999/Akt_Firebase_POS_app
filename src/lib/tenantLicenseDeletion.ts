@@ -38,6 +38,7 @@ export function getTenantLicenseDeletionDecision(
 
 export interface TenantSignupRequestCleanupInput {
   requestExists: boolean;
+  requestStatus: string;
   requestOwnerEmail: string;
   requestAssignedStoreId: string;
   ownerEmail: string;
@@ -48,7 +49,7 @@ export interface TenantSignupRequestCleanupInput {
 export function shouldDeleteTenantSignupRequest(
   input: TenantSignupRequestCleanupInput,
 ): boolean {
-  if (!input.requestExists) return false;
+  if (!input.requestExists || input.requestStatus !== 'approved') return false;
   return (
     input.requestOwnerEmail.trim().toLowerCase() === input.ownerEmail.trim().toLowerCase() &&
     Boolean(input.ownerEmail.trim()) &&
