@@ -1770,3 +1770,50 @@ test("tenant license deletion preserves a same-email lock reassigned to another 
     assert.equal(lock.data().storeId, reassignedStoreId);
   });
 });
+
+
+test("retired Store ID tombstones can be created by a verified Platform Admin and are immutable", async () => {
+  const storeId = "retired_rules_test_store";
+  const db = adminDb();
+  const tombstoneRef = doc(db, "retiredTenantStoreIds", storeId);
+
+  await assertSucceeds(setDoc(tombstoneRef, {
+    storeId,
+    ownerEmail: OWNER_EMAIL,
+    retiredAt: serverTimestamp()
+  }));
+  await assertSucceeds(getDoc(tombstoneRef));
+  await assertFails(updateDoc(tombstoneRef, { ownerEmail: "changed@example.com" }));
+  await assertFails(deleteDoc(tombstoneRef));
+});
+
+test("non-admin users cannot read, enumerate, or create retired Store ID tombstones", async () => {
+  const db = env.authenticatedContext("ordinary-tenant-user", {
+    email: "tenant-user@example.com",
+    email_verified: true
+  }).firestore();
+
+  await assertFails(getDoc(doc(db, "retiredTenantStoreIds", "retired_private_store")));
+  await assertFails(getDocs(collection(db, "retiredTenantStoreIds")));
+  await assertFails(setDoc(doc(db, "retiredTenantStoreIds", "retired_forged_store"), {
+    storeId: "retired_forged_store",
+    ownerEmail: OWNER_EMAIL,
+    retiredAt: serverTimestamp()
+  }));
+});
+
+test("retired Store ID tombstone creation rejects mismatched IDs and extra fields", async () => {
+  const db = adminDb();
+
+  await assertFails(setDoc(doc(db, "retiredTenantStoreIds", "retired_mismatch_store"), {
+    storeId: "different_store_id",
+    ownerEmail: OWNER_EMAIL,
+    retiredAt: serverTimestamp()
+  }));
+  await assertFails(setDoc(doc(db, "retiredTenantStoreIds", "retired_extra_field_store"), {
+    storeId: "retired_extra_field_store",
+    ownerEmail: OWNER_EMAIL,
+    retiredAt: serverTimestamp(),
+    notes: "must not be accepted"
+  }));
+});
