@@ -34,6 +34,7 @@ let adminDb;
 let auth;
 let db;
 let deleteTenantLicense;
+let saveTenantLicense;
 let emailToLockKey;
 
 before(async () => {
@@ -85,6 +86,7 @@ before(async () => {
   assert.equal(serviceFirebase.auth, auth, 'Test must exercise the exact Auth singleton used by production code.');
   const service = await import('../src/services/saasService.ts');
   deleteTenantLicense = service.deleteTenantLicense;
+  saveTenantLicense = service.saveTenantLicense;
   emailToLockKey = service.emailToLockKey;
 });
 
@@ -201,4 +203,89 @@ test('production deleteTenantLicense() fails closed on owner-email mismatch and 
   assert.equal((await adminDb.doc(`tenantLicenses/${storeId}`).get()).exists, true);
   assert.equal((await adminDb.doc(`tenantEmails/${emailKey}`).get()).exists, true);
   assert.equal((await adminDb.doc(`retiredTenantStoreIds/${storeId}`).get()).exists, false);
+});
+
+
+test('deleted tenant email can be re-registered only under a fresh Store ID without inheriting retained data', async () => {
+  const oldStoreId = 'tenant_reuse_old_synthetic';
+  const newStoreId = 'tenant_reuse_new_synthetic';
+  const ownerEmail = 'tenant-reuse-owner@example.com';
+  const emailKey = emailToLockKey(ownerEmail);
+  const now = Timestamp.now();
+
+  await Promise.all([
+    adminDb.doc(`tenantLicenses/${oldStoreId}`).set({
+      storeId: oldStoreId,
+      ownerEmail,
+      ownerEmailNormalized: ownerEmail,
+      storeName: 'Old Synthetic Tenant',
+      plan: 'starter',
+      status: 'active',
+      monthlyFee: 0,
+      maxProducts: 100,
+      maxUsers: 3,
+      expiresAtMs: Date.now() + 86400000,
+      syncEnabled: true,
+      createdAt: now,
+      updatedAt: now,
+    }),
+    adminDb.doc(`tenantEmails/${emailKey}`).set({
+      storeId: oldStoreId,
+      ownerEmail,
+      createdAt: now,
+      updatedAt: now,
+    }),
+    adminDb.doc(`stores/${oldStoreId}`).set({
+      ownerId: oldStoreId,
+      name: 'Old Synthetic Tenant',
+      createdAt: now,
+      updatedAt: now,
+    }),
+    adminDb.doc(`stores/${oldStoreId}/sales/retained_synthetic_sale`).set({
+      ownerId: oldStoreId,
+      invoiceNo: 'TEST-REUSE-OLD-DATA',
+      total: 250,
+      createdAt: now,
+    }),
+  ]);
+
+  await deleteTenantLicense(oldStoreId, ownerEmail);
+
+  await saveTenantLicense({
+    isEdit: false,
+    storeId: newStoreId,
+    ownerEmail,
+    storeName: 'New Synthetic Tenant',
+    plan: 'starter',
+    status: 'active',
+    monthlyFee: 0,
+    maxProducts: 100,
+    maxUsers: 3,
+    expiresAtMs: Date.now() + 30 * 86400000,
+    syncEnabled: false,
+  });
+
+  const [oldLicense, oldLock, oldTombstone, oldRoot, oldSale, newLicense, newLock] =
+    await Promise.all([
+      adminDb.doc(`tenantLicenses/${oldStoreId}`).get(),
+      adminDb.doc(`tenantEmails/${emailKey}`).get(),
+      adminDb.doc(`retiredTenantStoreIds/${oldStoreId}`).get(),
+      adminDb.doc(`stores/${oldStoreId}`).get(),
+      adminDb.doc(`stores/${oldStoreId}/sales/retained_synthetic_sale`).get(),
+      adminDb.doc(`tenantLicenses/${newStoreId}`).get(),
+      adminDb.doc(`tenantEmails/${emailKey}`).get(),
+    ]);
+
+  assert.equal(oldLicense.exists, false, 'Old license authorization must remain revoked.');
+  assert.equal(oldTombstone.exists, true, 'Old Store ID tombstone must remain permanent.');
+  assert.equal(oldTombstone.data()?.storeId, oldStoreId);
+  assert.equal(oldRoot.exists, true, 'Old tenant business root must be retained, not reassigned.');
+  assert.equal(oldSale.exists, true, 'Old tenant sales must remain untouched.');
+  assert.equal(newLicense.exists, true, 'The same email may receive a new approved tenant license.');
+  assert.equal(newLicense.data()?.storeId, newStoreId);
+  assert.equal(newLicense.data()?.ownerEmail, ownerEmail);
+  assert.equal(newLock.exists, true);
+  assert.equal(newLock.data()?.storeId, newStoreId);
+  assert.equal(newLock.data()?.ownerEmail, ownerEmail);
+  assert.notEqual(newStoreId, oldStoreId);
 });
