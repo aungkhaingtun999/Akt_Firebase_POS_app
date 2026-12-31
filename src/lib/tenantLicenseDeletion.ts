@@ -56,3 +56,26 @@ export function shouldDeleteTenantSignupRequest(
     Boolean(input.storeId.trim())
   );
 }
+
+
+export interface TenantStoreIdFreshnessInput {
+  isEdit: boolean;
+  licenseExists: boolean;
+  storeRootExists: boolean;
+}
+
+/**
+ * A new tenant must never reuse a Store ID that already has a license or
+ * store root. The old root may contain retained business data; reusing its ID
+ * would reconnect the new tenant to the previous tenant's data namespace.
+ */
+export function assertTenantStoreIdIsFresh(
+  input: TenantStoreIdFreshnessInput,
+): void {
+  if (input.isEdit) return;
+  if (input.licenseExists || input.storeRootExists) {
+    throw new Error(
+      'This Store ID has already been used. Create the new tenant with a fresh Store ID.',
+    );
+  }
+}
