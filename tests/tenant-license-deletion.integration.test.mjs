@@ -37,7 +37,7 @@ let deleteTenantLicense;
 let emailToLockKey;
 
 before(async () => {
-  const app = initializeApp(firebaseConfig, 'tenant-delete-service-test');
+  const app = initializeApp(firebaseConfig);
   db = initializeFirestore(app, { localCache: memoryLocalCache() }, DATABASE_ID);
   auth = getAuth(app);
   connectFirestoreEmulator(db, FIRESTORE_HOST, FIRESTORE_PORT);
