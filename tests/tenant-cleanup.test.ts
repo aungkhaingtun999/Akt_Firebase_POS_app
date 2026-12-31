@@ -4,6 +4,7 @@ import { canDeleteTenantRootAfterCleanup } from '../src/lib/tenantCleanup';
 import {
   getTenantLicenseDeletionDecision,
   shouldDeleteTenantSignupRequest,
+  assertTenantStoreIdIsFresh,
 } from '../src/lib/tenantLicenseDeletion';
 
 test('tenant root deletion is allowed only after all cleanup steps succeed', () => {
@@ -108,4 +109,32 @@ test('does not delete a signup request when its tenant assignment is missing', (
     }),
     false,
   );
+});
+
+
+test('requires a never-used Store ID when provisioning a new tenant', () => {
+  assert.throws(
+    () => assertTenantStoreIdIsFresh({
+      isEdit: false,
+      licenseExists: false,
+      storeRootExists: true,
+    }),
+    /Store ID has already been used/,
+  );
+  assert.throws(
+    () => assertTenantStoreIdIsFresh({
+      isEdit: false,
+      licenseExists: true,
+      storeRootExists: false,
+    }),
+    /Store ID has already been used/,
+  );
+});
+
+test('allows normal edits to retain the existing tenant Store ID', () => {
+  assert.doesNotThrow(() => assertTenantStoreIdIsFresh({
+    isEdit: true,
+    licenseExists: true,
+    storeRootExists: true,
+  }));
 });
