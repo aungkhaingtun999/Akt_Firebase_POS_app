@@ -118,11 +118,26 @@ export const initializeTenantTrialLicense = onCall(
       );
     }
 
+    const retiredEmailQuery = firestore.collection("retiredTenantStoreIds")
+      .where("ownerEmail", "==", verifiedEmail)
+      .limit(1);
+
     const result = await firestore.runTransaction(async (transaction) => {
-      const [lockSnapshot, licenseSnapshot] = await Promise.all([
+      const [lockSnapshot, licenseSnapshot, retiredEmailSnapshot] = await Promise.all([
         transaction.get(lockRef),
         transaction.get(licenseRef),
+        transaction.get(retiredEmailQuery),
       ]);
+
+      // Deleting a tenant permanently retires its Store ID and records the normalized
+      // owner email. Do not silently issue a fresh Trial on the next Google login.
+      // A later, explicitly approved tenant license is still handled by the App Owner path.
+      if (!retiredEmailSnapshot.empty) {
+        throw new HttpsError(
+          "failed-precondition",
+          "This owner email belongs to a deleted tenant. Contact the App Owner for an explicitly approved new tenant license.",
+        );
+      }
 
       if (lockSnapshot.exists) {
         const lockedStoreId = String(lockSnapshot.get("storeId") ?? "");
