@@ -922,6 +922,9 @@ export async function deleteTenantLicense(
 
     return { membersSuspended, invitesDeleted, sessionsRevoked, locksSynced, lockWarnings };
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Owner email does not match the tenant license.')) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `tenantLicenses/${cleanStoreId}`);
   }
 }
