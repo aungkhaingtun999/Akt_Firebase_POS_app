@@ -1299,6 +1299,21 @@ service cloud.firestore {
       allow delete: if isValidId(emailKey) && isPlatformAdmin();
     }
 
+    // Permanent Store ID tombstones prevent deleted tenant namespaces from being reused.
+    // Retained business data must never become reachable by a later tenant.
+    match /retiredTenantStoreIds/{storeId} {
+      allow get, list: if isValidId(storeId) && isPlatformAdmin();
+      allow create: if isValidId(storeId)
+        && isPlatformAdmin()
+        && incoming().keys().hasOnly(['storeId', 'ownerEmail', 'retiredAt'])
+        && incoming().storeId == storeId
+        && incoming().ownerEmail is string
+        && incoming().ownerEmail.size() >= 3
+        && incoming().ownerEmail.size() <= 120
+        && incoming().retiredAt == request.time;
+      allow update, delete: if false;
+    }
+
     // Immutable SaaS Rental Payment Ledger
     match /tenantPayments/{paymentId} {
       allow get: if isValidId(paymentId) && isVerified() && (
