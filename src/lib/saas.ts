@@ -151,7 +151,9 @@ export function isLicenseBlocked(
   userEmail?: string | null,
 ): boolean {
   if (isPlatformAdminEmail(userEmail)) return false;
-  if (!license) return false;
+  // A missing tenant license is never an authorization grant. Platform Admin
+  // bypass is handled above; ordinary tenant sessions fail closed.
+  if (!license) return true;
   const eff = getEffectiveLicenseStatus(license);
   return eff === 'suspended' || eff === 'expired';
 }
