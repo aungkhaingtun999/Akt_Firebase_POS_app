@@ -12,6 +12,7 @@ test('deletes only the email lock mapped to the exact Store ID', () => {
     ownerEmail: ' Owner@Example.com ',
     licenseOwnerEmail: 'owner@example.com',
     emailLockStoreId: 'store-a',
+    emailLockOwnerEmail: 'owner@example.com',
     licenseExists: true,
   }), { deleteLicense: true, deleteEmailLock: true });
 });
@@ -22,6 +23,18 @@ test('preserves an email lock mapped to another Store ID', () => {
     ownerEmail: 'owner@example.com',
     licenseOwnerEmail: 'owner@example.com',
     emailLockStoreId: 'store-b',
+    emailLockOwnerEmail: 'owner@example.com',
+    licenseExists: true,
+  }), { deleteLicense: true, deleteEmailLock: false });
+});
+
+test('preserves an email lock whose owner email does not match even when Store ID matches', () => {
+  assert.deepEqual(getTenantLicenseDeletionDecision({
+    storeId: 'store-a',
+    ownerEmail: 'owner@example.com',
+    licenseOwnerEmail: 'owner@example.com',
+    emailLockStoreId: 'store-a',
+    emailLockOwnerEmail: 'different@example.com',
     licenseExists: true,
   }), { deleteLicense: true, deleteEmailLock: false });
 });
@@ -42,6 +55,7 @@ test('missing license is a safe no-op', () => {
     ownerEmail: '',
     licenseOwnerEmail: '',
     emailLockStoreId: 'store-a',
+    emailLockOwnerEmail: 'owner@example.com',
     licenseExists: false,
   }), { deleteLicense: false, deleteEmailLock: false });
 });
