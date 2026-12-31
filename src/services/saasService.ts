@@ -10,6 +10,7 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -409,24 +410,26 @@ export async function deleteTenantLicense(storeId: string, ownerEmail?: string):
   const cleanStoreId = storeId.trim();
   if (!cleanStoreId) throw new Error('A valid Store ID is required to delete a tenant license.');
   try {
-    // Delete only the email lock that still points to this exact Store ID.
-    // This blocks login immediately (the license is gone) while allowing a
-    // deliberate, newly approved signup with the same email afterwards.
-    const licenseSnap = await getDocFromServer(licenseRef(cleanStoreId));
-    if (!licenseSnap.exists()) return;
-    const licenseData = licenseSnap.data();
-    const normalizedEmail = String(ownerEmail ?? licenseData.ownerEmail ?? '').trim().toLowerCase();
-    if (!normalizedEmail || normalizedEmail !== String(licenseData.ownerEmail ?? '').trim().toLowerCase()) {
-      throw new Error('Owner email does not match the tenant license. Refusing deletion.');
-    }
-    const emailLockRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
-    const emailLockSnap = await getDocFromServer(emailLockRef);
-    const batch = writeBatch(db);
-    batch.delete(licenseRef(cleanStoreId));
-    if (emailLockSnap.exists() && String(emailLockSnap.data().storeId ?? '') === cleanStoreId) {
-      batch.delete(emailLockRef);
-    }
-    await batch.commit();
+    // Read and delete the license and matching email lock transactionally.
+    // This prevents a stale lock read from deleting a lock reassigned to another Store ID.
+    await runTransaction(db, async (transaction) => {
+      const licenseDocument = licenseRef(cleanStoreId);
+      const licenseSnap = await transaction.get(licenseDocument);
+      if (!licenseSnap.exists()) return;
+
+      const licenseData = licenseSnap.data();
+      const normalizedEmail = String(ownerEmail ?? licenseData.ownerEmail ?? '').trim().toLowerCase();
+      if (!normalizedEmail || normalizedEmail !== String(licenseData.ownerEmail ?? '').trim().toLowerCase()) {
+        throw new Error('Owner email does not match the tenant license. Refusing deletion.');
+      }
+
+      const emailLockRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
+      const emailLockSnap = await transaction.get(emailLockRef);
+      transaction.delete(licenseDocument);
+      if (emailLockSnap.exists() && String(emailLockSnap.data().storeId ?? '') === cleanStoreId) {
+        transaction.delete(emailLockRef);
+      }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${cleanStoreId}`);
   }
