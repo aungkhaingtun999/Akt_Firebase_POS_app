@@ -27,6 +27,7 @@ import {
 import { syncManager } from '../lib/syncManager';
 import { SAAS_PLANS, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
 import { tenantEmailLockId, assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail';
+import { assertTenantStoreIdIsFresh, getTenantLicenseDeletionDecision, shouldDeleteTenantSignupRequest } from '../lib/tenantLicenseDeletion';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
   SignupRequest,
@@ -260,15 +261,22 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       if (!ownerEmailLockId) throw new Error('A valid owner email is required for a tenant lock.');
       const lockRef = tenantEmailLockRef(normalizedEmail);
       await runTransaction(db, async (tx) => {
-        const [existingLicense, existingLock] = await Promise.all([
+        const storeRootRef = doc(db, 'stores', cleanStoreId);
+        const retiredStoreIdRef = doc(db, 'retiredTenantStoreIds', cleanStoreId);
+        const [existingLicense, existingLock, existingStoreRoot, retiredStoreId] = await Promise.all([
           tx.get(ref),
           tx.get(lockRef),
+          tx.get(storeRootRef),
+          tx.get(retiredStoreIdRef),
         ]);
+        assertTenantStoreIdIsFresh({
+          isEdit: false,
+          licenseExists: existingLicense.exists(),
+          storeRootExists: existingStoreRoot.exists(),
+          storeIdRetired: retiredStoreId.exists(),
+        });
         if (existingLock.exists()) {
           throw new DuplicateTenantEmailError(normalizedEmail);
-        }
-        if (existingLicense.exists()) {
-          throw new Error(`Tenant store ID "${cleanStoreId}" already exists.`);
         }
         tx.set(ref, {
           storeId: cleanStoreId,
@@ -533,6 +541,53 @@ export async function deleteTenantLicense(
       for (const apply of slice) apply(chunkBatch);
       await chunkBatch.commit();
     }
+
+    // Release only this tenant's license/email lock and completed approval request.
+    // Keep retained business data untouched and permanently retire this Store ID.
+    await runTransaction(db, async (transaction) => {
+      const finalLicenseSnap = await transaction.get(licRef);
+      if (!finalLicenseSnap.exists()) return;
+      const licenseOwnerEmail = String(finalLicenseSnap.data().ownerEmail ?? '').trim().toLowerCase();
+      const normalizedOwnerEmail = targetEmail;
+      const emailLockRef = tenantEmailLockRef(normalizedOwnerEmail);
+      const signupRequestRef = doc(db, 'signupRequests', emailToLockKey(normalizedOwnerEmail));
+      const retiredStoreIdRef = doc(db, 'retiredTenantStoreIds', cleanStoreId);
+      const [emailLockSnap, signupRequestSnap, retiredStoreIdSnap] = await Promise.all([
+        transaction.get(emailLockRef),
+        transaction.get(signupRequestRef),
+        transaction.get(retiredStoreIdRef),
+      ]);
+      if (retiredStoreIdSnap.exists()) {
+        throw new Error('This Store ID is already retired. Refusing duplicate tenant deletion.');
+      }
+      const decision = getTenantLicenseDeletionDecision({
+        storeId: cleanStoreId,
+        ownerEmail: normalizedOwnerEmail,
+        licenseOwnerEmail,
+        emailLockStoreId: emailLockSnap.exists()
+          ? String(emailLockSnap.data().storeId ?? '')
+          : null,
+        licenseExists: true,
+      });
+      if (!decision.deleteLicense) return;
+      transaction.delete(licRef);
+      if (decision.deleteEmailLock) transaction.delete(emailLockRef);
+      if (shouldDeleteTenantSignupRequest({
+        requestExists: signupRequestSnap.exists(),
+        requestStatus: String(signupRequestSnap.data()?.status ?? ''),
+        requestOwnerEmail: String(signupRequestSnap.data()?.ownerEmail ?? ''),
+        requestAssignedStoreId: String(signupRequestSnap.data()?.assignedStoreId ?? ''),
+        ownerEmail: normalizedOwnerEmail,
+        storeId: cleanStoreId,
+      })) {
+        transaction.delete(signupRequestRef);
+      }
+      transaction.set(retiredStoreIdRef, {
+        storeId: cleanStoreId,
+        ownerEmail: normalizedOwnerEmail,
+        retiredAt: serverTimestamp(),
+      });
+    });
 
     return { membersSuspended, invitesDeleted, sessionsRevoked };
   } catch (error) {
