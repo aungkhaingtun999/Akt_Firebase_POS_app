@@ -162,20 +162,26 @@ test('production deleteTenantLicense() removes only matching authorization recor
 
   await deleteTenantLicense(storeId, ownerEmail);
 
-  const [license, lock, request, tombstone, root, sale] = await Promise.all([
+  const [license, lock, request, registry, root, sale] = await Promise.all([
     adminDb.doc(`tenantLicenses/${storeId}`).get(),
     adminDb.doc(`tenantEmails/${emailKey}`).get(),
     adminDb.doc(`signupRequests/${emailKey}`).get(),
-    adminDb.doc(`retiredTenantStoreIds/${storeId}`).get(),
+    adminDb.doc(`storeIdRegistry/${storeId}`).get(),
     adminDb.doc(`stores/${storeId}`).get(),
     adminDb.doc(`stores/${storeId}/sales/synthetic_sale_keep`).get(),
   ]);
-  assert.equal(license.exists, false);
-  assert.equal(lock.exists, false);
-  assert.equal(request.exists, false);
-  assert.equal(tombstone.exists, true);
-  assert.equal(tombstone.data()?.storeId, storeId);
-  assert.equal(tombstone.data()?.ownerEmail, ownerEmail);
+  // Deletion is a soft-disable: retain authorization history and business records.
+  assert.equal(license.exists, true);
+  assert.equal(license.data()?.status, 'deleted');
+  assert.equal(license.data()?.syncEnabled, false);
+  assert.equal(lock.exists, true);
+  assert.equal(lock.data()?.status, 'deleted');
+  // Existing signup request is not hard-deleted by deleteTenantLicense().
+  assert.equal(request.exists, true);
+  assert.equal(request.data()?.assignedStoreId, storeId);
+  assert.equal(registry.exists, true);
+  assert.equal(registry.data()?.storeId, storeId);
+  assert.equal(registry.data()?.ownerEmail, ownerEmail);
   assert.equal(root.exists, true);
   assert.equal(sale.exists, true);
 });
