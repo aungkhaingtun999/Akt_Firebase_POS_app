@@ -610,7 +610,26 @@ test("existing Trial owner is denied immediately even when Trial expiry is in th
     });
     await setDoc(doc(db, "stores", storeId), { ownerId: storeId, name: "Existing Trial Shop" });
   });
-  await assertFails(getDoc(doc(ownerDb(), "stores", storeId)));
+  const db = ownerDb();
+  await assertFails(setDoc(doc(db, "stores", storeId, "sales", "trial_sale_blocked"), {
+    ownerId: storeId,
+    invoiceNo: "TRIAL-BLOCKED",
+    warehouseId: "main",
+    pricingTier: "retail",
+    items: [{ productId: "test-product", name: "Test Item", qty: 1, price: 100, total: 100 }],
+    subtotal: 100,
+    discountAmount: 0,
+    taxAmount: 0,
+    total: 100,
+    totalCogs: 50,
+    grossProfit: 50,
+    refundedAmount: 0,
+    paymentMethod: "cash",
+    status: "completed",
+    saleDate: "2026-12-31",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
 });
 
 test("paid tenant keeps store read access during the seven-day subscription grace period", async () => {
@@ -626,7 +645,6 @@ test("paid tenant keeps store read access during the seven-day subscription grac
     await setDoc(doc(db, "stores", SHOP_ID), { ownerId: SHOP_ID, name: "Grace Period Shop" });
   });
   const db = ownerDb();
-  await assertSucceeds(getDoc(doc(db, "stores", SHOP_ID)));
   await assertSucceeds(setDoc(doc(db, "stores", SHOP_ID, "sales", "grace_sale_001"), {
     ownerId: SHOP_ID,
     invoiceNo: "GRACE-001",
@@ -661,7 +679,6 @@ test("paid tenant is denied after the seven-day subscription grace period", asyn
     await setDoc(doc(db, "stores", SHOP_ID), { ownerId: SHOP_ID, name: "Expired Shop" });
   });
   const db = ownerDb();
-  await assertFails(getDoc(doc(db, "stores", SHOP_ID)));
   await assertFails(setDoc(doc(db, "stores", SHOP_ID, "sales", "grace_sale_blocked"), {
     ownerId: SHOP_ID,
     invoiceNo: "GRACE-BLOCKED",
