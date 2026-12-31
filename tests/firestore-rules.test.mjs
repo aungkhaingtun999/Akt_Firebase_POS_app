@@ -75,9 +75,35 @@ test("allows a Platform Admin to create one license and its matching lock atomic
   await assertSucceeds(batch.commit());
 });
 
+test("denies license creation when a matching email lock already exists unchanged", async () => {
+  const db = adminDb();
+  await env.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "tenantEmails", LOCK_ID), {
+      ownerEmail: OWNER_EMAIL,
+      storeId: "shop_preexisting",
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now()
+    });
+  });
+  await assertFails(setDoc(doc(db, "tenantLicenses", "shop_preexisting"), license("shop_preexisting")));
+});
+
 test("denies Platform Admin license creation without an email lock", async () => {
   const db = adminDb();
   await assertFails(setDoc(doc(db, "tenantLicenses", "shop_without_lock"), license("shop_without_lock")));
+});
+
+test("denies license creation when the atomic email lock points to a different Store ID", async () => {
+  const db = adminDb();
+  const batch = writeBatch(db);
+  batch.set(doc(db, "tenantEmails", LOCK_ID), {
+    ownerEmail: OWNER_EMAIL,
+    storeId: "different_shop",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  batch.set(doc(db, "tenantLicenses", "shop_one"), license("shop_one"));
+  await assertFails(batch.commit());
 });
 
 test("denies canonical lock creation when a legacy email lock belongs to another tenant", async () => {

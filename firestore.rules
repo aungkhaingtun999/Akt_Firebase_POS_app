@@ -52,6 +52,19 @@ service cloud.firestore {
       return /databases/$(database)/documents/storeIdRegistry/$(storeId);
     }
 
+    // A tenant license may only be created in the same atomic write as its
+    // canonical email lock. This prevents orphan licenses and email reuse races.
+    function hasMatchingTenantEmailLock(lic) {
+      let emailKey = lic.ownerEmail.lower().replace('[^a-z0-9]', '_');
+      let lockPath = /databases/$(database)/documents/tenantEmails/$(emailKey);
+      return existsAfter(lockPath)
+        && getAfter(lockPath).data.ownerEmail.lower() == lic.ownerEmail.lower()
+        && getAfter(lockPath).data.storeId == lic.storeId
+        // A pre-existing lock already pointing at this Store ID is not an
+        // atomic lock allocation. New registrations must create or move it.
+        && (!exists(lockPath) || get(lockPath).data.storeId != lic.storeId);
+    }
+
     function trialPlanPath() {
       return /databases/$(database)/documents/saasPlans/trial;
     }
@@ -1279,6 +1292,7 @@ service cloud.firestore {
       allow create: if isValidId(storeId)
         && isPlatformAdmin()
         && isValidTenantLicense(incoming(), storeId)
+        && hasMatchingTenantEmailLock(incoming())
         && !exists(storeIdRegistryPath(storeId))
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
