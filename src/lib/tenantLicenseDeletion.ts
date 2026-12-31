@@ -3,6 +3,7 @@ export interface TenantLicenseDeletionInput {
   ownerEmail: string;
   licenseOwnerEmail: string;
   emailLockStoreId: string | null;
+  emailLockOwnerEmail: string | null;
   licenseExists: boolean;
 }
 
@@ -20,7 +21,11 @@ export function getTenantLicenseDeletionDecision(input: TenantLicenseDeletionInp
   if (!storeId || !ownerEmail || !licenseOwnerEmail || ownerEmail !== licenseOwnerEmail) {
     throw new Error('Owner email does not match the tenant license. Refusing deletion.');
   }
-  return { deleteLicense: true, deleteEmailLock: input.emailLockStoreId === storeId };
+  return {
+    deleteLicense: true,
+    deleteEmailLock: input.emailLockStoreId === storeId
+      && (input.emailLockOwnerEmail ?? '').trim().toLowerCase() === ownerEmail,
+  };
 }
 
 export function shouldDeleteTenantSignupRequest(input: {
