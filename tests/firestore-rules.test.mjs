@@ -921,6 +921,7 @@ test("tenant delete releases only its matching email lock and approved signup re
       tx.get(licenseRef), tx.get(lockRef), tx.get(requestRef), tx.get(tombstoneRef)
     ]);
     assert.equal(licenseSnap.exists(), true);
+    assert.equal(licenseSnap.data().status, "deleted");
     assert.equal(tombstoneSnap.exists(), false);
     assert.equal(lockSnap.data().storeId, storeId);
     assert.equal(requestSnap.data().status, "approved");
