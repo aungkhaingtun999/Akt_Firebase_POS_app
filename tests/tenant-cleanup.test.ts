@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canDeleteTenantRootAfterCleanup } from '../src/lib/tenantCleanup';
-import { getTenantLicenseDeletionDecision } from '../src/lib/tenantLicenseDeletion';
+import {
+  getTenantLicenseDeletionDecision,
+  shouldDeleteTenantSignupRequest,
+} from '../src/lib/tenantLicenseDeletion';
 
 test('tenant root deletion is allowed only after all cleanup steps succeed', () => {
   assert.equal(canDeleteTenantRootAfterCleanup([]), true);
@@ -59,5 +62,50 @@ test('missing tenant license is a safe no-op and does not release any email lock
       licenseExists: false,
     }),
     { deleteLicense: false, deleteEmailLock: false },
+  );
+});
+
+test('deletes only the completed signup request assigned to the exact tenant and owner email', () => {
+  assert.equal(
+    shouldDeleteTenantSignupRequest({
+      requestExists: true,
+      requestOwnerEmail: ' Owner@Example.com ',
+      requestAssignedStoreId: 'store-a',
+      ownerEmail: 'owner@example.com',
+      storeId: 'store-a',
+    }),
+    true,
+  );
+});
+
+test('preserves signup requests belonging to another Store ID or owner email', () => {
+  const base = {
+    requestExists: true,
+    requestOwnerEmail: 'owner@example.com',
+    requestAssignedStoreId: 'store-b',
+    ownerEmail: 'owner@example.com',
+    storeId: 'store-a',
+  };
+  assert.equal(shouldDeleteTenantSignupRequest(base), false);
+  assert.equal(
+    shouldDeleteTenantSignupRequest({
+      ...base,
+      requestOwnerEmail: 'different@example.com',
+      requestAssignedStoreId: 'store-a',
+    }),
+    false,
+  );
+});
+
+test('does not delete a signup request when its tenant assignment is missing', () => {
+  assert.equal(
+    shouldDeleteTenantSignupRequest({
+      requestExists: true,
+      requestOwnerEmail: 'owner@example.com',
+      requestAssignedStoreId: '',
+      ownerEmail: 'owner@example.com',
+      storeId: 'store-a',
+    }),
+    false,
   );
 });
