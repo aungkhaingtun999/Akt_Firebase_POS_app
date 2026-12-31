@@ -1305,6 +1305,7 @@ service cloud.firestore {
       allow get, list: if isValidId(storeId) && isPlatformAdmin();
       allow create: if isValidId(storeId)
         && isPlatformAdmin()
+        && incoming().keys().hasAll(['storeId', 'ownerEmail', 'retiredAt'])
         && incoming().keys().hasOnly(['storeId', 'ownerEmail', 'retiredAt'])
         && incoming().storeId == storeId
         && incoming().ownerEmail is string
