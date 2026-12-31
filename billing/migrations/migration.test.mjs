@@ -82,6 +82,12 @@ test("SaaS refunds are idempotent and allocated back to original payment allocat
   assert.match(migration, /Succeeded payment refunds are immutable/);
 });
 
+test("refunds must match the original payment provider as well as tenant and currency", () => {
+  assert.match(migration, /SELECT tenant_id, provider, amount_minor, currency, status INTO pay/);
+  assert.match(migration, /pr\.provider <> pay\.provider/);
+  assert.match(migration, /Refund tenant, provider or currency mismatch/);
+});
+
 test("refund-linked allocations and succeeded refund records are immutable", () => {
   assert.match(migration, /Payment allocations referenced by refunds are immutable/);
   assert.match(migration, /Allocations for succeeded refunds are immutable/);
