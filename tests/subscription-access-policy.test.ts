@@ -68,6 +68,16 @@ test('suspended tenants never receive subscription grace', () => {
   }
 });
 
+test('missing tenant license fails closed and cannot authorize sync', () => {
+  assert.equal(isLicenseBlocked(null), true);
+  assert.equal(isTenantSyncAuthorized(null), false);
+});
+
+test('Platform Admin can operate without a tenant license', () => {
+  assert.equal(isLicenseBlocked(null, 'aungkhaingtun.999@gmail.com'), false);
+  assert.equal(isTenantSyncAuthorized(null, 'aungkhaingtun.999@gmail.com'), true);
+});
+
 test('active paid subscription before expiry is not treated as grace', () => {
   const license = paidLicense({ expiresAtMs: NOW + DAY });
   assert.equal(isInSubscriptionGracePeriod(license, NOW), false);
