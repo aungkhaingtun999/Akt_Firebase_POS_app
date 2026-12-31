@@ -15,6 +15,7 @@ import {
   handleFirestoreError,
 } from '../lib/firebase';
 import { computeProgressiveLockMs } from '../lib/securityRateLimit';
+import { isPlatformAdminEmail } from '../lib/saas';
 import { syncManager } from '../lib/syncManager';
 import {
   findMatchingRecoveryCodeIndex,
@@ -499,8 +500,10 @@ export async function logOwnerChange(input: LogOwnerChangeInput): Promise<void> 
       `Governance log: ${input.action}`,
     ),
   ];
-  // Mirror critical actions into store auditLogs when storeId is present
-  if (input.storeId?.trim()) {
+  // Mirror critical tenant actions into store auditLogs when storeId is present.
+  // Skip for Platform Admin because store subcollection rules intentionally deny
+  // Platform Admin writes (!isPlatformAdmin()); ownerChangeLogs already captures them immutably.
+  if (input.storeId?.trim() && !isPlatformAdminEmail(auth.currentUser?.email)) {
     const storeAudit: Record<string, unknown> = {
       ownerId: input.storeId.trim(),
       action: input.action.trim().slice(0, 64),

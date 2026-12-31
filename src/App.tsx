@@ -126,6 +126,7 @@ import {
   isOwnerOrAdminRole,
   roleDefaultDiscountCap,
 } from './lib/rbac';
+import { isCacheAuthorizedForUser } from './lib/tenantEmail';
 import {
   SAAS_PLANS,
   daysUntilExpiry,
@@ -152,6 +153,7 @@ import {
 } from './services/ownerGovernanceService';
 import {
   ensureTenantTrialLicense,
+  fetchOwnTenantEmailLock,
   fetchSignupRequestsFromServer,
   fetchTenantLicense,
   fetchTenantLicenseFromServer,
@@ -391,18 +393,59 @@ function NexoraWorkspace() {
           setOwnStoreReady(true);
           return;
         }
-        const preApproved = userEmail
-          ? await findPreApprovedLicenseByEmail(userEmail)
-          : null;
+        const [preApproved, emailLock] = userEmail
+          ? await Promise.all([
+              findPreApprovedLicenseByEmail(userEmail),
+              fetchOwnTenantEmailLock(userEmail),
+            ])
+          : [null, null];
         if (!active) return;
+        const lockIndicatesDeletedOrOrphaned =
+          Boolean(emailLock) &&
+          (emailLock!.status === 'deleted' || !preApproved || preApproved.status === 'deleted');
+        if (lockIndicatesDeletedOrOrphaned) {
+          clearWorkspaceCache();
+          if (emailLock?.storeId) {
+            offlineStockCache.clearStore(emailLock.storeId);
+            clearLocalTrialSample(emailLock.storeId);
+          }
+          if (preApproved?.storeId) {
+            offlineStockCache.clearStore(preApproved.storeId);
+            clearLocalTrialSample(preApproved.storeId);
+          }
+          setStoreLicense(preApproved);
+          setLogoutNotice(
+            'session_revoked',
+            lang === 'my'
+              ? 'ဤဆိုင်အကောင့်ကို ဖျက်သိမ်းပြီး ဝင်ရောက်ခွင့် ပိတ်ထားပါသည်။'
+              : 'This store account has been deleted and all access has been revoked.',
+          );
+          registerBeforeSignOutHook(null);
+          void logOut();
+          return;
+        }
         const cachedWs = loadWorkspaceCache(uid);
-        const cachedMatchesUser =
-          cachedWs &&
-          cachedWs.email.trim().toLowerCase() === userEmail.trim().toLowerCase() &&
-          isValidEntityId(cachedWs.storeId);
+        const cacheCheck = isCacheAuthorizedForUser(cachedWs, userEmail);
+        if (cacheCheck.reason === 'deleted') {
+          clearWorkspaceCache();
+          if (cachedWs?.storeId) {
+            offlineStockCache.clearStore(cachedWs.storeId);
+            clearLocalTrialSample(cachedWs.storeId);
+          }
+          setLogoutNotice(
+            'session_revoked',
+            lang === 'my'
+              ? 'ဤဆိုင်အကောင့်ကို ဖျက်သိမ်းပြီး ဝင်ရောက်ခွင့် ပိတ်ထားပါသည်။'
+              : 'This store account has been deleted and access has been revoked.',
+          );
+          registerBeforeSignOutHook(null);
+          void logOut();
+          return;
+        }
+        const cachedMatchesUser = cacheCheck.allowed && Boolean(cachedWs);
         const resolvedId =
           preApproved?.storeId ||
-          (cachedMatchesUser ? cachedWs.storeId : uid);
+          (cachedMatchesUser && cachedWs ? cachedWs.storeId : uid);
         if (preApproved) {
           const access = verifyTenantAccess(preApproved, {
             userEmail,
@@ -410,6 +453,8 @@ function NexoraWorkspace() {
           });
           if (!access.allowed && (access.reasonCode === 'deleted' || access.reasonCode === 'missing')) {
             clearWorkspaceCache();
+            offlineStockCache.clearStore(preApproved.storeId);
+            clearLocalTrialSample(preApproved.storeId);
             setStoreLicense(preApproved);
             setLogoutNotice(
               'session_revoked',
@@ -422,21 +467,7 @@ function NexoraWorkspace() {
             return;
           }
           setStoreLicense(preApproved);
-        } else if (cachedMatchesUser && cachedWs.license) {
-          const cachedAccess = verifyTenantAccess(cachedWs.license, {
-            userEmail,
-            allowTrial: true,
-          });
-          if (!cachedAccess.allowed && cachedAccess.reasonCode === 'deleted') {
-            clearWorkspaceCache();
-            setLogoutNotice(
-              'session_revoked',
-              cachedAccess.message || 'This store account has been deleted and access has been revoked.',
-            );
-            registerBeforeSignOutHook(null);
-            void logOut();
-            return;
-          }
+        } else if (cachedMatchesUser && cachedWs?.license) {
           setStoreLicense(cachedWs.license);
         }
         setOwnStoreId(resolvedId);
@@ -450,8 +481,20 @@ function NexoraWorkspace() {
       } catch {
         if (!active) return;
         const cachedWs = loadWorkspaceCache(uid);
+        const cacheCheck = isCacheAuthorizedForUser(cachedWs, userEmail);
+        if (cacheCheck.reason === 'deleted') {
+          clearWorkspaceCache();
+          if (cachedWs?.storeId) offlineStockCache.clearStore(cachedWs.storeId);
+          setLogoutNotice(
+            'session_revoked',
+            'This store account has been deleted and access has been revoked.',
+          );
+          registerBeforeSignOutHook(null);
+          void logOut();
+          return;
+        }
         const fallbackId =
-          cachedWs && isValidEntityId(cachedWs.storeId) ? cachedWs.storeId : uid;
+          cacheCheck.allowed && cachedWs ? cachedWs.storeId : uid;
         setOwnStoreId(fallbackId);
         setActiveStoreId((prev) => prev || fallbackId);
         setOwnStoreReady(true);
@@ -1000,64 +1043,84 @@ function NexoraWorkspace() {
       try {
         const myStoreId = ownStoreId || uid;
         if (activeStoreId === myStoreId) {
-          // Check license first so ensureStoreExists knows whether subcollection writes are authorized
+          // Check license AND canonical tenantEmails lock first so deleted/unapproved accounts fail closed
           const cachedWsForBootstrap = isPlatformAdmin
             ? null
             : loadWorkspaceCache(uid, activeStoreId);
+          const isBrowserOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+          const ownEmailLock =
+            !isPlatformAdmin && userEmail ? await fetchOwnTenantEmailLock(userEmail) : null;
+          if (!active) return;
+
           const lic = isPlatformAdmin
             ? null
             : (await findPreApprovedLicenseByEmail(userEmail)) ??
               (await syncManager
                 .runWithTemporaryNetwork(() => fetchTenantLicenseFromServer(activeStoreId))
                 .catch(() => null)) ??
-              (await ensureTenantTrialLicense({
-                storeId: activeStoreId,
-                storeName: user?.displayName ? `${user.displayName} Store` : 'Akt_A_SS Store',
-                ownerEmail: userEmail,
-              })) ??
-              (!syncManager.isEffectivelyOnline() &&
+              (ownEmailLock
+                ? null
+                : await ensureTenantTrialLicense({
+                    storeId: activeStoreId,
+                    storeName: user?.displayName ? `${user.displayName} Store` : 'Akt_A_SS Store',
+                    ownerEmail: userEmail,
+                  })) ??
+              (!isBrowserOnline &&
               cachedWsForBootstrap &&
-              cachedWsForBootstrap.email.trim().toLowerCase() === userEmail.trim().toLowerCase()
+              isCacheAuthorizedForUser(cachedWsForBootstrap, userEmail).allowed
                 ? cachedWsForBootstrap.license
                 : null);
           if (!active) return;
-          // A Google-authenticated identity is not, by itself, an authorized tenant.
-          // Never bootstrap a local-only POS workspace when no current or valid offline-cached
-          // tenant license can be established.
-          if (!lic) {
+
+          const deletedByLock =
+            !isPlatformAdmin &&
+            Boolean(ownEmailLock) &&
+            (ownEmailLock!.status === 'deleted' || !lic || lic.status === 'deleted');
+          const deletedByLicense =
+            !isPlatformAdmin &&
+            Boolean(lic) &&
+            !verifyTenantAccess(lic, { userEmail, allowTrial: true }).allowed &&
+            verifyTenantAccess(lic, { userEmail, allowTrial: true }).reasonCode === 'deleted';
+
+          if (deletedByLock || deletedByLicense) {
             clearWorkspaceCache();
-            setAccessDeniedMsg(
-              lang === 'my'
-                ? 'ဤအကောင့်အတွက် အသက်ဝင်သော Tenant ခွင့်ပြုချက် မရှိပါ။ App Owner ထံ ဆက်သွယ်ပါ။'
-                : 'No active tenant authorization was found for this account. Contact the App Owner.',
-            );
+            offlineStockCache.clearStore(activeStoreId);
+            clearLocalTrialSample(activeStoreId);
+            if (ownEmailLock?.storeId) {
+              offlineStockCache.clearStore(ownEmailLock.storeId);
+              clearLocalTrialSample(ownEmailLock.storeId);
+            }
+            setStoreLicense(lic);
             setLogoutNotice(
               'session_revoked',
-              'No active tenant authorization was found. Sign-in access to the POS workspace has been blocked.',
+              lang === 'my'
+                ? 'ဤဆိုင်အကောင့်ကို ဖျက်သိမ်းပြီး ဝင်ရောက်ခွင့် ပိတ်ထားပါသည်။'
+                : 'This store account has been deleted and all access has been revoked.',
             );
             registerBeforeSignOutHook(null);
             void logOut();
             return;
           }
-          if (lic) {
-            const bootAccess = verifyTenantAccess(lic, {
-              userEmail,
-              allowTrial: true,
-            });
-            if (!bootAccess.allowed && bootAccess.reasonCode === 'deleted') {
-              clearWorkspaceCache();
-              setStoreLicense(lic);
-              setLogoutNotice(
-                'session_revoked',
-                lang === 'my'
-                  ? 'ဤဆိုင်အကောင့်ကို ဖျက်သိမ်းပြီး ဝင်ရောက်ခွင့် ပိတ်ထားပါသည်။'
-                  : bootAccess.message || 'This store account has been deleted and access has been revoked.',
-              );
-              registerBeforeSignOutHook(null);
-              void logOut();
-              return;
-            }
+
+          // FAIL CLOSED: Non-admin owners with NO active server license cannot enter Local-Only Mode POS/Reports
+          if (!isPlatformAdmin && !lic) {
+            clearWorkspaceCache();
+            offlineStockCache.clearStore(activeStoreId);
+            clearLocalTrialSample(activeStoreId);
+            syncManager.setSyncAuthorized(
+              false,
+              'No active tenant license found. Access requires App Owner approval.',
+            );
+            setStoreLicense(null);
+            setStore(null);
+            setAccessDeniedMsg(
+              lang === 'my'
+                ? 'ဤအကောင့်အတွက် အသုံးပြုခွင့်ရှိသော ဆိုင်လိုင်စင် မရှိပါ (သို့မဟုတ် ဖျက်သိမ်းပြီးဖြစ်ပါသည်)။ ဆက်လက်အသုံးပြုရန် App Owner ၏ အတည်ပြုချက် လိုအပ်ပါသည်။'
+                : 'No active tenant license exists for this account (it may have been deleted or has not been approved yet). Contact the App Owner for approval.',
+            );
+            return;
           }
+
           const syncAuth = isTenantSyncAuthorized(lic, userEmail);
           setStoreLicense(lic);
           syncManager.setSyncAuthorized(
@@ -1160,9 +1223,21 @@ function NexoraWorkspace() {
           attachListeners(activeStoreId, memberRec.role);
         }
       } catch (err) {
-        // Offline cold-boot fallback from localStorage workspace snapshot
+        // Offline cold-boot fallback from localStorage workspace snapshot (never restores deleted tenants)
         const cached = loadWorkspaceCache(uid, activeStoreId);
-        if (active && cached) {
+        const cacheCheck = isCacheAuthorizedForUser(cached, userEmail);
+        if (cacheCheck.reason === 'deleted') {
+          clearWorkspaceCache();
+          offlineStockCache.clearStore(activeStoreId);
+          setLogoutNotice(
+            'session_revoked',
+            'This store account has been deleted and access has been revoked.',
+          );
+          registerBeforeSignOutHook(null);
+          void logOut();
+          return;
+        }
+        if (active && cached && cacheCheck.allowed) {
           setStoreLicense(cached.license);
           syncManager.setSyncAuthorized(
             isTenantSyncAuthorized(cached.license, userEmail),
@@ -1295,7 +1370,10 @@ function NexoraWorkspace() {
       isSyncAuthorized,
       'Cloud sync is pending App Owner authorization. Working in local-only mode.',
     );
-  }, [store, isSyncAuthorized]);
+    if (isSyncAuthorized && syncManager.isEffectivelyOnline() && activeStoreId) {
+      void offlineQueue.flush({ storeId: activeStoreId });
+    }
+  }, [store, isSyncAuthorized, activeStoreId]);
 
   // Hydrate locally saved Trial Sample Store Data when Cloud Sync is locked
   useEffect(() => {
@@ -1322,6 +1400,49 @@ function NexoraWorkspace() {
     setLocalSampleMode(true);
   }, [store, isPlatformAdmin, isSyncAuthorized]);
 
+  // Revalidate live server license whenever offline sync reconnects
+  useEffect(() => {
+    if (!authReady || !uid || !activeStoreId || isPlatformAdmin) {
+      syncManager.registerAuthorizationValidator(null);
+      return;
+    }
+    syncManager.registerAuthorizationValidator(async () => {
+      try {
+        const liveLic = await fetchTenantLicenseFromServer(activeStoreId);
+        const access = verifyTenantAccess(liveLic, {
+          userEmail,
+          requireSyncEnabled: true,
+          allowTrial: true,
+        });
+        if (!access.allowed) {
+          if (access.reasonCode === 'deleted' || access.reasonCode === 'missing') {
+            clearWorkspaceCache();
+            offlineStockCache.clearStore(activeStoreId);
+            syncManager.setSyncAuthorized(false, access.message || 'This store account has been deleted.');
+            setLogoutNotice(
+              'session_revoked',
+              lang === 'my'
+                ? 'ဤဆိုင်အကောင့်ကို ဖျက်သိမ်းပြီး ဝင်ရောက်ခွင့် ပိတ်ထားပါသည်။'
+                : access.message || 'This store account has been deleted and access has been revoked.',
+            );
+            registerBeforeSignOutHook(null);
+            void logOut();
+          } else {
+            syncManager.setSyncAuthorized(false, access.message || 'Cloud sync is locked for this store.');
+          }
+          return false;
+        }
+        return true;
+      } catch {
+        // Keep queued data safely offline if server is temporarily unreachable
+        return false;
+      }
+    });
+    return () => {
+      syncManager.registerAuthorizationValidator(null);
+    };
+  }, [authReady, uid, activeStoreId, userEmail, isPlatformAdmin, lang]);
+
   const handleCheckSyncAuthorization = async (): Promise<boolean> => {
     if (!activeStoreId) return false;
     setCheckingSyncAuth(true);
@@ -1329,6 +1450,26 @@ function NexoraWorkspace() {
       const lic = await syncManager.runWithTemporaryNetwork(() =>
         fetchTenantLicenseFromServer(activeStoreId),
       );
+      if (!isPlatformAdmin) {
+        const access = verifyTenantAccess(lic, {
+          userEmail,
+          allowTrial: true,
+        });
+        if (!access.allowed && (access.reasonCode === 'deleted' || access.reasonCode === 'missing')) {
+          clearWorkspaceCache();
+          offlineStockCache.clearStore(activeStoreId);
+          syncManager.setSyncAuthorized(false, access.message || 'This store account has been deleted.');
+          setLogoutNotice(
+            'session_revoked',
+            lang === 'my'
+              ? 'ဤဆိုင်အကောင့်ကို ဖျက်သိမ်းပြီး ဝင်ရောက်ခွင့် ပိတ်ထားပါသည်။'
+              : access.message || 'This store account has been deleted and access has been revoked.',
+          );
+          registerBeforeSignOutHook(null);
+          void logOut();
+          return false;
+        }
+      }
       if (lic) setStoreLicense(lic);
       const authorized = isTenantSyncAuthorized(lic, userEmail);
       syncManager.setSyncAuthorized(
@@ -1894,16 +2035,32 @@ function NexoraWorkspace() {
           </div>
           <h2 className="text-base font-semibold text-slate-900">Access Restricted</h2>
           <p className="text-xs text-slate-500">{accessDeniedMsg}</p>
+          <p className="text-[11px] font-mono text-slate-400">{user.email}</p>
           <div className="flex items-center justify-center gap-2 pt-2">
+            {activeStoreId !== (ownStoreId || user.uid) && (
+              <button
+                onClick={() => setActiveStoreId(ownStoreId || user.uid)}
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+              >
+                Open My Store
+              </button>
+            )}
             <button
-              onClick={() => setActiveStoreId(ownStoreId || user.uid)}
-              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+              onClick={() => {
+                setAccessDeniedMsg('');
+                setLicenseCheckTick((c) => c + 1);
+              }}
+              className="px-4 py-2 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
             >
-              Open My Store
+              Recheck Access
             </button>
             <button
-              onClick={() => void logOut()}
-              className="px-4 py-2 text-xs font-medium text-slate-600 border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+              onClick={() => {
+                clearWorkspaceCache();
+                registerBeforeSignOutHook(null);
+                void logOut();
+              }}
+              className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
             >
               Sign Out
             </button>
@@ -1921,7 +2078,42 @@ function NexoraWorkspace() {
     );
   }
 
-  if (storeLicense && isLicenseBlocked(storeLicense, user.email)) {
+  if (!isPlatformAdmin && isLicenseBlocked(storeLicense, user.email)) {
+    if (!storeLicense) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] p-4">
+          <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-6 text-center space-y-4">
+            <div className="w-10 h-10 rounded-full bg-red-50 text-red-600 flex items-center justify-center mx-auto">
+              <ShieldOff className="w-5 h-5" />
+            </div>
+            <h2 className="text-base font-semibold text-slate-900">
+              Store Account Deleted or Unauthorized
+            </h2>
+            <p className="text-xs text-slate-500">
+              No active tenant license is assigned to <span className="font-mono">{user.email}</span>. Access requires App Owner approval.
+            </p>
+            <div className="flex items-center justify-center gap-2 pt-2">
+              <button
+                onClick={() => setLicenseCheckTick((c) => c + 1)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+              >
+                Recheck Access
+              </button>
+              <button
+                onClick={() => {
+                  clearWorkspaceCache();
+                  registerBeforeSignOutHook(null);
+                  void logOut();
+                }}
+                className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
     return (
       <SubscriptionLockScreen
         license={storeLicense}
@@ -2241,6 +2433,7 @@ function NexoraWorkspace() {
           <div className="flex items-center gap-2 shrink-0">
             <SyncStatusControl
               lang={lang}
+              storeId={activeStoreId}
               onCheckAuthorization={handleCheckSyncAuthorization}
               onSyncComplete={() => {
                 if (activeStoreId) {

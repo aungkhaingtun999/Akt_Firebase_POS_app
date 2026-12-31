@@ -2507,8 +2507,14 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       previewAlloc.subtotal,
       previewTotals,
     );
-    // Strip non-serializable callbacks before persisting to localStorage offline queue
-    const { onRetry: _onRetry, onQueued: _onQueued, replayMode: _replayMode, ...serializableParams } = params;
+    // Strip non-serializable callbacks and bulky lot snapshots before persisting to localStorage
+    const {
+      onRetry: _onRetry,
+      onQueued: _onQueued,
+      replayMode: _replayMode,
+      fifoLots: _omitLots,
+      ...serializableParams
+    } = params;
     try {
       offlineQueue.enqueue({
         idempotencyKey: effectiveKey,
@@ -2517,6 +2523,7 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
         label: `Sale ${invoiceNo} (${previewTotals.total})`,
         payload: {
           ...serializableParams,
+          fifoLots: [],
           idempotencyKey: effectiveKey,
           invoiceNo,
         } as unknown as Record<string, unknown>,
@@ -2544,10 +2551,11 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
     };
   };
 
-  // Graceful degradation when offline or circuit breaker is open
-  if (!syncManager.isEffectivelyOnline() || !firestoreCircuitBreaker.canExecute()) {
+  // Online-first: only queue offline when genuinely offline (manual offline, no browser network, or sync locked).
+  // Do NOT divert live online checkouts or forced replays solely because the circuit breaker tripped earlier.
+  if (!syncManager.isEffectivelyOnline()) {
     if (replayMode) {
-      const offlineErr = new Error('Still offline or cloud unavailable; keeping sale in queue.') as Error & { code: string };
+      const offlineErr = new Error('Still offline or sync locked; keeping sale in queue.') as Error & { code: string };
       offlineErr.code = 'unavailable';
       throw offlineErr;
     }
@@ -3098,8 +3106,14 @@ export async function completeSale(params: CompleteSaleParams): Promise<Sale> {
       code: extractErrorCode(error),
       message: error instanceof Error ? error.message : 'Checkout failed',
     });
-    // Graceful degradation: on transient outage, queue idempotently for auto-replay instead of losing the sale
-    if (isTransientError(error)) {
+    // Only fall back to offline queue on genuine network unreachability (unavailable / deadline-exceeded / browser offline).
+    // Surface contention/permission/validation errors loudly while online instead of silently queuing.
+    const errCode = extractErrorCode(error);
+    const networkUnreachable =
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      errCode === 'unavailable' ||
+      errCode === 'deadline-exceeded';
+    if (networkUnreachable) {
       if (replayMode) throw error;
       return enqueueGracefulOfflineSale('transient');
     }
@@ -3489,12 +3503,24 @@ export async function resolveSyncConflict(params: {
   return { resolvedSaleId };
 }
 
+// Guard offline replays so offline/unauthorized sessions never burn retry attempts into dead_letter
+offlineQueue.setCanFlushGuard(() => syncManager.isEffectivelyOnline());
+
+// Wire manual Sync Now (header & Settings) to drain both Firestore writes and durable offlineQueue sales
+syncManager.registerQueueFlusher((opts) => {
+  if (opts.force) {
+    firestoreCircuitBreaker.reset();
+  }
+  return offlineQueue.flush(opts);
+});
+
 // Register durable offline replay handler for queued POS sales (idempotent via saleDocId)
 offlineQueue.registerHandler('pos_sale', async (op) => {
   const payload = op.payload as unknown as CompleteSaleParams;
   try {
     await completeSale({
       ...payload,
+      fifoLots: Array.isArray(payload.fifoLots) ? payload.fifoLots : [],
       idempotencyKey: op.idempotencyKey,
       replayMode: true,
     });

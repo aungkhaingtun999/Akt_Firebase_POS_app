@@ -51,9 +51,11 @@ describe('database audit & load test verification', () => {
 
   it('saasService aligns tenant email locks with firestore.rules tenantEmails collection', () => {
     const src = fs.readFileSync('src/services/saasService.ts', 'utf8');
+    const tenantEmailSrc = fs.readFileSync('src/lib/tenantEmail.ts', 'utf8');
     assert.doesNotMatch(src, /tenantLicenseEmailLocks/);
     assert.doesNotMatch(src, /ownerEmailLockId,/);
-    assert.match(src, /doc\(db, 'tenantEmails',/);
+    assert.match(tenantEmailSrc, /TENANT_EMAIL_LOCKS_COLLECTION = 'tenantEmails'/);
+    assert.match(src, /doc\(db, TENANT_EMAIL_LOCKS_COLLECTION,/);
     assert.match(src, /runTransaction\(db, async \(tx\) =>/);
   });
 

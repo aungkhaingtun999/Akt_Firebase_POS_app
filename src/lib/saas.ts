@@ -221,7 +221,7 @@ export function isLicenseBlocked(
   userEmail?: string | null,
 ): boolean {
   if (isPlatformAdminEmail(userEmail)) return false;
-  if (!license) return false;
+  if (!license) return true;
   const eff = getEffectiveLicenseStatus(license);
   if (eff === 'deleted' || eff === 'suspended' || eff === 'expired') return true;
   // Enforce Past Due -> Grace -> Suspended lock when commission invoice stays unpaid past 14-day grace window

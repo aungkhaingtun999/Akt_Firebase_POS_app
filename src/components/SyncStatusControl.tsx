@@ -20,6 +20,7 @@ import type { LanguageCode } from '../types/erp';
 
 interface SyncStatusControlProps {
   lang?: LanguageCode;
+  storeId?: string | null;
   onSyncComplete?: () => void;
   onCheckAuthorization?: () => Promise<boolean>;
 }
@@ -30,16 +31,31 @@ export function useSyncState(): SyncState {
   return state;
 }
 
-export function SyncStatusControl({ lang = 'en', onSyncComplete, onCheckAuthorization }: SyncStatusControlProps) {
+export function SyncStatusControl({
+  lang = 'en',
+  storeId,
+  onSyncComplete,
+  onCheckAuthorization,
+}: SyncStatusControlProps) {
   const state = useSyncState();
   const [open, setOpen] = useState(false);
   const [checkingAuth, setCheckingAuth] = useState(false);
   const [authNote, setAuthNote] = useState('');
-  const [queueStats, setQueueStats] = useState(() => offlineQueue.getStats());
+  const readQueueStats = () => (storeId ? offlineQueue.getStoreStats(storeId) : offlineQueue.getStats());
+  const readDeadLetters = () => offlineQueue.getDeadLetters(storeId ?? undefined);
+  const [queueStats, setQueueStats] = useState(() => readQueueStats());
+  const [deadLetters, setDeadLetters] = useState(() => readDeadLetters());
   const [, setTick] = useState(0);
   const panelRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => offlineQueue.subscribe(() => setQueueStats(offlineQueue.getStats())), []);
+  useEffect(() => {
+    const syncLocalQueue = () => {
+      setQueueStats(storeId ? offlineQueue.getStoreStats(storeId) : offlineQueue.getStats());
+      setDeadLetters(offlineQueue.getDeadLetters(storeId ?? undefined));
+    };
+    syncLocalQueue();
+    return offlineQueue.subscribe(syncLocalQueue);
+  }, [storeId]);
 
   // Keep relative "Last synced" timestamp fresh when popover is open
   useEffect(() => {
@@ -222,9 +238,36 @@ export function SyncStatusControl({ lang = 'en', onSyncComplete, onCheckAuthoriz
                       : `${queueStats.deadLetter} queued offline sale(s) failed to sync`}
                   </span>
                 </div>
+                {deadLetters.length > 0 && (
+                  <ul className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
+                    {deadLetters.slice(0, 5).map((item) => (
+                      <li
+                        key={item.idempotencyKey}
+                        className="p-1.5 bg-white/80 border border-red-100 rounded text-[10px] flex items-start justify-between gap-1.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium text-red-900 truncate">{item.label}</div>
+                          {item.lastError && (
+                            <div className="text-red-700/90 break-words mt-0.5">
+                              {item.lastError}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          title={isMy ? 'ဖယ်ရှားမည်' : 'Remove failed item'}
+                          onClick={() => offlineQueue.remove(item.idempotencyKey)}
+                          className="text-red-400 hover:text-red-700 shrink-0 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 <button
                   type="button"
-                  onClick={() => offlineQueue.retryDeadLetters()}
+                  onClick={() => offlineQueue.retryDeadLetters(storeId ?? undefined)}
                   className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-red-700 hover:bg-red-800 text-white rounded cursor-pointer"
                 >
                   <RefreshCw className="w-3 h-3" />

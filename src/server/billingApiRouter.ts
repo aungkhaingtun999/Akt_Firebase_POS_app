@@ -576,6 +576,80 @@ export function createBillingApiRouter(): express.Router {
   });
 
   // --------------------------------------------------------------------------
+  // 2b. GET /api/v1/tenants/:id/access-check
+  //     Server-side authorization check for deleted, expired, suspended, or missing tenants
+  // --------------------------------------------------------------------------
+  router.get('/tenants/:id/access-check', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const tenantId = String(req.params.id || '');
+      if (!isValidSafeId(tenantId)) {
+        res.status(400).json({ error: 'Invalid tenant ID format.' });
+        return;
+      }
+
+      const user = req.authUser!;
+      const isAdmin = user.email === PLATFORM_ADMIN_EMAIL;
+      const licDoc = await fsGetDoc(cfg, user.idToken, `tenantLicenses/${tenantId}`);
+      if (!licDoc) {
+        res.status(403).json({
+          allowed: false,
+          code: 'missing',
+          forceSignOut: !isAdmin,
+          error: 'This store account no longer exists or has been removed by the platform administrator.',
+        });
+        return;
+      }
+
+      const license = licDoc as unknown as TenantLicense;
+      const storedId = String(license.storeId || licDoc.id || '').trim();
+      const ownerEmail = String(license.ownerEmail || '').trim().toLowerCase();
+      if (storedId !== tenantId) {
+        res.status(403).json({
+          allowed: false,
+          code: 'inconsistent_store_id',
+          forceSignOut: !isAdmin,
+          error: 'Tenant identity verification failed.',
+        });
+        return;
+      }
+
+      if (!isAdmin && user.uid !== tenantId && ownerEmail !== user.email) {
+        res.status(403).json({
+          allowed: false,
+          code: 'forbidden',
+          forceSignOut: false,
+          error: 'Forbidden: caller does not own this tenant store.',
+        });
+        return;
+      }
+
+      const access = verifyTenantAccess(license, {
+        userEmail: user.email,
+        requireSyncEnabled: true,
+        allowTrial: true,
+      });
+      if (!access.allowed) {
+        res.status(403).json({
+          allowed: false,
+          code: access.reasonCode || 'access_denied',
+          forceSignOut: access.reasonCode === 'deleted' || access.reasonCode === 'missing',
+          error: access.message || 'Tenant access revoked or inactive.',
+        });
+        return;
+      }
+
+      res.json({
+        allowed: true,
+        storeId: tenantId,
+        status: license.status,
+        syncEnabled: license.syncEnabled === true,
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to verify tenant authorization.' });
+    }
+  });
+
+  // --------------------------------------------------------------------------
   // 3. GET /api/v1/tenants/:id/billing-summary
   //    Platform Admin OR verified tenant owner (own store only)
   // --------------------------------------------------------------------------
@@ -602,7 +676,16 @@ export function createBillingApiRouter(): express.Router {
       }
 
       const license = licDoc as unknown as TenantLicense;
+      const storedId = String(license.storeId || licDoc.id || '').trim();
       const ownerEmail = String(license.ownerEmail || '').trim().toLowerCase();
+      if (storedId !== tenantId) {
+        res.status(403).json({
+          error: 'Tenant identity verification failed.',
+          code: 'inconsistent_store_id',
+          forceSignOut: !isAdmin,
+        });
+        return;
+      }
       if (!isAdmin && user.uid !== tenantId && ownerEmail !== user.email) {
         res.status(403).json({ error: 'Forbidden: cannot inspect another tenant billing summary.' });
         return;

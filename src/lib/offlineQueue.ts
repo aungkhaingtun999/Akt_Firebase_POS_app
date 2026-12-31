@@ -43,6 +43,11 @@ class DurableOfflineQueue {
   private replaying = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private listeners = new Set<() => void>();
+  private canFlushGuard: (() => boolean) | null = null;
+
+  setCanFlushGuard(fn: (() => boolean) | null): void {
+    this.canFlushGuard = fn;
+  }
 
   setActiveStore(storeId: string | null): void {
     this.activeStoreId = storeId && storeId.trim() ? storeId.trim() : null;
@@ -197,6 +202,13 @@ class DurableOfflineQueue {
     return this.computeStats(this.items.filter((i) => i.storeId === storeId));
   }
 
+  getDeadLetters(storeId?: string): DurableQueuedOp[] {
+    const scope = storeId ?? this.activeStoreId ?? undefined;
+    return this.items.filter(
+      (i) => i.status === 'dead_letter' && (!scope || i.storeId === scope),
+    );
+  }
+
   private computeStats(list: DurableQueuedOp[]): OfflineQueueStats {
     let pending = 0;
     let replaying = 0;
@@ -224,7 +236,7 @@ class DurableOfflineQueue {
     if (changed) {
       this.save();
       this.emit();
-      void this.flush({ force: true });
+      void this.flush({ force: true, storeId: scopeStoreId });
     }
   }
 
@@ -249,8 +261,16 @@ class DurableOfflineQueue {
     }
   }
 
-  async flush(opts?: { force?: boolean }): Promise<{ replayed: number; failed: number; remaining: number }> {
+  async flush(opts?: {
+    force?: boolean;
+    retryDeadLetters?: boolean;
+    storeId?: string;
+  }): Promise<{ replayed: number; failed: number; remaining: number; lastError?: string }> {
     if (this.replaying) return { replayed: 0, failed: 0, remaining: this.items.length };
+    if (this.canFlushGuard && !this.canFlushGuard()) {
+      this.scheduleNextRetry();
+      return { replayed: 0, failed: 0, remaining: this.items.length };
+    }
     if (!opts?.force && !firestoreCircuitBreaker.canExecute()) {
       this.scheduleNextRetry();
       return { replayed: 0, failed: 0, remaining: this.items.length };
@@ -259,13 +279,32 @@ class DurableOfflineQueue {
     this.replaying = true;
     let replayed = 0;
     let failed = 0;
+    let lastError: string | undefined;
 
     try {
+      const scopeStoreId = opts?.storeId ?? this.activeStoreId ?? undefined;
+      if (opts?.retryDeadLetters) {
+        let revived = false;
+        for (const item of this.items) {
+          if (item.status === 'dead_letter' && (!scopeStoreId || item.storeId === scopeStoreId)) {
+            item.status = 'pending';
+            item.attempts = 0;
+            item.nextRetryAtMs = Date.now();
+            item.lastError = undefined;
+            revived = true;
+          }
+        }
+        if (revived) {
+          this.save();
+          this.emit();
+        }
+      }
+
       const now = Date.now();
       const due = this.items.filter(
         (item) =>
           item.status !== 'dead_letter' &&
-          (!this.activeStoreId || item.storeId === this.activeStoreId) &&
+          (!scopeStoreId || item.storeId === scopeStoreId) &&
           (opts?.force || item.nextRetryAtMs <= now),
       );
       if (due.length === 0) {
@@ -303,11 +342,12 @@ class DurableOfflineQueue {
           replayed += group.length;
         } catch (err) {
           failed += group.length;
+          lastError = err instanceof Error ? err.message.slice(0, 180) : 'Replay failed';
           for (const item of group) {
             this.markItemFailed(item, err);
           }
           firestoreCircuitBreaker.recordFailure(err);
-          if (!firestoreCircuitBreaker.canExecute()) break;
+          if (!opts?.force && !firestoreCircuitBreaker.canExecute()) break;
         }
       }
 
@@ -332,9 +372,10 @@ class DurableOfflineQueue {
           replayed += 1;
         } catch (err) {
           failed += 1;
+          lastError = err instanceof Error ? err.message.slice(0, 180) : 'Replay failed';
           this.markItemFailed(item, err);
           firestoreCircuitBreaker.recordFailure(err);
-          if (!firestoreCircuitBreaker.canExecute()) break;
+          if (!opts?.force && !firestoreCircuitBreaker.canExecute()) break;
         }
       }
       this.save();
@@ -343,7 +384,7 @@ class DurableOfflineQueue {
       this.replaying = false;
       this.scheduleNextRetry();
     }
-    return { replayed, failed, remaining: this.items.length };
+    return { replayed, failed, remaining: this.items.length, lastError };
   }
 
   subscribe(fn: () => void): () => void {

@@ -98,6 +98,15 @@ class SyncManager {
     disable: () => Promise<void>;
     waitForSync: () => Promise<void>;
   } | null = null;
+  private queueFlusher:
+    | ((opts: { force?: boolean; retryDeadLetters?: boolean }) => Promise<{
+        replayed: number;
+        failed: number;
+        remaining: number;
+        lastError?: string;
+      }>)
+    | null = null;
+  private authorizationValidator: (() => Promise<boolean>) | null = null;
   private networkEnabled = true;
   private networkChain: Promise<void> = Promise.resolve();
   private opCounter = 0;
@@ -149,6 +158,21 @@ class SyncManager {
     if (this.manualOffline || !this.syncAuthorized) {
       void this.queueNetworkToggle(false);
     }
+  }
+
+  registerQueueFlusher(
+    fn: (opts: { force?: boolean; retryDeadLetters?: boolean }) => Promise<{
+      replayed: number;
+      failed: number;
+      remaining: number;
+      lastError?: string;
+    }>,
+  ) {
+    this.queueFlusher = fn;
+  }
+
+  registerAuthorizationValidator(fn: (() => Promise<boolean>) | null) {
+    this.authorizationValidator = fn;
   }
 
   setSyncAuthorized(
@@ -388,6 +412,13 @@ class SyncManager {
 
     try {
       await this.queueNetworkToggle(true);
+      if (this.authorizationValidator) {
+        const stillAuthorized = await this.authorizationValidator();
+        if (!stillAuthorized) {
+          this.lastError = this.syncAuthReason || 'Tenant access revoked or unauthorized.';
+          return false;
+        }
+      }
       await Promise.race([
         this.networkController.waitForSync(),
         new Promise<void>((_, reject) =>
@@ -395,6 +426,15 @@ class SyncManager {
         ),
       ]);
       this.recordSnapshotsInSync();
+      if (this.queueFlusher) {
+        const res = await this.queueFlusher({
+          force: true,
+          retryDeadLetters: !opts?.silent,
+        });
+        if (res.failed > 0 && res.lastError) {
+          this.lastError = res.lastError;
+        }
+      }
       return true;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : 'Unable to reach cloud server.';
