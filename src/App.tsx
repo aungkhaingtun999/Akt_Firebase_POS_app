@@ -612,7 +612,7 @@ function NexoraWorkspace() {
       active = false;
       clearTimeout(guardTimer);
     };
-  }, [authReady, uid, user?.metadata?.lastSignInTime, ownerSecurityRetryTick]);
+  }, [authReady, uid, user?.metadata?.lastSignInTime, isVerifiedPlatformAdminIdentity, ownerSecurityRetryTick]);
 
   // Immutable Owner Change Governance Logs (client-sorted to avoid composite index)
   useEffect(() => {
