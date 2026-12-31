@@ -52,6 +52,19 @@ service cloud.firestore {
       return /databases/$(database)/documents/storeIdRegistry/$(storeId);
     }
 
+    // A tenant license may only be created in the same atomic write as its
+    // canonical email lock. This prevents orphan licenses and email reuse races.
+    function hasMatchingTenantEmailLock(lic) {
+      let emailKey = lic.ownerEmail.lower().replace('[^a-z0-9]', '_');
+      let lockPath = /databases/$(database)/documents/tenantEmails/$(emailKey);
+      return existsAfter(lockPath)
+        && getAfter(lockPath).data.ownerEmail.lower() == lic.ownerEmail.lower()
+        && getAfter(lockPath).data.storeId == lic.storeId
+        // A pre-existing lock already pointing at this Store ID is not an
+        // atomic lock allocation. New registrations must create or move it.
+        && (!exists(lockPath) || get(lockPath).data.storeId != lic.storeId);
+    }
+
     function trialPlanPath() {
       return /databases/$(database)/documents/saasPlans/trial;
     }
@@ -136,6 +149,12 @@ service cloud.firestore {
 
     function memberRole(storeId) {
       return get(memberPath(storeId)).data.role;
+    }
+
+    function isActiveCashier(storeId) {
+      return exists(memberPath(storeId))
+        && get(memberPath(storeId)).data.status == 'active'
+        && memberRole(storeId) == 'cashier';
     }
 
     function isStoreWriter(storeId) {
@@ -1279,6 +1298,7 @@ service cloud.firestore {
       allow create: if isValidId(storeId)
         && isPlatformAdmin()
         && isValidTenantLicense(incoming(), storeId)
+        && hasMatchingTenantEmailLock(incoming())
         && !exists(storeIdRegistryPath(storeId))
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -1729,7 +1749,8 @@ service cloud.firestore {
           && (
             (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'version', 'updatedAt'])
               && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000
-              && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier']))
+              && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier'])
+              && (!isActiveCashier(storeId) || incoming().stock <= existing().stock))
             || (incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastCost', 'version', 'updatedAt'])
               && incoming().stock is number && incoming().stock >= 0 && incoming().stock <= 100000000
               && incoming().lastCost is number && incoming().lastCost >= 0 && incoming().lastCost <= 1000000000
@@ -1766,7 +1787,8 @@ service cloud.firestore {
           && incoming().qtyRemaining <= 100000000
           && incoming().diff(existing()).affectedKeys().hasOnly(['qtyRemaining', 'version', 'updatedAt'])
           && exists(licensePath(storeId))
-          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier']);
+          && isSyncAndOwnerOrRole(storeId, get(licensePath(storeId)).data, ['admin', 'manager', 'warehouse', 'cashier'])
+          && (!isActiveCashier(storeId) || incoming().qtyRemaining <= existing().qtyRemaining);
         allow delete: if isValidId(lotId) && isDocInTenant(storeId) && canPlatformAdminPurgeStore(storeId);
       }
 
