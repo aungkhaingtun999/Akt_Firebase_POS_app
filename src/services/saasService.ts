@@ -405,13 +405,30 @@ export async function setTenantSyncEnabled(
   }
 }
 
-export async function deleteTenantLicense(storeId: string, _ownerEmail?: string): Promise<void> {
+export async function deleteTenantLicense(storeId: string, ownerEmail?: string): Promise<void> {
+  const cleanStoreId = storeId.trim();
+  if (!cleanStoreId) throw new Error('A valid Store ID is required to delete a tenant license.');
   try {
-    // Email authorization locks are permanent; deleting a license must not free
-    // an owner email for a second tenant or permit an accidental re-enrollment.
-    await deleteDoc(licenseRef(storeId));
+    // Delete only the email lock that still points to this exact Store ID.
+    // This blocks login immediately (the license is gone) while allowing a
+    // deliberate, newly approved signup with the same email afterwards.
+    const licenseSnap = await getDocFromServer(licenseRef(cleanStoreId));
+    if (!licenseSnap.exists()) return;
+    const licenseData = licenseSnap.data();
+    const normalizedEmail = String(ownerEmail ?? licenseData.ownerEmail ?? '').trim().toLowerCase();
+    if (!normalizedEmail || normalizedEmail !== String(licenseData.ownerEmail ?? '').trim().toLowerCase()) {
+      throw new Error('Owner email does not match the tenant license. Refusing deletion.');
+    }
+    const emailLockRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
+    const emailLockSnap = await getDocFromServer(emailLockRef);
+    const batch = writeBatch(db);
+    batch.delete(licenseRef(cleanStoreId));
+    if (emailLockSnap.exists() && String(emailLockSnap.data().storeId ?? '') === cleanStoreId) {
+      batch.delete(emailLockRef);
+    }
+    await batch.commit();
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${storeId}`);
+    handleFirestoreError(error, OperationType.DELETE, `tenantLicenses/${cleanStoreId}`);
   }
 }
 
