@@ -1644,3 +1644,110 @@ test("tenant 2FA documents cannot be used to alter Platform Owner MFA state", as
     totpEnabled: true
   }));
 });
+
+
+test("tenant license deletion releases only its matching email lock and preserves business data", async () => {
+  const storeId = "delete_test_store";
+  const emailKey = "owner_example_com";
+  const salesId = "synthetic_sale_delete_test";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    const now = Timestamp.now();
+    await setDoc(doc(db, "tenantLicenses", storeId), {
+      ...license(storeId),
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "tenantEmails", emailKey), {
+      ownerEmail: OWNER_EMAIL,
+      storeId,
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", storeId), {
+      ownerId: storeId,
+      name: "Synthetic Deletion Test Store",
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "stores", storeId, "sales", salesId), {
+      ownerId: storeId,
+      invoiceNo: "TEST-DELETE-ONLY",
+      total: 100,
+      createdAt: now
+    });
+  });
+
+  const db = adminDb();
+  await runTransaction(db, async (transaction) => {
+    const licenseRef = doc(db, "tenantLicenses", storeId);
+    const licenseSnap = await transaction.get(licenseRef);
+    if (!licenseSnap.exists()) return;
+    const lockRef = doc(db, "tenantEmails", emailKey);
+    const lockSnap = await transaction.get(lockRef);
+    transaction.delete(licenseRef);
+    if (lockSnap.exists() && lockSnap.data().storeId === storeId) {
+      transaction.delete(lockRef);
+    }
+  });
+
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    assert.equal((await getDoc(doc(db, "tenantLicenses", storeId))).exists(), false);
+    assert.equal((await getDoc(doc(db, "tenantEmails", emailKey))).exists(), false);
+    assert.equal((await getDoc(doc(db, "stores", storeId))).exists(), true);
+    assert.equal((await getDoc(doc(db, "stores", storeId, "sales", salesId))).exists(), true);
+  });
+
+  const tenantDb = ownerDb();
+  await assertFails(getDoc(doc(tenantDb, "stores", storeId, "sales", salesId)));
+  await assertSucceeds(setDoc(doc(tenantDb, "signupRequests", emailKey), {
+    storeName: "Replacement Test Store",
+    ownerEmail: OWNER_EMAIL,
+    status: "pending",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("tenant license deletion preserves a same-email lock reassigned to another Store ID", async () => {
+  const storeId = "delete_old_store";
+  const reassignedStoreId = "delete_new_store";
+  const emailKey = "owner_example_com";
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    const now = Timestamp.now();
+    await setDoc(doc(db, "tenantLicenses", storeId), {
+      ...license(storeId),
+      createdAt: now,
+      updatedAt: now
+    });
+    await setDoc(doc(db, "tenantEmails", emailKey), {
+      ownerEmail: OWNER_EMAIL,
+      storeId: reassignedStoreId,
+      createdAt: now,
+      updatedAt: now
+    });
+  });
+
+  const db = adminDb();
+  await runTransaction(db, async (transaction) => {
+    const licenseRef = doc(db, "tenantLicenses", storeId);
+    const licenseSnap = await transaction.get(licenseRef);
+    if (!licenseSnap.exists()) return;
+    const lockRef = doc(db, "tenantEmails", emailKey);
+    const lockSnap = await transaction.get(lockRef);
+    transaction.delete(licenseRef);
+    if (lockSnap.exists() && lockSnap.data().storeId === storeId) {
+      transaction.delete(lockRef);
+    }
+  });
+
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    assert.equal((await getDoc(doc(db, "tenantLicenses", storeId))).exists(), false);
+    const lock = await getDoc(doc(db, "tenantEmails", emailKey));
+    assert.equal(lock.exists(), true);
+    assert.equal(lock.data().storeId, reassignedStoreId);
+  });
+});

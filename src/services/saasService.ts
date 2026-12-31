@@ -26,6 +26,7 @@ import { syncManager } from '../lib/syncManager';
 import { SAAS_PLANS, SAAS_PLAN_ORDER, isPlatformAdminEmail, type SaasPlanConfig } from '../lib/saas';
 import { assertTenantOwnerEmailUnchanged } from '../lib/tenantEmail';
 import { canDeleteTenantRootAfterCleanup } from '../lib/tenantCleanup';
+import { getTenantLicenseDeletionDecision } from '../lib/tenantLicenseDeletion';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
   SignupRequest,
@@ -406,27 +407,35 @@ export async function setTenantSyncEnabled(
   }
 }
 
-export async function deleteTenantLicense(storeId: string, ownerEmail?: string): Promise<void> {
+export async function deleteTenantLicense(storeId: string, ownerEmail: string): Promise<void> {
   const cleanStoreId = storeId.trim();
   if (!cleanStoreId) throw new Error('A valid Store ID is required to delete a tenant license.');
   try {
     // Read and delete the license and matching email lock transactionally.
-    // This prevents a stale lock read from deleting a lock reassigned to another Store ID.
+    // Owner identity must be supplied by the caller; never infer it from the target record.
     await runTransaction(db, async (transaction) => {
       const licenseDocument = licenseRef(cleanStoreId);
       const licenseSnap = await transaction.get(licenseDocument);
       if (!licenseSnap.exists()) return;
 
       const licenseData = licenseSnap.data();
-      const normalizedEmail = String(ownerEmail ?? licenseData.ownerEmail ?? '').trim().toLowerCase();
-      if (!normalizedEmail || normalizedEmail !== String(licenseData.ownerEmail ?? '').trim().toLowerCase()) {
-        throw new Error('Owner email does not match the tenant license. Refusing deletion.');
-      }
-
+      const normalizedEmail = String(ownerEmail ?? '').trim().toLowerCase();
       const emailLockRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
-      const emailLockSnap = await transaction.get(emailLockRef);
+      const emailLockSnap = normalizedEmail
+        ? await transaction.get(emailLockRef)
+        : null;
+      const decision = getTenantLicenseDeletionDecision({
+        storeId: cleanStoreId,
+        ownerEmail: normalizedEmail,
+        licenseOwnerEmail: String(licenseData.ownerEmail ?? ''),
+        emailLockStoreId: emailLockSnap?.exists()
+          ? String(emailLockSnap.data().storeId ?? '')
+          : null,
+        licenseExists: true,
+      });
+      if (!decision.deleteLicense) return;
       transaction.delete(licenseDocument);
-      if (emailLockSnap.exists() && String(emailLockSnap.data().storeId ?? '') === cleanStoreId) {
+      if (decision.deleteEmailLock && emailLockSnap) {
         transaction.delete(emailLockRef);
       }
     });

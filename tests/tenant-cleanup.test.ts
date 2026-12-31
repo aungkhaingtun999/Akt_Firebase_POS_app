@@ -1,10 +1,63 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canDeleteTenantRootAfterCleanup } from '../src/lib/tenantCleanup';
+import { getTenantLicenseDeletionDecision } from '../src/lib/tenantLicenseDeletion';
 
 test('tenant root deletion is allowed only after all cleanup steps succeed', () => {
   assert.equal(canDeleteTenantRootAfterCleanup([]), true);
   assert.equal(canDeleteTenantRootAfterCleanup(['products: permission-denied']), false);
   assert.equal(canDeleteTenantRootAfterCleanup(['storeInvites: permission-denied']), false);
   assert.equal(canDeleteTenantRootAfterCleanup(['fifoLots: timeout', 'store root: unavailable']), false);
+});
+
+test('deletes only the matching tenant email lock with the license', () => {
+  assert.deepEqual(
+    getTenantLicenseDeletionDecision({
+      storeId: 'store-a',
+      ownerEmail: ' Owner@Example.com ',
+      licenseOwnerEmail: 'owner@example.com',
+      emailLockStoreId: 'store-a',
+      licenseExists: true,
+    }),
+    { deleteLicense: true, deleteEmailLock: true },
+  );
+});
+
+test('preserves an email lock that points to a different Store ID', () => {
+  assert.deepEqual(
+    getTenantLicenseDeletionDecision({
+      storeId: 'store-a',
+      ownerEmail: 'owner@example.com',
+      licenseOwnerEmail: 'owner@example.com',
+      emailLockStoreId: 'store-b',
+      licenseExists: true,
+    }),
+    { deleteLicense: true, deleteEmailLock: false },
+  );
+});
+
+test('blocks tenant license deletion when the supplied owner email does not match', () => {
+  assert.throws(
+    () => getTenantLicenseDeletionDecision({
+      storeId: 'store-a',
+      ownerEmail: 'wrong@example.com',
+      licenseOwnerEmail: 'owner@example.com',
+      emailLockStoreId: 'store-a',
+      licenseExists: true,
+    }),
+    /Owner email does not match the tenant license/,
+  );
+});
+
+test('missing tenant license is a safe no-op and does not release any email lock', () => {
+  assert.deepEqual(
+    getTenantLicenseDeletionDecision({
+      storeId: 'store-a',
+      ownerEmail: '',
+      licenseOwnerEmail: '',
+      emailLockStoreId: 'store-a',
+      licenseExists: false,
+    }),
+    { deleteLicense: false, deleteEmailLock: false },
+  );
 });
