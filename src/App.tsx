@@ -1148,10 +1148,13 @@ function NexoraWorkspace() {
         if (active && cached && isLicenseBlocked(cached.license, userEmail)) {
           setStoreLicense(cached.license);
           syncManager.setSyncAuthorized(false, 'This subscription is not active. Contact the App Owner to restore access.');
+          clearWorkspaceCache();
           setAccessDeniedMsg(
-            cached.license?.plan === 'trial' || cached.license?.status === 'trial'
-              ? 'Trial access has been discontinued. Contact the App Owner to activate a paid subscription.'
-              : 'This subscription is suspended or expired. Contact the App Owner to restore access.',
+            !cached.license
+              ? 'No active tenant authorization was found. Sign-in access to the POS workspace has been blocked.'
+              : cached.license.plan === 'trial' || cached.license.status === 'trial'
+                ? 'Trial access has been discontinued. Contact the App Owner to activate a paid subscription.'
+                : 'This subscription is suspended or expired. Contact the App Owner to restore access.',
           );
           return;
         }
