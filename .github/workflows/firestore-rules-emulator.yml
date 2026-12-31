@@ -43,3 +43,5 @@ jobs:
         run: npx tsx --test tests/fifo-allocation.test.ts
       - name: Run Firestore Rules Emulator tests
         run: npx firebase emulators:exec --only firestore --project demo-nexora-email-lock --config firebase.rules-test.json "node --test tests/firestore-rules.test.mjs"
+      - name: Run tenant deletion service integration tests against local emulators
+        run: npx firebase emulators:exec --only firestore,auth --project gen-lang-client-0297552690 --config firebase.json "npx tsx --test tests/tenant-license-deletion.integration.test.mjs"
