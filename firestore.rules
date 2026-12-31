@@ -117,6 +117,16 @@ service cloud.firestore {
       return isPlatformAdminIdentity() && isPlatformOwnerTwoFactorSatisfied();
     }
 
+    // Paid subscriptions remain operational through a fixed seven-day grace
+    // window. Trial, suspended, deleted, and explicitly expired licenses never
+    // receive grace access.
+    function isPaidTenantLicenseOperational(license) {
+      return license.status == 'active'
+        && license.plan in ['starter', 'business', 'enterprise']
+        && license.expiresAtMs is number
+        && license.expiresAtMs + 604800000 > request.time.toMillis();
+    }
+
     function trialPlanPath() {
       return /databases/$(database)/documents/saasPlans/trial;
     }
@@ -140,11 +150,7 @@ service cloud.firestore {
 
     function isTenantOperational(storeId) {
       return isPlatformAdmin()
-        || (
-          get(licensePath(storeId)).data.status in ['trial', 'active']
-          && get(licensePath(storeId)).data.expiresAtMs is number
-          && get(licensePath(storeId)).data.expiresAtMs > request.time.toMillis()
-        );
+        || isPaidTenantLicenseOperational(get(licensePath(storeId)).data);
     }
 
     function isTenantSyncAuthorized(storeId) {
@@ -153,9 +159,7 @@ service cloud.firestore {
         || (
           !isPlatformAdminIdentity()
           && license.syncEnabled == true
-          && license.status in ['trial', 'active']
-          && license.expiresAtMs is number
-          && license.expiresAtMs > request.time.toMillis()
+          && isPaidTenantLicenseOperational(license)
         );
     }
 
@@ -254,8 +258,7 @@ service cloud.firestore {
     function isSyncAndOwnerOrRole(storeId, lic, roles) {
       return !isPlatformAdmin()
         && lic.syncEnabled == true
-        && lic.status in ['trial', 'active']
-        && lic.expiresAtMs > request.time.toMillis()
+        && isPaidTenantLicenseOperational(lic)
         && (
           isStoreOwnerIdentity(storeId)
             ? isOwnerTwoFactorSatisfied()
@@ -271,8 +274,7 @@ service cloud.firestore {
       return hasAuthEmail()
         && authEmailLower() != 'aungkhaingtun.999@gmail.com'
         && license.syncEnabled == true
-        && license.status in ['trial', 'active']
-        && license.expiresAtMs > request.time.toMillis()
+        && isPaidTenantLicenseOperational(license)
         && (
           (request.auth.uid == storeId || license.ownerEmail == authEmailLower())
             ? isOwnerTwoFactorSatisfied()
@@ -371,8 +373,8 @@ service cloud.firestore {
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120
         && optStr(data, 'ownerEmailLockId', 240)
         && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120
-        && data.plan in ['trial', 'starter', 'business', 'enterprise']
-        && data.status in ['trial', 'active', 'suspended', 'expired']
+        && data.plan in ['starter', 'business', 'enterprise']
+        && data.status in ['active', 'suspended', 'expired']
         && data.monthlyFee is number && data.monthlyFee >= 0 && data.monthlyFee <= 100000000
         && data.maxProducts is number && data.maxProducts >= 1 && data.maxProducts <= 1000000
         && data.maxUsers is number && data.maxUsers >= 1 && data.maxUsers <= 10000
@@ -405,7 +407,7 @@ service cloud.firestore {
         && isValidId(data.storeId)
         && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120
-        && data.plan in ['trial', 'starter', 'business', 'enterprise']
+        && data.plan in ['starter', 'business', 'enterprise']
         && data.monthsAdded is number && data.monthsAdded >= 1 && data.monthsAdded <= 60
         && data.amount is number && data.amount >= 0 && data.amount <= 1000000000
         && data.paymentMethod in ['cash', 'kbzpay', 'wavepay', 'ayapay', 'cbpay', 'bank']
@@ -423,7 +425,7 @@ service cloud.firestore {
         && data.ownerEmail.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
         && optStr(data, 'contactPhone', 40)
         && data.status in ['pending', 'approved', 'rejected']
-        && (!('assignedPlan' in data) || data.assignedPlan in ['trial', 'starter', 'business', 'enterprise'])
+        && (!('assignedPlan' in data) || data.assignedPlan in ['starter', 'business', 'enterprise'])
         && (!('assignedStoreId' in data) || isValidId(data.assignedStoreId))
         && optStr(data, 'note', 240)
         && data.createdAt is timestamp
@@ -501,9 +503,7 @@ service cloud.firestore {
         && oldStock is number
         && oldStock >= 0
         && license.syncEnabled == true
-        && license.status in ['trial', 'active']
-        && license.expiresAtMs is number
-        && license.expiresAtMs > request.time.toMillis()
+        && isPaidTenantLicenseOperational(license)
         && (
           ownerIdentity
             ? isOwnerTwoFactorSatisfied()
