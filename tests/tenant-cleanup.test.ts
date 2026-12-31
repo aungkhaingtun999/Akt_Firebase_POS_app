@@ -21,6 +21,7 @@ test('deletes only the matching tenant email lock with the license', () => {
       ownerEmail: ' Owner@Example.com ',
       licenseOwnerEmail: 'owner@example.com',
       emailLockStoreId: 'store-a',
+      emailLockOwnerEmail: 'owner@example.com',
       licenseExists: true,
     }),
     { deleteLicense: true, deleteEmailLock: true },
@@ -34,6 +35,21 @@ test('preserves an email lock that points to a different Store ID', () => {
       ownerEmail: 'owner@example.com',
       licenseOwnerEmail: 'owner@example.com',
       emailLockStoreId: 'store-b',
+      emailLockOwnerEmail: 'owner@example.com',
+      licenseExists: true,
+    }),
+    { deleteLicense: true, deleteEmailLock: false },
+  );
+});
+
+test('preserves an email lock when its owner email does not match, even if Store ID matches', () => {
+  assert.deepEqual(
+    getTenantLicenseDeletionDecision({
+      storeId: 'store-a',
+      ownerEmail: 'owner@example.com',
+      licenseOwnerEmail: 'owner@example.com',
+      emailLockStoreId: 'store-a',
+      emailLockOwnerEmail: 'different-owner@example.com',
       licenseExists: true,
     }),
     { deleteLicense: true, deleteEmailLock: false },
@@ -47,6 +63,7 @@ test('blocks tenant license deletion when the supplied owner email does not matc
       ownerEmail: 'wrong@example.com',
       licenseOwnerEmail: 'owner@example.com',
       emailLockStoreId: 'store-a',
+      emailLockOwnerEmail: 'owner@example.com',
       licenseExists: true,
     }),
     /Owner email does not match the tenant license/,
@@ -60,6 +77,7 @@ test('missing tenant license is a safe no-op and does not release any email lock
       ownerEmail: '',
       licenseOwnerEmail: '',
       emailLockStoreId: 'store-a',
+      emailLockOwnerEmail: 'owner@example.com',
       licenseExists: false,
     }),
     { deleteLicense: false, deleteEmailLock: false },
