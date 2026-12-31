@@ -453,9 +453,16 @@ export async function deleteTenantLicense(
     const licRef = licenseRef(cleanStoreId);
     const liveSnap = await getDocFromServer(licRef);
     const prevData = liveSnap.exists() ? (liveSnap.data() as Partial<TenantLicense>) : {};
+    if (!liveSnap.exists()) {
+      throw new Error(`Tenant license "${cleanStoreId}" no longer exists.`);
+    }
     const prevStatus = String(prevData.status || 'unknown');
     const prevPlan = String(prevData.plan || 'unknown');
-    const effectiveOwnerEmail = (targetEmail || String(prevData.ownerEmail || '')).trim().toLowerCase();
+    const licenseOwnerEmail = String(prevData.ownerEmail || '').trim().toLowerCase();
+    if (!targetEmail || targetEmail !== licenseOwnerEmail) {
+      throw new Error('Owner email does not match the tenant license. Refusing deletion.');
+    }
+    const effectiveOwnerEmail = targetEmail;
 
     // Gather related docs before committing so we can batch atomically when <= 400 ops
     const [membersSnap, invitesSnap, sessionsSnap] = await Promise.all([
