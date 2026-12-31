@@ -232,9 +232,20 @@ test("concurrent App Owner license approvals for one email create exactly one te
   );
 });
 
-test("Platform Admin can create a valid tenant license without obsolete lock fields", async () => {
+test("Platform Admin can create a valid paid tenant license without obsolete lock fields", async () => {
   const db = adminDb();
   await assertSucceeds(setDoc(doc(db, "tenantLicenses", "shop_one"), license("shop_one")));
+});
+
+test("Platform Admin cannot create a new Trial license", async () => {
+  const db = adminDb();
+  await assertFails(setDoc(doc(db, "tenantLicenses", "shop_trial_disabled"), {
+    ...license("shop_trial_disabled"),
+    plan: "trial",
+    status: "trial",
+    monthlyFee: 0,
+    syncEnabled: false
+  }));
 });
 
 test("verified owner cannot self-create a Trial license; App Owner approval is required", async () => {
