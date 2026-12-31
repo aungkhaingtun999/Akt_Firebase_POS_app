@@ -274,41 +274,82 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
       base.note = input.note.trim().slice(0, 240);
     }
 
-    const batch = writeBatch(db);
     if (input.isEdit) {
+      const batch = writeBatch(db);
       batch.update(ref, base);
+      await batch.commit();
     } else {
-      batch.set(ref, {
-        storeId: cleanStoreId,
-        ...base,
-        createdAt: serverTimestamp(),
-      });
-      const tenantEmailRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
-      // Preserve an existing correct legacy mapping (rules intentionally disallow updates).
-      // Create the mapping only when absent; a conflicting mapping was rejected above.
-      const existingTenantEmail = await getDocFromServer(tenantEmailRef);
-      if (!existingTenantEmail.exists()) {
-        batch.set(tenantEmailRef, {
-          storeId: cleanStoreId,
-          ownerEmail: normalizedEmail,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+      // Atomically validate the Store ID namespace and create the tenant.
+      // A preflight read alone is insufficient: concurrent approvals could
+      // otherwise both pass the check before either writes the license.
+      await runTransaction(db, async (transaction) => {
+        const storeRootRef = doc(db, 'stores', cleanStoreId);
+        const retiredStoreIdRef = doc(db, 'retiredTenantStoreIds', cleanStoreId);
+        const tenantEmailRef = doc(db, 'tenantEmails', emailToLockKey(normalizedEmail));
+        const [licenseSnap, storeRootSnap, retiredStoreIdSnap, tenantEmailSnap] =
+          await Promise.all([
+            transaction.get(ref),
+            transaction.get(storeRootRef),
+            transaction.get(retiredStoreIdRef),
+            transaction.get(tenantEmailRef),
+          ]);
+
+        assertTenantStoreIdIsFresh({
+          isEdit: false,
+          licenseExists: licenseSnap.exists(),
+          storeRootExists: storeRootSnap.exists(),
+          storeIdRetired: retiredStoreIdSnap.exists(),
         });
-      }
-      if (input.approvalRequestId) {
-        if (!input.approvalPlan) {
-          throw new Error('An approved signup request must include its assigned plan.');
+
+        if (tenantEmailSnap.exists()) {
+          const mappedStoreId = String(tenantEmailSnap.data().storeId ?? '');
+          const mappedEmail = String(tenantEmailSnap.data().ownerEmail ?? '').trim().toLowerCase();
+          if (mappedStoreId !== cleanStoreId || mappedEmail !== normalizedEmail) {
+            throw new DuplicateTenantEmailError(normalizedEmail);
+          }
         }
-        batch.update(doc(db, 'signupRequests', input.approvalRequestId), {
-          status: 'approved',
-          assignedPlan: input.approvalPlan,
-          assignedStoreId: cleanStoreId,
-          note: (input.approvalNote ?? '').trim().slice(0, 240),
-          updatedAt: serverTimestamp(),
+
+        transaction.set(ref, {
+          storeId: cleanStoreId,
+          ...base,
+          createdAt: serverTimestamp(),
         });
-      }
+
+        if (!tenantEmailSnap.exists()) {
+          transaction.set(tenantEmailRef, {
+            storeId: cleanStoreId,
+            ownerEmail: normalizedEmail,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (input.approvalRequestId) {
+          if (!input.approvalPlan) {
+            throw new Error('An approved signup request must include its assigned plan.');
+          }
+          const approvalRef = doc(db, 'signupRequests', input.approvalRequestId);
+          const approvalSnap = await transaction.get(approvalRef);
+          if (!approvalSnap.exists() || approvalSnap.data().status !== 'pending') {
+            throw new Error('The signup request is no longer pending. Refresh the request queue.');
+          }
+          const approval = approvalSnap.data();
+          if (
+            String(approval.ownerEmail ?? '').trim().toLowerCase() !== normalizedEmail ||
+            String(approval.storeName ?? '').trim() !== input.storeName.trim()
+          ) {
+            throw new Error('The signup request does not match the tenant email and store name being approved.');
+          }
+          transaction.update(approvalRef, {
+            status: 'approved',
+            assignedPlan: input.approvalPlan,
+            assignedStoreId: cleanStoreId,
+            note: (input.approvalNote ?? '').trim().slice(0, 240),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
     }
-    await batch.commit();
   } catch (error) {
     if (error instanceof DuplicateTenantEmailError) throw error;
     if (error instanceof Error && error.message.includes('cannot be changed in a normal license edit')) {
