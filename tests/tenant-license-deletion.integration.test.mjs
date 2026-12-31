@@ -20,8 +20,11 @@ import {
 import { initializeApp as initializeAdminApp } from 'firebase-admin/app';
 import { getFirestore as getAdminFirestore, Timestamp } from 'firebase-admin/firestore';
 
-const firebaseConfig = JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8'));
-const PROJECT_ID = 'gen-lang-client-0297552690';
+const PROJECT_ID = 'demo-tenant-delete-test';
+const firebaseConfig = {
+  ...JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8')),
+  projectId: PROJECT_ID,
+};
 const DATABASE_ID = 'ai-studio-a80fad14-e038-4f41-b918-37b345cf62aa';
 const FIRESTORE_HOST = '127.0.0.1';
 const FIRESTORE_PORT = 8080;
@@ -80,12 +83,22 @@ before(async () => {
     updatedAt: now,
   });
 
-  const serviceFirebase = await import('../src/lib/firebase.ts');
-  assert.equal(serviceFirebase.db, db, 'Test must exercise the exact Firestore singleton used by production code.');
-  assert.equal(serviceFirebase.auth, auth, 'Test must exercise the exact Auth singleton used by production code.');
-  const service = await import('../src/services/saasService.ts');
-  deleteTenantLicense = service.deleteTenantLicense;
-  emailToLockKey = service.emailToLockKey;
+  // Point the production module's imported Firebase config at the isolated demo
+  // project while loading its singleton, then restore the tracked config immediately.
+  const configPath = 'firebase-applet-config.json';
+  const originalConfig = fs.readFileSync(configPath, 'utf8');
+  const emulatorConfig = { ...JSON.parse(originalConfig), projectId: PROJECT_ID };
+  try {
+    fs.writeFileSync(configPath, JSON.stringify(emulatorConfig, null, 2));
+    const serviceFirebase = await import('../src/lib/firebase.ts');
+    assert.equal(serviceFirebase.db, db, 'Test must exercise the exact Firestore singleton used by production code.');
+    assert.equal(serviceFirebase.auth, auth, 'Test must exercise the exact Auth singleton used by production code.');
+    const service = await import('../src/services/saasService.ts');
+    deleteTenantLicense = service.deleteTenantLicense;
+    emailToLockKey = service.emailToLockKey;
+  } finally {
+    fs.writeFileSync(configPath, originalConfig);
+  }
 });
 
 after(async () => {
@@ -201,4 +214,44 @@ test('production deleteTenantLicense() fails closed on owner-email mismatch and 
   assert.equal((await adminDb.doc(`tenantLicenses/${storeId}`).get()).exists, true);
   assert.equal((await adminDb.doc(`tenantEmails/${emailKey}`).get()).exists, true);
   assert.equal((await adminDb.doc(`retiredTenantStoreIds/${storeId}`).get()).exists, false);
+});
+
+
+test('production deleteTenantLicense() preserves a mismatched email lock even when Store ID matches', async () => {
+  const storeId = 'tenant_delete_service_lock_owner_mismatch';
+  const ownerEmail = 'correct-lock-owner@example.com';
+  const conflictingLockEmail = 'different-lock-owner@example.com';
+  const emailKey = emailToLockKey(ownerEmail);
+  const now = Timestamp.now();
+
+  await Promise.all([
+    adminDb.doc(`tenantLicenses/${storeId}`).set({
+      storeId,
+      ownerEmail,
+      storeName: 'Synthetic Lock Owner Mismatch Test',
+      plan: 'starter',
+      status: 'active',
+      monthlyFee: 0,
+      maxProducts: 100,
+      maxUsers: 3,
+      expiresAtMs: Date.now() + 86400000,
+      syncEnabled: true,
+      createdAt: now,
+      updatedAt: now,
+    }),
+    adminDb.doc(`tenantEmails/${emailKey}`).set({
+      storeId,
+      ownerEmail: conflictingLockEmail,
+      createdAt: now,
+      updatedAt: now,
+    }),
+  ]);
+
+  await deleteTenantLicense(storeId, ownerEmail);
+
+  assert.equal((await adminDb.doc(`tenantLicenses/${storeId}`).get()).exists, false);
+  const lock = await adminDb.doc(`tenantEmails/${emailKey}`).get();
+  assert.equal(lock.exists, true);
+  assert.equal(lock.data()?.ownerEmail, conflictingLockEmail);
+  assert.equal((await adminDb.doc(`retiredTenantStoreIds/${storeId}`).get()).exists, true);
 });

@@ -52,6 +52,8 @@ jobs:
         run: bun install --no-save firebase-tools @firebase/rules-unit-testing firebase-admin
       - name: Run tenant email regression tests
         run: node --test tests/tenant-email.test.mjs
+      - name: Run tenant license deletion unit tests
+        run: npx tsx --test tests/tenant-license-deletion.test.ts
       - name: Run TypeScript tenant email guard tests
         run: npx tsx --test tests/tenant-email-typescript.test.ts
       - name: Run Tenant TOTP and recovery-code core tests
@@ -74,7 +76,7 @@ jobs:
         run: npx firebase emulators:exec --only firestore,auth --project gen-lang-client-0297552690 --config firebase.json "npx tsx --test tests/complete-sale.integration.test.mjs"
       - name: Run tenant license deletion service integration tests against local emulators
         if: always()
-        run: npx firebase emulators:exec --only firestore,auth --project gen-lang-client-0297552690 --config firebase.json "npx tsx --test tests/tenant-license-deletion.integration.test.mjs"
+        run: npx firebase emulators:exec --only firestore,auth --project demo-tenant-delete-test --config firebase.json "npx tsx --test tests/tenant-license-deletion.integration.test.mjs"
       # Bulk retail pricing Maker–Checker tests exercise the real application service
       # against local emulators only; no live Firebase project or customer data is used.
       - name: Run bulk retail pricing Maker-Checker integration tests
