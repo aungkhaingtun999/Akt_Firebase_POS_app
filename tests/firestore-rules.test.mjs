@@ -632,7 +632,7 @@ test("existing Trial owner is denied immediately even when Trial expiry is in th
   }));
 });
 
-test("paid tenant keeps store read access during the seven-day subscription grace period", async () => {
+test("paid tenant can create POS sales during the seven-day subscription grace period", async () => {
   await env.withSecurityRulesDisabled(async (context) => {
     const db = context.firestore();
     const now = Timestamp.now();
