@@ -1307,7 +1307,14 @@ service cloud.firestore {
             && incoming().storeId == request.auth.uid
           )
         );
-      allow update, delete: if false;
+      allow update: if false;
+      // Admin may release the lock only after the exact tenant license has
+      // already been soft-disabled by the first phase of tenant deletion.
+      allow delete: if isValidId(emailKey)
+        && isPlatformAdmin()
+        && exists(/databases/$(database)/documents/tenantLicenses/$(existing().storeId))
+        && get(/databases/$(database)/documents/tenantLicenses/$(existing().storeId)).data.status == 'deleted'
+        && get(/databases/$(database)/documents/tenantLicenses/$(existing().storeId)).data.ownerEmail == existing().ownerEmail;
     }
 
     // Permanent Store ID tombstones prevent deleted tenant namespaces from being reused.
