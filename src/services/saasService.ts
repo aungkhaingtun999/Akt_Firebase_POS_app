@@ -29,6 +29,7 @@ import { canDeleteTenantRootAfterCleanup } from '../lib/tenantCleanup';
 import {
   getTenantLicenseDeletionDecision,
   shouldDeleteTenantSignupRequest,
+  assertTenantStoreIdIsFresh,
 } from '../lib/tenantLicenseDeletion';
 import { STORE_BACKUP_COLLECTIONS, type BackupProgress } from './backupService';
 import type {
@@ -231,6 +232,20 @@ export async function saveTenantLicense(input: SaveTenantLicenseInput): Promise<
     ) {
       throw new DuplicateTenantEmailError(normalizedEmail);
     }
+  }
+
+  // A new signup must receive a never-used Store ID. Retained data under an
+  // old Store ID must not become reachable by a re-registered email.
+  if (!input.isEdit) {
+    const [existingLicense, existingStoreRoot] = await Promise.all([
+      getDocFromServer(ref),
+      getDocFromServer(doc(db, 'stores', cleanStoreId)),
+    ]);
+    assertTenantStoreIdIsFresh({
+      isEdit: false,
+      licenseExists: existingLicense.exists(),
+      storeRootExists: existingStoreRoot.exists(),
+    });
   }
 
   try {
