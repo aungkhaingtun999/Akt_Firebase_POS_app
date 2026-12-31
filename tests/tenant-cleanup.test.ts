@@ -70,6 +70,7 @@ test('deletes only the completed signup request assigned to the exact tenant and
   assert.equal(
     shouldDeleteTenantSignupRequest({
       requestExists: true,
+      requestStatus: 'approved',
       requestOwnerEmail: ' Owner@Example.com ',
       requestAssignedStoreId: 'store-a',
       ownerEmail: 'owner@example.com',
@@ -79,9 +80,23 @@ test('deletes only the completed signup request assigned to the exact tenant and
   );
 });
 
+test('preserves pending or rejected signup requests even when email and Store ID match', () => {
+  const base = {
+    requestExists: true,
+    requestOwnerEmail: 'owner@example.com',
+    requestAssignedStoreId: 'store-a',
+    ownerEmail: 'owner@example.com',
+    storeId: 'store-a',
+  };
+  assert.equal(shouldDeleteTenantSignupRequest({ ...base, requestStatus: 'pending' }), false);
+  assert.equal(shouldDeleteTenantSignupRequest({ ...base, requestStatus: 'rejected' }), false);
+  assert.equal(shouldDeleteTenantSignupRequest({ ...base, requestStatus: 'approved' }), true);
+});
+
 test('preserves signup requests belonging to another Store ID or owner email', () => {
   const base = {
     requestExists: true,
+    requestStatus: 'approved',
     requestOwnerEmail: 'owner@example.com',
     requestAssignedStoreId: 'store-b',
     ownerEmail: 'owner@example.com',
@@ -102,6 +117,7 @@ test('does not delete a signup request when its tenant assignment is missing', (
   assert.equal(
     shouldDeleteTenantSignupRequest({
       requestExists: true,
+      requestStatus: 'approved',
       requestOwnerEmail: 'owner@example.com',
       requestAssignedStoreId: '',
       ownerEmail: 'owner@example.com',
