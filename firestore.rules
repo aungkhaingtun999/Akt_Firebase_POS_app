@@ -1307,8 +1307,7 @@ service cloud.firestore {
             && incoming().storeId == request.auth.uid
           )
         );
-      allow update: if false;
-      allow delete: if isValidId(emailKey) && isPlatformAdmin();
+      allow update, delete: if false;
     }
 
     // Permanent Store ID tombstones prevent deleted tenant namespaces from being reused.
