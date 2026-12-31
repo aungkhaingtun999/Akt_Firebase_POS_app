@@ -376,6 +376,13 @@ function NexoraWorkspace() {
   const userEmail = user?.email ?? '';
   const uid = user?.uid ?? '';
   const isPlatformAdmin = isPlatformAdminEmail(userEmail);
+  // Temporary Main-only recovery: bind the fallback to a verified Google identity
+  // for the exact Platform Admin email. Firebase Auth supplies the UID for this session.
+  const isVerifiedPlatformAdminIdentity =
+    isPlatformAdmin &&
+    Boolean(uid) &&
+    user?.emailVerified === true &&
+    user.providerData.some((provider) => provider.providerId === 'google.com');
   const isOwnerReadOnly = isPlatformAdmin;
   const isSyncAuthorized = isTenantSyncAuthorized(storeLicense, userEmail);
   const [checkingSyncAuth, setCheckingSyncAuth] = useState(false);
@@ -549,6 +556,15 @@ function NexoraWorkspace() {
     };
     const guardTimer = setTimeout(() => {
       if (!active) return;
+      if (isVerifiedPlatformAdminIdentity) {
+        // Temporary recovery only when the Owner security service is unreachable.
+        // Keep normal 2FA enforcement whenever a security config is successfully returned.
+        setOwnerSecurity(null);
+        setOwnerSecurityError(null);
+        setOwnerSecurityReady(true);
+        setTwoFactorVerified(true);
+        return;
+      }
       if (hasTwoFactorEnrollmentHint(uid) && !hasSessionVerified()) {
         setOwnerSecurityError('Timed out while verifying your Two-Factor Authentication status. Please retry.');
         setOwnerSecurityReady(true);
@@ -575,8 +591,15 @@ function NexoraWorkspace() {
       .catch(() => {
         if (!active) return;
         clearTimeout(guardTimer);
-        // Never fail open on verification errors when checking 2FA enrollment
+        // Temporary Main-only recovery for the verified Platform Admin Google identity.
+        // Other users remain fail-closed; successful 2FA config reads still enforce normal 2FA.
         setOwnerSecurity(null);
+        if (isVerifiedPlatformAdminIdentity) {
+          setOwnerSecurityError(null);
+          setOwnerSecurityReady(true);
+          setTwoFactorVerified(true);
+          return;
+        }
         setOwnerSecurityError(
           hasTwoFactorEnrollmentHint(uid)
             ? 'Two-Factor Authentication is enabled for this account, but verification servers could not be reached. Please reconnect and retry.'
