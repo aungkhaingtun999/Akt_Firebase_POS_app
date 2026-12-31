@@ -899,7 +899,7 @@ test("tenant delete releases only its matching email lock and approved signup re
   await env.withSecurityRulesDisabled(async (context) => {
     const seed = context.firestore();
     const now = Timestamp.now();
-    await setDoc(doc(seed, "tenantLicenses", storeId), { ...license(storeId), ownerEmail: email });
+    await setDoc(doc(seed, "tenantLicenses", storeId), { ...license(storeId), ownerEmail: email, status: "deleted" });
     await setDoc(doc(seed, "tenantEmails", emailKey), {
       ownerEmail: email, storeId, createdAt: now, updatedAt: now
     });
